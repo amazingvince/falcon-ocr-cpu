@@ -840,6 +840,13 @@ pub(crate) trait QCode: Copy + Send + Sync + 'static {
     /// `p` must be valid to read eight initialized codes, and the calling
     /// function must enable the features required by `S`.
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V;
+    /// Sixteen consecutive codes as `f32` lanes (AVX-512F).
+    ///
+    /// # Safety
+    /// `p` must be valid to read sixteen initialized codes, and the calling
+    /// function must enable `avx512f`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512;
     /// Converts one code exactly to `f32`.
     fn to_f32(self) -> f32;
 }
@@ -847,6 +854,12 @@ impl QCode for i8 {
     #[inline(always)]
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V {
         unsafe { S::load_i8(p) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        unsafe { _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p.cast()))) }
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -857,6 +870,12 @@ impl QCode for i16 {
     #[inline(always)]
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V {
         unsafe { S::load_i16(p) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        unsafe { _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256(p.cast()))) }
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -959,6 +978,73 @@ pub(crate) unsafe fn dot_q_rows<S: Simd, C: QCode, const G: usize, const R: usiz
         let mut total = [0.0_f32; R];
         for (total, acc) in total.iter_mut().zip(acc) {
             *total = S::sum(acc);
+        }
+        while i < len {
+            let weight = codes[i].to_f32() * scales[i / G];
+            for (r, total) in total.iter_mut().enumerate() {
+                *total += x[r * stride + i] * weight;
+            }
+            i += 1;
+        }
+        total
+    }
+}
+
+/// 16-lane AVX-512F [`dot_q_rows`]: two `__m512` accumulators per row hold the
+/// four 8-lane phase accumulators `([a0 | a1], [a2 | a3])` with the exact same
+/// per-lane FMA chains, reduction `(a0 + a1) + (a2 + a3)`, and vector/scalar
+/// tails as [`dot_q`], so every row is bitwise identical to `dot_q::<Avx2>`.
+///
+/// # Safety
+/// The calling function must enable `avx2,fma,avx512f`. `R` must be nonzero,
+/// each strided input row must contain `codes.len()` elements, `G` must be a
+/// nonzero multiple of 32, and `scales` must cover each group.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn dot_q_rows_avx512<C: QCode, const G: usize, const R: usize>(
+    x: &[f32],
+    stride: usize,
+    codes: &[C],
+    scales: &[f32],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    let len = codes.len();
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    debug_assert_eq!(G % 32, 0);
+    unsafe {
+        let (xp, cp) = (x.as_ptr(), codes.as_ptr());
+        let mut z = [[_mm512_setzero_ps(); 2]; R];
+        let mut i = 0;
+        while i + 32 <= len {
+            let s = _mm512_set1_ps(*scales.get_unchecked(i / G));
+            let w0 = _mm512_mul_ps(C::load16_avx512(cp.add(i)), s);
+            let w1 = _mm512_mul_ps(C::load16_avx512(cp.add(i + 16)), s);
+            for (r, zr) in z.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + i);
+                zr[0] = _mm512_fmadd_ps(_mm512_loadu_ps(xr), w0, zr[0]);
+                zr[1] = _mm512_fmadd_ps(_mm512_loadu_ps(xr.add(16)), w1, zr[1]);
+            }
+            i += 32;
+        }
+        let mut acc = [_mm256_setzero_ps(); R];
+        for (acc, zr) in acc.iter_mut().zip(&z) {
+            let a0 = _mm512_castps512_ps256(zr[0]);
+            let a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[0])));
+            let a2 = _mm512_castps512_ps256(zr[1]);
+            let a3 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[1])));
+            *acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        }
+        while i + 8 <= len {
+            let s = Avx2::splat(*scales.get_unchecked(i / G));
+            let weight = Avx2::mul(C::load8::<Avx2>(cp.add(i)), s);
+            for (r, acc) in acc.iter_mut().enumerate() {
+                *acc = Avx2::fma(Avx2::load(xp.add(r * stride + i)), weight, *acc);
+            }
+            i += 8;
+        }
+        let mut total = [0.0_f32; R];
+        for (total, acc) in total.iter_mut().zip(acc) {
+            *total = Avx2::sum(acc);
         }
         while i < len {
             let weight = codes[i].to_f32() * scales[i / G];

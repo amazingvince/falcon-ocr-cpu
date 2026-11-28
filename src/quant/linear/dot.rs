@@ -26,6 +26,12 @@ pub(super) enum Dot {
 pub(super) fn fill_row<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
     debug_assert_eq!(codes.len(), output.len());
     #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") {
+        // SAFETY: AVX-512F detected above; slice lengths match.
+        unsafe { fill_row_avx512(codes, scales, group, output) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 detected above; slice lengths match.
         unsafe { fill_row_avx2(codes, scales, group, output) };
@@ -78,6 +84,29 @@ unsafe fn fill_row_avx2<C: crate::simd::QCode>(codes: &[C], scales: &[f32], grou
     unsafe { fill_row_simd::<crate::simd::Avx2, C>(codes, scales, group, output) }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn fill_row_avx512<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
+            let s = _mm512_set1_ps(scale);
+            let mut i = 0;
+            while i + 16 <= code_chunk.len() {
+                _mm512_storeu_ps(
+                    out_chunk.as_mut_ptr().add(i),
+                    _mm512_mul_ps(C::load16_avx512(code_chunk.as_ptr().add(i)), s),
+                );
+                i += 16;
+            }
+            while i < code_chunk.len() {
+                out_chunk[i] = code_chunk[i].to_f32() * scale;
+                i += 1;
+            }
+        }
+    }
+}
+
 /// The dot kernel for code type `C`, `group` and the selected backend.
 pub(super) fn select_dot<C: crate::simd::QCode>(group: usize, simd: crate::kernels::Simd) -> DotQ<C> {
     let selected = simd.resolved();
@@ -86,6 +115,14 @@ pub(super) fn select_dot<C: crate::simd::QCode>(group: usize, simd: crate::kerne
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
     {
+        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
+            return match group {
+                // SAFETY (all): AVX2/FMA/AVX512F detected above.
+                32 => |x, c, s| unsafe { dot_q_avx512::<C, 32>(x, c, s) },
+                64 => |x, c, s| unsafe { dot_q_avx512::<C, 64>(x, c, s) },
+                _ => |x, c, s| unsafe { dot_q_avx512::<C, 128>(x, c, s) },
+            };
+        }
         return match group {
             // SAFETY (all): AVX2/FMA detected above.
             32 => |x, c, s| unsafe { dot_q_avx2::<C, 32>(x, c, s) },
@@ -119,18 +156,15 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
     {
-        // Under `Auto` with AVX-512F+VL, 32 YMM registers let up to 6 rows
-        // (including the default 5-row verification step) decode weights once
-        // without spilling, bitwise identical to the 3-row AVX2 loop.
-        if simd == crate::kernels::Simd::Auto
-            && std::is_x86_feature_detected!("avx512f")
-            && std::is_x86_feature_detected!("avx512vl")
-        {
+        // Under `Auto` with AVX-512F, 16-lane ZMM ops decode each 32-element
+        // weight block in two loads and fit all 1..=8 rows in 2..=16 ZMM
+        // accumulators, bitwise identical to `dot_rows_avx2`.
+        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
             return Some(match group {
-                // SAFETY (all): AVX2/FMA/AVX512F/AVX512VL detected above.
-                32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 32>(x, st, n, c, s, o) },
-                64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 64>(x, st, n, c, s, o) },
-                _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 128>(x, st, n, c, s, o) },
+                // SAFETY (all): AVX2/FMA/AVX512F detected above.
+                32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 32>(x, st, n, c, s, o) },
+                64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 64>(x, st, n, c, s, o) },
+                _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 128>(x, st, n, c, s, o) },
             });
         }
         return Some(match group {
@@ -200,11 +234,12 @@ unsafe fn dot_rows_avx2<C: crate::simd::QCode, const G: usize>(
     unsafe { dot_rows::<crate::simd::Avx2, C, G>(x, stride, rows, codes, scales, out) }
 }
 
-/// Rows in groups of up to six using AVX-512VL's 32 YMM registers (24
-/// accumulators + 4 weight vectors + scale), bitwise identical to `dot_rows_avx2`.
+/// All `1..=8` rows in a single weight pass using 16-lane AVX-512F (at most
+/// 16 accumulator ZMMs + 2 weight ZMMs + scale), bitwise identical to
+/// `dot_rows_avx2`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
-unsafe fn dot_rows_avx512vl<C: crate::simd::QCode, const G: usize>(
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_rows_avx512<C: crate::simd::QCode, const G: usize>(
     x: &[f32],
     stride: usize,
     rows: usize,
@@ -212,38 +247,18 @@ unsafe fn dot_rows_avx512vl<C: crate::simd::QCode, const G: usize>(
     scales: &[f32],
     out: &mut [f32; 8],
 ) {
-    use crate::simd::{Avx2, dot_q_rows};
-    debug_assert!(rows <= 8);
-    let mut r = 0;
+    use crate::simd::dot_q_rows_avx512;
+    debug_assert!((1..=8).contains(&rows));
     unsafe {
-        while r < rows {
-            let x = &x[r * stride..];
-            match rows - r {
-                1 => {
-                    out[r] = dot_q_rows::<Avx2, C, G, 1>(x, stride, codes, scales)[0];
-                    r += 1;
-                }
-                2 => {
-                    out[r..r + 2].copy_from_slice(&dot_q_rows::<Avx2, C, G, 2>(x, stride, codes, scales));
-                    r += 2;
-                }
-                3 => {
-                    out[r..r + 3].copy_from_slice(&dot_q_rows::<Avx2, C, G, 3>(x, stride, codes, scales));
-                    r += 3;
-                }
-                4 => {
-                    out[r..r + 4].copy_from_slice(&dot_q_rows::<Avx2, C, G, 4>(x, stride, codes, scales));
-                    r += 4;
-                }
-                5 => {
-                    out[r..r + 5].copy_from_slice(&dot_q_rows::<Avx2, C, G, 5>(x, stride, codes, scales));
-                    r += 5;
-                }
-                _ => {
-                    out[r..r + 6].copy_from_slice(&dot_q_rows::<Avx2, C, G, 6>(x, stride, codes, scales));
-                    r += 6;
-                }
-            }
+        match rows {
+            1 => out[0] = dot_q_rows_avx512::<C, G, 1>(x, stride, codes, scales)[0],
+            2 => out[..2].copy_from_slice(&dot_q_rows_avx512::<C, G, 2>(x, stride, codes, scales)),
+            3 => out[..3].copy_from_slice(&dot_q_rows_avx512::<C, G, 3>(x, stride, codes, scales)),
+            4 => out[..4].copy_from_slice(&dot_q_rows_avx512::<C, G, 4>(x, stride, codes, scales)),
+            5 => out[..5].copy_from_slice(&dot_q_rows_avx512::<C, G, 5>(x, stride, codes, scales)),
+            6 => out[..6].copy_from_slice(&dot_q_rows_avx512::<C, G, 6>(x, stride, codes, scales)),
+            7 => out[..7].copy_from_slice(&dot_q_rows_avx512::<C, G, 7>(x, stride, codes, scales)),
+            _ => out.copy_from_slice(&dot_q_rows_avx512::<C, G, 8>(x, stride, codes, scales)),
         }
     }
 }
@@ -294,4 +309,12 @@ fn dot_q_scalar<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], s
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q_avx2<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], scales: &[f32]) -> f32 {
     unsafe { crate::simd::dot_q::<crate::simd::Avx2, C, G>(x, codes, scales) }
+}
+
+/// 16-lane AVX-512F [`dot_q_avx2`]: bitwise identical, half the dequant and
+/// FMA instructions.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_q_avx512<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], scales: &[f32]) -> f32 {
+    unsafe { crate::simd::dot_q_rows_avx512::<C, G, 1>(x, 0, codes, scales)[0] }
 }
