@@ -593,12 +593,12 @@ impl SplitPrefix {
         let selected = simd.resolved();
         #[cfg(target_arch = "x86_64")]
         if selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            self.attention_pairs(q, total_len, sinks, output);
+            self.attention_pairs(q, total_len, sinks, output, kernels::wide_rows(simd));
             return;
         }
         #[cfg(target_arch = "aarch64")]
         if selected == Simd::Neon {
-            self.attention_pairs(q, total_len, sinks, output);
+            self.attention_pairs(q, total_len, sinks, output, false);
             return;
         }
         self.attention_generic(q, total_len, sinks, output, selected);
@@ -678,7 +678,7 @@ impl SplitPrefix {
     /// Vector path (AVX2 or NEON): one task per (KV group, position chunk)
     /// serving both heads.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    fn attention_pairs(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32]) {
+    fn attention_pairs(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
         let groups = self.kv_heads;
         let tiles = total_len.div_ceil(TILE);
         let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles);
@@ -710,6 +710,7 @@ impl SplitPrefix {
                         &span,
                         part,
                         self.fast_exp,
+                        wide,
                     ),
                     (
                         Records::Q8 { codes, scales },
@@ -726,6 +727,7 @@ impl SplitPrefix {
                         &span,
                         part,
                         self.fast_exp,
+                        wide,
                     ),
                     (
                         Records::Q16 { codes, scales },
@@ -742,6 +744,7 @@ impl SplitPrefix {
                         &span,
                         part,
                         self.fast_exp,
+                        wide,
                     ),
                     (
                         Records::Q4 { codes, scales },
@@ -758,6 +761,7 @@ impl SplitPrefix {
                         &span,
                         part,
                         self.fast_exp,
+                        wide,
                     ),
                     _ => unreachable!("tail storage matches the prefix"),
                 }
