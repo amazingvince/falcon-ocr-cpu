@@ -69,6 +69,20 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
     {
+        // Under `Auto` with AVX-512F+VL, 32 YMM registers let up to 6 rows
+        // (including the default 5-row verification step) decode weights once
+        // without spilling, bitwise identical to the 3-row AVX2 loop.
+        if simd == crate::kernels::Simd::Auto
+            && std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512vl")
+        {
+            return Some(match group {
+                // SAFETY (all): AVX2/FMA/AVX512F/AVX512VL detected above.
+                32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 32>(x, st, n, c, s, o) },
+                64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 64>(x, st, n, c, s, o) },
+                _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512vl::<C, 128>(x, st, n, c, s, o) },
+            });
+        }
         return Some(match group {
             // SAFETY (all): AVX2/FMA detected above.
             32 => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 32>(x, st, n, c, s, o) },
@@ -134,6 +148,54 @@ unsafe fn dot_rows_avx2<C: crate::simd::QCode, const G: usize>(
     out: &mut [f32; 8],
 ) {
     unsafe { dot_rows::<crate::simd::Avx2, C, G>(x, stride, rows, codes, scales, out) }
+}
+
+/// Rows in groups of up to six using AVX-512VL's 32 YMM registers (24
+/// accumulators + 4 weight vectors + scale), bitwise identical to `dot_rows_avx2`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
+unsafe fn dot_rows_avx512vl<C: crate::simd::QCode, const G: usize>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    codes: &[C],
+    scales: &[f32],
+    out: &mut [f32; 8],
+) {
+    use crate::simd::{Avx2, dot_q_rows};
+    debug_assert!(rows <= 8);
+    let mut r = 0;
+    unsafe {
+        while r < rows {
+            let x = &x[r * stride..];
+            match rows - r {
+                1 => {
+                    out[r] = dot_q_rows::<Avx2, C, G, 1>(x, stride, codes, scales)[0];
+                    r += 1;
+                }
+                2 => {
+                    out[r..r + 2].copy_from_slice(&dot_q_rows::<Avx2, C, G, 2>(x, stride, codes, scales));
+                    r += 2;
+                }
+                3 => {
+                    out[r..r + 3].copy_from_slice(&dot_q_rows::<Avx2, C, G, 3>(x, stride, codes, scales));
+                    r += 3;
+                }
+                4 => {
+                    out[r..r + 4].copy_from_slice(&dot_q_rows::<Avx2, C, G, 4>(x, stride, codes, scales));
+                    r += 4;
+                }
+                5 => {
+                    out[r..r + 5].copy_from_slice(&dot_q_rows::<Avx2, C, G, 5>(x, stride, codes, scales));
+                    r += 5;
+                }
+                _ => {
+                    out[r..r + 6].copy_from_slice(&dot_q_rows::<Avx2, C, G, 6>(x, stride, codes, scales));
+                    r += 6;
+                }
+            }
+        }
+    }
 }
 
 /// About two equal channel blocks per pool thread (multiples of 4 channels):

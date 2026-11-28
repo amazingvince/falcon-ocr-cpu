@@ -106,6 +106,35 @@ fn serial_rms_norm_rows_match_parallel_rows() {
 }
 
 #[test]
+fn multi_row_linear_is_bitwise_single_row() {
+    for (in_dim, out_dim) in [(768, 64), (1024, 37), (65, 19), (7, 5)] {
+        let weights = values(out_dim * in_dim, 41);
+        for simd in implementations() {
+            for rows in 2..=8 {
+                let input = values(rows * in_dim, 53 + rows as u32);
+                let mut multi = vec![f32::NAN; rows * out_dim];
+                linear_with_simd(&input, rows, in_dim, &weights, out_dim, &mut multi, simd);
+                for r in 0..rows {
+                    let mut single = vec![f32::NAN; out_dim];
+                    linear_with_simd(
+                        &input[r * in_dim..(r + 1) * in_dim],
+                        1,
+                        in_dim,
+                        &weights,
+                        out_dim,
+                        &mut single,
+                        simd,
+                    );
+                    for (a, b) in multi[r * out_dim..(r + 1) * out_dim].iter().zip(&single) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "{simd:?} rows {rows} r {r} in {in_dim}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn linear_layout_and_overwrite() {
     let input = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
     let weights = [1.0, 10.0, 100.0, -1.0, -2.0, -3.0];

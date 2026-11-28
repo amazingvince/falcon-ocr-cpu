@@ -16,15 +16,30 @@ pub(super) fn split_norm_rope(c: &ModelConfig, rows: usize, work: &mut super::ca
     let qdim = c.query_dim();
     let kdim = c.kv_dim();
     let qkv_width = qdim + 2 * kdim;
-    let split = |qkv: &[f32], q: &mut [f32], k: &mut [f32], v: &mut [f32]| {
+    let split_norm_k = |qkv: &[f32], q: &mut [f32], k: &mut [f32], v: &mut [f32]| {
+        let group = c.n_heads / c.n_kv_heads;
         for head in 0..c.n_heads {
             let dst = head * c.head_dim;
             q[dst..dst + c.head_dim].copy_from_slice(&qkv[head * c.head_dim..(head + 1) * c.head_dim]);
-            let kvhead = head / (c.n_heads / c.n_kv_heads);
+        }
+        for kvhead in 0..c.n_kv_heads {
             let kstart = qdim + kvhead * c.head_dim;
-            k[dst..dst + c.head_dim].copy_from_slice(&qkv[kstart..kstart + c.head_dim]);
             let vstart = qdim + kdim + kvhead * c.head_dim;
-            v[dst..dst + c.head_dim].copy_from_slice(&qkv[vstart..vstart + c.head_dim]);
+            let first = kvhead * group * c.head_dim;
+            // Normalize each unique K head once, then broadcast to its GQA pair.
+            kernels::rms_norm_row(
+                &qkv[kstart..kstart + c.head_dim],
+                &mut k[first..first + c.head_dim],
+                c.head_dim,
+                f32::EPSILON,
+                None,
+            );
+            v[first..first + c.head_dim].copy_from_slice(&qkv[vstart..vstart + c.head_dim]);
+            for g in 1..group {
+                let dst = (kvhead * group + g) * c.head_dim;
+                k.copy_within(first..first + c.head_dim, dst);
+                v.copy_within(first..first + c.head_dim, dst);
+            }
         }
     };
     if parallel {
@@ -33,7 +48,7 @@ pub(super) fn split_norm_rope(c: &ModelConfig, rows: usize, work: &mut super::ca
             .zip(work.q.par_chunks_mut(qdim))
             .zip(work.k.par_chunks_mut(qdim))
             .zip(work.v.par_chunks_mut(qdim))
-            .for_each(|(((qkv, q), k), v)| split(qkv, q, k, v));
+            .for_each(|(((qkv, q), k), v)| split_norm_k(qkv, q, k, v));
     } else {
         for (((qkv, q), k), v) in work
             .qkv
@@ -42,15 +57,12 @@ pub(super) fn split_norm_rope(c: &ModelConfig, rows: usize, work: &mut super::ca
             .zip(work.k.chunks_mut(qdim))
             .zip(work.v.chunks_mut(qdim))
         {
-            split(qkv, q, k, v);
+            split_norm_k(qkv, q, k, v);
         }
     }
-    // Normalize all heads in two calls; avoid creating a Rayon operation
-    // for each individual 64-element head.
+    // Normalize all query heads in one call (unique K heads were normalized above).
     kernels::rms_norm(&work.q, &mut work.attn, c.head_dim, f32::EPSILON, None);
     std::mem::swap(&mut work.q, &mut work.attn);
-    kernels::rms_norm(&work.k, &mut work.attn, c.head_dim, f32::EPSILON, None);
-    std::mem::swap(&mut work.k, &mut work.attn);
     let rotate = |rope: &[[f32; 2]], q: &mut [f32], k: &mut [f32]| {
         for head in 0..c.n_heads {
             let dst = head * c.head_dim;
@@ -113,20 +125,20 @@ pub(crate) fn rotary_factors(
     let temporal_pairs = pairs / 2;
     result.resize(t.len() * c.n_heads * pairs, [1., 0.]);
     let fill = |row: usize, factors: &mut [[f32; 2]]| {
+        let spatial = hw[row][0].is_finite() && hw[row][1].is_finite();
+        let row_temporal = &temporal[t[row] * temporal_pairs..(t[row] + 1) * temporal_pairs];
         for head in 0..c.n_heads {
-            for pair in 0..pairs {
-                if pair < temporal_pairs {
-                    factors[head * pairs + pair] = temporal[t[row] * temporal_pairs + pair];
-                    continue;
+            let dst = &mut factors[head * pairs..(head + 1) * pairs];
+            dst[..temporal_pairs].copy_from_slice(row_temporal);
+            if spatial {
+                for (offset, slot) in dst[temporal_pairs..].iter_mut().enumerate() {
+                    let index = (head * temporal_pairs + offset) * 2;
+                    let angle = hw[row][0] * golden[index] + hw[row][1] * golden[index + 1];
+                    let (sin, cos) = angle.sin_cos();
+                    *slot = [cos, sin];
                 }
-                let angle = if hw[row][0].is_finite() && hw[row][1].is_finite() {
-                    let index = (head * temporal_pairs + pair - temporal_pairs) * 2;
-                    hw[row][0] * golden[index] + hw[row][1] * golden[index + 1]
-                } else {
-                    0.
-                };
-                let (sin, cos) = angle.sin_cos();
-                factors[head * pairs + pair] = [cos, sin];
+            } else {
+                dst[temporal_pairs..].fill([1.0, 0.0]);
             }
         }
     };

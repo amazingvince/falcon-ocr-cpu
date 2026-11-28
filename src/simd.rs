@@ -776,6 +776,62 @@ pub(crate) unsafe fn dot<S: Simd>(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// [`dot`] of `R` input rows (`x[r * stride..][..b.len()]`) with one FP32
+/// weight row: each weight chunk is loaded once and feeds every row's
+/// accumulators. Per row this is bitwise identical to [`dot`].
+///
+/// # Safety
+/// The calling function must enable the features required by `S`. `R` must
+/// be nonzero, and each strided input row must contain `b.len()` elements.
+#[inline(always)]
+pub(crate) unsafe fn dot_rows<S: Simd, const R: usize>(x: &[f32], stride: usize, b: &[f32]) -> [f32; R] {
+    let len = b.len();
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    unsafe {
+        let (xp, bp) = (x.as_ptr(), b.as_ptr());
+        let mut a = [[S::zero(); 4]; R];
+        let mut i = 0;
+        while i + 32 <= len {
+            let weights = [
+                S::load(bp.add(i)),
+                S::load(bp.add(i + 8)),
+                S::load(bp.add(i + 16)),
+                S::load(bp.add(i + 24)),
+            ];
+            for (r, a) in a.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + i);
+                for (j, (a, weight)) in a.iter_mut().zip(weights).enumerate() {
+                    *a = S::fma(S::load(xr.add(8 * j)), weight, *a);
+                }
+            }
+            i += 32;
+        }
+        let mut acc = [S::zero(); R];
+        for (acc, a) in acc.iter_mut().zip(&a) {
+            *acc = S::add(S::add(a[0], a[1]), S::add(a[2], a[3]));
+        }
+        while i + 8 <= len {
+            let weight = S::load(bp.add(i));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                *acc = S::fma(S::load(xp.add(r * stride + i)), weight, *acc);
+            }
+            i += 8;
+        }
+        let mut total = [0.0_f32; R];
+        for (total, acc) in total.iter_mut().zip(acc) {
+            *total = S::sum(acc);
+        }
+        while i < len {
+            let weight = b[i];
+            for (r, total) in total.iter_mut().enumerate() {
+                *total += x[r * stride + i] * weight;
+            }
+            i += 1;
+        }
+        total
+    }
+}
+
 /// Integer weight codes that [`dot_q`] converts exactly to `f32`.
 pub(crate) trait QCode: Copy + Send + Sync + 'static {
     /// Eight consecutive codes as `f32` lanes.

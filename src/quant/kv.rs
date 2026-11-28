@@ -893,6 +893,9 @@ impl SplitPrefix {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)] // rows are grouped by index into fixed-size arrays
     fn attention_pairs_rows(&self, q: &[f32], rows: usize, last: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
+        thread_local! {
+            static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let width = self.heads * 64;
         let groups = self.kv_heads;
         // The position partition `attention_pairs` uses at each length.
@@ -903,64 +906,71 @@ impl SplitPrefix {
         };
         let total = |r: usize| last + 1 + r - rows;
         let mut assigned = [false; MAX_ROWS];
-        for first in 0..rows {
-            if assigned[first] {
-                continue;
-            }
-            let key = partition(total(first));
-            let (chunks, per_chunk) = key;
-            let mut members = [0_usize; MAX_ROWS];
-            let mut n = 0;
-            for r in first..rows {
-                if !assigned[r] && partition(total(r)) == key {
-                    assigned[r] = true;
-                    members[n] = r;
-                    n += 1;
+        VERIFY_PARTS.with(|cell| {
+            let mut parts_buf = cell.borrow_mut();
+            for first in 0..rows {
+                if assigned[first] {
+                    continue;
                 }
-            }
-            let mut parts = vec![Partial::EMPTY; n * groups * chunks];
-            let shared = crate::team::SharedMut::new(&mut parts);
-            crate::team::for_each(groups * chunks, |index| {
-                let (g, chunk) = (index / chunks, index % chunks);
-                let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                    let r = members[i.min(n - 1)];
-                    let t = total(r);
-                    let base = r * width;
-                    Span {
-                        prefix_len: self.prefix_len,
-                        group: g,
-                        tail_base: g * self.tail_capacity,
-                        start: (chunk * per_chunk * TILE).min(t),
-                        end: ((chunk + 1) * per_chunk * TILE).min(t),
-                        q0: &q[base + 2 * g * 64..base + (2 * g + 1) * 64],
-                        q1: &q[base + (2 * g + 1) * 64..base + (2 * g + 2) * 64],
+                let key = partition(total(first));
+                let (chunks, per_chunk) = key;
+                let mut members = [0_usize; MAX_ROWS];
+                let mut n = 0;
+                for r in first..rows {
+                    if !assigned[r] && partition(total(r)) == key {
+                        assigned[r] = true;
+                        members[n] = r;
+                        n += 1;
+                    }
+                }
+                let needed = n * groups * chunks;
+                if parts_buf.len() < needed {
+                    parts_buf.resize(needed, Partial::EMPTY);
+                }
+                let parts = &mut parts_buf[..needed];
+                let shared = crate::team::SharedMut::new(parts);
+                crate::team::for_each(groups * chunks, |index| {
+                    let (g, chunk) = (index / chunks, index % chunks);
+                    let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                        let r = members[i.min(n - 1)];
+                        let t = total(r);
+                        let base = r * width;
+                        Span {
+                            prefix_len: self.prefix_len,
+                            group: g,
+                            tail_base: g * self.tail_capacity,
+                            start: (chunk * per_chunk * TILE).min(t),
+                            end: ((chunk + 1) * per_chunk * TILE).min(t),
+                            q0: &q[base + 2 * g * 64..base + (2 * g + 1) * 64],
+                            q1: &q[base + (2 * g + 1) * 64..base + (2 * g + 2) * 64],
+                        }
+                    });
+                    let mut local = [Partial::EMPTY; MAX_ROWS];
+                    // SAFETY: the native vector ISA was checked by the caller; spans
+                    // lie inside the shape-checked stores.
+                    unsafe {
+                        self.dispatch(&mut RowsKernel {
+                            spans: &spans[..n],
+                            parts: &mut local[..n],
+                            fast_exp: self.fast_exp,
+                            wide,
+                        })
+                    };
+                    for (i, part) in local[..n].iter().enumerate() {
+                        // SAFETY: element (i, g, chunk) belongs to this task alone.
+                        unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
                     }
                 });
-                let mut local = [Partial::EMPTY; MAX_ROWS];
-                // SAFETY: the native vector ISA was checked by the caller; spans
-                // lie inside the shape-checked stores.
-                unsafe {
-                    self.dispatch(&mut RowsKernel {
-                        spans: &spans[..n],
-                        parts: &mut local[..n],
-                        fast_exp: self.fast_exp,
-                        wide,
-                    })
-                };
-                for (i, part) in local[..n].iter().enumerate() {
-                    // SAFETY: element (i, g, chunk) belongs to this task alone.
-                    unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
+                for (i, &r) in members[..n].iter().enumerate() {
+                    self.merge(
+                        &parts[i * groups * chunks..(i + 1) * groups * chunks],
+                        chunks,
+                        sinks,
+                        &mut output[r * width..(r + 1) * width],
+                    );
                 }
-            });
-            for (i, &r) in members[..n].iter().enumerate() {
-                self.merge(
-                    &parts[i * groups * chunks..(i + 1) * groups * chunks],
-                    chunks,
-                    sinks,
-                    &mut output[r * width..(r + 1) * width],
-                );
             }
-        }
+        });
     }
 }
 

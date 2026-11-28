@@ -438,10 +438,56 @@ unsafe fn screen_block<S: crate::simd::Simd>(
     lower_max
 }
 
-/// [`screen_block`] for several inputs: each screen row is loaded once and
-/// scored against every input.
+/// Approximate logit `q` and `S = sum_g s_g n_g` for `R` inputs against one
+/// INT8 row: decodes each 8-code chunk once and feeds all `R` rows in lockstep.
+/// Per row, the FMA sequence and reduction tree match [`screen_row`] bitwise.
 #[inline(always)]
-unsafe fn screen_block_rows<S: crate::simd::Simd>(
+unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
+    xs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    norms: &[&[f32]],
+) -> ([f32; R], [f32; R]) {
+    debug_assert_eq!(xs.len(), R);
+    debug_assert_eq!(norms.len(), R);
+    debug_assert_eq!(scales.len() * GROUP, codes.len());
+    let mut rows = [unsafe { S::zero() }; R];
+    let mut totals = [0.0_f32; R];
+    for (group, &scale) in scales.iter().enumerate() {
+        let base = group * GROUP;
+        // SAFETY: base + 64 <= len for codes and every x; unaligned loads.
+        unsafe {
+            let mut a0 = [S::zero(); R];
+            let mut a1 = [S::zero(); R];
+            for j in (0..GROUP).step_by(16) {
+                let low = S::load_i8(codes.as_ptr().add(base + j));
+                let high = S::load_i8(codes.as_ptr().add(base + j + 8));
+                for r in 0..R {
+                    let xp = xs[r].as_ptr().add(base + j);
+                    a0[r] = S::fma(S::load(xp), low, a0[r]);
+                    a1[r] = S::fma(S::load(xp.add(8)), high, a1[r]);
+                }
+            }
+            let s = S::splat(scale);
+            for r in 0..R {
+                rows[r] = S::fma(S::add(a0[r], a1[r]), s, rows[r]);
+            }
+        }
+        for r in 0..R {
+            totals[r] = scale.mul_add(norms[r][group], totals[r]);
+        }
+    }
+    let mut qs = [0.0_f32; R];
+    for r in 0..R {
+        qs[r] = unsafe { S::sum(rows[r]) };
+    }
+    (qs, totals)
+}
+
+/// [`screen_block`] for `R` inputs: each screen row's INT8 codes are decoded
+/// once for all `R` inputs.
+#[inline(always)]
+unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
     inputs: &[&[f32]],
     norms: &[&[f32]],
     codes: &[i8],
@@ -455,18 +501,134 @@ unsafe fn screen_block_rows<S: crate::simd::Simd>(
     for i in 0..upper[0].len() {
         let row_codes = &codes[i * dim..(i + 1) * dim];
         let row_scales = &scales[i * groups..(i + 1) * groups];
-        for (r, x) in inputs.iter().enumerate() {
-            let (q, s) = unsafe { screen_row::<S>(x, row_codes, row_scales, norms[r]) };
-            let bound = kappa.mul_add(s, ETA);
-            upper[r][i] = q + bound;
-            lower_max[r] = lower_max[r].max(q - bound);
+        let (qs, ss) = unsafe { screen_row_multi::<S, R>(inputs, row_codes, row_scales, norms) };
+        for r in 0..R {
+            let bound = kappa.mul_add(ss[r], ETA);
+            upper[r][i] = qs[r] + bound;
+            lower_max[r] = lower_max[r].max(qs[r] - bound);
         }
+    }
+    lower_max
+}
+
+/// [`screen_block`] for several inputs: each screen row is decoded once per
+/// chunk of up to `MAX_CHUNK` inputs (4 on 16-register AVX2, 8 on 32-register
+/// AVX-512VL/NEON).
+#[inline(always)]
+unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
+    inputs: &[&[f32]],
+    norms: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    kappa: f32,
+    upper: &mut [&mut [f32]],
+) -> [f32; MAX_ROWS] {
+    let n = inputs.len();
+    let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
+    let mut r = 0;
+    while r < n {
+        let rem = (n - r).min(MAX_CHUNK);
+        let chunk_lower = unsafe {
+            match rem {
+                1 => screen_block_n::<S, 1>(
+                    &inputs[r..r + 1],
+                    &norms[r..r + 1],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 1],
+                ),
+                2 => screen_block_n::<S, 2>(
+                    &inputs[r..r + 2],
+                    &norms[r..r + 2],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 2],
+                ),
+                3 => screen_block_n::<S, 3>(
+                    &inputs[r..r + 3],
+                    &norms[r..r + 3],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 3],
+                ),
+                4 => screen_block_n::<S, 4>(
+                    &inputs[r..r + 4],
+                    &norms[r..r + 4],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 4],
+                ),
+                5 => screen_block_n::<S, 5>(
+                    &inputs[r..r + 5],
+                    &norms[r..r + 5],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 5],
+                ),
+                6 => screen_block_n::<S, 6>(
+                    &inputs[r..r + 6],
+                    &norms[r..r + 6],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 6],
+                ),
+                7 => screen_block_n::<S, 7>(
+                    &inputs[r..r + 7],
+                    &norms[r..r + 7],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 7],
+                ),
+                _ => screen_block_n::<S, 8>(
+                    &inputs[r..r + 8],
+                    &norms[r..r + 8],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 8],
+                ),
+            }
+        };
+        lower_max[r..r + rem].copy_from_slice(&chunk_lower[..rem]);
+        r += rem;
     }
     lower_max
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+unsafe fn screen_block_rows_avx2(
+    inputs: &[&[f32]],
+    norms: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    kappa: f32,
+    upper: &mut [&mut [f32]],
+) -> [f32; MAX_ROWS] {
+    unsafe { screen_block_rows::<crate::simd::Avx2, 4>(inputs, norms, codes, scales, kappa, upper) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
+unsafe fn screen_block_rows_avx512vl(
+    inputs: &[&[f32]],
+    norms: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    kappa: f32,
+    upper: &mut [&mut [f32]],
+) -> [f32; MAX_ROWS] {
+    unsafe { screen_block_rows::<crate::simd::Avx2, 8>(inputs, norms, codes, scales, kappa, upper) }
+}
+
+#[cfg(target_arch = "x86_64")]
 unsafe fn screen_block_rows_native(
     inputs: &[&[f32]],
     norms: &[&[f32]],
@@ -475,7 +637,11 @@ unsafe fn screen_block_rows_native(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Avx2>(inputs, norms, codes, scales, kappa, upper) }
+    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl") {
+        unsafe { screen_block_rows_avx512vl(inputs, norms, codes, scales, kappa, upper) }
+    } else {
+        unsafe { screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper) }
+    }
 }
 #[cfg(target_arch = "aarch64")]
 unsafe fn screen_block_rows_native(
@@ -486,7 +652,7 @@ unsafe fn screen_block_rows_native(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Neon>(inputs, norms, codes, scales, kappa, upper) }
+    unsafe { screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 unsafe fn screen_block_rows_native(
@@ -497,7 +663,7 @@ unsafe fn screen_block_rows_native(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Portable>(inputs, norms, codes, scales, kappa, upper) }
+    unsafe { screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 
 #[cfg(target_arch = "x86_64")]

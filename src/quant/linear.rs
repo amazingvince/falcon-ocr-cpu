@@ -158,20 +158,26 @@ impl QuantLinear {
             return Err("nonfinite weight");
         }
         let groups = in_dim.div_ceil(group_size);
-        let mut scales = vec![0.; out_dim * groups];
-        let mut codes = vec![0i32; weights.len()];
-        for row in 0..out_dim {
-            for group in 0..groups {
+        let mut scales = vec![0.0_f32; out_dim * groups];
+        fn quantize_row(
+            row_weights: &[f32],
+            row_scales: &mut [f32],
+            in_dim: usize,
+            group_size: usize,
+            qmax: f64,
+            mut write: impl FnMut(usize, i32),
+        ) -> Result<(), &'static str> {
+            for (group, scale_slot) in row_scales.iter_mut().enumerate() {
                 let start = group * group_size;
                 let end = (start + group_size).min(in_dim);
-                let values = &weights[row * in_dim + start..row * in_dim + end];
+                let values = &row_weights[start..end];
                 let maximum = values.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
                 let scale = if maximum == 0.0 {
                     0.0
                 } else {
                     ((maximum as f64 / qmax) as f32).max(f32::from_bits(1))
                 };
-                scales[row * groups + group] = scale;
+                *scale_slot = scale;
                 for (i, &value) in values.iter().enumerate() {
                     let code = if scale == 0.0 {
                         0
@@ -181,14 +187,33 @@ impl QuantLinear {
                     if !(code as f32 * scale).is_finite() {
                         return Err("dequantized value overflows FP32");
                     }
-                    codes[row * in_dim + start + i] = code;
+                    write(start + i, code);
                 }
             }
+            Ok(())
         }
         let codes = if bits == 8 {
-            Codes::I8(crate::buf::Buf::Owned(codes.into_iter().map(|c| c as i8).collect()))
+            let mut out = vec![0_i8; weights.len()];
+            out.par_chunks_mut(in_dim)
+                .zip(scales.par_chunks_mut(groups))
+                .zip(weights.par_chunks(in_dim))
+                .try_for_each(|((row_codes, row_scales), row_weights)| {
+                    quantize_row(row_weights, row_scales, in_dim, group_size, qmax, |idx, c| {
+                        row_codes[idx] = c as i8;
+                    })
+                })?;
+            Codes::I8(crate::buf::Buf::Owned(out))
         } else {
-            Codes::I16(crate::buf::Buf::Owned(codes.into_iter().map(|c| c as i16).collect()))
+            let mut out = vec![0_i16; weights.len()];
+            out.par_chunks_mut(in_dim)
+                .zip(scales.par_chunks_mut(groups))
+                .zip(weights.par_chunks(in_dim))
+                .try_for_each(|((row_codes, row_scales), row_weights)| {
+                    quantize_row(row_weights, row_scales, in_dim, group_size, qmax, |idx, c| {
+                        row_codes[idx] = c as i16;
+                    })
+                })?;
+            Codes::I16(crate::buf::Buf::Owned(out))
         };
         Ok(Self {
             out_dim,

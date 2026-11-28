@@ -869,24 +869,45 @@ impl Model {
         if screen
             && !trace.enabled()
             && let Some(head) = self.screened.get()
-            && work.selected.len() >= rows
         {
+            if work.selected.len() < rows {
+                work.selected.resize(rows, 0);
+            }
+            if work.head_rows.len() < crate::head_screen::MAX_ROWS {
+                work.head_rows
+                    .resize_with(crate::head_screen::MAX_ROWS, Default::default);
+            }
             let dot = kernels::dot_kernel(simd.resolved());
             let fp32 = self.w(&self.output);
             let mut complete = true;
-            for row in 0..rows {
-                let x = &work.normalized[row * c.dim..(row + 1) * c.dim];
-                match head.select(x, fp32, dot, &mut work.head) {
-                    Screened::Token { token, candidates } => {
-                        trace.head_screen(candidates, false);
-                        work.selected[row] = token;
-                    }
-                    Screened::Fallback { candidates } => {
-                        trace.head_screen(candidates, true);
-                        complete = false;
-                        break;
+            let mut offset = 0;
+            while offset < rows {
+                let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
+                let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+                head.select_rows(
+                    &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
+                    chunk,
+                    fp32,
+                    dot,
+                    &mut work.head_rows,
+                    &mut results,
+                );
+                for (r, &result) in results[..chunk].iter().enumerate() {
+                    match result {
+                        Screened::Token { token, candidates } => {
+                            trace.head_screen(candidates, false);
+                            work.selected[offset + r] = token;
+                        }
+                        Screened::Fallback { candidates } => {
+                            trace.head_screen(candidates, true);
+                            complete = false;
+                        }
                     }
                 }
+                if !complete {
+                    break;
+                }
+                offset += chunk;
             }
             if complete {
                 return Ok(Next::Tokens(&work.selected[..rows]));

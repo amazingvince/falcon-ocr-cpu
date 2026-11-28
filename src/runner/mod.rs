@@ -255,11 +255,42 @@ impl<'a> DecodeTeam<'a> {
     }
 }
 
+/// Opaque handle to a loaded draft head so a secondary [`Runner`] (such as
+/// `--escalate`) can share its weights without reading or quantizing the file
+/// again.
+#[derive(Clone)]
+pub struct SharedDraftHead(Arc<crate::draft_head::DraftHead>);
+
 impl Runner {
     /// Build execution teams and load the tokenizer from `model_dir`.
     /// Head-based drafters also load the configured draft head. Rejects invalid
     /// configurations, incompatible profiles and failed resource setup.
     pub fn new(model: Arc<Model>, model_dir: impl AsRef<Path>, config: RunnerConfig) -> Result<Self> {
+        Self::new_inner(model, model_dir.as_ref(), config, None)
+    }
+
+    /// Like [`Runner::new`], reusing an already-loaded [`SharedDraftHead`] when
+    /// the configuration uses a head-based drafter.
+    pub fn new_with_draft_head(
+        model: Arc<Model>,
+        model_dir: impl AsRef<Path>,
+        config: RunnerConfig,
+        draft_head: Option<SharedDraftHead>,
+    ) -> Result<Self> {
+        Self::new_inner(model, model_dir.as_ref(), config, draft_head.map(|h| h.0))
+    }
+
+    /// Handle to this runner's loaded draft head, if any.
+    pub fn shared_draft_head(&self) -> Option<SharedDraftHead> {
+        self.draft_head.as_ref().map(|h| SharedDraftHead(Arc::clone(h)))
+    }
+
+    fn new_inner(
+        model: Arc<Model>,
+        model_dir: &Path,
+        config: RunnerConfig,
+        shared_draft_head: Option<Arc<crate::draft_head::DraftHead>>,
+    ) -> Result<Self> {
         config.validate()?;
         config
             .tuning
@@ -276,13 +307,13 @@ impl Runner {
             );
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(config.threads).build()?;
-        let tokenizer = OcrTokenizer::load(model_dir.as_ref())?;
+        let tokenizer = OcrTokenizer::load(model_dir)?;
         if config.weight_layout == WeightLayout::PhasePacked {
             model.prepare_phase_packed();
         }
         let pool_threads = pool.current_num_threads();
         let host = crate::auto::HostInfo::detect();
-        let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir.as_ref());
+        let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir);
         let speculation = config
             .speculation
             .map(|s| (s.max_draft.min(crate::head_screen::MAX_ROWS - 1), s.min_match.max(1)));
@@ -300,9 +331,12 @@ impl Runner {
         let head = config.head;
         let draft_head = match (&config.draft_head, config.drafter) {
             (Some(path), crate::config::Drafter::Head | crate::config::Drafter::Both) => {
-                let head = crate::draft_head::DraftHead::load(path)?;
+                let head = match shared_draft_head {
+                    Some(shared) => shared,
+                    None => Arc::new(crate::draft_head::DraftHead::load(path)?),
+                };
                 head.check_model(&model.config)?;
-                Some(Arc::new(head))
+                Some(head)
             }
             _ => None,
         };

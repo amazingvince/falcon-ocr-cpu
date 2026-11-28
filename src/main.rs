@@ -240,8 +240,8 @@ fn main() -> Result<()> {
     // run that cannot start leaves no output.
     let job = RunJob::new(&cli.command, &config)?;
     let plan = resolve_weights(&request)?;
-    let escalation = match &job {
-        Some(job) if job.escalate => Some(escalation(&plan, &request, &config, &cli.model, cli.verify_model_file)?),
+    let escalation_plan = match &job {
+        Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
         _ => None,
     };
     if matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
@@ -270,7 +270,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let tokenizer_dir = plan.source.tokenizer_dir(&cli.model);
-    let runner = Runner::new(model, &tokenizer_dir, config)?;
+    let runner = Runner::new(model, &tokenizer_dir, config.clone())?;
+    let escalation = escalation_plan.map(|near_exact| {
+        escalation(
+            near_exact,
+            &config,
+            &cli.model,
+            cli.verify_model_file,
+            runner.shared_draft_head(),
+        )
+    });
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
         let output = job.open_output()?;
@@ -617,16 +626,9 @@ fn print_tuning(result: &OcrResult) {
     }
 }
 
-/// `run --escalate` in fast mode: the near-exact weights are found now (no
-/// tensors read), and the runner loads when a page first needs it, with this
-/// run's configuration and one page at a time.
-fn escalation(
-    plan: &WeightsPlan,
-    request: &ModelRequest<'_>,
-    config: &RunnerConfig,
-    model_dir: &Path,
-    verify: bool,
-) -> Result<Escalation<'static>> {
+/// Validate `--escalate` and locate its near-exact weights before loading the
+/// primary model (reads no tensors).
+fn escalation_weights(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     match plan.mode {
         Some(Mode::Fast) => {}
         Some(mode) => bail!(
@@ -642,23 +644,39 @@ fn escalation(
     }
     // Only the model files are shared: the near-exact run gets its own
     // weights and cache (no --w8-artifact, no --kv-cache).
-    let near_exact = escalate::near_exact_weights(request).context("--escalate needs a near-exact model")?;
+    escalate::near_exact_weights(request).context("--escalate needs a near-exact model")
+}
+
+/// `run --escalate` in fast mode: the near-exact runner loads when a page
+/// first needs it, sharing the primary runner's loaded draft head when present.
+fn escalation(
+    near_exact: WeightsPlan,
+    config: &RunnerConfig,
+    model_dir: &Path,
+    verify: bool,
+    draft_head: Option<falcon_ocr::runner::SharedDraftHead>,
+) -> Escalation<'static> {
     let config = RunnerConfig {
         batch_size: 1,
         ..config.clone()
     };
     let model_dir = model_dir.to_path_buf();
-    Ok(Escalation::new(move || {
+    Escalation::new(move || {
         let started = Instant::now();
         let model = Arc::new(load_model(&near_exact, verify)?);
-        let runner = Runner::new(model, near_exact.source.tokenizer_dir(&model_dir), config.clone())?;
+        let runner = Runner::new_with_draft_head(
+            model,
+            near_exact.source.tokenizer_dir(&model_dir),
+            config.clone(),
+            draft_head.clone(),
+        )?;
         note!(
             "escalation: {} | loaded in {:.0} ms",
             runner.resolved(),
             started.elapsed().as_secs_f64() * 1000.
         );
         Ok(runner)
-    }))
+    })
 }
 
 #[cfg(test)]

@@ -249,9 +249,9 @@ struct Buffers {
     qkv: Vec<f32>,
     attn: Vec<f32>,
     h: Vec<f32>,
+    chain_hidden: Vec<f32>,
     projected: Vec<f32>,
     normed: Vec<f32>,
-    ffn: Vec<f32>,
     gated: Vec<f32>,
     logits: Vec<f32>,
     low: Vec<f32>,
@@ -383,11 +383,16 @@ impl DraftHead {
         self.layers
     }
 
-    /// Rotate one 64-wide head by position `pos` (first half with second half).
-    fn rope(&self, x: &mut [f32], pos: usize) {
+    /// Precompute the 32 `(sin, cos)` rotary pairs for position `pos`.
+    fn rope_factors(&self, pos: usize) -> [(f32, f32); HEAD_DIM / 2] {
+        let p = pos as f32;
+        std::array::from_fn(|i| (p * self.inv_freq[i]).sin_cos())
+    }
+
+    /// Rotate one 64-wide head using precomputed `(sin, cos)` factors (first half with second half).
+    fn apply_rope(x: &mut [f32], factors: &[(f32, f32); HEAD_DIM / 2]) {
         let half = HEAD_DIM / 2;
-        for i in 0..half {
-            let (sin, cos) = (pos as f32 * self.inv_freq[i]).sin_cos();
+        for (i, &(sin, cos)) in factors.iter().enumerate() {
             let (x1, x2) = (x[i], x[i + half]);
             x[i] = x1 * cos - x2 * sin;
             x[i + half] = x1 * sin + x2 * cos;
@@ -417,11 +422,12 @@ impl DraftHead {
         self.qkv.linear(&b.a, rows, &mut b.qkv, &mut st.scratch, simd)?;
         let mut head = [0.0_f32; HEAD_DIM];
         for r in 0..rows {
+            let factors = self.rope_factors(pos + r);
             for h in 0..HEADS + KV_HEADS {
                 let x = &mut b.qkv[r * QKV + h * HEAD_DIM..r * QKV + (h + 1) * HEAD_DIM];
                 rms(x, &mut head);
                 x.copy_from_slice(&head);
-                self.rope(x, pos + r);
+                Self::apply_rope(x, &factors);
             }
         }
         Ok(())
@@ -517,7 +523,9 @@ impl DraftHead {
         let base = st.len - 1;
         let (confidence, path_gate) = (st.options.confidence, st.options.path_gate);
         let mut path = 1.0_f32;
-        let mut hidden = st.hidden.clone();
+        let mut hidden = std::mem::take(&mut st.buf.chain_hidden);
+        hidden.clear();
+        hidden.extend_from_slice(&st.hidden);
         let mut token = st.token;
         st.buf.chain_keys.clear();
         st.buf.chain_values.clear();
@@ -545,11 +553,9 @@ impl DraftHead {
             b.h.extend(hidden.iter().zip(&b.projected).map(|(x, y)| x + y));
             b.normed.resize(DIM, 0.0);
             rms(&b.h, &mut b.normed);
-            b.ffn.resize(2 * FFN, 0.0);
-            self.w13.linear(&b.normed, 1, &mut b.ffn, &mut st.scratch, simd)?;
-            b.gated.clear();
-            b.gated
-                .extend(b.ffn.chunks_exact(2).map(|p| kernels::squared_relu_glu(p[0], p[1])));
+            b.gated.resize(FFN, 0.0);
+            let fused = self.w13.linear_glu(&b.normed, 1, &mut b.gated, &mut st.scratch, simd)?;
+            debug_assert!(fused, "1-row W13 GLU always uses the fused path");
             self.w2.linear(&b.gated, 1, &mut b.projected, &mut st.scratch, simd)?;
             for (x, y) in b.h.iter_mut().zip(&b.projected) {
                 *x += y;
@@ -568,6 +574,7 @@ impl DraftHead {
             out.push(token);
             std::mem::swap(&mut hidden, &mut b.h);
         }
+        st.buf.chain_hidden = hidden;
         Ok(())
     }
 }
