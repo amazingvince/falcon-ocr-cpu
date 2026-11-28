@@ -58,12 +58,21 @@ pub(crate) fn pack_panels(n: usize, k: usize, row: impl Fn(usize, &mut [f32]) + 
     assert_eq!(n % NR, 0, "panel GEMM needs whole panels");
     panels.resize(n * k, 0.0);
     panels.par_chunks_mut(k * NR).enumerate().for_each_init(
-        || vec![0.0_f32; k],
-        |values, (panel, dst)| {
+        || vec![0.0_f32; NR * k],
+        |rows, (panel, dst)| {
             for j in 0..NR {
-                row(panel * NR + j, values);
-                for (kk, &v) in values.iter().enumerate() {
-                    dst[kk * NR + j] = v;
+                row(panel * NR + j, &mut rows[j * k..(j + 1) * k]);
+            }
+            // Block `k` in 64-element strips (16 * 64 * 4 = 4 KB in L1) so
+            // both the 16 source strips and sequential `dst` writes stay hot.
+            const K_TILE: usize = 64;
+            for k0 in (0..k).step_by(K_TILE) {
+                let k1 = (k0 + K_TILE).min(k);
+                for kk in k0..k1 {
+                    let out = &mut dst[kk * NR..(kk + 1) * NR];
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        *slot = rows[j * k + kk];
+                    }
                 }
             }
         },
@@ -133,7 +142,11 @@ pub(crate) fn gemm(
 unsafe fn kernel(k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile)
+        if std::is_x86_feature_detected!("avx512f") {
+            kernel_avx512(k, a.as_ptr(), b.as_ptr(), tile);
+        } else {
+            kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile);
+        }
     }
     #[cfg(target_arch = "aarch64")]
     unsafe {
@@ -143,6 +156,53 @@ unsafe fn kernel(k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
     {
         let _ = (k, a, b, tile);
         unreachable!("panel GEMM needs AVX2 or NEON")
+    }
+}
+
+/// 16-lane AVX-512F 6x16 tile: one ZMM load of `B` and six ZMM FMAs per `k`
+/// step (EVEX broadcast on `A`). Bitwise identical to [`kernel_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn kernel_avx512(k: usize, a: *const f32, b: *const f32, tile: &mut [[f32; NR]; MR]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut c0 = _mm512_setzero_ps();
+        let mut c1 = _mm512_setzero_ps();
+        let mut c2 = _mm512_setzero_ps();
+        let mut c3 = _mm512_setzero_ps();
+        let mut c4 = _mm512_setzero_ps();
+        let mut c5 = _mm512_setzero_ps();
+        let mut kk = 0;
+        while kk + 4 <= k {
+            for u in 0..4 {
+                let bv = _mm512_loadu_ps(b.add((kk + u) * NR));
+                let ap = a.add((kk + u) * MR);
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap), bv, c0);
+                c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(1)), bv, c1);
+                c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(2)), bv, c2);
+                c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(3)), bv, c3);
+                c4 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(4)), bv, c4);
+                c5 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(5)), bv, c5);
+            }
+            kk += 4;
+        }
+        while kk < k {
+            let bv = _mm512_loadu_ps(b.add(kk * NR));
+            let ap = a.add(kk * MR);
+            c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap), bv, c0);
+            c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(1)), bv, c1);
+            c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(2)), bv, c2);
+            c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(3)), bv, c3);
+            c4 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(4)), bv, c4);
+            c5 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(5)), bv, c5);
+            kk += 1;
+        }
+        _mm512_storeu_ps(tile[0].as_mut_ptr(), c0);
+        _mm512_storeu_ps(tile[1].as_mut_ptr(), c1);
+        _mm512_storeu_ps(tile[2].as_mut_ptr(), c2);
+        _mm512_storeu_ps(tile[3].as_mut_ptr(), c3);
+        _mm512_storeu_ps(tile[4].as_mut_ptr(), c4);
+        _mm512_storeu_ps(tile[5].as_mut_ptr(), c5);
     }
 }
 

@@ -21,11 +21,61 @@ pub(super) enum Dot {
     I16(DotQ<i16>),
 }
 
-/// `output[k] = fl(codes[k] * scales[k / group])`.
+/// `output[k] = fl(codes[k] * scales[k / group])`, bitwise identical to scalar
+/// dequantization on every backend.
 pub(super) fn fill_row<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
-    for (k, (value, &code)) in output.iter_mut().zip(codes).enumerate() {
-        *value = code.to_f32() * scales[k / group];
+    debug_assert_eq!(codes.len(), output.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected above; slice lengths match.
+        unsafe { fill_row_avx2(codes, scales, group, output) };
+        return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on aarch64; slice lengths match.
+        unsafe { fill_row_simd::<crate::simd::Neon, C>(codes, scales, group, output) };
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
+        for (dst, &code) in out_chunk.iter_mut().zip(code_chunk) {
+            *dst = code.to_f32() * scale;
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn fill_row_simd<S: crate::simd::Simd, C: crate::simd::QCode>(
+    codes: &[C],
+    scales: &[f32],
+    group: usize,
+    output: &mut [f32],
+) {
+    unsafe {
+        for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
+            let s = S::splat(scale);
+            let mut i = 0;
+            while i + 8 <= code_chunk.len() {
+                S::store(
+                    out_chunk.as_mut_ptr().add(i),
+                    S::mul(C::load8::<S>(code_chunk.as_ptr().add(i)), s),
+                );
+                i += 8;
+            }
+            while i < code_chunk.len() {
+                out_chunk[i] = code_chunk[i].to_f32() * scale;
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fill_row_avx2<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
+    unsafe { fill_row_simd::<crate::simd::Avx2, C>(codes, scales, group, output) }
 }
 
 /// The dot kernel for code type `C`, `group` and the selected backend.
