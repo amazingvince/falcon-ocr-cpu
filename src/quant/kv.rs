@@ -592,11 +592,7 @@ impl SplitPrefix {
     fn decode_stored(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], simd: Simd) {
         let selected = simd.resolved();
         #[cfg(target_arch = "x86_64")]
-        if selected != Simd::Scalar
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("f16c")
-        {
+        if selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             self.attention_pairs(q, total_len, sinks, output);
             return;
         }
@@ -874,11 +870,7 @@ impl SplitPrefix {
         }
         let selected = simd.resolved();
         #[cfg(target_arch = "x86_64")]
-        if selected != Simd::Scalar
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("f16c")
-        {
+        if selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
             self.attention_pairs_rows(q, rows, last, sinks, output, kernels::wide_rows(simd));
             return;
         }

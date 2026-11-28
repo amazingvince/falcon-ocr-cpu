@@ -387,12 +387,14 @@ impl Model {
         if screen
             && !trace.enabled()
             && let Some(head) = self.screened.get()
-            && !work.selected.is_empty()
         {
             let dot = kernels::dot_kernel(simd.resolved());
             match head.select(norm, self.w(&self.output), dot, &mut work.head) {
                 Screened::Token { token, candidates } => {
                     trace.head_screen(candidates, false);
+                    if work.selected.is_empty() {
+                        work.selected.resize(1, 0);
+                    }
                     work.selected[0] = token;
                     return Ok(Next::Tokens(&work.selected[..1]));
                 }

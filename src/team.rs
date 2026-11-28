@@ -14,6 +14,7 @@
 //! and every other caller keep their existing behaviour. Scheduling never
 //! changes arithmetic: each task computes the same values either way.
 use rayon::prelude::*;
+use std::any::Any;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -37,6 +38,8 @@ struct Shared {
     next: AtomicUsize,
     pending: AtomicUsize,
     stop: AtomicBool,
+    panicked: AtomicBool,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
     sleeping: Vec<AtomicBool>,
     threads: OnceLock<Vec<Thread>>,
 }
@@ -77,6 +80,8 @@ impl Team {
             next: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            panic: Mutex::new(None),
             sleeping: (1..size).map(|_| AtomicBool::new(false)).collect(),
             threads: OnceLock::new(),
         });
@@ -127,9 +132,39 @@ impl Team {
         };
         shared.job.store(&job as *const Job as *mut Job, Ordering::Relaxed);
         shared.next.store(0, Ordering::Relaxed);
+        shared.panicked.store(false, Ordering::Relaxed);
         shared.pending.store(self.workers.len(), Ordering::Relaxed);
+        // Declared after `job` so it drops before `job`: even if the caller's
+        // `run_tasks` unwinds, every worker finishes reading `job` before the
+        // stack frame leaves.
+        struct WaitWorkers<'a> {
+            shared: &'a Shared,
+            tasks: usize,
+            completed: bool,
+        }
+        impl Drop for WaitWorkers<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    // Caller panicked: stop workers from claiming more tasks.
+                    self.shared.next.fetch_max(self.tasks, Ordering::Relaxed);
+                }
+                while self.shared.pending.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+                if !self.completed && self.shared.panicked.swap(false, Ordering::AcqRel) {
+                    // Caller is already unwinding; discard any worker payload so
+                    // the next loop starts clean.
+                    let _ = self.shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+        }
         // SeqCst pairs with the workers' sleeping flag protocol below.
         shared.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut wait = WaitWorkers {
+            shared,
+            tasks,
+            completed: false,
+        };
         if let Some(threads) = shared.threads.get() {
             for (flag, thread) in shared.sleeping.iter().zip(threads) {
                 if flag.load(Ordering::SeqCst) {
@@ -138,8 +173,12 @@ impl Team {
             }
         }
         run_tasks(tasks, task, Some(&shared.next));
-        while shared.pending.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+        wait.completed = true;
+        drop(wait);
+        if shared.panicked.swap(false, Ordering::AcqRel)
+            && let Some(payload) = shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -158,9 +197,17 @@ impl Drop for Team {
     }
 }
 
+/// Restores `IN_TASK` on both normal return and unwind.
+struct ResetInTask(bool);
+impl Drop for ResetInTask {
+    fn drop(&mut self) {
+        IN_TASK.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Execute tasks claimed from `next` (or all of them in order without one).
 fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUsize>) {
-    let nested = IN_TASK.with(|flag| flag.replace(true));
+    let _reset = ResetInTask(IN_TASK.with(|flag| flag.replace(true)));
     match next {
         Some(next) => loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
@@ -171,7 +218,6 @@ fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUs
         },
         None => (0..tasks).for_each(task),
     }
-    IN_TASK.with(|flag| flag.set(nested));
 }
 
 fn worker(shared: &Shared, index: usize) {
@@ -204,7 +250,18 @@ fn worker(shared: &Shared, index: usize) {
         // `pending` reaches zero, which requires this worker's decrement.
         let job = unsafe { &*shared.job.load(Ordering::Acquire) };
         let task = unsafe { &*job.task };
-        run_tasks(job.tasks, task, Some(&shared.next));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_tasks(job.tasks, task, Some(&shared.next));
+        }));
+        if let Err(payload) = result {
+            shared.next.fetch_max(job.tasks, Ordering::Relaxed);
+            let mut slot = shared.panic.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+            drop(slot);
+            shared.panicked.store(true, Ordering::Release);
+        }
         shared.pending.fetch_sub(1, Ordering::Release);
     }
 }
@@ -247,6 +304,11 @@ impl<T> SharedMut<T> {
     /// must keep the buffer alive and coordinate all access through it.
     pub(crate) fn new(slice: &mut [T]) -> Self {
         Self(slice.as_mut_ptr())
+    }
+    /// A dangling placeholder for unused fixed-size array slots that will never
+    /// be dereferenced.
+    pub(crate) fn dangling() -> Self {
+        Self(std::ptr::NonNull::dangling().as_ptr())
     }
     /// The base pointer, for writers of interleaved (non-contiguous) parts.
     pub(crate) fn ptr(&self) -> *mut T {
@@ -305,5 +367,30 @@ mod tests {
             hits.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(hits.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn task_panic_propagates_without_deadlock_or_poisoning() {
+        let team = Team::new(4).unwrap();
+        let _entered = team.enter().unwrap();
+        // Panic across many tasks so both caller and worker threads can hit it.
+        for target in [0, 1, 7, 15] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for_each(32, |i| {
+                    if i == target {
+                        panic!("boom-{target}");
+                    }
+                    std::hint::black_box(i * 3);
+                });
+            }));
+            assert!(res.is_err(), "expected panic for target {target}");
+        }
+        // Team and IN_TASK remain healthy after panics.
+        let hits = AtomicU32::new(0);
+        for_each(16, |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 16);
+        assert!(!IN_TASK.with(Cell::get));
     }
 }

@@ -51,6 +51,7 @@ impl Runner {
             if d.generation.push(token, d.stops) {
                 break;
             }
+            d.team.select();
             if let (Some(h), Some(state)) = (head, head_state.as_mut()) {
                 fed.push(token);
                 let features = d.session.features().expect("captured");
@@ -63,7 +64,8 @@ impl Runner {
             let limit = max_draft
                 .min(d.generation.max_new_tokens - d.generation.len() - 1)
                 .min(d.session.remaining_capacity().saturating_sub(1));
-            // Drafting time counts toward the step (the policy weighs it).
+            // Drafting time counts toward the step (the policy weighs it);
+            // the thread tuner measures the target step alone.
             let step_started = Instant::now();
             draft.clear();
             if policy.should_draft() {
@@ -79,7 +81,7 @@ impl Runner {
                     h.draft(state, limit, |t| model.embedding_row(t), &mut draft, d.simd)?;
                 }
             }
-            d.team.select();
+            let target_started = Instant::now();
             if draft.is_empty() {
                 self.model.embed(&[token], None, d.simd, d.hidden)?;
                 let next = self.model.forward_next(
@@ -91,8 +93,9 @@ impl Runner {
                     "",
                     d.screen,
                 )?;
+                let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-                d.team.record(step_ms, 1);
+                d.team.record(target_ms, 1);
                 stats.0 += 1;
                 stats.1 += step_ms;
                 policy.single_step(step_ms);
@@ -125,8 +128,9 @@ impl Runner {
                 fed.extend_from_slice(&draft[..accepted]);
             }
             d.session.truncate(kept + 1 + accepted)?;
+            let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-            d.team.record_verify(step_ms);
+            d.team.record_verify(target_ms);
             stats.2 += 1;
             stats.3 += step_ms;
             stats.4 += draft.len();

@@ -437,13 +437,18 @@ impl QuantLinear {
             out_dim > 0 && in_dim > 0 && [32, 64].contains(&group_size),
             "invalid mapped matrix shape/group"
         );
-        let elements = out_dim * in_dim;
+        let elements = out_dim
+            .checked_mul(in_dim)
+            .ok_or_else(|| anyhow::anyhow!("mapped matrix shape overflow"))?;
         let codes = match bits {
             8 => Codes::I8(crate::buf::Buf::mapped(map, codes, elements)?),
             16 => Codes::I16(crate::buf::Buf::mapped(map, codes, elements)?),
             _ => anyhow::bail!("mapped codes must be 8 or 16 bits"),
         };
-        let scales = crate::buf::Buf::mapped(map, scales, out_dim * in_dim.div_ceil(group_size))?;
+        let scale_count = out_dim
+            .checked_mul(in_dim.div_ceil(group_size))
+            .ok_or_else(|| anyhow::anyhow!("mapped scales shape overflow"))?;
+        let scales = crate::buf::Buf::mapped(map, scales, scale_count)?;
         Ok(Self {
             out_dim,
             in_dim,

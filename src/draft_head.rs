@@ -313,11 +313,16 @@ impl DraftHead {
         let tensors = SafeTensors::deserialize(&bytes)?;
         let vocab_view = tensors.tensor("vocab_ids")?;
         ensure!(vocab_view.dtype() == Dtype::I32, "draft vocab must be int32");
+        ensure!(vocab_view.shape().len() == 1, "draft vocab must be 1D");
         let vocab: Vec<u32> = vocab_view
             .data()
             .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32)
-            .collect();
+            .map(|b| {
+                let id = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                u32::try_from(id).context("draft vocab id must be non-negative")
+            })
+            .collect::<Result<_>>()?;
+        ensure!(!vocab.is_empty(), "draft vocab must be non-empty");
         let v = vocab.len();
         let theta = 10000_f32;
         Ok(Self {
@@ -346,6 +351,31 @@ impl DraftHead {
             vocab,
             inv_freq: std::array::from_fn(|i| theta.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         })
+    }
+
+    /// Validate that this draft head's dimensions, feature layers, and
+    /// vocabulary IDs fit the target `config`.
+    pub(crate) fn check_model(&self, config: &crate::config::ModelConfig) -> Result<()> {
+        ensure!(
+            config.dim == DIM,
+            "draft head dim ({DIM}) does not match target model dim ({})",
+            config.dim
+        );
+        for &layer in &self.layers {
+            ensure!(
+                layer < config.n_layers,
+                "draft head feature layer {layer} out of range for model with {} layers",
+                config.n_layers
+            );
+        }
+        for &id in &self.vocab {
+            ensure!(
+                (id as usize) < config.vocab_size,
+                "draft head vocab id {id} outside target vocab size {}",
+                config.vocab_size
+            );
+        }
+        Ok(())
     }
 
     /// The target layers whose outputs the head reads (0-based).
@@ -530,7 +560,8 @@ impl DraftHead {
                 .logits(&b.normed, &mut b.low, &mut b.logits, &mut st.scratch, simd)?;
             let (best, p) = top_probability(&b.logits, simd);
             path *= p;
-            if (if path_gate { path } else { p }) < confidence {
+            let score = if path_gate { path } else { p };
+            if !score.is_finite() || score < confidence {
                 break;
             }
             token = self.vocab[best];
@@ -1053,5 +1084,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn draft_head_validation_rejects_bad_vocab_and_layers() {
+        let q = |o: usize, i: usize| QuantLinear::quantize(&vec![0.0_f32; o * i], o, i, GROUP).unwrap();
+        let make = |layers: [usize; 3], vocab: Vec<u32>| DraftHead {
+            layers,
+            fc: q(DIM, 3 * DIM),
+            qkv: q(QKV, 2 * DIM),
+            o: q(DIM, HEADS * HEAD_DIM),
+            w13: q(2 * FFN, DIM),
+            w2: q(DIM, FFN),
+            head: Head::Dense(q(vocab.len(), DIM)),
+            norm: vec![1.0; DIM],
+            vocab,
+            inv_freq: [1.0; HEAD_DIM / 2],
+        };
+        let cfg: crate::config::ModelConfig =
+            serde_json::from_str(include_str!("../tests/fixtures/model-config.json")).unwrap();
+        assert!(make([0, 10, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
+        assert!(make([0, 10, cfg.n_layers], vec![1, 2]).check_model(&cfg).is_err());
+        assert!(
+            make([0, 10, 21], vec![cfg.vocab_size as u32])
+                .check_model(&cfg)
+                .is_err()
+        );
+
+        // NaN logits must stop drafting even with confidence == 0.0.
+        let head = make([0, 10, 21], vec![1, 2]);
+        let mut st = DraftState::new(options(DraftKv::F32, 0));
+        let nan_features = vec![f32::NAN; 3 * DIM];
+        let emb = vec![1.0_f32; DIM];
+        head.push_rows(&mut st, &[1], |_| &nan_features, |_| &emb, Simd::Scalar)
+            .unwrap();
+        let mut drafted = Vec::new();
+        head.draft(&mut st, 4, |_| &emb, &mut drafted, Simd::Scalar).unwrap();
+        assert!(drafted.is_empty(), "NaN logits must not draft tokens");
     }
 }

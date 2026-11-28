@@ -300,7 +300,9 @@ impl Runner {
         let head = config.head;
         let draft_head = match (&config.draft_head, config.drafter) {
             (Some(path), crate::config::Drafter::Head | crate::config::Drafter::Both) => {
-                Some(Arc::new(crate::draft_head::DraftHead::load(path)?))
+                let head = crate::draft_head::DraftHead::load(path)?;
+                head.check_model(&model.config)?;
+                Some(Arc::new(head))
             }
             _ => None,
         };

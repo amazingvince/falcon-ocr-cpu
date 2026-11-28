@@ -60,14 +60,11 @@ pub(super) fn fused_prefix_rows(
         let src = &qkv[row * qkv_width..(row + 1) * qkv_width];
         let rope = &rope[row * rope_width..(row + 1) * rope_width];
         // SAFETY: rows write disjoint, reserved (uninitialized) slots,
-        // each fully overwritten before the lengths are set below.
+        // each fully overwritten before `from_raw_parts` and `set_len` below.
         let (k, v) = unsafe {
             let k: &mut [std::mem::MaybeUninit<f32>] = k_out.slice(row * qdim, qdim);
             let v: &mut [std::mem::MaybeUninit<f32>] = v_out.slice(row * kdim, kdim);
-            (
-                std::slice::from_raw_parts_mut(k.as_mut_ptr().cast::<f32>(), qdim),
-                std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<f32>(), kdim),
-            )
+            (k, v)
         };
         if vector {
             // SAFETY: the native vector ISA was detected above; head_dim is 64.
@@ -76,9 +73,13 @@ pub(super) fn fused_prefix_rows(
             fused_row(c, src, rope, q, k, v);
         }
         if let Some((keys, values)) = &bf16 {
-            // SAFETY: the caller checked `prefill_bf16_rows_available`;
-            // buffers sized above; each row writes only its own slots.
+            // SAFETY: `fused_row*` just initialized all `qdim` elements of `k`
+            // and all `kdim` elements of `v`; the caller checked
+            // `prefill_bf16_rows_available`; buffers sized above; each row
+            // writes only its own slots.
             unsafe {
+                let k = std::slice::from_raw_parts(k.as_ptr().cast::<f32>(), qdim);
+                let v = std::slice::from_raw_parts(v.as_ptr().cast::<f32>(), kdim);
                 kernels::store_prefill_bf16_row(k, v, row, rows, c.n_heads, c.n_kv_heads, keys.ptr(), values.ptr())
             };
         }
@@ -90,28 +91,41 @@ pub(super) fn fused_prefix_rows(
     }
 }
 
-/// One row of `fused_prefix_rows` (portable).
-fn fused_row(c: &ModelConfig, src: &[f32], rope: &[[f32; 2]], q: &mut [f32], k: &mut [f32], v: &mut [f32]) {
+/// One row of `fused_prefix_rows` (portable). Writes every slot of `k` and `v`
+/// without reading uninitialized memory.
+fn fused_row(
+    c: &ModelConfig,
+    src: &[f32],
+    rope: &[[f32; 2]],
+    q: &mut [f32],
+    k: &mut [std::mem::MaybeUninit<f32>],
+    v: &mut [std::mem::MaybeUninit<f32>],
+) {
     let (qdim, kdim, hd) = (c.query_dim(), c.kv_dim(), c.head_dim);
     let group = c.n_heads / c.n_kv_heads;
+    let half = hd / 2;
     for head in 0..c.n_heads {
-        let dst = head * hd..(head + 1) * hd;
-        kernels::rms_norm_row(&src[dst.clone()], &mut q[dst.clone()], hd, f32::EPSILON, None);
-        let key = qdim + (head / group) * hd;
-        kernels::rms_norm_row(&src[key..key + hd], &mut k[dst], hd, f32::EPSILON, None);
-    }
-    for x in [&mut *q, &mut *k] {
-        for head in 0..c.n_heads {
-            for pair in 0..hd / 2 {
-                let [cos, sin] = rope[head * (hd / 2) + pair];
-                let p = head * hd + 2 * pair;
-                let (a, b) = (x[p], x[p + 1]);
-                x[p] = a * cos - b * sin;
-                x[p + 1] = a * sin + b * cos;
-            }
+        let q_src = &src[head * hd..(head + 1) * hd];
+        let q_scale = kernels::rms_scale(q_src, hd, f32::EPSILON);
+        let key_off = qdim + (head / group) * hd;
+        let k_src = &src[key_off..key_off + hd];
+        let k_scale = kernels::rms_scale(k_src, hd, f32::EPSILON);
+        for pair in 0..half {
+            let [cos, sin] = rope[head * half + pair];
+            let p = head * hd + 2 * pair;
+            let (qa, qb) = (q_src[2 * pair] * q_scale, q_src[2 * pair + 1] * q_scale);
+            q[p] = qa * cos - qb * sin;
+            q[p + 1] = qa * sin + qb * cos;
+            let (ka, kb) = (k_src[2 * pair] * k_scale, k_src[2 * pair + 1] * k_scale);
+            k[p].write(ka * cos - kb * sin);
+            k[p + 1].write(ka * sin + kb * cos);
         }
     }
-    v.copy_from_slice(&src[qdim + kdim..qdim + 2 * kdim]);
+    let v_src = &src[qdim + kdim..qdim + 2 * kdim];
+    // SAFETY: `v_src` and `v` are disjoint `kdim`-element slices.
+    unsafe {
+        std::ptr::copy_nonoverlapping(v_src.as_ptr(), v.as_mut_ptr().cast::<f32>(), kdim);
+    }
 }
 
 /// Whether `fused_row_native` runs on this CPU.
@@ -141,8 +155,8 @@ unsafe fn fused_row_native(
     src: &[f32],
     rope: &[[f32; 2]],
     q: &mut [f32],
-    k: &mut [f32],
-    v: &mut [f32],
+    k: &mut [std::mem::MaybeUninit<f32>],
+    v: &mut [std::mem::MaybeUninit<f32>],
 ) {
     unsafe { fused_row_vector::<crate::simd::Avx2>(c, src, rope, q, k, v) }
 }
@@ -152,13 +166,20 @@ unsafe fn fused_row_native(
     src: &[f32],
     rope: &[[f32; 2]],
     q: &mut [f32],
-    k: &mut [f32],
-    v: &mut [f32],
+    k: &mut [std::mem::MaybeUninit<f32>],
+    v: &mut [std::mem::MaybeUninit<f32>],
 ) {
     unsafe { fused_row_vector::<crate::simd::Neon>(c, src, rope, q, k, v) }
 }
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe fn fused_row_native(_: &ModelConfig, _: &[f32], _: &[[f32; 2]], _: &mut [f32], _: &mut [f32], _: &mut [f32]) {
+unsafe fn fused_row_native(
+    _: &ModelConfig,
+    _: &[f32],
+    _: &[[f32; 2]],
+    _: &mut [f32],
+    _: &mut [std::mem::MaybeUninit<f32>],
+    _: &mut [std::mem::MaybeUninit<f32>],
+) {
     unreachable!("no native vector row on this architecture")
 }
 
@@ -173,22 +194,25 @@ unsafe fn fused_row_vector<S: crate::simd::Simd>(
     src: &[f32],
     rope: &[[f32; 2]],
     q: &mut [f32],
-    k: &mut [f32],
-    v: &mut [f32],
+    k: &mut [std::mem::MaybeUninit<f32>],
+    v: &mut [std::mem::MaybeUninit<f32>],
 ) {
     let qdim = c.query_dim();
+    let kdim = c.kv_dim();
     let group = c.n_heads / c.n_kv_heads;
     let rope = rope.as_ptr().cast::<f32>();
-    // SAFETY: every head is 64 in-bounds floats; rope holds 32 pairs per head.
+    let k_ptr = k.as_mut_ptr().cast::<f32>();
+    // SAFETY: every head is 64 in-bounds floats; rope holds 32 pairs per head;
+    // `v_src` and `v` are disjoint `kdim`-element slices.
     unsafe {
         for head in 0..c.n_heads {
             let factors = rope.add(head * 64);
             norm_rope_head::<S>(src.as_ptr().add(head * 64), factors, q.as_mut_ptr().add(head * 64));
             let key = qdim + (head / group) * 64;
-            norm_rope_head::<S>(src.as_ptr().add(key), factors, k.as_mut_ptr().add(head * 64));
+            norm_rope_head::<S>(src.as_ptr().add(key), factors, k_ptr.add(head * 64));
         }
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(qdim + kdim), v.as_mut_ptr().cast::<f32>(), kdim);
     }
-    v.copy_from_slice(&src[qdim + c.kv_dim()..qdim + 2 * c.kv_dim()]);
 }
 
 /// `rms_norm_row` (width 64, no weight) then the pairwise rotation of one head.
@@ -254,18 +278,51 @@ mod fused_row_tests {
                 .collect();
             let (mut q1, mut k1, mut v1) = (
                 vec![0.0; c.query_dim()],
-                vec![0.0; c.query_dim()],
-                vec![0.0; c.kv_dim()],
+                vec![std::mem::MaybeUninit::uninit(); c.query_dim()],
+                vec![std::mem::MaybeUninit::uninit(); c.kv_dim()],
             );
-            let (mut q2, mut k2, mut v2) = (q1.clone(), k1.clone(), v1.clone());
+            let (mut q2, mut k2, mut v2) = (
+                vec![0.0; c.query_dim()],
+                vec![std::mem::MaybeUninit::uninit(); c.query_dim()],
+                vec![std::mem::MaybeUninit::uninit(); c.kv_dim()],
+            );
             fused_row(&c, &src, &rope, &mut q1, &mut k1, &mut v1);
+            // SAFETY: `fused_row` initialized every element of `k1` and `v1`.
+            let (k1_init, v1_init) = unsafe {
+                (
+                    std::slice::from_raw_parts(k1.as_ptr().cast::<f32>(), k1.len()),
+                    std::slice::from_raw_parts(v1.as_ptr().cast::<f32>(), v1.len()),
+                )
+            };
             unsafe { fused_row_vector::<crate::simd::Portable>(&c, &src, &rope, &mut q2, &mut k2, &mut v2) };
-            for (a, b) in q1.iter().chain(&k1).chain(&v1).zip(q2.iter().chain(&k2).chain(&v2)) {
+            let (k2_init, v2_init) = unsafe {
+                (
+                    std::slice::from_raw_parts(k2.as_ptr().cast::<f32>(), k2.len()),
+                    std::slice::from_raw_parts(v2.as_ptr().cast::<f32>(), v2.len()),
+                )
+            };
+            for (a, b) in q1
+                .iter()
+                .chain(k1_init)
+                .chain(v1_init)
+                .zip(q2.iter().chain(k2_init).chain(v2_init))
+            {
                 assert_eq!(a.to_bits(), b.to_bits(), "portable trial {trial}");
             }
             if native_row_available() {
                 unsafe { fused_row_native(&c, &src, &rope, &mut q2, &mut k2, &mut v2) };
-                for (a, b) in q1.iter().chain(&k1).chain(&v1).zip(q2.iter().chain(&k2).chain(&v2)) {
+                let (k2_init, v2_init) = unsafe {
+                    (
+                        std::slice::from_raw_parts(k2.as_ptr().cast::<f32>(), k2.len()),
+                        std::slice::from_raw_parts(v2.as_ptr().cast::<f32>(), v2.len()),
+                    )
+                };
+                for (a, b) in q1
+                    .iter()
+                    .chain(k1_init)
+                    .chain(v1_init)
+                    .zip(q2.iter().chain(k2_init).chain(v2_init))
+                {
                     assert_eq!(a.to_bits(), b.to_bits(), "native trial {trial}");
                 }
             }

@@ -370,13 +370,13 @@ unsafe fn pair<S: Isa, R: RecordStore, T: RecordStore>(store: &R, tail: &T, span
 /// Each entry holds one instantiation: a runtime choice inside one
 /// `#[target_feature]` function made the exact kernel ~50% slower.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn pair_native<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
     unsafe { pair::<crate::simd::Avx2, R, T>(store, tail, span, part) }
 }
 /// [`pair_native`] with the portable polynomial exp.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn pair_native_fast<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
     unsafe { pair::<crate::simd::Avx2Fast, R, T>(store, tail, span, part) }
 }
@@ -677,7 +677,7 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
     store: &R,
     tail: &T,
@@ -688,7 +688,7 @@ unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
 }
 /// [`pair_rows_native`] with the portable polynomial exp.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
     store: &R,
     tail: &T,
@@ -699,7 +699,7 @@ unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
 }
 /// [`pair_rows_native`] with the AVX-512 row kernels (`wide`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
     store: &R,
     tail: &T,
@@ -710,7 +710,7 @@ unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
 }
 /// [`pair_rows_native_fast`] with the AVX-512 row kernels (`wide`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c,avx512f,avx512vl")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_rows_wide_fast<R: RecordStore, T: RecordStore>(
     store: &R,
     tail: &T,

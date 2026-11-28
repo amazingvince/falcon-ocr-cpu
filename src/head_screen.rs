@@ -291,10 +291,20 @@ impl ScreenedHead {
             return;
         }
         let (groups, kappa, vocab) = (self.groups, self.kappa, self.vocab);
-        let uppers: [crate::team::SharedMut<f32>; MAX_ROWS] =
-            std::array::from_fn(|i| crate::team::SharedMut::new(&mut scratch[live[i.min(n - 1)]].upper));
-        let lowers: [crate::team::SharedMut<f32>; MAX_ROWS] =
-            std::array::from_fn(|i| crate::team::SharedMut::new(&mut scratch[live[i.min(n - 1)]].lower_max));
+        let uppers: [crate::team::SharedMut<f32>; MAX_ROWS] = std::array::from_fn(|i| {
+            if i < n {
+                crate::team::SharedMut::new(&mut scratch[live[i]].upper)
+            } else {
+                crate::team::SharedMut::dangling()
+            }
+        });
+        let lowers: [crate::team::SharedMut<f32>; MAX_ROWS] = std::array::from_fn(|i| {
+            if i < n {
+                crate::team::SharedMut::new(&mut scratch[live[i]].lower_max)
+            } else {
+                crate::team::SharedMut::dangling()
+            }
+        });
         {
             let inputs: [&[f32]; MAX_ROWS] =
                 std::array::from_fn(|i| &xs[live[i.min(n - 1)] * dim..(live[i.min(n - 1)] + 1) * dim]);
@@ -304,9 +314,15 @@ impl ScreenedHead {
                 let len = BLOCK.min(vocab - start);
                 let codes = &self.codes[start * dim..(start + len) * dim];
                 let scales = &self.scales[start * groups..(start + len) * groups];
-                // SAFETY: each task owns one disjoint block of every input's rows.
-                let mut upper: [&mut [f32]; MAX_ROWS] =
-                    std::array::from_fn(|i| unsafe { uppers[i].slice(start, if i < n { len } else { 0 }) });
+                // SAFETY: each task owns one disjoint block of every live
+                // input's rows; slots `>= n` stay empty and never alias.
+                let mut upper: [&mut [f32]; MAX_ROWS] = std::array::from_fn(|i| {
+                    if i < n {
+                        unsafe { uppers[i].slice(start, len) }
+                    } else {
+                        &mut []
+                    }
+                });
                 // SAFETY: the native vector ISA was checked by `prepare`; slices
                 // are whole rows of this block.
                 let lower = unsafe {

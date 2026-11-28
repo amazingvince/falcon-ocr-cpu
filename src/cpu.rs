@@ -42,33 +42,45 @@ pub fn physical_cores() -> usize {
 }
 
 #[cfg(windows)]
-fn detect() -> Option<usize> {
-    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION is 32 bytes on 64-bit Windows:
-    // ULONG_PTR mask, u32 relationship (+4 padding), 16-byte union.
-    const ENTRY: usize = 32;
+fn windows_core_efficiency_classes() -> Option<Vec<u8>> {
     const RELATION_PROCESSOR_CORE: u32 = 0;
     unsafe extern "system" {
-        fn GetLogicalProcessorInformation(buffer: *mut u8, length: *mut u32) -> i32;
-    }
-    if std::mem::size_of::<usize>() != 8 {
-        return None;
+        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, length: *mut u32) -> i32;
     }
     let mut length = 0u32;
     // SAFETY: a null buffer only queries the required length.
-    unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut length) };
+    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut length) };
     if length == 0 {
         return None;
     }
     let mut buffer = vec![0u8; length as usize];
     // SAFETY: the buffer holds `length` bytes, as the call requires.
-    if unsafe { GetLogicalProcessorInformation(buffer.as_mut_ptr(), &mut length) } == 0 {
+    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buffer.as_mut_ptr(), &mut length) } == 0 {
         return None;
     }
-    let cores = buffer[..length as usize]
-        .chunks_exact(ENTRY)
-        .filter(|entry| u32::from_le_bytes(entry[8..12].try_into().unwrap()) == RELATION_PROCESSOR_CORE)
-        .count();
-    Some(cores)
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: u32 Relationship, u32 Size,
+    // then PROCESSOR_RELATIONSHIP { u8 Flags, u8 EfficiencyClass, .. }; covers
+    // every processor group (including hosts with more than 64 logical CPUs).
+    let bytes = &buffer[..length as usize];
+    let mut classes = Vec::new();
+    let mut offset = 0;
+    while offset + 10 <= bytes.len() {
+        let relationship = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        if size == 0 {
+            return None;
+        }
+        if relationship == RELATION_PROCESSOR_CORE {
+            classes.push(bytes[offset + 9]);
+        }
+        offset += size;
+    }
+    (!classes.is_empty()).then_some(classes)
+}
+
+#[cfg(windows)]
+fn detect() -> Option<usize> {
+    windows_core_efficiency_classes().map(|classes| classes.len())
 }
 
 #[cfg(target_os = "linux")]
@@ -108,38 +120,7 @@ pub fn performance_cores() -> Option<usize> {
 
 #[cfg(windows)]
 fn detect_performance() -> Option<usize> {
-    const RELATION_PROCESSOR_CORE: u32 = 0;
-    unsafe extern "system" {
-        fn GetLogicalProcessorInformationEx(relationship: u32, buffer: *mut u8, length: *mut u32) -> i32;
-    }
-    let mut length = 0u32;
-    // SAFETY: a null buffer only queries the required length.
-    unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, std::ptr::null_mut(), &mut length) };
-    if length == 0 {
-        return None;
-    }
-    let mut buffer = vec![0u8; length as usize];
-    // SAFETY: the buffer holds `length` bytes, as the call requires.
-    if unsafe { GetLogicalProcessorInformationEx(RELATION_PROCESSOR_CORE, buffer.as_mut_ptr(), &mut length) } == 0 {
-        return None;
-    }
-    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: u32 Relationship, u32 Size,
-    // then PROCESSOR_RELATIONSHIP { u8 Flags, u8 EfficiencyClass, .. }; a
-    // higher class is a faster core.
-    let bytes = &buffer[..length as usize];
-    let mut classes = Vec::new();
-    let mut offset = 0;
-    while offset + 10 <= bytes.len() {
-        let relationship = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
-        let size = u32::from_le_bytes(bytes[offset + 4..offset + 8].try_into().unwrap()) as usize;
-        if size == 0 {
-            return None;
-        }
-        if relationship == RELATION_PROCESSOR_CORE {
-            classes.push(bytes[offset + 9]);
-        }
-        offset += size;
-    }
+    let classes = windows_core_efficiency_classes()?;
     let top = *classes.iter().max()?;
     if classes.iter().all(|&c| c == top) {
         return None;
