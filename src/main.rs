@@ -174,6 +174,10 @@ enum Command {
         /// file, else the checkpoint).
         #[arg(long)]
         escalate: bool,
+        /// Print a one-line progress update to stderr after each completed
+        /// page (useful on long multi-page runs writing to --output).
+        #[arg(long)]
+        progress: bool,
     },
     /// Capture tensors using canonical GPU-exported input patches.
     Trace {
@@ -365,6 +369,7 @@ struct RunJob {
     keep_going: bool,
     pipeline: Option<Pipeline>,
     escalate: bool,
+    progress: bool,
 }
 
 impl RunJob {
@@ -383,6 +388,7 @@ impl RunJob {
                 keep_going,
                 prefill_threads,
                 escalate,
+                progress,
                 ..
             },
         ) = (run_settings(command), command)
@@ -485,6 +491,7 @@ impl RunJob {
             keep_going: *keep_going,
             pipeline,
             escalate: *escalate,
+            progress: *progress,
         }))
     }
 
@@ -580,7 +587,26 @@ impl RunJob {
                 Ok(result) => {
                     let written = sink.page(path, page, &result);
                     match written {
-                        Ok(()) => summary.done += 1,
+                        Ok(()) => {
+                            summary.done += 1;
+                            if self.progress {
+                                let elapsed = started.elapsed().as_secs_f64();
+                                let rate = if elapsed > 0.0 {
+                                    summary.done as f64 * 3600.0 / elapsed
+                                } else {
+                                    0.0
+                                };
+                                note!(
+                                    "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
+                                    summary.done + summary.failed,
+                                    todo.len(),
+                                    path.display(),
+                                    result.output_tokens,
+                                    result.timings.total_ms / 1000.0,
+                                    rate
+                                );
+                            }
+                        }
                         Err(_) => summary.failed += 1,
                     }
                     written
@@ -737,11 +763,12 @@ mod tests {
         assert_eq!(pipeline, None);
         assert_eq!(runner_config(&cli).unwrap().batch_size, 1);
         // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
-        // second pool from the decode team.
-        let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline"]);
+        // second pool from the decode team; --progress toggles per-page updates.
+        let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
         let (options, pipeline) = run_settings(&cli.command).unwrap();
         assert_eq!(options.crop_margins, Some(24));
         assert_eq!(pipeline, Some(Pipeline::default()));
+        assert!(matches!(cli.command, Command::Run { progress: true, .. }));
         assert!(run_settings(&parse(&["doctor"]).command).is_none());
     }
 }

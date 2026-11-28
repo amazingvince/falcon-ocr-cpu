@@ -17,9 +17,9 @@ pub struct RunnerArgs {
     /// Prefill and pool threads [default: all logical CPUs; 16 in falcon-ocr-eval].
     #[arg(long, global = true)]
     pub threads: Option<usize>,
-    /// Kernels: `auto` takes the fastest this CPU runs (AVX2 decode, AVX-512
-    /// prefill tiles, BF16 prefill attention and VNNI INT16 projections where
-    /// present, NEON on aarch64). `avx2` selects 8-lane FP32 attention and
+    /// Kernels: `auto` takes the fastest this CPU runs (AVX-512F / AVX2 decode,
+    /// AVX-512 prefill tiles, BF16 prefill attention and VNNI INT16 projections
+    /// where present, NEON on aarch64). `avx2` selects 8-lane FP32 attention and
     /// AVX2 panels. `scalar` is for debugging [default: auto].
     #[arg(long, value_enum, global = true)]
     pub backend: Option<Backend>,

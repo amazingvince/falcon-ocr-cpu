@@ -49,7 +49,7 @@ pub fn check_input(path: &Path) -> Result<()> {
     let context = || format!("reading image {}", path.display());
     ensure!(
         std::fs::metadata(path).with_context(context)?.is_file(),
-        "reading image {}: not a regular file",
+        "reading image {}: not a regular file (pass image paths or use --list FILE)",
         path.display()
     );
     let file = File::open(path).with_context(context)?;

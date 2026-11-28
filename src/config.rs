@@ -17,11 +17,11 @@ pub const CONFIG_SHA256: &str = "ba4aec622ec2954e22c76d7ced80817c34d91e26970884e
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
-    /// The fastest kernels this CPU runs: AVX2/FMA decode, 16-lane AVX-512F
-    /// prefill tiles, and for 8-bit bodies BF16 prefill attention and
-    /// AVX512-VNNI INT16 projections where present, NEON on aarch64. Records
-    /// written with the retired `avx512` backend read as `auto`, which is
-    /// what it computed.
+    /// The fastest kernels this CPU runs: 16-lane AVX-512F / AVX2 decode,
+    /// 16-lane AVX-512F prefill tiles, and for 8-bit bodies BF16 prefill
+    /// attention and AVX512-VNNI INT16 projections where present, NEON on
+    /// aarch64. Records written with the retired `avx512` backend read as
+    /// `auto`, which is what it computed.
     #[default]
     #[serde(alias = "avx512")]
     Auto,

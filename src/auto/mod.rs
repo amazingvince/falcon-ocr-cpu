@@ -121,7 +121,11 @@ pub struct CpuFeatures {
     pub fma: bool,
     pub f16c: bool,
     pub avx512f: bool,
+    #[serde(default)]
+    pub avx512vl: bool,
     pub avx512bw: bool,
+    #[serde(default)]
+    pub avx512vnni: bool,
     pub avx512bf16: bool,
     pub neon: bool,
     pub dotprod: bool,
@@ -137,7 +141,9 @@ impl CpuFeatures {
             ("fma", self.fma),
             ("f16c", self.f16c),
             ("avx512f", self.avx512f),
+            ("avx512vl", self.avx512vl),
             ("avx512bw", self.avx512bw),
+            ("avx512vnni", self.avx512vnni),
             ("avx512bf16", self.avx512bf16),
             ("neon", self.neon),
             ("dotprod", self.dotprod),
@@ -155,7 +161,9 @@ impl CpuFeatures {
                 fma: std::is_x86_feature_detected!("fma"),
                 f16c: std::is_x86_feature_detected!("f16c"),
                 avx512f: std::is_x86_feature_detected!("avx512f"),
+                avx512vl: std::is_x86_feature_detected!("avx512vl"),
                 avx512bw: std::is_x86_feature_detected!("avx512bw"),
+                avx512vnni: std::is_x86_feature_detected!("avx512vnni"),
                 avx512bf16: std::is_x86_feature_detected!("avx512bf16"),
                 ..Self::default()
             }
@@ -714,7 +722,7 @@ impl Resolved {
             overlay_sha256: facts.overlay_sha256.clone(),
             tokenizer_dir: tokenizer_dir.to_path_buf(),
             decode_isa: format!("{:?}", simd.resolved()).to_lowercase(),
-            wide_rows: config.speculation.is_some() && profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
+            wide_rows: profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
             prefill: crate::kernels::prefill_plan(facts.body_bits, facts.i16_misfit, simd, &config.tuning),
             escalation_prefill: (Mode::of_profile(profile) == Some(Mode::Fast))
                 .then(|| crate::kernels::prefill_plan(Some(16), true, simd, &config.tuning)),
@@ -852,11 +860,7 @@ impl std::fmt::Display for Resolved {
             self.prefill.projection,
             self.prefill.attention,
             self.decode_isa,
-            if self.wide_rows {
-                " (avx512 verification rows)"
-            } else {
-                ""
-            },
+            if self.wide_rows { " (avx512 decode)" } else { "" },
             self.kv_cache,
             self.head,
             if self.repetition_stop { "on" } else { "off" },

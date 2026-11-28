@@ -45,12 +45,13 @@ pub(crate) fn wide_attention(simd: Simd) -> bool {
     cfg!(target_arch = "x86_64") && simd == Simd::Auto && avx512_available()
 }
 
-/// Whether the split cache's verification rows run the AVX-512 kernels: the
-/// `auto` backend on a CPU with AVX2, FMA, AVX-512F and AVX-512VL (bitwise
-/// identical to the 8-lane kernels; an explicit `avx2` backend keeps 8 lanes).
-/// The row kernels use AVX-512F only; VL lets the 8-lane code compiled into
-/// the same entries use all 32 vector registers. `quant::kv`'s dispatch and
-/// the plan's "(avx512 verification rows)" both read this predicate.
+/// Whether the split cache's single-row and verification decode kernels run
+/// the AVX-512 entries: the `auto` backend on a CPU with AVX2, FMA, AVX-512F
+/// and AVX-512VL (bitwise identical to the 8-lane kernels; an explicit `avx2`
+/// backend keeps 8 lanes). The row kernels use AVX-512F only; VL lets the
+/// 8-lane code compiled into the same entries use all 32 vector registers.
+/// `quant::kv`'s dispatch and the plan's "(avx512 decode)" both read this
+/// predicate.
 pub(crate) fn wide_rows(simd: Simd) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
