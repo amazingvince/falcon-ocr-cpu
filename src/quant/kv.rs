@@ -534,6 +534,82 @@ impl SplitPrefix {
         assert_eq!(k.len(), self.kv_heads * 64);
         assert_eq!(v.len(), k.len());
         assert!(self.tail_len < self.tail_capacity, "split tail capacity");
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx512 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avx512f");
+            let avx2 = std::is_x86_feature_detected!("avx2");
+            match &mut self.tail {
+                Records::Q8 { codes, scales } if avx512 => {
+                    // SAFETY: AVX2 + AVX-512F detected above.
+                    unsafe {
+                        push_unique_q8_avx512(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                Records::Q8 { codes, scales } if avx2 => {
+                    // SAFETY: AVX2 detected above.
+                    unsafe {
+                        push_unique_q8_avx2(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                Records::Q16 { codes, scales } if avx512 => {
+                    // SAFETY: AVX2 + AVX-512F detected above.
+                    unsafe {
+                        push_unique_q16_avx512(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                Records::Q16 { codes, scales } if avx2 => {
+                    // SAFETY: AVX2 detected above.
+                    unsafe {
+                        push_unique_q16_avx2(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                _ => {}
+            }
+        }
         for g in 0..self.kv_heads {
             let mut values = [0.0_f32; TAIL_RECORD];
             values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
@@ -1222,6 +1298,198 @@ unsafe fn seal_q16_chunk_avx2(
         }
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q8_avx512(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [i8],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD].as_chunks_mut::<32>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            match unsafe { codec::quantize_q8_block_avx512(vals, dst) } {
+                Ok(stored) => scales[record * blocks + block] = stored,
+                Err(_) => {
+                    let stored = bf16_up(if vals.iter().all(|x| x.is_finite()) {
+                        q8_scale(vals)
+                    } else {
+                        f32::NAN
+                    });
+                    scales[record * blocks + block] = stored;
+                    let scale = bf16_f32(stored);
+                    for (code, &value) in dst.iter_mut().zip(vals) {
+                        *code = q8_code(value, scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q8_avx2(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [i8],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD].as_chunks_mut::<32>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            match unsafe { codec::quantize_q8_block_avx2(vals, dst) } {
+                Ok(stored) => scales[record * blocks + block] = stored,
+                Err(_) => {
+                    let stored = bf16_up(if vals.iter().all(|x| x.is_finite()) {
+                        q8_scale(vals)
+                    } else {
+                        f32::NAN
+                    });
+                    scales[record * blocks + block] = stored;
+                    let scale = bf16_f32(stored);
+                    for (code, &value) in dst.iter_mut().zip(vals) {
+                        *code = q8_code(value, scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q16_avx512(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [i16],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD].as_chunks_mut::<32>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            match unsafe { codec::quantize_q16_block_avx512(vals, dst) } {
+                Ok(stored) => scales[record * blocks + block] = stored,
+                Err(_) => {
+                    let stored = bf16_up(if vals.iter().all(|x| x.is_finite()) {
+                        q16_scale(vals)
+                    } else {
+                        f32::NAN
+                    });
+                    scales[record * blocks + block] = stored;
+                    let scale = bf16_f32(stored);
+                    for (code, &value) in dst.iter_mut().zip(vals) {
+                        *code = q16_code(value, scale);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q16_avx2(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [i16],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD].as_chunks_mut::<32>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            match unsafe { codec::quantize_q16_block_avx2(vals, dst) } {
+                Ok(stored) => scales[record * blocks + block] = stored,
+                Err(_) => {
+                    let stored = bf16_up(if vals.iter().all(|x| x.is_finite()) {
+                        q16_scale(vals)
+                    } else {
+                        f32::NAN
+                    });
+                    scales[record * blocks + block] = stored;
+                    let scale = bf16_f32(stored);
+                    for (code, &value) in dst.iter_mut().zip(vals) {
+                        *code = q16_code(value, scale);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

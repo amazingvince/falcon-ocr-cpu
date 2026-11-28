@@ -1057,6 +1057,62 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                         S::store(values.as_mut_ptr().add(j * 64 + 8 * c), v);
                     }
                 }
+                #[cfg(target_arch = "x86_64")]
+                if WIDE {
+                    let mut r = 0;
+                    while r + 1 < n {
+                        let hi0 = lens[r].min(sub + width);
+                        let hi1 = lens[r + 1].min(sub + width);
+                        if hi0 > sub && hi0 == hi1 {
+                            let (left, right) = parts.split_at_mut(r + 1);
+                            let (dleft, dright) = denominator.split_at_mut(r + 1);
+                            super::wide::pv_pair(
+                                values.as_ptr(),
+                                [&logits[r][0][sub..hi0], &logits[r][1][sub..hi0]],
+                                [&logits[r + 1][0][sub..hi1], &logits[r + 1][1][sub..hi1]],
+                                &mut dleft[r],
+                                &mut dright[0],
+                                &mut left[r].out,
+                                &mut right[0].out,
+                            );
+                            r += 2;
+                            continue;
+                        }
+                        if hi0 > sub {
+                            pv_row::<S, true>(
+                                values.as_ptr(),
+                                [&logits[r][0][sub..hi0], &logits[r][1][sub..hi0]],
+                                &mut denominator[r],
+                                &mut parts[r].out,
+                            );
+                        }
+                        r += 1;
+                    }
+                    if r < n {
+                        let hi = lens[r].min(sub + width);
+                        if hi > sub {
+                            pv_row::<S, true>(
+                                values.as_ptr(),
+                                [&logits[r][0][sub..hi], &logits[r][1][sub..hi]],
+                                &mut denominator[r],
+                                &mut parts[r].out,
+                            );
+                        }
+                    }
+                } else {
+                    for r in 0..n {
+                        let hi = lens[r].min(sub + width);
+                        if hi > sub {
+                            pv_row::<S, false>(
+                                values.as_ptr(),
+                                [&logits[r][0][sub..hi], &logits[r][1][sub..hi]],
+                                &mut denominator[r],
+                                &mut parts[r].out,
+                            );
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 for r in 0..n {
                     let hi = lens[r].min(sub + width);
                     if hi > sub {
@@ -1104,6 +1160,378 @@ unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
 ) {
     unsafe { pair_rows::<crate::simd::Avx2Fast, R, T, false>(store, tail, spans, parts) }
 }
+/// 16-lane AVX-512F `qk2` for two rows simultaneously against one record:
+/// decodes the temporal and spatial blocks once directly into ZMM registers
+/// and keeps `qk2`'s exact FMA sequence and reduction tree for both rows.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn qk2_pair_wide<R: RecordStore>(
+    store: &R,
+    layout: Layout,
+    record: usize,
+    q00: &[std::arch::x86_64::__m512; 4],
+    q01: &[std::arch::x86_64::__m512; 4],
+    q10: &[std::arch::x86_64::__m512; 4],
+    q11: &[std::arch::x86_64::__m512; 4],
+) -> ((f32, f32), (f32, f32)) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let zero = _mm512_setzero_ps();
+        let [t0, t1] = store.load32_wide(record, layout.temporal);
+        let mut a0 = _mm512_fmadd_ps(q00[0], t0, zero);
+        let mut a1 = _mm512_fmadd_ps(q00[1], t1, zero);
+        let mut b0 = _mm512_fmadd_ps(q01[0], t0, zero);
+        let mut b1 = _mm512_fmadd_ps(q01[1], t1, zero);
+        let mut c0 = _mm512_fmadd_ps(q10[0], t0, zero);
+        let mut c1 = _mm512_fmadd_ps(q10[1], t1, zero);
+        let mut d0 = _mm512_fmadd_ps(q11[0], t0, zero);
+        let mut d1 = _mm512_fmadd_ps(q11[1], t1, zero);
+
+        let [s0_0, s0_1] = store.load32_wide(record, layout.spatial[0]);
+        a0 = _mm512_fmadd_ps(q00[2], s0_0, a0);
+        a1 = _mm512_fmadd_ps(q00[3], s0_1, a1);
+        c0 = _mm512_fmadd_ps(q10[2], s0_0, c0);
+        c1 = _mm512_fmadd_ps(q10[3], s0_1, c1);
+        let r00 = reduce_pair_wide(a0, a1);
+        let r10 = reduce_pair_wide(c0, c1);
+
+        let [s1_0, s1_1] = if layout.spatial[1] == layout.spatial[0] {
+            [s0_0, s0_1]
+        } else {
+            store.load32_wide(record, layout.spatial[1])
+        };
+        b0 = _mm512_fmadd_ps(q01[2], s1_0, b0);
+        b1 = _mm512_fmadd_ps(q01[3], s1_1, b1);
+        d0 = _mm512_fmadd_ps(q11[2], s1_0, d0);
+        d1 = _mm512_fmadd_ps(q11[3], s1_1, d1);
+        let r01 = reduce_pair_wide(b0, b1);
+        let r11 = reduce_pair_wide(d0, d1);
+        ((r00, r01), (r10, r11))
+    }
+}
+
+/// Dedicated register-resident 2-row AVX-512F decode attention (`spans.len() == 2`,
+/// both spans live and starting together): decodes every key and value once
+/// directly into ZMM registers without the 20 KB sub-tile scratch buffers,
+/// keeping all 16 query ZMMs live across each 128-key QK pass and all 16 output
+/// ZMMs live across each 128-key PV pass. Bitwise identical to [`pair_wide`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn pair2_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    spans: &[Span<'_>],
+    parts: &mut [Partial],
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(spans.len(), 2);
+    debug_assert_eq!(parts.len(), 2);
+    debug_assert!(spans[0].start < spans[0].end && spans[1].start < spans[1].end);
+    debug_assert_eq!(spans[0].start, spans[1].start);
+    let scale = (64_f32).sqrt().recip();
+    let mut max = [[f32::NEG_INFINITY; 2]; 2];
+    let mut denominator = [[0.0_f32; 2]; 2];
+    let mut logits = [[[0.0_f32; TILE]; 2]; 2];
+    for part in parts.iter_mut() {
+        part.out[0].fill(0.0);
+        part.out[1].fill(0.0);
+    }
+    let first = &spans[0];
+    let (prefix_len, tail_base) = (first.prefix_len, first.tail_base);
+    let first_record = first.group * prefix_len;
+    let tail_record = |key: usize| tail_base + (key - prefix_len);
+    let mut start = first.start;
+    let (end0, end1) = (spans[0].end, spans[1].end);
+    let end = end0.max(end1);
+    unsafe {
+        let q00 = [
+            _mm512_loadu_ps(spans[0].q0.as_ptr()),
+            _mm512_loadu_ps(spans[0].q0.as_ptr().add(16)),
+            _mm512_loadu_ps(spans[0].q0.as_ptr().add(32)),
+            _mm512_loadu_ps(spans[0].q0.as_ptr().add(48)),
+        ];
+        let q01 = [
+            _mm512_loadu_ps(spans[0].q1.as_ptr()),
+            _mm512_loadu_ps(spans[0].q1.as_ptr().add(16)),
+            _mm512_loadu_ps(spans[0].q1.as_ptr().add(32)),
+            _mm512_loadu_ps(spans[0].q1.as_ptr().add(48)),
+        ];
+        let q10 = [
+            _mm512_loadu_ps(spans[1].q0.as_ptr()),
+            _mm512_loadu_ps(spans[1].q0.as_ptr().add(16)),
+            _mm512_loadu_ps(spans[1].q0.as_ptr().add(32)),
+            _mm512_loadu_ps(spans[1].q0.as_ptr().add(48)),
+        ];
+        let q11 = [
+            _mm512_loadu_ps(spans[1].q1.as_ptr()),
+            _mm512_loadu_ps(spans[1].q1.as_ptr().add(16)),
+            _mm512_loadu_ps(spans[1].q1.as_ptr().add(32)),
+            _mm512_loadu_ps(spans[1].q1.as_ptr().add(48)),
+        ];
+        while start < end {
+            let len0 = end0.saturating_sub(start).min(TILE);
+            let len1 = end1.saturating_sub(start).min(TILE);
+            let lens = [len0, len1];
+            let len = len0.max(len1);
+            let mut block_max = [[f32::NEG_INFINITY; 2]; 2];
+            let fast_equal_prefix = len0 == len1 && start + len <= prefix_len;
+            if fast_equal_prefix {
+                let base = first_record + start;
+                for j in 0..len {
+                    let ((s00, s01), (s10, s11)) = qk2_pair_wide(store, PREFIX, base + j, &q00, &q01, &q10, &q11);
+                    let l00 = s00 * scale;
+                    let l01 = s01 * scale;
+                    let l10 = s10 * scale;
+                    let l11 = s11 * scale;
+                    logits[0][0][j] = l00;
+                    block_max[0][0] = block_max[0][0].max(l00);
+                    logits[0][1][j] = l01;
+                    block_max[0][1] = block_max[0][1].max(l01);
+                    logits[1][0][j] = l10;
+                    block_max[1][0] = block_max[1][0].max(l10);
+                    logits[1][1][j] = l11;
+                    block_max[1][1] = block_max[1][1].max(l11);
+                }
+            } else {
+                let both = len0.min(len1);
+                for j in 0..both {
+                    let key = start + j;
+                    let ((s00, s01), (s10, s11)) = if key < prefix_len {
+                        qk2_pair_wide(store, PREFIX, first_record + key, &q00, &q01, &q10, &q11)
+                    } else {
+                        qk2_pair_wide(tail, TAIL, tail_record(key), &q00, &q01, &q10, &q11)
+                    };
+                    let l00 = s00 * scale;
+                    let l01 = s01 * scale;
+                    let l10 = s10 * scale;
+                    let l11 = s11 * scale;
+                    logits[0][0][j] = l00;
+                    block_max[0][0] = block_max[0][0].max(l00);
+                    logits[0][1][j] = l01;
+                    block_max[0][1] = block_max[0][1].max(l01);
+                    logits[1][0][j] = l10;
+                    block_max[1][0] = block_max[1][0].max(l10);
+                    logits[1][1][j] = l11;
+                    block_max[1][1] = block_max[1][1].max(l11);
+                }
+                for j in both..len {
+                    let key = start + j;
+                    if j < len0 {
+                        let (s0, s1) = if key < prefix_len {
+                            qk2_wide(store, PREFIX, first_record + key, &q00, &q01)
+                        } else {
+                            qk2_wide(tail, TAIL, tail_record(key), &q00, &q01)
+                        };
+                        let l0 = s0 * scale;
+                        let l1 = s1 * scale;
+                        logits[0][0][j] = l0;
+                        block_max[0][0] = block_max[0][0].max(l0);
+                        logits[0][1][j] = l1;
+                        block_max[0][1] = block_max[0][1].max(l1);
+                    } else {
+                        let (s0, s1) = if key < prefix_len {
+                            qk2_wide(store, PREFIX, first_record + key, &q10, &q11)
+                        } else {
+                            qk2_wide(tail, TAIL, tail_record(key), &q10, &q11)
+                        };
+                        let l0 = s0 * scale;
+                        let l1 = s1 * scale;
+                        logits[1][0][j] = l0;
+                        block_max[1][0] = block_max[1][0].max(l0);
+                        logits[1][1][j] = l1;
+                        block_max[1][1] = block_max[1][1].max(l1);
+                    }
+                }
+            }
+
+            let mut new_max = [[0.0_f32; 2]; 2];
+            let mut rescales = [[1.0_f32; 2]; 2];
+            for r in 0..2 {
+                if lens[r] == 0 {
+                    continue;
+                }
+                for h in 0..2 {
+                    new_max[r][h] = max[r][h].max(block_max[r][h]);
+                    let rescale = if max[r][h] == f32::NEG_INFINITY {
+                        0.0
+                    } else {
+                        (max[r][h] - new_max[r][h]).exp()
+                    };
+                    rescales[r][h] = rescale;
+                    denominator[r][h] *= rescale;
+                }
+                let [l0, l1] = &mut logits[r];
+                S::exp_shifted(&mut l0[..lens[r]], new_max[r][0]);
+                S::exp_shifted(&mut l1[..lens[r]], new_max[r][1]);
+            }
+
+            let mut o00 = [_mm512_setzero_ps(); 4];
+            let mut o01 = [_mm512_setzero_ps(); 4];
+            let mut o10 = [_mm512_setzero_ps(); 4];
+            let mut o11 = [_mm512_setzero_ps(); 4];
+            let r00 = _mm512_set1_ps(rescales[0][0]);
+            let r01 = _mm512_set1_ps(rescales[0][1]);
+            let r10 = _mm512_set1_ps(rescales[1][0]);
+            let r11 = _mm512_set1_ps(rescales[1][1]);
+            for c in 0..4 {
+                o00[c] = _mm512_mul_ps(_mm512_loadu_ps(parts[0].out[0].as_ptr().add(16 * c)), r00);
+                o01[c] = _mm512_mul_ps(_mm512_loadu_ps(parts[0].out[1].as_ptr().add(16 * c)), r01);
+                o10[c] = _mm512_mul_ps(_mm512_loadu_ps(parts[1].out[0].as_ptr().add(16 * c)), r10);
+                o11[c] = _mm512_mul_ps(_mm512_loadu_ps(parts[1].out[1].as_ptr().add(16 * c)), r11);
+            }
+
+            if fast_equal_prefix {
+                let base = first_record + start;
+                for j in 0..len {
+                    let p00 = logits[0][0][j];
+                    let p01 = logits[0][1][j];
+                    let p10 = logits[1][0][j];
+                    let p11 = logits[1][1][j];
+                    denominator[0][0] += p00;
+                    denominator[0][1] += p01;
+                    denominator[1][0] += p10;
+                    denominator[1][1] += p11;
+                    let [v0, v1] = store.load32_wide(base + j, PREFIX.value);
+                    let [v2, v3] = store.load32_wide(base + j, PREFIX.value + 32);
+                    let f00 = _mm512_set1_ps(p00);
+                    let f01 = _mm512_set1_ps(p01);
+                    let f10 = _mm512_set1_ps(p10);
+                    let f11 = _mm512_set1_ps(p11);
+                    o00[0] = _mm512_fmadd_ps(f00, v0, o00[0]);
+                    o00[1] = _mm512_fmadd_ps(f00, v1, o00[1]);
+                    o00[2] = _mm512_fmadd_ps(f00, v2, o00[2]);
+                    o00[3] = _mm512_fmadd_ps(f00, v3, o00[3]);
+                    o01[0] = _mm512_fmadd_ps(f01, v0, o01[0]);
+                    o01[1] = _mm512_fmadd_ps(f01, v1, o01[1]);
+                    o01[2] = _mm512_fmadd_ps(f01, v2, o01[2]);
+                    o01[3] = _mm512_fmadd_ps(f01, v3, o01[3]);
+                    o10[0] = _mm512_fmadd_ps(f10, v0, o10[0]);
+                    o10[1] = _mm512_fmadd_ps(f10, v1, o10[1]);
+                    o10[2] = _mm512_fmadd_ps(f10, v2, o10[2]);
+                    o10[3] = _mm512_fmadd_ps(f10, v3, o10[3]);
+                    o11[0] = _mm512_fmadd_ps(f11, v0, o11[0]);
+                    o11[1] = _mm512_fmadd_ps(f11, v1, o11[1]);
+                    o11[2] = _mm512_fmadd_ps(f11, v2, o11[2]);
+                    o11[3] = _mm512_fmadd_ps(f11, v3, o11[3]);
+                }
+            } else {
+                let both = len0.min(len1);
+                for j in 0..both {
+                    let key = start + j;
+                    let p00 = logits[0][0][j];
+                    let p01 = logits[0][1][j];
+                    let p10 = logits[1][0][j];
+                    let p11 = logits[1][1][j];
+                    denominator[0][0] += p00;
+                    denominator[0][1] += p01;
+                    denominator[1][0] += p10;
+                    denominator[1][1] += p11;
+                    let ([v0, v1], [v2, v3]) = if key < prefix_len {
+                        let rec = first_record + key;
+                        (
+                            store.load32_wide(rec, PREFIX.value),
+                            store.load32_wide(rec, PREFIX.value + 32),
+                        )
+                    } else {
+                        let rec = tail_record(key);
+                        (
+                            tail.load32_wide(rec, TAIL.value),
+                            tail.load32_wide(rec, TAIL.value + 32),
+                        )
+                    };
+                    let f00 = _mm512_set1_ps(p00);
+                    let f01 = _mm512_set1_ps(p01);
+                    let f10 = _mm512_set1_ps(p10);
+                    let f11 = _mm512_set1_ps(p11);
+                    o00[0] = _mm512_fmadd_ps(f00, v0, o00[0]);
+                    o00[1] = _mm512_fmadd_ps(f00, v1, o00[1]);
+                    o00[2] = _mm512_fmadd_ps(f00, v2, o00[2]);
+                    o00[3] = _mm512_fmadd_ps(f00, v3, o00[3]);
+                    o01[0] = _mm512_fmadd_ps(f01, v0, o01[0]);
+                    o01[1] = _mm512_fmadd_ps(f01, v1, o01[1]);
+                    o01[2] = _mm512_fmadd_ps(f01, v2, o01[2]);
+                    o01[3] = _mm512_fmadd_ps(f01, v3, o01[3]);
+                    o10[0] = _mm512_fmadd_ps(f10, v0, o10[0]);
+                    o10[1] = _mm512_fmadd_ps(f10, v1, o10[1]);
+                    o10[2] = _mm512_fmadd_ps(f10, v2, o10[2]);
+                    o10[3] = _mm512_fmadd_ps(f10, v3, o10[3]);
+                    o11[0] = _mm512_fmadd_ps(f11, v0, o11[0]);
+                    o11[1] = _mm512_fmadd_ps(f11, v1, o11[1]);
+                    o11[2] = _mm512_fmadd_ps(f11, v2, o11[2]);
+                    o11[3] = _mm512_fmadd_ps(f11, v3, o11[3]);
+                }
+                for j in both..len {
+                    let key = start + j;
+                    let ([v0, v1], [v2, v3]) = if key < prefix_len {
+                        let rec = first_record + key;
+                        (
+                            store.load32_wide(rec, PREFIX.value),
+                            store.load32_wide(rec, PREFIX.value + 32),
+                        )
+                    } else {
+                        let rec = tail_record(key);
+                        (
+                            tail.load32_wide(rec, TAIL.value),
+                            tail.load32_wide(rec, TAIL.value + 32),
+                        )
+                    };
+                    if j < len0 {
+                        let p0 = logits[0][0][j];
+                        let p1 = logits[0][1][j];
+                        denominator[0][0] += p0;
+                        denominator[0][1] += p1;
+                        let f0 = _mm512_set1_ps(p0);
+                        let f1 = _mm512_set1_ps(p1);
+                        o00[0] = _mm512_fmadd_ps(f0, v0, o00[0]);
+                        o00[1] = _mm512_fmadd_ps(f0, v1, o00[1]);
+                        o00[2] = _mm512_fmadd_ps(f0, v2, o00[2]);
+                        o00[3] = _mm512_fmadd_ps(f0, v3, o00[3]);
+                        o01[0] = _mm512_fmadd_ps(f1, v0, o01[0]);
+                        o01[1] = _mm512_fmadd_ps(f1, v1, o01[1]);
+                        o01[2] = _mm512_fmadd_ps(f1, v2, o01[2]);
+                        o01[3] = _mm512_fmadd_ps(f1, v3, o01[3]);
+                    } else {
+                        let p0 = logits[1][0][j];
+                        let p1 = logits[1][1][j];
+                        denominator[1][0] += p0;
+                        denominator[1][1] += p1;
+                        let f0 = _mm512_set1_ps(p0);
+                        let f1 = _mm512_set1_ps(p1);
+                        o10[0] = _mm512_fmadd_ps(f0, v0, o10[0]);
+                        o10[1] = _mm512_fmadd_ps(f0, v1, o10[1]);
+                        o10[2] = _mm512_fmadd_ps(f0, v2, o10[2]);
+                        o10[3] = _mm512_fmadd_ps(f0, v3, o10[3]);
+                        o11[0] = _mm512_fmadd_ps(f1, v0, o11[0]);
+                        o11[1] = _mm512_fmadd_ps(f1, v1, o11[1]);
+                        o11[2] = _mm512_fmadd_ps(f1, v2, o11[2]);
+                        o11[3] = _mm512_fmadd_ps(f1, v3, o11[3]);
+                    }
+                }
+            }
+
+            for c in 0..4 {
+                _mm512_storeu_ps(parts[0].out[0].as_mut_ptr().add(16 * c), o00[c]);
+                _mm512_storeu_ps(parts[0].out[1].as_mut_ptr().add(16 * c), o01[c]);
+                _mm512_storeu_ps(parts[1].out[0].as_mut_ptr().add(16 * c), o10[c]);
+                _mm512_storeu_ps(parts[1].out[1].as_mut_ptr().add(16 * c), o11[c]);
+            }
+
+            for r in 0..2 {
+                if lens[r] > 0 {
+                    max[r] = new_max[r];
+                }
+            }
+            start += len;
+        }
+    }
+    for (r, part) in parts.iter_mut().enumerate() {
+        part.max = max[r];
+        part.denominator = denominator[r];
+    }
+}
+
 /// [`pair_rows_native`] with the AVX-512 row kernels (`wide`).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
@@ -1113,7 +1541,13 @@ unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
-    unsafe { pair_rows::<crate::simd::Avx2, R, T, true>(store, tail, spans, parts) }
+    unsafe {
+        if spans.len() == 2 && spans[0].start < spans[0].end && spans[1].start < spans[1].end {
+            pair2_wide_impl::<crate::simd::Avx2, R, T>(store, tail, spans, parts);
+        } else {
+            pair_rows::<crate::simd::Avx2, R, T, true>(store, tail, spans, parts);
+        }
+    }
 }
 /// [`pair_rows_native_fast`] with the AVX-512 row kernels (`wide`).
 #[cfg(target_arch = "x86_64")]
@@ -1124,7 +1558,13 @@ unsafe fn pair_rows_wide_fast<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
-    unsafe { pair_rows::<crate::simd::Avx2Fast, R, T, true>(store, tail, spans, parts) }
+    unsafe {
+        if spans.len() == 2 && spans[0].start < spans[0].end && spans[1].start < spans[1].end {
+            pair2_wide_impl::<crate::simd::Avx2Fast, R, T>(store, tail, spans, parts);
+        } else {
+            pair_rows::<crate::simd::Avx2Fast, R, T, true>(store, tail, spans, parts);
+        }
+    }
 }
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(

@@ -189,3 +189,70 @@ pub(super) unsafe fn pv(
         }
     }
 }
+
+/// [`pv`] for two rows simultaneously over the same decoded `values` slice
+/// (`p0_a.len() == p0_b.len()`), reading each 64-value row once for both rows
+/// (16 output ZMMs + 4 value ZMMs + 4 probability broadcasts = 24 ZMMs).
+///
+/// # Safety
+/// AVX-512F must be enabled; `values` must hold `p_a[0].len()` rows of 64
+/// values, and all four probability slices must share the same length.
+#[inline(always)]
+pub(super) unsafe fn pv_pair(
+    values: *const f32,
+    p_a: [&[f32]; 2],
+    p_b: [&[f32]; 2],
+    denom_a: &mut [f32; 2],
+    denom_b: &mut [f32; 2],
+    out_a: &mut [[f32; 64]; 2],
+    out_b: &mut [[f32; 64]; 2],
+) {
+    let len = p_a[0].len();
+    debug_assert_eq!(p_a[1].len(), len);
+    debug_assert_eq!(p_b[0].len(), len);
+    debug_assert_eq!(p_b[1].len(), len);
+    unsafe {
+        let mut a0 = [_mm512_setzero_ps(); 4];
+        let mut a1 = [_mm512_setzero_ps(); 4];
+        let mut b0 = [_mm512_setzero_ps(); 4];
+        let mut b1 = [_mm512_setzero_ps(); 4];
+        for c in 0..4 {
+            a0[c] = _mm512_loadu_ps(out_a[0].as_ptr().add(16 * c));
+            a1[c] = _mm512_loadu_ps(out_a[1].as_ptr().add(16 * c));
+            b0[c] = _mm512_loadu_ps(out_b[0].as_ptr().add(16 * c));
+            b1[c] = _mm512_loadu_ps(out_b[1].as_ptr().add(16 * c));
+        }
+        let [mut da0, mut da1] = *denom_a;
+        let [mut db0, mut db1] = *denom_b;
+        for j in 0..len {
+            let xa0 = *p_a[0].get_unchecked(j);
+            let xa1 = *p_a[1].get_unchecked(j);
+            let xb0 = *p_b[0].get_unchecked(j);
+            let xb1 = *p_b[1].get_unchecked(j);
+            da0 += xa0;
+            da1 += xa1;
+            db0 += xb0;
+            db1 += xb1;
+            let fa0 = _mm512_set1_ps(xa0);
+            let fa1 = _mm512_set1_ps(xa1);
+            let fb0 = _mm512_set1_ps(xb0);
+            let fb1 = _mm512_set1_ps(xb1);
+            let v = values.add(64 * j);
+            for c in 0..4 {
+                let value = _mm512_loadu_ps(v.add(16 * c));
+                a0[c] = _mm512_fmadd_ps(fa0, value, a0[c]);
+                a1[c] = _mm512_fmadd_ps(fa1, value, a1[c]);
+                b0[c] = _mm512_fmadd_ps(fb0, value, b0[c]);
+                b1[c] = _mm512_fmadd_ps(fb1, value, b1[c]);
+            }
+        }
+        *denom_a = [da0, da1];
+        *denom_b = [db0, db1];
+        for c in 0..4 {
+            _mm512_storeu_ps(out_a[0].as_mut_ptr().add(16 * c), a0[c]);
+            _mm512_storeu_ps(out_a[1].as_mut_ptr().add(16 * c), a1[c]);
+            _mm512_storeu_ps(out_b[0].as_mut_ptr().add(16 * c), b0[c]);
+            _mm512_storeu_ps(out_b[1].as_mut_ptr().add(16 * c), b1[c]);
+        }
+    }
+}
