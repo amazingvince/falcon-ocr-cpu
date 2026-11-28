@@ -23,11 +23,344 @@ fn q8_scale_of_max(max: f32) -> f32 {
 /// The 16-bit step of `values`: their absmax over 32,767, at least the
 /// smallest subnormal unless every value is 0.
 pub(super) fn q16_scale(values: &[f32]) -> f32 {
-    let max = values.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+    q16_scale_of_max(values.iter().fold(0.0_f32, |a, &b| a.max(b.abs())))
+}
+
+pub(super) fn q16_scale_of_max(max: f32) -> f32 {
     if max == 0.0 {
         0.0
     } else {
         ((max as f64 / 32767.0) as f32).max(f32::from_bits(1))
+    }
+}
+
+/// AVX-512F finite check + absmax over 32 `f32` values. Returns `None` if any
+/// value is non-finite.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn absmax32_avx512(values: *const f32) -> Option<f32> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let abs_mask = _mm512_set1_epi32(0x7FFF_FFFF);
+        let inf = _mm512_set1_ps(f32::INFINITY);
+        let a0 = _mm512_castsi512_ps(_mm512_and_epi32(_mm512_castps_si512(_mm512_loadu_ps(values)), abs_mask));
+        let a1 = _mm512_castsi512_ps(_mm512_and_epi32(
+            _mm512_castps_si512(_mm512_loadu_ps(values.add(16))),
+            abs_mask,
+        ));
+        let ok0 = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a0, inf);
+        let ok1 = _mm512_cmp_ps_mask::<_CMP_LT_OQ>(a1, inf);
+        if (ok0 & ok1) != u16::MAX {
+            return None;
+        }
+        let m512 = _mm512_max_ps(a0, a1);
+        let m256 = _mm256_max_ps(
+            _mm512_castps512_ps256(m512),
+            _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(m512))),
+        );
+        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps::<1>(m256));
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        Some(_mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps::<1>(m64, m64))))
+    }
+}
+
+/// AVX2 finite check + absmax over 32 `f32` values. Returns `None` if any
+/// value is non-finite.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn absmax32_avx2(values: *const f32) -> Option<f32> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
+        let inf = _mm256_set1_ps(f32::INFINITY);
+        let a0 = _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(values)), abs_mask));
+        let a1 = _mm256_castsi256_ps(_mm256_and_si256(
+            _mm256_castps_si256(_mm256_loadu_ps(values.add(8))),
+            abs_mask,
+        ));
+        let a2 = _mm256_castsi256_ps(_mm256_and_si256(
+            _mm256_castps_si256(_mm256_loadu_ps(values.add(16))),
+            abs_mask,
+        ));
+        let a3 = _mm256_castsi256_ps(_mm256_and_si256(
+            _mm256_castps_si256(_mm256_loadu_ps(values.add(24))),
+            abs_mask,
+        ));
+        let ok = _mm256_and_ps(
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(a0, inf),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(a1, inf),
+            ),
+            _mm256_and_ps(
+                _mm256_cmp_ps::<_CMP_LT_OQ>(a2, inf),
+                _mm256_cmp_ps::<_CMP_LT_OQ>(a3, inf),
+            ),
+        );
+        if _mm256_movemask_ps(ok) != 0xFF {
+            return None;
+        }
+        let m256 = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+        let m128 = _mm_max_ps(_mm256_castps256_ps128(m256), _mm256_extractf128_ps::<1>(m256));
+        let m64 = _mm_max_ps(m128, _mm_movehl_ps(m128, m128));
+        Some(_mm_cvtss_f32(_mm_max_ss(m64, _mm_shuffle_ps::<1>(m64, m64))))
+    }
+}
+
+/// Quantize 32 finite `f32` values into 32 `i8` codes and a BF16 scale using
+/// AVX-512F `f64` division + round-to-nearest-even (`vcvtpd2dq`), bitwise
+/// identical to scalar [`q8_scale`] / [`q8_code`].
+///
+/// # Safety
+/// Caller must enable `avx2,avx512f`; `values` and `dst` must hold 32 elements.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q8_block_avx512(values: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let Some(max) = absmax32_avx512(values.as_ptr()) else {
+            anyhow::bail!("rotated KV group overflows");
+        };
+        let stored = bf16_up(q8_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Ok(stored);
+        }
+        let scale_v = _mm512_set1_pd(f64::from(scale));
+        let pos_lim = _mm512_set1_pd(127.0);
+        let neg_lim = _mm512_set1_pd(-127.0);
+        let vp = values.as_ptr();
+        let i0 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(_mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp)), scale_v), pos_lim),
+            neg_lim,
+        ));
+        let i1 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(8))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let i2 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(16))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let i3 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(24))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
+        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
+        _mm256_storeu_si256(dst.as_mut_ptr().cast(), packed);
+        if !(127.0_f32 * scale).is_finite() {
+            for &code in dst.iter() {
+                anyhow::ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+            }
+        }
+        Ok(stored)
+    }
+}
+
+/// Quantize 32 finite `f32` values into 32 `i16` codes and a BF16 scale using
+/// AVX-512F `f64` division + round-to-nearest-even (`vcvtpd2dq`), bitwise
+/// identical to scalar [`q16_scale`] / [`q16_code`].
+///
+/// # Safety
+/// Caller must enable `avx2,avx512f`; `values` and `dst` must hold 32 elements.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q16_block_avx512(values: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let Some(max) = absmax32_avx512(values.as_ptr()) else {
+            anyhow::bail!("rotated KV group overflows");
+        };
+        let stored = bf16_up(q16_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Ok(stored);
+        }
+        let scale_v = _mm512_set1_pd(f64::from(scale));
+        let pos_lim = _mm512_set1_pd(32767.0);
+        let neg_lim = _mm512_set1_pd(-32767.0);
+        let vp = values.as_ptr();
+        let i0 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(_mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp)), scale_v), pos_lim),
+            neg_lim,
+        ));
+        let i1 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(8))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let i2 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(16))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let i3 = _mm512_cvtpd_epi32(_mm512_max_pd(
+            _mm512_min_pd(
+                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(24))), scale_v),
+                pos_lim,
+            ),
+            neg_lim,
+        ));
+        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
+        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
+        _mm256_storeu_si256(dst.as_mut_ptr().cast(), p01);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(16).cast(), p23);
+        if !(32767.0_f32 * scale).is_finite() {
+            for &code in dst.iter() {
+                anyhow::ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+            }
+        }
+        Ok(stored)
+    }
+}
+
+/// AVX2 [`quantize_q8_block_avx512`], bitwise identical to scalar.
+///
+/// # Safety
+/// Caller must enable `avx2`; `values` and `dst` must hold 32 elements.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q8_block_avx2(values: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let Some(max) = absmax32_avx2(values.as_ptr()) else {
+            anyhow::bail!("rotated KV group overflows");
+        };
+        let stored = bf16_up(q8_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Ok(stored);
+        }
+        let scale_v = _mm256_set1_pd(f64::from(scale));
+        let pos_lim = _mm256_set1_pd(127.0);
+        let neg_lim = _mm256_set1_pd(-127.0);
+        let vp = values.as_ptr();
+        let mut p16 = [_mm256_setzero_si256(); 2];
+        for (slot, pair) in p16.iter_mut().enumerate() {
+            let base = slot * 16;
+            let q0 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q1 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 4))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q2 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 8))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q3 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 12))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let i01 = _mm256_set_m128i(q1, q0);
+            let i23 = _mm256_set_m128i(q3, q2);
+            *pair = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
+        }
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p16[0], p16[1]));
+        _mm256_storeu_si256(dst.as_mut_ptr().cast(), packed);
+        if !(127.0_f32 * scale).is_finite() {
+            for &code in dst.iter() {
+                anyhow::ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+            }
+        }
+        Ok(stored)
+    }
+}
+
+/// AVX2 [`quantize_q16_block_avx512`], bitwise identical to scalar.
+///
+/// # Safety
+/// Caller must enable `avx2`; `values` and `dst` must hold 32 elements.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q16_block_avx2(values: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
+    use std::arch::x86_64::*;
+    unsafe {
+        let Some(max) = absmax32_avx2(values.as_ptr()) else {
+            anyhow::bail!("rotated KV group overflows");
+        };
+        let stored = bf16_up(q16_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Ok(stored);
+        }
+        let scale_v = _mm256_set1_pd(f64::from(scale));
+        let pos_lim = _mm256_set1_pd(32767.0);
+        let neg_lim = _mm256_set1_pd(-32767.0);
+        let vp = values.as_ptr();
+        for slot in 0..2 {
+            let base = slot * 16;
+            let q0 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q1 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 4))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q2 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 8))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let q3 = _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 12))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ));
+            let i01 = _mm256_set_m128i(q1, q0);
+            let i23 = _mm256_set_m128i(q3, q2);
+            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
+            _mm256_storeu_si256(dst.as_mut_ptr().add(base).cast(), packed);
+        }
+        if !(32767.0_f32 * scale).is_finite() {
+            for &code in dst.iter() {
+                anyhow::ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+            }
+        }
+        Ok(stored)
     }
 }
 
@@ -135,5 +468,88 @@ pub(super) fn each_block(values: &mut [f32], kinds: &[Block], f: impl Fn(&mut [f
     debug_assert!(rest.is_empty() && blocks.len().is_multiple_of(kinds.len()));
     for (block, &kind) in blocks.iter_mut().zip(kinds.iter().cycle()) {
         f(block, kind);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn q8_avx2(v: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
+        unsafe { quantize_q8_block_avx2(v, dst) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn q16_avx2(v: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
+        unsafe { quantize_q16_block_avx2(v, dst) }
+    }
+
+    #[target_feature(enable = "avx2,avx512f")]
+    unsafe fn q8_avx512(v: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
+        unsafe { quantize_q8_block_avx512(v, dst) }
+    }
+
+    #[target_feature(enable = "avx2,avx512f")]
+    unsafe fn q16_avx512(v: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
+        unsafe { quantize_q16_block_avx512(v, dst) }
+    }
+
+    #[test]
+    fn simd_block_quantization_matches_scalar_bitwise() {
+        let has_avx2 = std::is_x86_feature_detected!("avx2");
+        let has_avx512 = has_avx2 && std::is_x86_feature_detected!("avx512f");
+        if !has_avx2 {
+            return;
+        }
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) * 20.0 - 10.0
+        };
+        let mut cases: Vec<[f32; 32]> = vec![
+            [0.0; 32],
+            std::array::from_fn(|i| (i as f32 - 15.5) * 0.5),
+            std::array::from_fn(|i| if i % 2 == 0 { 1e-38 } else { -1e-38 }),
+        ];
+        for _ in 0..64 {
+            cases.push(std::array::from_fn(|_| next()));
+        }
+        for vals in &cases {
+            let s8 = bf16_up(q8_scale(vals));
+            let f8 = bf16_f32(s8);
+            let ref8: [i8; 32] = std::array::from_fn(|i| q8_code(vals[i], f8));
+            let mut got8 = [0_i8; 32];
+            assert_eq!(unsafe { q8_avx2(vals, &mut got8) }.unwrap(), s8);
+            assert_eq!(got8, ref8);
+            if has_avx512 {
+                got8 = [0; 32];
+                assert_eq!(unsafe { q8_avx512(vals, &mut got8) }.unwrap(), s8);
+                assert_eq!(got8, ref8);
+            }
+
+            let s16 = bf16_up(q16_scale(vals));
+            let f16 = bf16_f32(s16);
+            let ref16: [i16; 32] = std::array::from_fn(|i| q16_code(vals[i], f16));
+            let mut got16 = [0_i16; 32];
+            assert_eq!(unsafe { q16_avx2(vals, &mut got16) }.unwrap(), s16);
+            assert_eq!(got16, ref16);
+            if has_avx512 {
+                got16 = [0; 32];
+                assert_eq!(unsafe { q16_avx512(vals, &mut got16) }.unwrap(), s16);
+                assert_eq!(got16, ref16);
+            }
+        }
+        // Non-finite rejection.
+        let mut bad = [1.0_f32; 32];
+        bad[17] = f32::NAN;
+        let mut dst8 = [0_i8; 32];
+        let mut dst16 = [0_i16; 32];
+        assert!(unsafe { q8_avx2(&bad, &mut dst8) }.is_err());
+        assert!(unsafe { q16_avx2(&bad, &mut dst16) }.is_err());
+        if has_avx512 {
+            assert!(unsafe { q8_avx512(&bad, &mut dst8) }.is_err());
+            assert!(unsafe { q16_avx512(&bad, &mut dst16) }.is_err());
+        }
     }
 }

@@ -65,6 +65,87 @@ impl Block {
     }
 }
 
+/// Sign-bit XOR masks (`0x8000_0000` where `SIGNS` bit `i` is set) for fast
+/// SIMD sign flips in [`rotate_avx2`].
+#[cfg(target_arch = "x86_64")]
+const SIGN_MASKS: [[u32; BLOCK]; 4] = {
+    let mut masks = [[0_u32; BLOCK]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let s = SIGNS[k];
+        let mut i = 0;
+        while i < BLOCK {
+            if ((s >> i) & 1) != 0 {
+                masks[k][i] = 0x8000_0000;
+            }
+            i += 1;
+        }
+        k += 1;
+    }
+    masks
+};
+
+/// AVX2 implementation of [`rotate`]: `x <- H D x`, bitwise identical to the
+/// scalar `flip` + 5-stage Sylvester `fwht`.
+///
+/// # Safety
+/// The calling function must enable `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn rotate_avx2(x: &mut [f32; BLOCK], block: Block) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let xp = x.as_mut_ptr();
+        let mp = SIGN_MASKS[block as usize].as_ptr().cast::<f32>();
+        let mut v0 = _mm256_xor_ps(_mm256_loadu_ps(xp), _mm256_loadu_ps(mp));
+        let mut v1 = _mm256_xor_ps(_mm256_loadu_ps(xp.add(8)), _mm256_loadu_ps(mp.add(8)));
+        let mut v2 = _mm256_xor_ps(_mm256_loadu_ps(xp.add(16)), _mm256_loadu_ps(mp.add(16)));
+        let mut v3 = _mm256_xor_ps(_mm256_loadu_ps(xp.add(24)), _mm256_loadu_ps(mp.add(24)));
+
+        // Stage half = 1: pairs (2i, 2i+1) -> (a+b, a-b).
+        let s0 = _mm256_permute_ps::<0b10_11_00_01>(v0);
+        let s1 = _mm256_permute_ps::<0b10_11_00_01>(v1);
+        let s2 = _mm256_permute_ps::<0b10_11_00_01>(v2);
+        let s3 = _mm256_permute_ps::<0b10_11_00_01>(v3);
+        v0 = _mm256_blend_ps::<0b1010_1010>(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0));
+        v1 = _mm256_blend_ps::<0b1010_1010>(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1));
+        v2 = _mm256_blend_ps::<0b1010_1010>(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2));
+        v3 = _mm256_blend_ps::<0b1010_1010>(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3));
+
+        // Stage half = 2: quads (4i..4i+4) -> (lo+hi, lo-hi).
+        let s0 = _mm256_permute_ps::<0b01_00_11_10>(v0);
+        let s1 = _mm256_permute_ps::<0b01_00_11_10>(v1);
+        let s2 = _mm256_permute_ps::<0b01_00_11_10>(v2);
+        let s3 = _mm256_permute_ps::<0b01_00_11_10>(v3);
+        v0 = _mm256_blend_ps::<0b1100_1100>(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0));
+        v1 = _mm256_blend_ps::<0b1100_1100>(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1));
+        v2 = _mm256_blend_ps::<0b1100_1100>(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2));
+        v3 = _mm256_blend_ps::<0b1100_1100>(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3));
+
+        // Stage half = 4: 128-bit halves of each 8-element vector.
+        let s0 = _mm256_permute2f128_ps::<0x01>(v0, v0);
+        let s1 = _mm256_permute2f128_ps::<0x01>(v1, v1);
+        let s2 = _mm256_permute2f128_ps::<0x01>(v2, v2);
+        let s3 = _mm256_permute2f128_ps::<0x01>(v3, v3);
+        v0 = _mm256_blend_ps::<0b1111_0000>(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0));
+        v1 = _mm256_blend_ps::<0b1111_0000>(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1));
+        v2 = _mm256_blend_ps::<0b1111_0000>(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2));
+        v3 = _mm256_blend_ps::<0b1111_0000>(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3));
+
+        // Stage half = 8.
+        let t0 = _mm256_add_ps(v0, v1);
+        let t1 = _mm256_sub_ps(v0, v1);
+        let t2 = _mm256_add_ps(v2, v3);
+        let t3 = _mm256_sub_ps(v2, v3);
+
+        // Stage half = 16.
+        _mm256_storeu_ps(xp, _mm256_add_ps(t0, t2));
+        _mm256_storeu_ps(xp.add(8), _mm256_add_ps(t1, t3));
+        _mm256_storeu_ps(xp.add(16), _mm256_sub_ps(t0, t2));
+        _mm256_storeu_ps(xp.add(24), _mm256_sub_ps(t1, t3));
+    }
+}
+
 /// `x <- H x`: the unnormalized fast Walsh-Hadamard transform in Sylvester
 /// order (`H[i][j] = (-1)^popcount(i & j)`), five stages of FP32 butterflies.
 #[inline]
@@ -213,5 +294,30 @@ mod tests {
         x[0] = f32::INFINITY;
         rotate(&mut x, Block::Temporal);
         assert!(x.iter().all(|v| !v.is_finite()));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rotate_avx2_is_bitwise_identical_to_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        #[target_feature(enable = "avx2")]
+        unsafe fn run(x: &mut [f32; BLOCK], block: Block) {
+            unsafe { rotate_avx2(x, block) }
+        }
+        for block in KINDS {
+            for seed in 0..64 {
+                let mut scalar = values(seed);
+                let mut simd = scalar;
+                rotate(&mut scalar, block);
+                unsafe { run(&mut simd, block) };
+                assert_eq!(
+                    simd.map(f32::to_bits),
+                    scalar.map(f32::to_bits),
+                    "{block:?} seed {seed}"
+                );
+            }
+        }
     }
 }

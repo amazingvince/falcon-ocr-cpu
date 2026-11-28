@@ -262,24 +262,14 @@ impl SplitPrefix {
             "split prefix value shape"
         );
         let (heads, groups) = (c.n_heads, c.n_kv_heads);
-        // Validate every pair before building anything.
-        (0..prefix_len).into_par_iter().try_for_each(|t| {
-            for g in 0..groups {
-                let a = (t * heads + 2 * g) * 64;
-                ensure!(
-                    k[a..a + 32]
-                        .iter()
-                        .zip(&k[a + 64..a + 96])
-                        .all(|(x, y)| x.to_bits() == y.to_bits()),
-                    "temporal keys differ inside GQA pair; refusing illegal sharing"
-                );
-            }
-            Ok(())
-        })?;
         let gather = |record: usize, dst: &mut [f32; RECORD]| -> Result<()> {
             let (g, t) = (record / prefix_len, record % prefix_len);
             let a = (t * heads + 2 * g) * 64;
             let b = a + 64;
+            ensure!(
+                bytemuck::cast_slice::<f32, u32>(&k[a..a + 32]) == bytemuck::cast_slice::<f32, u32>(&k[b..b + 32]),
+                "temporal keys differ inside GQA pair; refusing illegal sharing"
+            );
             let value = (t * groups + g) * 64;
             dst[TEMPORAL..TEMPORAL + 32].copy_from_slice(&k[a..a + 32]);
             dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k[a + 32..a + 64]);
@@ -294,6 +284,7 @@ impl SplitPrefix {
             Ok(())
         };
         let count = groups * prefix_len;
+        const SEAL_CHUNK: usize = 256;
         let records = match storage.format {
             Format::F32 => {
                 let mut data = vec![0.0_f32; count * RECORD];
@@ -308,24 +299,67 @@ impl SplitPrefix {
             Format::Q8 => {
                 let mut codes = vec![0_i8; count * RECORD];
                 let mut scales = vec![0_u16; count * Q8_SCALES];
+                #[cfg(target_arch = "x86_64")]
+                let avx512 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avx512f");
+                #[cfg(target_arch = "x86_64")]
+                let avx2 = std::is_x86_feature_detected!("avx2");
                 codes
-                    .par_chunks_mut(RECORD)
-                    .zip(scales.par_chunks_mut(Q8_SCALES))
+                    .par_chunks_mut(SEAL_CHUNK * RECORD)
+                    .zip(scales.par_chunks_mut(SEAL_CHUNK * Q8_SCALES))
                     .enumerate()
-                    .try_for_each(|(record, (dst, record_scales))| {
-                        let mut values = [0.0; RECORD];
-                        gather(record, &mut values)?;
-                        for ((codes, values), scale_out) in dst
-                            .chunks_exact_mut(32)
-                            .zip(values.chunks_exact(32))
-                            .zip(record_scales.iter_mut())
+                    .try_for_each(|(chunk, (dst, chunk_scales))| {
+                        let base = chunk * SEAL_CHUNK;
+                        #[cfg(target_arch = "x86_64")]
+                        if avx512 {
+                            // SAFETY: AVX2 + AVX-512F detected above.
+                            return unsafe {
+                                seal_q8_chunk_avx512(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        } else if avx2 {
+                            // SAFETY: AVX2 detected above.
+                            return unsafe {
+                                seal_q8_chunk_avx2(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        }
+                        for (i, (rec_dst, record_scales)) in dst
+                            .chunks_exact_mut(RECORD)
+                            .zip(chunk_scales.chunks_exact_mut(Q8_SCALES))
+                            .enumerate()
                         {
-                            let stored = bf16_up(q8_scale(values));
-                            *scale_out = stored;
-                            let scale = bf16_f32(stored);
-                            for (code, &value) in codes.iter_mut().zip(values) {
-                                *code = q8_code(value, scale);
-                                ensure!((*code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+                            let mut values = [0.0; RECORD];
+                            gather(base + i, &mut values)?;
+                            for ((codes, values), scale_out) in rec_dst
+                                .chunks_exact_mut(32)
+                                .zip(values.chunks_exact(32))
+                                .zip(record_scales.iter_mut())
+                            {
+                                let stored = bf16_up(q8_scale(values));
+                                *scale_out = stored;
+                                let scale = bf16_f32(stored);
+                                for (code, &value) in codes.iter_mut().zip(values) {
+                                    *code = q8_code(value, scale);
+                                    ensure!((*code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+                                }
                             }
                         }
                         Ok(())
@@ -335,24 +369,67 @@ impl SplitPrefix {
             Format::Q16 => {
                 let mut codes = vec![0_i16; count * RECORD];
                 let mut scales = vec![0_u16; count * Q8_SCALES];
+                #[cfg(target_arch = "x86_64")]
+                let avx512 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avx512f");
+                #[cfg(target_arch = "x86_64")]
+                let avx2 = std::is_x86_feature_detected!("avx2");
                 codes
-                    .par_chunks_mut(RECORD)
-                    .zip(scales.par_chunks_mut(Q8_SCALES))
+                    .par_chunks_mut(SEAL_CHUNK * RECORD)
+                    .zip(scales.par_chunks_mut(SEAL_CHUNK * Q8_SCALES))
                     .enumerate()
-                    .try_for_each(|(record, (dst, record_scales))| {
-                        let mut values = [0.0; RECORD];
-                        gather(record, &mut values)?;
-                        for ((codes, values), scale_out) in dst
-                            .chunks_exact_mut(32)
-                            .zip(values.chunks_exact(32))
-                            .zip(record_scales.iter_mut())
+                    .try_for_each(|(chunk, (dst, chunk_scales))| {
+                        let base = chunk * SEAL_CHUNK;
+                        #[cfg(target_arch = "x86_64")]
+                        if avx512 {
+                            // SAFETY: AVX2 + AVX-512F detected above.
+                            return unsafe {
+                                seal_q16_chunk_avx512(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        } else if avx2 {
+                            // SAFETY: AVX2 detected above.
+                            return unsafe {
+                                seal_q16_chunk_avx2(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        }
+                        for (i, (rec_dst, record_scales)) in dst
+                            .chunks_exact_mut(RECORD)
+                            .zip(chunk_scales.chunks_exact_mut(Q8_SCALES))
+                            .enumerate()
                         {
-                            let stored = bf16_up(q16_scale(values));
-                            *scale_out = stored;
-                            let scale = bf16_f32(stored);
-                            for (code, &value) in codes.iter_mut().zip(values) {
-                                *code = q16_code(value, scale);
-                                ensure!((*code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+                            let mut values = [0.0; RECORD];
+                            gather(base + i, &mut values)?;
+                            for ((codes, values), scale_out) in rec_dst
+                                .chunks_exact_mut(32)
+                                .zip(values.chunks_exact(32))
+                                .zip(record_scales.iter_mut())
+                            {
+                                let stored = bf16_up(q16_scale(values));
+                                *scale_out = stored;
+                                let scale = bf16_f32(stored);
+                                for (code, &value) in codes.iter_mut().zip(values) {
+                                    *code = q16_code(value, scale);
+                                    ensure!((*code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+                                }
                             }
                         }
                         Ok(())
@@ -976,6 +1053,175 @@ impl SplitPrefix {
             }
         });
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn gather_record_avx2(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    record: usize,
+    dst: &mut [f32; RECORD],
+) -> Result<()> {
+    use std::arch::x86_64::*;
+    let (g, t) = (record / prefix_len, record % prefix_len);
+    let a = (t * heads + 2 * g) * 64;
+    let b = a + 64;
+    ensure!(
+        bytemuck::cast_slice::<f32, u32>(&k[a..a + 32]) == bytemuck::cast_slice::<f32, u32>(&k[b..b + 32]),
+        "temporal keys differ inside GQA pair; refusing illegal sharing"
+    );
+    let value = (t * groups + g) * 64;
+    dst[TEMPORAL..TEMPORAL + 32].copy_from_slice(&k[a..a + 32]);
+    dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k[a + 32..a + 64]);
+    dst[SPATIAL[1]..SPATIAL[1] + 32].copy_from_slice(&k[b + 32..b + 64]);
+    dst[VALUE..VALUE + 64].copy_from_slice(&v[value..value + 64]);
+    // Finite check over all 160 floats (20 AVX2 vectors).
+    unsafe {
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
+        let inf = _mm256_set1_ps(f32::INFINITY);
+        let mut ok = _mm256_set1_ps(f32::from_bits(u32::MAX));
+        let ptr = dst.as_ptr();
+        for c in 0..(RECORD / 8) {
+            let a = _mm256_castsi256_ps(_mm256_and_si256(
+                _mm256_castps_si256(_mm256_loadu_ps(ptr.add(8 * c))),
+                abs_mask,
+            ));
+            ok = _mm256_and_ps(ok, _mm256_cmp_ps::<_CMP_LT_OQ>(a, inf));
+        }
+        ensure!(_mm256_movemask_ps(ok) == 0xFF, "nonfinite or incomplete KV group");
+        if rotated {
+            let (blocks, _) = dst.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in blocks.iter_mut().zip(&RECORD_BLOCKS) {
+                rotation::rotate_avx2(block, kind);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q8_chunk_avx512(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [i8],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<32>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            *scale_out = unsafe { codec::quantize_q8_block_avx512(vals, codes)? };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q8_chunk_avx2(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [i8],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<32>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            *scale_out = unsafe { codec::quantize_q8_block_avx2(vals, codes)? };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q16_chunk_avx512(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [i16],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<32>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            *scale_out = unsafe { codec::quantize_q16_block_avx512(vals, codes)? };
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q16_chunk_avx2(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [i16],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<32>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            *scale_out = unsafe { codec::quantize_q16_block_avx2(vals, codes)? };
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
