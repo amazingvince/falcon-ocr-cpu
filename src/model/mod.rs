@@ -873,9 +873,9 @@ impl Model {
             if work.selected.len() < rows {
                 work.selected.resize(rows, 0);
             }
-            if work.head_rows.len() < crate::head_screen::MAX_ROWS {
-                work.head_rows
-                    .resize_with(crate::head_screen::MAX_ROWS, Default::default);
+            let slots = rows.min(crate::head_screen::MAX_ROWS);
+            if work.head_rows.len() < slots {
+                work.head_rows.resize_with(slots, Default::default);
             }
             let dot = kernels::dot_kernel(simd.resolved());
             let fp32 = self.w(&self.output);

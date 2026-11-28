@@ -476,6 +476,15 @@ impl Workspace {
             if self.selected.len() < rows {
                 self.selected.resize(rows, 0);
             }
+            if rows > 1 {
+                let slots = rows.min(crate::head_screen::MAX_ROWS);
+                if self.head_rows.len() < slots {
+                    self.head_rows.resize_with(slots, Default::default);
+                }
+                for scratch in &mut self.head_rows[..slots] {
+                    scratch.reserve(head);
+                }
+            }
         }
     }
     /// Size the layer intermediates for `rows`; head and RoPE buffers are
