@@ -770,3 +770,60 @@ fn rotation_cuts_the_error_of_outlier_channels() {
         assert!(rotated < 1.2 * plain, "{format:?} isotropic: {rotated:e} vs {plain:e}");
     }
 }
+
+#[test]
+fn batched_decode_matches_single_row_bitwise() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let sinks: Vec<_> = (0..c.n_heads).map(|h| h as f32 * 0.13 - 0.7).collect();
+    // Mix short (single-chunk) and long (multi-chunk) independent caches with
+    // distinct prefix and tail lengths.
+    let shapes = [(37_usize, 5_usize), (130, 12), (520, 31), (1050, 9)];
+    let qdim = c.query_dim();
+    let mut queries = Vec::with_capacity(shapes.len() * qdim);
+    let mut raw_k = Vec::with_capacity(shapes.len());
+    let mut raw_v = Vec::with_capacity(shapes.len());
+    let mut raw_tk = Vec::with_capacity(shapes.len());
+    let mut raw_tv = Vec::with_capacity(shapes.len());
+    for (idx, &(p, g)) in shapes.iter().enumerate() {
+        let (k, v, q) = fixture(&c, p, idx + 7);
+        let tk: Vec<_> = (0..g * c.kv_dim())
+            .map(|i| ((i * (idx + 11)) % 41) as f32 / 57.0 - 0.35)
+            .collect();
+        let tv: Vec<_> = (0..g * c.kv_dim())
+            .map(|i| ((i * (idx + 17)) % 47) as f32 / 61.0 - 0.35)
+            .collect();
+        queries.extend_from_slice(&q);
+        raw_k.push(k);
+        raw_v.push(v);
+        raw_tk.push(tk);
+        raw_tv.push(tv);
+    }
+    let lens: Vec<_> = shapes.iter().map(|&(p, g)| p + g).collect();
+    for storage in storages() {
+        let mut caches = Vec::with_capacity(shapes.len());
+        for (idx, &(p, g)) in shapes.iter().enumerate() {
+            let mut cache = SplitPrefix::seal(&raw_k[idx], &raw_v[idx], p, p + g, &c, storage, None).unwrap();
+            push_rows(&mut cache, &c, &raw_tk[idx], &raw_tv[idx]);
+            caches.push(cache);
+        }
+        let cache_refs: Vec<&SplitPrefix> = caches.iter().collect();
+        for backend in backends() {
+            let mut batched = vec![f32::NAN; shapes.len() * qdim];
+            SplitPrefix::attention_decode_batch(&cache_refs, &queries, &lens, &sinks, &mut batched, backend);
+            for (row, cache) in caches.iter().enumerate() {
+                let mut single = vec![f32::NAN; qdim];
+                cache.attention_decode(
+                    &queries[row * qdim..(row + 1) * qdim],
+                    lens[row],
+                    &sinks,
+                    &mut single,
+                    backend,
+                );
+                let slice = &batched[row * qdim..(row + 1) * qdim];
+                for (a, b) in slice.iter().zip(&single) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{storage:?} {backend:?} row {row}");
+                }
+            }
+        }
+    }
+}

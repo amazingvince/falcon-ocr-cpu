@@ -27,6 +27,7 @@ mod pool_tests;
 mod profile;
 mod rope;
 
+use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
 pub use load::MemoryReport;
 pub(crate) use load::overlay_facts;
@@ -834,24 +835,58 @@ impl Model {
             for (row, &index) in active.iter().enumerate() {
                 let session = &mut sessions[index];
                 let offset = session.len;
-                let cache = &mut session.layers[i];
                 let range = row * qdim..(row + 1) * qdim;
-                cache.append(&work.k[range.clone()], &work.v[range.clone()], offset, c);
-                cache.attention(
-                    &work.q[range.clone()],
-                    1,
-                    offset + 1,
-                    c,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                session.layers[i].append(&work.k[range.clone()], &work.v[range], offset, c);
+            }
+            let all_split = rows > 1
+                && rows <= crate::head_screen::MAX_ROWS
+                && active.iter().all(|&index| {
+                    let s = &sessions[index];
+                    s.len >= s.image_end && matches!(s.layers[i], LayerCache::Split(_))
+                });
+            if all_split {
+                let first_cache = match &sessions[active[0]].layers[i] {
+                    LayerCache::Split(cache) => cache,
+                    _ => unreachable!(),
+                };
+                let mut caches = [first_cache; crate::head_screen::MAX_ROWS];
+                let mut lens = [0_usize; crate::head_screen::MAX_ROWS];
+                for (row, &index) in active.iter().enumerate() {
+                    let LayerCache::Split(cache) = &sessions[index].layers[i] else {
+                        unreachable!()
+                    };
+                    caches[row] = cache;
+                    lens[row] = sessions[index].len + 1;
+                }
+                crate::quant::kv::SplitPrefix::attention_decode_batch(
+                    &caches[..rows],
+                    &work.q[..rows * qdim],
+                    &lens[..rows],
                     self.w(&layer.sinks),
-                    &mut work.attn[range],
+                    &mut work.attn[..rows * qdim],
                     simd,
-                    None,
-                    kernels::PrefillOptions {
-                        exp: session.exp,
-                        ..kernels::PrefillOptions::EXACT
-                    },
                 );
+            } else {
+                for (row, &index) in active.iter().enumerate() {
+                    let session = &sessions[index];
+                    let offset = session.len;
+                    let range = row * qdim..(row + 1) * qdim;
+                    session.layers[i].attention(
+                        &work.q[range.clone()],
+                        1,
+                        offset + 1,
+                        c,
+                        kernels::Geometry::new(offset, session.image_start, session.image_end),
+                        self.w(&layer.sinks),
+                        &mut work.attn[range],
+                        simd,
+                        None,
+                        kernels::PrefillOptions {
+                            exp: session.exp,
+                            ..kernels::PrefillOptions::EXACT
+                        },
+                    );
+                }
             }
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.attention"), &[rows, qdim], &work.attn)?;

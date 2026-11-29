@@ -73,6 +73,9 @@ pub(super) struct Rows<'r, F> {
     selected: Vec<u32>,
     /// The result of the page that ran alone.
     alone: Option<(usize, OcrResult)>,
+    /// Persistent decode team held across consecutive joint decode steps and
+    /// released before any inline prefill (`start`).
+    team: Option<DecodeTeam<'r>>,
 }
 
 impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
@@ -99,6 +102,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             indices: Vec::with_capacity(rows),
             selected: Vec::with_capacity(rows),
             alone: None,
+            team: None,
         }
     }
 }
@@ -111,6 +115,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
     }
 
     fn start(&mut self, page: usize, alone: bool) -> Result<bool> {
+        // Drop the decode team before any inline prefill or single-page run
+        // so its workers park and do not share cores with prefill.
+        self.team = None;
         let started = if alone {
             match self.feed.take_alone(page)? {
                 // Nothing would share its steps: it runs as a single page
@@ -152,36 +159,67 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             self.indices.push(row.session);
         }
         let runner = self.runner;
-        let (tokens, indices, sessions, batch, selected) = (
-            &self.tokens,
-            &self.indices,
-            &mut self.sessions,
-            &mut self.batch,
-            &mut self.selected,
-        );
-        let screen = self.screen;
-        // On the runner's pool with the decode team entered for this step,
-        // as a single page's decode runs.
-        runner.pool.install(|| -> Result<()> {
-            let team = DecodeTeam::new(runner);
-            let started = Instant::now();
-            let next = runner.model.decode_batch_next(
-                tokens,
-                indices,
-                sessions,
-                batch,
-                runner.config.weight_layout,
-                &mut NoTrace,
-                "",
-                screen,
-            )?;
-            team.record(started.elapsed().as_secs_f64() * 1000.0, tokens.len());
-            selected.clear();
-            for row in 0..tokens.len() {
-                selected.push(select(&next, row, runner.model.config.vocab_size)?);
+        let can_use_persistent_team = self.tokens.len() <= crate::head_screen::MAX_ROWS
+            && self.indices.iter().all(|&index| self.sessions[index].is_split());
+        let next = if can_use_persistent_team {
+            let team = self.team.get_or_insert_with(|| DecodeTeam::new(runner));
+            team.select();
+            if team.is_entered() {
+                let started = Instant::now();
+                let next = runner.model.decode_batch_next(
+                    &self.tokens,
+                    &self.indices,
+                    &mut self.sessions,
+                    &mut self.batch,
+                    runner.config.weight_layout,
+                    &mut NoTrace,
+                    "",
+                    self.screen,
+                )?;
+                team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
+                next
+            } else {
+                self.team = None;
+                runner.pool.install(|| {
+                    let team = DecodeTeam::new(runner);
+                    let started = Instant::now();
+                    let next = runner.model.decode_batch_next(
+                        &self.tokens,
+                        &self.indices,
+                        &mut self.sessions,
+                        &mut self.batch,
+                        runner.config.weight_layout,
+                        &mut NoTrace,
+                        "",
+                        self.screen,
+                    )?;
+                    team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
+                    Ok::<_, anyhow::Error>(next)
+                })?
             }
-            Ok(())
-        })?;
+        } else {
+            self.team = None;
+            runner.pool.install(|| {
+                let team = DecodeTeam::new(runner);
+                let started = Instant::now();
+                let next = runner.model.decode_batch_next(
+                    &self.tokens,
+                    &self.indices,
+                    &mut self.sessions,
+                    &mut self.batch,
+                    runner.config.weight_layout,
+                    &mut NoTrace,
+                    "",
+                    self.screen,
+                )?;
+                team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
+                Ok::<_, anyhow::Error>(next)
+            })?
+        };
+        self.selected.clear();
+        for row in 0..self.tokens.len() {
+            self.selected.push(select(&next, row, runner.model.config.vocab_size)?);
+        }
         for (&page, &token) in pages.iter().zip(&self.selected) {
             let row = self.rows[page].as_mut().context("a decoding page has a row")?;
             if row.generation.push(token, &self.stops) {
@@ -221,6 +259,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             budget_clamped: row.budget_clamped,
             timings,
         })?;
+        // Release the decode team before `finish_batch_page` in case escalation
+        // runs a single-page decode.
+        self.team = None;
         self.runner
             .finish_batch_page(result, row.route, self.options, &mut NoTrace)
     }

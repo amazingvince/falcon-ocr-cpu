@@ -240,6 +240,9 @@ impl<'a> DecodeTeam<'a> {
             self.size = team.size();
         }
     }
+    fn is_entered(&self) -> bool {
+        self.entered.is_some()
+    }
     /// Report the step just run on the selected team, which decoded `rows`
     /// rows (one outside continuous batching).
     fn record(&self, ms: f64, rows: usize) {

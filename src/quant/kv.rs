@@ -219,6 +219,10 @@ impl Records {
     }
 }
 
+thread_local! {
+    static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 impl SplitPrefix {
     /// Seals a compact prefix into `mode`'s record format; `chunks` overrides
     /// the position chunking of decode attention (`Tuning::split_chunks`).
@@ -1127,9 +1131,6 @@ impl SplitPrefix {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)] // rows are grouped by index into fixed-size arrays
     fn attention_pairs_rows(&self, q: &[f32], rows: usize, last: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
-        thread_local! {
-            static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
-        }
         let width = self.heads * 64;
         let groups = self.kv_heads;
         // The position partition `attention_pairs` uses at each length.
@@ -1205,6 +1206,185 @@ impl SplitPrefix {
                 }
             }
         });
+    }
+
+    /// Decodes one query per active page across `1..=MAX_ROWS` independent
+    /// split caches in a single `team::for_each` dispatch, eliminating
+    /// `rows - 1` barriers per layer and balancing heterogeneous page lengths
+    /// across threads. Every row's output is bitwise identical to calling
+    /// [`SplitPrefix::attention_decode`] on that cache alone.
+    pub fn attention_decode_batch(
+        caches: &[&SplitPrefix],
+        q: &[f32],
+        total_lens: &[usize],
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: Simd,
+    ) {
+        let rows = caches.len();
+        assert!((1..=MAX_ROWS).contains(&rows) && total_lens.len() == rows);
+        let first = caches[0];
+        let width = first.heads * 64;
+        assert_eq!(q.len(), rows * width);
+        assert_eq!(output.len(), q.len());
+        assert_eq!(sinks.len(), first.heads);
+        let uniform = caches
+            .iter()
+            .all(|c| c.heads == first.heads && c.kv_heads == first.kv_heads && c.rotated == first.rotated);
+        let selected = simd.resolved();
+        #[cfg(target_arch = "x86_64")]
+        let vector =
+            selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "aarch64")]
+        let vector = selected == Simd::Neon;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let vector = false;
+        if rows == 1 || !uniform || !vector {
+            for r in 0..rows {
+                caches[r].attention_decode(
+                    &q[r * width..(r + 1) * width],
+                    total_lens[r],
+                    sinks,
+                    &mut output[r * width..(r + 1) * width],
+                    simd,
+                );
+            }
+            return;
+        }
+        for r in 0..rows {
+            assert_eq!(total_lens[r], caches[r].prefix_len + caches[r].tail_len);
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            let wide = kernels::wide_rows(simd);
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = false;
+            first.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
+                let groups = first.kv_heads;
+                let mut row_chunks = [0_usize; MAX_ROWS];
+                let mut row_tpc = [0_usize; MAX_ROWS];
+                let mut row_offsets = [0_usize; MAX_ROWS];
+                let mut total_tasks = 0_usize;
+                for r in 0..rows {
+                    let tiles = total_lens[r].div_ceil(TILE);
+                    let chunks = caches[r].chunks.clamp(1, MAX_CHUNKS).min(tiles);
+                    row_chunks[r] = chunks;
+                    row_tpc[r] = tiles.div_ceil(chunks);
+                    row_offsets[r] = total_tasks;
+                    total_tasks += groups * chunks;
+                }
+                VERIFY_PARTS.with(|cell| {
+                    let mut parts_buf = cell.borrow_mut();
+                    if parts_buf.len() < total_tasks {
+                        parts_buf.resize(total_tasks, Partial::EMPTY);
+                    }
+                    let parts = &mut parts_buf[..total_tasks];
+                    let shared = crate::team::SharedMut::new(parts);
+                    crate::team::for_each(total_tasks, |task| {
+                        let mut r = 0;
+                        while r + 1 < rows && task >= row_offsets[r + 1] {
+                            r += 1;
+                        }
+                        let local = task - row_offsets[r];
+                        let chunks = row_chunks[r];
+                        let (g, chunk) = (local / chunks, local % chunks);
+                        let cache = caches[r];
+                        let total_len = total_lens[r];
+                        let tpc = row_tpc[r];
+                        let start = (chunk * tpc * TILE).min(total_len);
+                        let end = ((chunk + 1) * tpc * TILE).min(total_len);
+                        let q_base = r * width;
+                        let span = Span {
+                            prefix_len: cache.prefix_len,
+                            group: g,
+                            tail_base: g * cache.tail_capacity,
+                            start,
+                            end,
+                            q0: &q[q_base + 2 * g * 64..q_base + (2 * g + 1) * 64],
+                            q1: &q[q_base + (2 * g + 1) * 64..q_base + (2 * g + 2) * 64],
+                        };
+                        // SAFETY: task owns slot `task` exclusively.
+                        let part = unsafe { &mut shared.slice(task, 1)[0] };
+                        // SAFETY: native vector ISA checked above; spans fit stores.
+                        unsafe {
+                            match (&cache.records, &cache.tail) {
+                                (Records::F32(d), Records::F32(t)) => pair_entry(
+                                    &F32Rec::<RECORD>(d),
+                                    &F32Rec::<TAIL_RECORD>(t),
+                                    &span,
+                                    part,
+                                    cache.fast_exp,
+                                    wide,
+                                ),
+                                (
+                                    Records::Q8 { codes, scales },
+                                    Records::Q8 {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                ) => pair_entry(
+                                    &Q8Rec::<RECORD> { codes, scales },
+                                    &Q8Rec::<TAIL_RECORD> {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                    &span,
+                                    part,
+                                    cache.fast_exp,
+                                    wide,
+                                ),
+                                (
+                                    Records::Q16 { codes, scales },
+                                    Records::Q16 {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                ) => pair_entry(
+                                    &Q16Rec::<RECORD> { codes, scales },
+                                    &Q16Rec::<TAIL_RECORD> {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                    &span,
+                                    part,
+                                    cache.fast_exp,
+                                    wide,
+                                ),
+                                (
+                                    Records::Q4 { codes, scales },
+                                    Records::Q4 {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                ) => pair_entry(
+                                    &Q4Rec::<RECORD> { codes, scales },
+                                    &Q4Rec::<TAIL_RECORD> {
+                                        codes: tail_codes,
+                                        scales: tail_scales,
+                                    },
+                                    &span,
+                                    part,
+                                    cache.fast_exp,
+                                    wide,
+                                ),
+                                _ => unreachable!("tail storage matches the prefix"),
+                            }
+                        }
+                    });
+                    for r in 0..rows {
+                        let start = row_offsets[r];
+                        let chunks = row_chunks[r];
+                        caches[r].merge(
+                            &parts[start..start + groups * chunks],
+                            chunks,
+                            sinks,
+                            &mut output[r * width..(r + 1) * width],
+                        );
+                    }
+                });
+            });
+        }
     }
 }
 
