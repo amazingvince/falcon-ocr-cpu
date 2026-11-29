@@ -26,6 +26,7 @@ pub(super) fn q16_scale(values: &[f32]) -> f32 {
     q16_scale_of_max(values.iter().fold(0.0_f32, |a, &b| a.max(b.abs())))
 }
 
+/// Computes the 16-bit quantization step from a precomputed block absmax.
 pub(super) fn q16_scale_of_max(max: f32) -> f32 {
     if max == 0.0 {
         0.0

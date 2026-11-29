@@ -101,6 +101,7 @@ pub struct SourceImage {
 enum SourcePixels {
     Dynamic(DynamicImage),
     /// The inverted CMYK samples of a four-component JPEG.
+    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
     Cmyk(RgbaImage),
 }
 
