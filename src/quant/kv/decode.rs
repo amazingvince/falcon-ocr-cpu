@@ -279,22 +279,24 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     unsafe fn load32_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 2] {
-        use crate::simd::QCode;
         use std::arch::x86_64::*;
         let at = record * W + offset;
         debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= 2 * self.codes.len());
         unsafe {
-            let bytes = self.codes.as_ptr().add(at / 2).cast::<[u8; 16]>().read_unaligned();
-            let mut codes = [0_i8; 32];
-            for (i, code) in codes.iter_mut().enumerate() {
-                *code = nibble(bytes[i / 2], i % 2);
-            }
+            // Unpack 16 packed bytes into two 16-byte vectors of `code << 4`,
+            // widen to i32, arithmetic right-shift by 4 to restore exact signed
+            // 4-bit values in -8..=7, then convert and scale (bitwise identical
+            // to scalar `nibble(byte, hi) as f32 * scale`, even for subnormals).
+            let raw = _mm_loadu_si128(self.codes.as_ptr().add(at / 2).cast());
+            let hi_mask = _mm_set1_epi8(0xF0_u8 as i8);
+            let evens = _mm_and_si128(_mm_slli_epi16(raw, 4), hi_mask);
+            let odds = _mm_and_si128(raw, hi_mask);
+            let lo16 = _mm_unpacklo_epi8(evens, odds);
+            let hi16 = _mm_unpackhi_epi8(evens, odds);
+            let c0 = _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_cvtepi8_epi32(lo16), 4));
+            let c1 = _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_cvtepi8_epi32(hi16), 4));
             let scale = _mm512_set1_ps(bf16_f32(*self.scales.get_unchecked(at / 32)));
-            let ptr = codes.as_ptr();
-            [
-                _mm512_mul_ps(i8::load16_avx512(ptr), scale),
-                _mm512_mul_ps(i8::load16_avx512(ptr.add(16)), scale),
-            ]
+            [_mm512_mul_ps(c0, scale), _mm512_mul_ps(c1, scale)]
         }
     }
 }

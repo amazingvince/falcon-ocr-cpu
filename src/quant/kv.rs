@@ -439,21 +439,64 @@ impl SplitPrefix {
             Format::Q4 => {
                 let mut codes = vec![0_u8; count * RECORD / 2];
                 let mut scales = vec![0_u16; count * Q8_SCALES];
+                #[cfg(target_arch = "x86_64")]
+                let avx512 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("avx512f");
+                #[cfg(target_arch = "x86_64")]
+                let avx2 = std::is_x86_feature_detected!("avx2");
                 codes
-                    .par_chunks_mut(RECORD / 2)
-                    .zip(scales.par_chunks_mut(Q8_SCALES))
+                    .par_chunks_mut(SEAL_CHUNK * RECORD / 2)
+                    .zip(scales.par_chunks_mut(SEAL_CHUNK * Q8_SCALES))
                     .enumerate()
-                    .try_for_each(|(record, (dst, record_scales))| {
-                        let mut values = [0.0; RECORD];
-                        gather(record, &mut values)?;
-                        for ((codes, values), scale_out) in dst
-                            .chunks_exact_mut(16)
-                            .zip(values.chunks_exact(32))
-                            .zip(record_scales.iter_mut())
+                    .try_for_each(|(chunk, (dst, chunk_scales))| {
+                        let base = chunk * SEAL_CHUNK;
+                        #[cfg(target_arch = "x86_64")]
+                        if avx512 {
+                            // SAFETY: AVX2 + AVX-512F detected above.
+                            return unsafe {
+                                seal_q4_chunk_avx512(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        } else if avx2 {
+                            // SAFETY: AVX2 detected above.
+                            return unsafe {
+                                seal_q4_chunk_avx2(
+                                    k,
+                                    v,
+                                    prefix_len,
+                                    heads,
+                                    groups,
+                                    storage.rotated,
+                                    base,
+                                    dst,
+                                    chunk_scales,
+                                )
+                            };
+                        }
+                        for (i, (rec_dst, record_scales)) in dst
+                            .chunks_exact_mut(RECORD / 2)
+                            .zip(chunk_scales.chunks_exact_mut(Q8_SCALES))
+                            .enumerate()
                         {
-                            *scale_out = q4_block(values, codes);
-                            // Codes are at most 7 in magnitude.
-                            ensure!((7.0 * bf16_f32(*scale_out)).is_finite(), "Q4 KV conversion overflow");
+                            let mut values = [0.0; RECORD];
+                            gather(base + i, &mut values)?;
+                            for ((codes, values), scale_out) in rec_dst
+                                .chunks_exact_mut(16)
+                                .zip(values.chunks_exact(32))
+                                .zip(record_scales.iter_mut())
+                            {
+                                *scale_out = q4_block(values, codes);
+                                // Codes are at most 7 in magnitude.
+                                ensure!((7.0 * bf16_f32(*scale_out)).is_finite(), "Q4 KV conversion overflow");
+                            }
                         }
                         Ok(())
                     })?;
@@ -594,6 +637,40 @@ impl SplitPrefix {
                     // SAFETY: AVX2 detected above.
                     unsafe {
                         push_unique_q16_avx2(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                Records::Q4 { codes, scales } if avx512 => {
+                    // SAFETY: AVX2 + AVX-512F detected above.
+                    unsafe {
+                        push_unique_q4_avx512(
+                            k,
+                            v,
+                            self.kv_heads,
+                            self.tail_capacity,
+                            self.tail_len,
+                            self.rotated,
+                            codes,
+                            scales,
+                        );
+                    }
+                    self.tail_len += 1;
+                    return;
+                }
+                Records::Q4 { codes, scales } if avx2 => {
+                    // SAFETY: AVX2 detected above.
+                    unsafe {
+                        push_unique_q4_avx2(
                             k,
                             v,
                             self.kv_heads,
@@ -1488,6 +1565,146 @@ unsafe fn push_unique_q16_avx2(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q4_chunk_avx512(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [u8],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD / 2)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<16>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            let stored = unsafe { codec::quantize_q4_block_avx512(vals, codes) }
+                .ok_or_else(|| anyhow::anyhow!("rotated KV group overflows"))?;
+            *scale_out = stored;
+            ensure!((7.0 * bf16_f32(stored)).is_finite(), "Q4 KV conversion overflow");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_q4_chunk_avx2(
+    k: &[f32],
+    v: &[f32],
+    prefix_len: usize,
+    heads: usize,
+    groups: usize,
+    rotated: bool,
+    base_record: usize,
+    dst: &mut [u8],
+    scales: &mut [u16],
+) -> Result<()> {
+    for (i, (rec_dst, rec_scales)) in dst
+        .chunks_exact_mut(RECORD / 2)
+        .zip(scales.chunks_exact_mut(Q8_SCALES))
+        .enumerate()
+    {
+        let mut values = [0.0_f32; RECORD];
+        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = rec_dst.as_chunks_mut::<16>();
+        for ((codes, vals), scale_out) in code_blocks.iter_mut().zip(val_blocks).zip(rec_scales.iter_mut()) {
+            let stored = unsafe { codec::quantize_q4_block_avx2(vals, codes) }
+                .ok_or_else(|| anyhow::anyhow!("rotated KV group overflows"))?;
+            *scale_out = stored;
+            ensure!((7.0 * bf16_f32(stored)).is_finite(), "Q4 KV conversion overflow");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q4_avx512(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [u8],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD / 2;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD / 2].as_chunks_mut::<16>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            scales[record * blocks + block] = match unsafe { codec::quantize_q4_block_avx512(vals, dst) } {
+                Some(stored) => stored,
+                None => q4_block(vals, dst),
+            };
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_unique_q4_avx2(
+    k: &[f32],
+    v: &[f32],
+    kv_heads: usize,
+    tail_capacity: usize,
+    tail_len: usize,
+    rotated: bool,
+    codes: &mut [u8],
+    scales: &mut [u16],
+) {
+    let blocks = TAIL_RECORD / 32;
+    for g in 0..kv_heads {
+        let mut values = [0.0_f32; TAIL_RECORD];
+        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
+        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
+        if rotated {
+            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
+            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
+                unsafe { rotation::rotate_avx2(block, kind) };
+            }
+        }
+        let record = g * tail_capacity + tail_len;
+        let at = record * TAIL_RECORD / 2;
+        let (val_blocks, _) = values.as_chunks::<32>();
+        let (code_blocks, _) = codes[at..at + TAIL_RECORD / 2].as_chunks_mut::<16>();
+        for (block, (dst, vals)) in code_blocks.iter_mut().zip(val_blocks).enumerate() {
+            scales[record * blocks + block] = match unsafe { codec::quantize_q4_block_avx2(vals, dst) } {
+                Some(stored) => stored,
+                None => q4_block(vals, dst),
+            };
         }
     }
 }
