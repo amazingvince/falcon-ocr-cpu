@@ -349,26 +349,28 @@ pub(crate) fn attention_prefill_bf16(
 }
 
 /// Whether prefill rows can be written straight into the BF16 attention
-/// layouts ([`store_prefill_bf16_row`]).
+/// layouts ([`store_prefill_bf16_row_pair`]).
 pub(crate) fn prefill_bf16_rows_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        avx512bf16_available() && std::is_x86_feature_detected!("avx512bw")
+        avx512bf16_available()
     }
     #[cfg(not(target_arch = "x86_64"))]
     false
 }
 
-/// Writes one prefill row's keys and values in the BF16 attention layouts
-/// (see `prefill64::bf16::store_row`).
+/// Writes an even/odd pair of prefill rows' keys and values in the BF16
+/// attention layouts (see `prefill64::bf16::store_row_pair`).
 ///
 /// # Safety
 /// [`prefill_bf16_rows_available`] returned true; buffer sizes as in
-/// `store_row`; concurrent callers write different rows.
-pub(crate) unsafe fn store_prefill_bf16_row(
-    k: &[f32],
-    v: &[f32],
-    row: usize,
+/// `store_row_pair`; concurrent callers write distinct `pair` indices.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn store_prefill_bf16_row_pair(
+    k_even: &[f32],
+    v_even: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    pair: usize,
     total: usize,
     heads: usize,
     kv_heads: usize,
@@ -377,11 +379,11 @@ pub(crate) unsafe fn store_prefill_bf16_row(
 ) {
     #[cfg(target_arch = "x86_64")]
     unsafe {
-        prefill64::bf16::store_row(k, v, row, total, heads, kv_heads, keys, values)
+        prefill64::bf16::store_row_pair(k_even, v_even, odd, pair, total, heads, kv_heads, keys, values)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (k, v, row, total, heads, kv_heads, keys, values);
+        let _ = (k_even, v_even, odd, pair, total, heads, kv_heads, keys, values);
         unreachable!("BF16 rows are x86-only")
     }
 }

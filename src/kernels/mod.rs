@@ -17,7 +17,7 @@ mod tests;
 pub(crate) use tests::values as test_values;
 
 pub(crate) use attention::{
-    Bf16Kv, attention_prefill_bf16, attention_with, prefill_bf16_rows_available, store_prefill_bf16_row,
+    Bf16Kv, attention_prefill_bf16, attention_with, prefill_bf16_rows_available, store_prefill_bf16_row_pair,
 };
 pub use attention::{CompactKv, Geometry, PrefillOptions, attention, attention_with_simd};
 #[cfg(target_arch = "x86_64")]

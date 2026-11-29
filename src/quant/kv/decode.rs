@@ -923,8 +923,9 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
     };
     debug_assert!(spans.iter().filter(|s| live(s)).all(|s| s.start == start));
     let end = spans.iter().map(|s| s.end).max().unwrap_or(start);
-    let mut keys = [0.0_f32; SUB * KEY_ROW];
-    let mut values = [0.0_f32; SUB * 64];
+    // Keys (`SUB * KEY_ROW` = 12 KB) and values (`SUB * 64` = 8 KB) have
+    // disjoint lifetimes within each tile, so one 12 KB L1D buffer serves both.
+    let mut sub_buf = [0.0_f32; SUB * KEY_ROW];
     let scale = (64_f32).sqrt().recip();
     // SAFETY: records and tail offsets are within the shape-checked stores.
     unsafe {
@@ -949,20 +950,20 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                         let base = first_record + start + sub;
                         let mut j = 0;
                         while j + 2 <= width {
-                            let dst = keys.as_mut_ptr().add(super::wide::paired(j, 0));
+                            let dst = sub_buf.as_mut_ptr().add(super::wide::paired(j, 0));
                             decode_key_pair_wide(store, PREFIX, base + j, base + j + 1, dst);
                             j += 2;
                         }
                         if j < width {
                             let (slot, stride) = key_slot::<WIDE>(j);
-                            decode_key::<S, R>(store, PREFIX, base + j, keys.as_mut_ptr().add(slot), stride);
+                            decode_key::<S, R>(store, PREFIX, base + j, sub_buf.as_mut_ptr().add(slot), stride);
                         }
                     }
                 } else {
                     for j in 0..width {
                         let key = start + sub + j;
                         let (slot, stride) = key_slot::<WIDE>(j);
-                        let dst = keys.as_mut_ptr().add(slot);
+                        let dst = sub_buf.as_mut_ptr().add(slot);
                         if key < prefix_len {
                             decode_key::<S, R>(store, PREFIX, first_record + key, dst, stride);
                         } else {
@@ -976,7 +977,7 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                         #[cfg(target_arch = "x86_64")]
                         if WIDE {
                             super::wide::qk_row(
-                                keys.as_ptr(),
+                                sub_buf.as_ptr(),
                                 spans[r].q0,
                                 spans[r].q1,
                                 sub,
@@ -988,7 +989,7 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                             continue;
                         }
                         let _ = scale;
-                        qk_row::<S>(keys.as_ptr(), &spans[r], sub, hi, &mut logits[r], &mut block_max[r]);
+                        qk_row::<S>(sub_buf.as_ptr(), &spans[r], sub, hi, &mut logits[r], &mut block_max[r]);
                     }
                 }
             }
@@ -1014,6 +1015,7 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                 S::exp_shifted(&mut l0[..lens[r]], new_max[r][0]);
                 S::exp_shifted(&mut l1[..lens[r]], new_max[r][1]);
             }
+            let values = &mut sub_buf[..SUB * 64];
             for sub in (0..len).step_by(SUB) {
                 let width = SUB.min(len - sub);
                 #[cfg(target_arch = "x86_64")]

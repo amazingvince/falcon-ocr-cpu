@@ -39,51 +39,74 @@ pub(super) fn fused_prefix_rows(
     let k_out = crate::team::SharedMut::new(prefix_k.spare_capacity_mut());
     let v_out = crate::team::SharedMut::new(values.spare_capacity_mut());
     let vector = c.head_dim == 64 && simd.resolved() != kernels::Simd::Scalar && native_row_available();
-    // BF16 attention copies (`kernels::store_prefill_bf16_row`): keys
+    // BF16 attention copies (`kernels::store_prefill_bf16_row_pair`): keys
     // `[head][rows][32]`, value pairs `[kv_head][rows / 2][64]`.
     let pairs = rows.div_ceil(2);
     let bf16 = bf16.map(|(keys, values)| {
         keys.resize(c.n_heads * rows * (c.head_dim / 2), 0);
         values.resize(c.n_kv_heads * pairs * c.head_dim, 0);
-        if rows % 2 == 1 {
-            // The last pair's odd half has no row.
-            for g in 0..c.n_kv_heads {
-                values[(g * pairs + pairs - 1) * c.head_dim..(g * pairs + pairs) * c.head_dim].fill(0);
-            }
-        }
         (
             crate::team::SharedMut::new(&mut keys[..]),
             crate::team::SharedMut::new(&mut values[..]),
         )
     });
-    q[..rows * qdim].par_chunks_mut(qdim).enumerate().for_each(|(row, q)| {
-        let src = &qkv[row * qkv_width..(row + 1) * qkv_width];
-        let rope = &rope[row * rope_width..(row + 1) * rope_width];
-        // SAFETY: rows write disjoint, reserved (uninitialized) slots,
-        // each fully overwritten before `from_raw_parts` and `set_len` below.
-        let (k, v) = unsafe {
-            let k: &mut [std::mem::MaybeUninit<f32>] = k_out.slice(row * qdim, qdim);
-            let v: &mut [std::mem::MaybeUninit<f32>] = v_out.slice(row * kdim, kdim);
-            (k, v)
-        };
-        if vector {
-            // SAFETY: the native vector ISA was detected above; head_dim is 64.
-            unsafe { fused_row_native(c, src, rope, q, k, v) };
-        } else {
-            fused_row(c, src, rope, q, k, v);
-        }
-        if let Some((keys, values)) = &bf16 {
-            // SAFETY: `fused_row*` just initialized all `qdim` elements of `k`
-            // and all `kdim` elements of `v`; the caller checked
-            // `prefill_bf16_rows_available`; buffers sized above; each row
-            // writes only its own slots.
-            unsafe {
-                let k = std::slice::from_raw_parts(k.as_ptr().cast::<f32>(), qdim);
-                let v = std::slice::from_raw_parts(v.as_ptr().cast::<f32>(), kdim);
-                kernels::store_prefill_bf16_row(k, v, row, rows, c.n_heads, c.n_kv_heads, keys.ptr(), values.ptr())
+    q[..rows * qdim]
+        .par_chunks_mut(2 * qdim)
+        .enumerate()
+        .for_each(|(pair, q_pair)| {
+            let row0 = 2 * pair;
+            let has_odd = row0 + 1 < rows;
+            let (q0, q1) = if has_odd {
+                let (a, b) = q_pair.split_at_mut(qdim);
+                (a, Some(b))
+            } else {
+                (q_pair, None)
             };
-        }
-    });
+            let run_one = |row: usize, q_dst: &mut [f32]| -> (&[f32], &[f32]) {
+                let src = &qkv[row * qkv_width..(row + 1) * qkv_width];
+                let rope = &rope[row * rope_width..(row + 1) * rope_width];
+                // SAFETY: rows write disjoint, reserved (uninitialized) slots,
+                // each fully overwritten before `from_raw_parts` and `set_len` below.
+                let (k, v) = unsafe {
+                    let k: &mut [std::mem::MaybeUninit<f32>] = k_out.slice(row * qdim, qdim);
+                    let v: &mut [std::mem::MaybeUninit<f32>] = v_out.slice(row * kdim, kdim);
+                    (k, v)
+                };
+                if vector {
+                    // SAFETY: the native vector ISA was detected above; head_dim is 64.
+                    unsafe { fused_row_native(c, src, rope, q_dst, k, v) };
+                } else {
+                    fused_row(c, src, rope, q_dst, k, v);
+                }
+                // SAFETY: `fused_row*` just initialized all `qdim` elements of `k`
+                // and all `kdim` elements of `v`.
+                unsafe {
+                    (
+                        std::slice::from_raw_parts(k.as_ptr().cast::<f32>(), qdim),
+                        std::slice::from_raw_parts(v.as_ptr().cast::<f32>(), kdim),
+                    )
+                }
+            };
+            let (k0, v0) = run_one(row0, q0);
+            let odd = q1.map(|q1| run_one(row0 + 1, q1));
+            if let Some((keys, values)) = &bf16 {
+                // SAFETY: the caller checked `prefill_bf16_rows_available`; buffers
+                // sized above; each pair writes distinct key rows and value-pair slots.
+                unsafe {
+                    kernels::store_prefill_bf16_row_pair(
+                        k0,
+                        v0,
+                        odd,
+                        pair,
+                        rows,
+                        c.n_heads,
+                        c.n_kv_heads,
+                        keys.ptr(),
+                        values.ptr(),
+                    )
+                };
+            }
+        });
     // SAFETY: every reserved slot of the new rows was written above.
     unsafe {
         prefix_k.set_len(k_start + rows * qdim);
