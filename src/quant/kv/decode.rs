@@ -48,6 +48,25 @@ impl PairKernel for RowsKernel<'_, '_> {
     }
 }
 
+/// [`pair_tree_tail_entry`] for the remaining non-shared tail tile(s) of
+/// several tree-verification query rows of one (group, chunk).
+pub(super) struct TreeTailKernel<'a, 'b> {
+    pub(super) trees: &'a [TreeTailSpan<'b>],
+    pub(super) parts: &'a mut [Partial],
+    pub(super) fast_exp: bool,
+    pub(super) wide: bool,
+}
+impl PairKernel for TreeTailKernel<'_, '_> {
+    #[inline(always)]
+    unsafe fn run<R: RecordStore, T: RecordStore>(&mut self, store: &R, tail: &T) {
+        for (tree, part) in self.trees.iter().zip(self.parts.iter_mut()) {
+            unsafe {
+                pair_tree_tail_entry(store, tail, tree, part, self.fast_exp, self.wide);
+            }
+        }
+    }
+}
+
 /// Unnormalized online-softmax state of both heads of one group over a span.
 #[derive(Clone, Copy)]
 pub(super) struct Partial {
@@ -1586,4 +1605,335 @@ unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
     parts: &mut [Partial],
 ) {
     unsafe { pair_rows_native(store, tail, spans, parts) }
+}
+
+/// Tree-attention tail span continuing an existing [`Partial`] from logical
+/// position `span.start` to `span.end`: logical positions `< base` read
+/// physical KV position `logical`; logical positions `>= base` read
+/// `base + ancestors[logical - base]` (the tree node's ancestor offsets in
+/// ascending order).
+pub(super) struct TreeTailSpan<'a> {
+    pub(super) span: Span<'a>,
+    pub(super) base: usize,
+    pub(super) ancestors: [u8; MAX_ROWS],
+}
+
+/// Continues `part` over logical positions `tree.span.start..tree.span.end`
+/// in exact `TILE`-key blocks, matching [`pair`] bit-for-bit on the accepted
+/// ancestor sequence.
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn pair_tree_tail<S: Isa, R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    let span = &tree.span;
+    if span.start >= span.end {
+        return;
+    }
+    let scale = (64_f32).sqrt().recip();
+    let [o0, o1] = &mut part.out;
+    let mut max = part.max;
+    let mut denominator = part.denominator;
+    let mut logits = [[0.0_f32; TILE]; 2];
+    let first_record = span.group * span.prefix_len;
+    let base = tree.base;
+    let tail_record = |key: usize| span.tail_base + (key - span.prefix_len);
+    let phys_key = |logical: usize| {
+        if logical < base {
+            logical
+        } else {
+            base + tree.ancestors[logical - base] as usize
+        }
+    };
+    let mut start = span.start;
+    // SAFETY: mapped physical keys lie within the shape-checked stores.
+    unsafe {
+        while start < span.end {
+            let len = (span.end - start).min(TILE);
+            let mut block_max = [f32::NEG_INFINITY; 2];
+            for j in 0..len {
+                let key = phys_key(start + j);
+                let (s0, s1) = if key < span.prefix_len {
+                    qk2::<S, R>(store, PREFIX, first_record + key, span.q0, span.q1)
+                } else {
+                    qk2::<S, T>(tail, TAIL, tail_record(key), span.q0, span.q1)
+                };
+                logits[0][j] = s0 * scale;
+                block_max[0] = block_max[0].max(logits[0][j]);
+                logits[1][j] = s1 * scale;
+                block_max[1] = block_max[1].max(logits[1][j]);
+            }
+            let mut new_max = [0.0_f32; 2];
+            for (h, out) in [&mut *o0, &mut *o1].into_iter().enumerate() {
+                new_max[h] = max[h].max(block_max[h]);
+                let rescale = if max[h] == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (max[h] - new_max[h]).exp()
+                };
+                for value in out.iter_mut() {
+                    *value *= rescale;
+                }
+                denominator[h] *= rescale;
+            }
+            S::exp_shifted(&mut logits[0][..len], new_max[0]);
+            S::exp_shifted(&mut logits[1][..len], new_max[1]);
+            for j in 0..len {
+                let key = phys_key(start + j);
+                let p0 = logits[0][j];
+                denominator[0] += p0;
+                let p1 = logits[1][j];
+                denominator[1] += p1;
+                let value = if key < span.prefix_len {
+                    record_value::<S, R>(store, PREFIX, first_record + key)
+                } else {
+                    record_value::<S, T>(tail, TAIL, tail_record(key))
+                };
+                pv2::<S>(value, p0, p1, o0, o1);
+            }
+            max = new_max;
+            start += len;
+        }
+    }
+    part.max = max;
+    part.denominator = denominator;
+}
+
+/// 16-lane AVX-512F [`pair_tree_tail`]: bitwise identical to [`pair_tree_tail`]
+/// and [`pair_wide_impl`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+#[allow(clippy::needless_range_loop)]
+unsafe fn pair_tree_tail_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    use std::arch::x86_64::*;
+    let span = &tree.span;
+    if span.start >= span.end {
+        return;
+    }
+    let scale = (64_f32).sqrt().recip();
+    let mut max = part.max;
+    let mut denominator = part.denominator;
+    let mut logits = [[0.0_f32; TILE]; 2];
+    let first_record = span.group * span.prefix_len;
+    let base = tree.base;
+    let tail_record = |key: usize| span.tail_base + (key - span.prefix_len);
+    let mut start = span.start;
+    unsafe {
+        let q0 = [
+            _mm512_loadu_ps(span.q0.as_ptr()),
+            _mm512_loadu_ps(span.q0.as_ptr().add(16)),
+            _mm512_loadu_ps(span.q0.as_ptr().add(32)),
+            _mm512_loadu_ps(span.q0.as_ptr().add(48)),
+        ];
+        let q1 = [
+            _mm512_loadu_ps(span.q1.as_ptr()),
+            _mm512_loadu_ps(span.q1.as_ptr().add(16)),
+            _mm512_loadu_ps(span.q1.as_ptr().add(32)),
+            _mm512_loadu_ps(span.q1.as_ptr().add(48)),
+        ];
+        let mut o0 = [
+            _mm512_loadu_ps(part.out[0].as_ptr()),
+            _mm512_loadu_ps(part.out[0].as_ptr().add(16)),
+            _mm512_loadu_ps(part.out[0].as_ptr().add(32)),
+            _mm512_loadu_ps(part.out[0].as_ptr().add(48)),
+        ];
+        let mut o1 = [
+            _mm512_loadu_ps(part.out[1].as_ptr()),
+            _mm512_loadu_ps(part.out[1].as_ptr().add(16)),
+            _mm512_loadu_ps(part.out[1].as_ptr().add(32)),
+            _mm512_loadu_ps(part.out[1].as_ptr().add(48)),
+        ];
+        while start < span.end {
+            let len = (span.end - start).min(TILE);
+            let mut block_max = [f32::NEG_INFINITY; 2];
+            for j in 0..len {
+                let logical = start + j;
+                let key = if logical < base {
+                    logical
+                } else {
+                    base + tree.ancestors[logical - base] as usize
+                };
+                let (s0, s1) = if key < span.prefix_len {
+                    qk2_wide(store, PREFIX, first_record + key, &q0, &q1)
+                } else {
+                    qk2_wide(tail, TAIL, tail_record(key), &q0, &q1)
+                };
+                let l0 = s0 * scale;
+                let l1 = s1 * scale;
+                logits[0][j] = l0;
+                block_max[0] = block_max[0].max(l0);
+                logits[1][j] = l1;
+                block_max[1] = block_max[1].max(l1);
+            }
+            let new_max = [max[0].max(block_max[0]), max[1].max(block_max[1])];
+            let rescale0 = if max[0] == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (max[0] - new_max[0]).exp()
+            };
+            let rescale1 = if max[1] == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (max[1] - new_max[1]).exp()
+            };
+            let r0 = _mm512_set1_ps(rescale0);
+            let r1 = _mm512_set1_ps(rescale1);
+            for c in 0..4 {
+                o0[c] = _mm512_mul_ps(o0[c], r0);
+                o1[c] = _mm512_mul_ps(o1[c], r1);
+            }
+            denominator[0] *= rescale0;
+            denominator[1] *= rescale1;
+            S::exp_shifted(&mut logits[0][..len], new_max[0]);
+            S::exp_shifted(&mut logits[1][..len], new_max[1]);
+            for j in 0..len {
+                let logical = start + j;
+                let key = if logical < base {
+                    logical
+                } else {
+                    base + tree.ancestors[logical - base] as usize
+                };
+                let p0 = logits[0][j];
+                denominator[0] += p0;
+                let p1 = logits[1][j];
+                denominator[1] += p1;
+                let ([v0, v1], [v2, v3]) = if key < span.prefix_len {
+                    let rec = first_record + key;
+                    (
+                        store.load32_wide(rec, PREFIX.value),
+                        store.load32_wide(rec, PREFIX.value + 32),
+                    )
+                } else {
+                    let rec = tail_record(key);
+                    (
+                        tail.load32_wide(rec, TAIL.value),
+                        tail.load32_wide(rec, TAIL.value + 32),
+                    )
+                };
+                let f0 = _mm512_set1_ps(p0);
+                let f1 = _mm512_set1_ps(p1);
+                o0[0] = _mm512_fmadd_ps(f0, v0, o0[0]);
+                o0[1] = _mm512_fmadd_ps(f0, v1, o0[1]);
+                o0[2] = _mm512_fmadd_ps(f0, v2, o0[2]);
+                o0[3] = _mm512_fmadd_ps(f0, v3, o0[3]);
+                o1[0] = _mm512_fmadd_ps(f1, v0, o1[0]);
+                o1[1] = _mm512_fmadd_ps(f1, v1, o1[1]);
+                o1[2] = _mm512_fmadd_ps(f1, v2, o1[2]);
+                o1[3] = _mm512_fmadd_ps(f1, v3, o1[3]);
+            }
+            max = new_max;
+            start += len;
+        }
+        for c in 0..4 {
+            _mm512_storeu_ps(part.out[0].as_mut_ptr().add(16 * c), o0[c]);
+            _mm512_storeu_ps(part.out[1].as_mut_ptr().add(16 * c), o1[c]);
+        }
+    }
+    part.max = max;
+    part.denominator = denominator;
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail::<crate::simd::Avx2, R, T>(store, tail, tree, part) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail::<crate::simd::Avx2Fast, R, T>(store, tail, tree, part) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
+unsafe fn pair_tree_tail_wide<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail_wide_impl::<crate::simd::Avx2, R, T>(store, tail, tree, part) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
+unsafe fn pair_tree_tail_wide_fast<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail_wide_impl::<crate::simd::Avx2Fast, R, T>(store, tail, tree, part) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail::<crate::simd::Neon, R, T>(store, tail, tree, part) }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+) {
+    unsafe { pair_tree_tail_native(store, tail, tree, part) }
+}
+
+/// Dispatch [`pair_tree_tail`] / [`pair_tree_tail_wide`] for one tree row.
+///
+/// # Safety
+/// The CPU must have the native vector ISA (and AVX-512F+VL when `wide` is set),
+/// and `tree` must fit `store` and `tail`.
+#[inline(always)]
+pub(super) unsafe fn pair_tree_tail_entry<R: RecordStore, T: RecordStore>(
+    store: &R,
+    tail: &T,
+    tree: &TreeTailSpan<'_>,
+    part: &mut Partial,
+    fast_exp: bool,
+    wide: bool,
+) {
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        if wide {
+            return if fast_exp {
+                pair_tree_tail_wide_fast(store, tail, tree, part)
+            } else {
+                pair_tree_tail_wide(store, tail, tree, part)
+            };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        debug_assert!(!wide, "the AVX-512 tree tail kernel is x86-only");
+        if fast_exp {
+            pair_tree_tail_native_fast(store, tail, tree, part)
+        } else {
+            pair_tree_tail_native(store, tail, tree, part)
+        }
+    }
 }

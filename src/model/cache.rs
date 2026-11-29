@@ -195,6 +195,30 @@ impl LayerCache {
             }
         }
     }
+
+    /// Tree-masked attention for speculative verification on a split cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_tree(
+        &self,
+        q: &[f32],
+        rows: usize,
+        masks: &[u8],
+        geometry: kernels::Geometry,
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: kernels::Simd,
+    ) {
+        match self {
+            Self::Split(cache) => {
+                assert!(
+                    geometry.query_offset >= geometry.image_end,
+                    "cannot treat a partial image as causal decode"
+                );
+                cache.attention_decode_tree(q, rows, masks, sinks, output, simd);
+            }
+            _ => panic!("tree speculative verification requires a split cache"),
+        }
+    }
 }
 
 /// Store one original GQA head from each duplicated group. This runs after the
@@ -295,6 +319,33 @@ impl Session {
         }
         self.len = len;
         self.next_position -= dropped;
+        Ok(())
+    }
+    /// Compact accepted tree-speculation nodes starting at `base_len` (whose
+    /// RoPE position was `base_pos`): `keep` holds strictly increasing offsets
+    /// within the just-appended tree nodes (`keep[0] == 0` for the root token).
+    pub(crate) fn compact(&mut self, base_len: usize, base_pos: usize, keep: &[usize]) -> Result<()> {
+        ensure!(
+            base_len >= self.image_end && base_len <= self.len,
+            "compaction must keep the prompt"
+        );
+        let appended = self.len - base_len;
+        ensure!(
+            !keep.is_empty() && keep.len() <= appended,
+            "invalid tree compaction length"
+        );
+        for layer in &mut self.layers {
+            match layer {
+                LayerCache::Split(cache) => {
+                    ensure!(cache.tail_len() >= appended, "compaction past the prefix");
+                    let base_tail = cache.tail_len() - appended;
+                    cache.compact_tail(base_tail, keep);
+                }
+                _ => anyhow::bail!("speculative decoding needs the split cache"),
+            }
+        }
+        self.len = base_len + keep.len();
+        self.next_position = base_pos + keep.len();
         Ok(())
     }
     /// Whether every layer uses the split cache (required by `truncate`).

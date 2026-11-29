@@ -522,6 +522,20 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
     ) -> Result<()> {
+        self.forward_layers_inner(h, positions, positions_hw, None, session, trace, phase)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layers_inner(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        positions_hw: &[[f32; 2]],
+        tree_masks: Option<&[u8]>,
+        session: &mut Session,
+        trace: &mut dyn Trace,
+        phase: &str,
+    ) -> Result<()> {
         let (c, rows) = (&self.config, positions.len());
         ensure!(
             rows > 0 && h.len() == rows * c.dim && positions_hw.len() == rows,
@@ -629,23 +643,35 @@ impl Model {
             } else {
                 Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
             };
-            cache.attention(
-                &work.q,
-                rows,
-                offset + rows,
-                c,
-                kernels::Geometry::new(offset, session.image_start, session.image_end),
-                self.w(&layer.sinks),
-                &mut work.attn,
-                simd,
-                bf16_kv,
-                kernels::PrefillOptions {
-                    exp,
-                    profile: tuning.prefill_profile,
-                    softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
-                    fp32_softmax,
-                },
-            );
+            if let Some(masks) = tree_masks {
+                cache.attention_tree(
+                    &work.q,
+                    rows,
+                    masks,
+                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    simd,
+                );
+            } else {
+                cache.attention(
+                    &work.q,
+                    rows,
+                    offset + rows,
+                    c,
+                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    simd,
+                    bf16_kv,
+                    kernels::PrefillOptions {
+                        exp,
+                        profile: tuning.prefill_profile,
+                        softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
+                        fp32_softmax,
+                    },
+                );
+            }
             clock.mark(4);
             if seal {
                 let started = Instant::now();
@@ -706,13 +732,49 @@ impl Model {
         session: &'s mut Session,
         screen: bool,
     ) -> Result<Next<'s>> {
+        self.verify_with_masks(h, positions, None, session, screen)
+    }
+
+    /// Verify a speculative draft tree: `h` holds the embeddings of the root
+    /// verified token followed by up to `MAX_ROWS - 1` drafted tree nodes,
+    /// `positions[r]` is each node's RoPE text position (`base_pos + depth[r]`),
+    /// and `masks[r]` is its ancestor bitmask within `0..rows`. Per node, the
+    /// output is bitwise identical to single-row decode along its ancestor path.
+    pub(crate) fn verify_tree_next<'s>(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        masks: &[u8],
+        session: &'s mut Session,
+        screen: bool,
+    ) -> Result<Next<'s>> {
+        ensure!(masks.len() == positions.len(), "tree mask count mismatch");
+        self.verify_with_masks(h, positions, Some(masks), session, screen)
+    }
+
+    fn verify_with_masks<'s>(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        tree_masks: Option<&[u8]>,
+        session: &'s mut Session,
+        screen: bool,
+    ) -> Result<Next<'s>> {
         let rows = positions.len();
         ensure!(
             (2..=crate::head_screen::MAX_ROWS).contains(&rows),
             "verification needs 2..=8 rows"
         );
-        let text = vec![[f32::NAN; 2]; rows];
-        self.forward_layers(h, positions, &text, session, &mut crate::trace::NoTrace, "")?;
+        let text = [[f32::NAN; 2]; crate::head_screen::MAX_ROWS];
+        self.forward_layers_inner(
+            h,
+            positions,
+            &text[..rows],
+            tree_masks,
+            session,
+            &mut crate::trace::NoTrace,
+            "",
+        )?;
         let _head_clock = HeadClock::new(rows, session.tuning.phases);
         let c = &self.config;
         let simd = session.simd;

@@ -827,3 +827,129 @@ fn batched_decode_matches_single_row_bitwise() {
         }
     }
 }
+
+#[test]
+fn compact_tail_preserves_selected_positions_bitwise() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let (p, base_tail, tree_nodes) = (37, 4, 8);
+    let total_gen = base_tail + tree_nodes;
+    let (k, v, q) = fixture(&c, p, 41);
+    let gen_k: Vec<_> = (0..total_gen * c.kv_dim())
+        .map(|i| ((i * 17 + 3) % 43) as f32 / 59.0 - 0.35)
+        .collect();
+    let gen_v: Vec<_> = (0..total_gen * c.kv_dim())
+        .map(|i| ((i * 23 + 7) % 47) as f32 / 61.0 - 0.35)
+        .collect();
+    let keep = [0_usize, 2, 5, 7];
+    let mut fresh_k = gen_k[..base_tail * c.kv_dim()].to_vec();
+    let mut fresh_v = gen_v[..base_tail * c.kv_dim()].to_vec();
+    for &off in &keep {
+        let pos = base_tail + off;
+        fresh_k.extend_from_slice(&gen_k[pos * c.kv_dim()..(pos + 1) * c.kv_dim()]);
+        fresh_v.extend_from_slice(&gen_v[pos * c.kv_dim()..(pos + 1) * c.kv_dim()]);
+    }
+    let sinks: Vec<_> = (0..c.n_heads).map(|h| h as f32 * 0.19 - 0.8).collect();
+    for storage in storages() {
+        let mut compacted = SplitPrefix::seal(&k, &v, p, p + total_gen, &c, storage, None).unwrap();
+        push_rows(&mut compacted, &c, &gen_k, &gen_v);
+        compacted.compact_tail(base_tail, &keep);
+        assert_eq!(compacted.tail_len(), base_tail + keep.len());
+        let mut got = vec![f32::NAN; c.query_dim()];
+        compacted.attention_decode(&q, p + base_tail + keep.len(), &sinks, &mut got, Simd::Auto);
+        let expected = decode(&c, storage, &k, &v, &fresh_k, &fresh_v, &q, &sinks);
+        for (a, b) in got.iter().zip(&expected) {
+            assert_eq!(a.to_bits(), b.to_bits(), "{storage:?}");
+        }
+    }
+}
+
+#[test]
+fn tree_verification_is_bitwise_single_rows() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let sinks: Vec<_> = (0..c.n_heads).map(|h| h as f32 * 0.17 - 0.75).collect();
+    // An 8-node branching tree:
+    //   0 (root) -> 1 -> 3 -> 6
+    //            -> 2 -> 4
+    //                 -> 5 -> 7
+    let masks: [u8; 8] = [
+        0b0000_0001, // 0: [0]
+        0b0000_0011, // 1: [0, 1]
+        0b0000_0101, // 2: [0, 2]
+        0b0000_1011, // 3: [0, 1, 3]
+        0b0001_0101, // 4: [0, 2, 4]
+        0b0010_0101, // 5: [0, 2, 5]
+        0b0100_1011, // 6: [0, 1, 3, 6]
+        0b1010_0101, // 7: [0, 2, 5, 7]
+    ];
+    let paths: [&[usize]; 8] = [
+        &[0],
+        &[0, 1],
+        &[0, 2],
+        &[0, 1, 3],
+        &[0, 2, 4],
+        &[0, 2, 5],
+        &[0, 1, 3, 6],
+        &[0, 2, 5, 7],
+    ];
+    let qdim = c.query_dim();
+    let rows = masks.len();
+    // Cover short prefix (< TILE), exact TILE boundary crossing (base = 126, 128),
+    // and multi-chunk boundary crossing (base = 510, 512).
+    for (p, base_tail) in [(17_usize, 3_usize), (124, 2), (125, 3), (508, 2), (512, 0)] {
+        let base = p + base_tail;
+        let (k, v, _) = fixture(&c, p, base + 13);
+        let gen_k: Vec<_> = (0..(base_tail + rows) * c.kv_dim())
+            .map(|i| ((i * 19 + 5) % 41) as f32 / 53.0 - 0.35)
+            .collect();
+        let gen_v: Vec<_> = (0..(base_tail + rows) * c.kv_dim())
+            .map(|i| ((i * 29 + 11) % 47) as f32 / 59.0 - 0.35)
+            .collect();
+        let qs: Vec<_> = (0..rows * qdim)
+            .map(|i| ((i * 31 + base) % 53) as f32 / 67.0 - 0.38)
+            .collect();
+        for storage in storages() {
+            let mut tree_cache = SplitPrefix::seal(&k, &v, p, base + rows, &c, storage, None).unwrap();
+            push_rows(&mut tree_cache, &c, &gen_k, &gen_v);
+            for backend in backends() {
+                let mut got = vec![f32::NAN; rows * qdim];
+                tree_cache.attention_decode_tree(&qs, rows, &masks, &sinks, &mut got, backend);
+                for (r, &path) in paths.iter().enumerate() {
+                    let mut single_cache = SplitPrefix::seal(&k, &v, p, base + path.len(), &c, storage, None).unwrap();
+                    if base_tail > 0 {
+                        push_rows(
+                            &mut single_cache,
+                            &c,
+                            &gen_k[..base_tail * c.kv_dim()],
+                            &gen_v[..base_tail * c.kv_dim()],
+                        );
+                    }
+                    for &node in path {
+                        let pos = base_tail + node;
+                        push_rows(
+                            &mut single_cache,
+                            &c,
+                            &gen_k[pos * c.kv_dim()..(pos + 1) * c.kv_dim()],
+                            &gen_v[pos * c.kv_dim()..(pos + 1) * c.kv_dim()],
+                        );
+                    }
+                    let mut expected = vec![f32::NAN; qdim];
+                    single_cache.attention_decode(
+                        &qs[r * qdim..(r + 1) * qdim],
+                        base + path.len(),
+                        &sinks,
+                        &mut expected,
+                        backend,
+                    );
+                    let slice = &got[r * qdim..(r + 1) * qdim];
+                    for (a, b) in slice.iter().zip(&expected) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{storage:?} {backend:?} p={p} base_tail={base_tail} row={r}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

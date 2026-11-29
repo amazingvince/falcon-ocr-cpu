@@ -49,7 +49,9 @@ mod decode;
 mod wide;
 
 use codec::{bf16_f32, bf16_up, each_block, nibble, q4_block, q8_code, q8_scale, q16_code, q16_scale, zeroed_tail};
-use decode::{F32Rec, PairKernel, Partial, Q4Rec, Q8Rec, Q16Rec, RowsKernel, Span, pair_entry};
+use decode::{
+    F32Rec, PairKernel, Partial, Q4Rec, Q8Rec, Q16Rec, RowsKernel, Span, TreeTailKernel, TreeTailSpan, pair_entry,
+};
 
 /// Elements per (group, position) record and their offsets.
 const RECORD: usize = 160;
@@ -217,10 +219,46 @@ impl Records {
             Records::Q4 { codes, scales } => nibble(codes[at / 2], at % 2) as f32 * bf16_f32(scales[at / 32]),
         }
     }
+
+    /// Copies one `width`-element record from `src` to `dst` (`src != dst`).
+    fn copy_record(&mut self, width: usize, src: usize, dst: usize) {
+        debug_assert_ne!(src, dst);
+        let blocks = width / 32;
+        match self {
+            Records::F32(d) => d.copy_within(src * width..(src + 1) * width, dst * width),
+            Records::Q8 { codes, scales } => {
+                codes.copy_within(src * width..(src + 1) * width, dst * width);
+                scales.copy_within(src * blocks..(src + 1) * blocks, dst * blocks);
+            }
+            Records::Q16 { codes, scales } => {
+                codes.copy_within(src * width..(src + 1) * width, dst * width);
+                scales.copy_within(src * blocks..(src + 1) * blocks, dst * blocks);
+            }
+            Records::Q4 { codes, scales } => {
+                let bytes = width / 2;
+                codes.copy_within(src * bytes..(src + 1) * bytes, dst * bytes);
+                scales.copy_within(src * blocks..(src + 1) * blocks, dst * blocks);
+            }
+        }
+    }
 }
 
 thread_local! {
     static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Unpacks set bit positions of `mask` in ascending order into `[0..count]`.
+#[inline]
+fn unpack_mask(mut mask: u8) -> ([u8; MAX_ROWS], usize) {
+    let mut anc = [0_u8; MAX_ROWS];
+    let mut count = 0;
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as u8;
+        anc[count] = bit;
+        count += 1;
+        mask &= mask - 1;
+    }
+    (anc, count)
 }
 
 impl SplitPrefix {
@@ -1080,6 +1118,331 @@ impl SplitPrefix {
     pub fn truncate_tail(&mut self, tail_len: usize) {
         assert!(tail_len <= self.tail_len, "cannot grow the tail by truncation");
         self.tail_len = tail_len;
+    }
+
+    /// Compacts accepted tree-speculation nodes starting at `base_tail_len`:
+    /// `keep` lists strictly increasing offsets within `0..(self.tail_len - base_tail_len)`
+    /// whose tail records are moved to `base_tail_len..base_tail_len + keep.len()`.
+    pub fn compact_tail(&mut self, base_tail_len: usize, keep: &[usize]) {
+        assert!(base_tail_len <= self.tail_len, "compact base past tail_len");
+        let span = self.tail_len - base_tail_len;
+        let mut prev = None;
+        for &offset in keep {
+            assert!(offset < span, "compact offset out of range");
+            if let Some(p) = prev {
+                assert!(offset > p, "compact offsets must be strictly increasing");
+            }
+            prev = Some(offset);
+        }
+        for g in 0..self.kv_heads {
+            let group_base = g * self.tail_capacity + base_tail_len;
+            for (dst_off, &src_off) in keep.iter().enumerate() {
+                if dst_off != src_off {
+                    self.tail
+                        .copy_record(TAIL_RECORD, group_base + src_off, group_base + dst_off);
+                }
+            }
+        }
+        self.tail_len = base_tail_len + keep.len();
+    }
+
+    /// [`SplitPrefix::attention_decode`] over a speculative draft tree stored
+    /// in the last `rows` cached positions: row `r` attends to all positions
+    /// before the tree (`0..total - rows`) plus the ancestor tree nodes whose
+    /// bits are set in `masks[r]` (in ascending node-index order). Every row's
+    /// output is bitwise identical to single-row decode along its ancestor path.
+    pub fn attention_decode_tree(
+        &self,
+        q: &[f32],
+        rows: usize,
+        masks: &[u8],
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: Simd,
+    ) {
+        let width = self.heads * 64;
+        assert!((1..=MAX_ROWS).contains(&rows) && rows <= self.tail_len.max(1));
+        assert_eq!(masks.len(), rows);
+        assert_eq!(q.len(), rows * width);
+        assert_eq!(output.len(), q.len());
+        assert_eq!(sinks.len(), self.heads);
+        let valid_bits = if rows == 8 { u8::MAX } else { (1_u8 << rows) - 1 };
+        for (r, &m) in masks.iter().enumerate() {
+            assert!(
+                (m & !valid_bits) == 0 && ((m >> r) & 1) != 0,
+                "invalid tree mask {m:#x} for row {r} of {rows}"
+            );
+        }
+        self.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
+            self.tree_stored(q, rows, masks, sinks, output, simd)
+        });
+    }
+
+    /// [`SplitPrefix::attention_decode_tree`] in the records' basis.
+    fn tree_stored(&self, q: &[f32], rows: usize, masks: &[u8], sinks: &[f32], output: &mut [f32], simd: Simd) {
+        let width = self.heads * 64;
+        let last = self.prefix_len + self.tail_len;
+        if rows == 1 {
+            self.decode_stored(q, last, sinks, output, simd);
+            return;
+        }
+        // When the draft tree happens to be a linear chain, use the shared
+        // multi-row path directly without per-row tree-tail work.
+        let linear_chain = masks
+            .iter()
+            .enumerate()
+            .all(|(r, &m)| m == ((1_u16 << (r + 1)) - 1) as u8);
+        if linear_chain {
+            self.rows_stored(q, rows, sinks, output, simd);
+            return;
+        }
+        let selected = simd.resolved();
+        #[cfg(target_arch = "x86_64")]
+        if selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            self.attention_pairs_tree(q, rows, masks, last, sinks, output, kernels::wide_rows(simd));
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if selected == Simd::Neon {
+            self.attention_pairs_tree(q, rows, masks, last, sinks, output, false);
+            return;
+        }
+        let base = last - rows;
+        for (r, &mask) in masks.iter().enumerate() {
+            let (ancestors, depth_plus_1) = unpack_mask(mask);
+            self.attention_generic_tree(
+                &q[r * width..(r + 1) * width],
+                base,
+                &ancestors[..depth_plus_1],
+                sinks,
+                &mut output[r * width..(r + 1) * width],
+                selected,
+            );
+        }
+    }
+
+    /// Generic/scalar fallback for one tree row: bitwise identical to
+    /// [`SplitPrefix::attention_generic`] over `0..base` followed by
+    /// `base + ancestors[..]`.
+    fn attention_generic_tree(
+        &self,
+        q: &[f32],
+        base: usize,
+        ancestors: &[u8],
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: Simd,
+    ) {
+        let total_len = base + ancestors.len();
+        let dot = kernels::dot_kernel(simd);
+        let axpy = kernels::axpy_kernel(simd);
+        let scale = (64_f32).sqrt().recip();
+        let phys_key = |logical: usize| {
+            if logical < base {
+                logical
+            } else {
+                base + ancestors[logical - base] as usize
+            }
+        };
+        output.par_chunks_mut(64).enumerate().for_each(|(h, out)| {
+            let qh = &q[h * 64..(h + 1) * 64];
+            let group = h / 2;
+            let spatial = SPATIAL[h % 2];
+            out.fill(0.0);
+            let mut max = f32::NEG_INFINITY;
+            let mut denominator = 0.0_f32;
+            let mut logits = [0.0_f32; TILE];
+            let mut key = [0.0_f32; 64];
+            let mut value = [0.0_f32; 64];
+            for start in (0..total_len).step_by(TILE) {
+                let len = (total_len - start).min(TILE);
+                let mut block_max = f32::NEG_INFINITY;
+                for (j, logit) in logits[..len].iter_mut().enumerate() {
+                    let t = phys_key(start + j);
+                    if t < self.prefix_len {
+                        let record = group * self.prefix_len + t;
+                        for d in 0..32 {
+                            key[d] = self.value(record, TEMPORAL + d);
+                            key[32 + d] = self.value(record, spatial + d);
+                        }
+                    } else {
+                        for (d, x) in key.iter_mut().enumerate() {
+                            *x = self.tail_value(group, t - self.prefix_len, d);
+                        }
+                    }
+                    *logit = dot(qh, &key) * scale;
+                    block_max = block_max.max(*logit);
+                }
+                let new_max = max.max(block_max);
+                let scale = if max == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (max - new_max).exp()
+                };
+                for x in out.iter_mut() {
+                    *x *= scale;
+                }
+                denominator *= scale;
+                for (j, logit) in logits[..len].iter().enumerate() {
+                    let probability = (*logit - new_max).exp();
+                    denominator += probability;
+                    let t = phys_key(start + j);
+                    if t < self.prefix_len {
+                        let record = group * self.prefix_len + t;
+                        for (d, x) in value.iter_mut().enumerate() {
+                            *x = self.value(record, VALUE + d);
+                        }
+                    } else {
+                        for (d, x) in value.iter_mut().enumerate() {
+                            *x = self.tail_value(group, t - self.prefix_len, 64 + d);
+                        }
+                    }
+                    axpy(probability, &value, out);
+                }
+                max = new_max;
+            }
+            let lse = max + denominator.ln();
+            let sink = 1.0 / (1.0 + (sinks[h] - lse).exp());
+            for y in out {
+                *y = (*y / denominator) * sink;
+            }
+        });
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[allow(clippy::needless_range_loop)]
+    fn attention_pairs_tree(
+        &self,
+        q: &[f32],
+        rows: usize,
+        masks: &[u8],
+        last: usize,
+        sinks: &[f32],
+        output: &mut [f32],
+        wide: bool,
+    ) {
+        let width = self.heads * 64;
+        let groups = self.kv_heads;
+        let base = last - rows;
+        let shared_tile_end = (base / TILE) * TILE;
+        let mut ancestors = [[0_u8; MAX_ROWS]; MAX_ROWS];
+        let mut totals = [0_usize; MAX_ROWS];
+        for (r, &mask) in masks.iter().enumerate() {
+            let (anc, count) = unpack_mask(mask);
+            ancestors[r] = anc;
+            totals[r] = base + count;
+        }
+        let partition = |total: usize| {
+            let tiles = total.div_ceil(TILE);
+            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+            (chunks, tiles.div_ceil(chunks))
+        };
+        let mut assigned = [false; MAX_ROWS];
+        VERIFY_PARTS.with(|cell| {
+            let mut parts_buf = cell.borrow_mut();
+            for first in 0..rows {
+                if assigned[first] {
+                    continue;
+                }
+                let key = partition(totals[first]);
+                let (chunks, per_chunk) = key;
+                let mut members = [0_usize; MAX_ROWS];
+                let mut n = 0;
+                for r in first..rows {
+                    if !assigned[r] && partition(totals[r]) == key {
+                        assigned[r] = true;
+                        members[n] = r;
+                        n += 1;
+                    }
+                }
+                let needed = n * groups * chunks;
+                if parts_buf.len() < needed {
+                    parts_buf.resize(needed, Partial::EMPTY);
+                }
+                let parts = &mut parts_buf[..needed];
+                let shared = crate::team::SharedMut::new(parts);
+                crate::team::for_each(groups * chunks, |index| {
+                    let (g, chunk) = (index / chunks, index % chunks);
+                    let chunk_start = chunk * per_chunk * TILE;
+                    let chunk_limit = (chunk + 1) * per_chunk * TILE;
+                    let full_end = chunk_limit.min(shared_tile_end);
+                    let mut local = [Partial::EMPTY; MAX_ROWS];
+                    // 1. All full shared tiles strictly before `base` run in lockstep
+                    // through `pair_rows` / `pair_rows_wide`.
+                    if chunk_start < full_end {
+                        let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                            let r = members[i.min(n - 1)];
+                            let qbase = r * width;
+                            Span {
+                                prefix_len: self.prefix_len,
+                                group: g,
+                                tail_base: g * self.tail_capacity,
+                                start: chunk_start,
+                                end: full_end,
+                                q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                            }
+                        });
+                        // SAFETY: native vector ISA checked by caller; spans lie inside
+                        // the shape-checked stores.
+                        unsafe {
+                            self.dispatch(&mut RowsKernel {
+                                spans: &spans[..n],
+                                parts: &mut local[..n],
+                                fast_exp: self.fast_exp,
+                                wide,
+                            })
+                        };
+                    }
+                    // 2. Any remaining tile(s) touching `base` or the tree nodes continue
+                    // each row's exact online-softmax state over its ancestor sequence.
+                    let rem_start = chunk_start.max(full_end);
+                    let any_rem = (0..n).any(|i| chunk_limit.min(totals[members[i]]) > rem_start);
+                    if any_rem {
+                        let trees: [TreeTailSpan<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                            let r = members[i.min(n - 1)];
+                            let row_end = chunk_limit.min(totals[r]);
+                            let qbase = r * width;
+                            TreeTailSpan {
+                                span: Span {
+                                    prefix_len: self.prefix_len,
+                                    group: g,
+                                    tail_base: g * self.tail_capacity,
+                                    start: rem_start.min(row_end),
+                                    end: row_end,
+                                    q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                    q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                                },
+                                base,
+                                ancestors: ancestors[r],
+                            }
+                        });
+                        // SAFETY: native vector ISA checked by caller; mapped keys lie
+                        // inside the shape-checked stores.
+                        unsafe {
+                            self.dispatch(&mut TreeTailKernel {
+                                trees: &trees[..n],
+                                parts: &mut local[..n],
+                                fast_exp: self.fast_exp,
+                                wide,
+                            })
+                        };
+                    }
+                    for (i, part) in local[..n].iter().enumerate() {
+                        // SAFETY: element (i, g, chunk) belongs to this task alone.
+                        unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
+                    }
+                });
+                for (i, &r) in members[..n].iter().enumerate() {
+                    self.merge(
+                        &parts[i * groups * chunks..(i + 1) * groups * chunks],
+                        chunks,
+                        sinks,
+                        &mut output[r * width..(r + 1) * width],
+                    );
+                }
+            }
+        });
     }
 
     /// [`SplitPrefix::attention_decode`] with the last `rows` cached

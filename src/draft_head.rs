@@ -44,6 +44,37 @@ const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
 const QKV: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
 const FORMAT: &str = "falcon-ocr-draft-head-v1";
 const GROUP: usize = 64;
+/// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens).
+pub(crate) const MAX_TREE: usize = crate::head_screen::MAX_ROWS;
+/// Candidate tokens considered per expanded node when building a draft tree.
+const TREE_TOP_K: usize = 3;
+
+/// A speculative draft tree rooted at node 0 (the newest verified token).
+/// Drafted tokens occupy `1..len` in topological order (`parent[r] < r`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DraftTree {
+    /// Total nodes including root (`0` when no draft tree was proposed).
+    pub(crate) len: usize,
+    /// Token IDs (`tokens[0]` is filled by the caller with the verified token).
+    pub(crate) tokens: [u32; MAX_TREE],
+    /// Parent index (`parent[0] = 0`, `parent[r] < r` for `r > 0`).
+    pub(crate) parent: [u8; MAX_TREE],
+    /// Depth from root (`depth[0] = 0`, `depth[r] = depth[parent[r]] + 1`).
+    pub(crate) depth: [u8; MAX_TREE],
+    /// Ancestor bitmask (`mask[0] = 1`, `mask[r] = mask[parent[r]] | (1 << r)`).
+    pub(crate) mask: [u8; MAX_TREE],
+}
+
+impl DraftTree {
+    /// Resets the tree to empty (no drafted tokens).
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+    /// Number of drafted tokens in the tree (excluding root node 0).
+    pub(crate) fn drafted(&self) -> usize {
+        self.len.saturating_sub(1)
+    }
+}
 
 /// The loaded head (shared by every page of a runner).
 pub(crate) struct DraftHead {
@@ -109,10 +140,47 @@ impl Head {
 }
 
 /// The index of the largest logit and its softmax probability.
+#[cfg(test)]
 fn top_probability(logits: &[f32], simd: Simd) -> (usize, f32) {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let best = logits.iter().position(|&x| x == max).unwrap_or(0);
     (best, exp_sum_kernel(simd)(logits, max).recip())
+}
+
+/// Up to `K` largest-logit entries and their softmax probabilities, in
+/// descending order. Returns `count = 0` when any logit is nonfinite.
+fn top_k_probabilities<const K: usize>(logits: &[f32], simd: Simd) -> ([(usize, f32); K], usize) {
+    let mut top = [(0_usize, f32::NEG_INFINITY); K];
+    let mut count = 0_usize;
+    for (idx, &val) in logits.iter().enumerate() {
+        if !val.is_finite() {
+            return ([(0, 0.0); K], 0);
+        }
+        if count < K || val > top[K - 1].1 {
+            let mut pos = count.min(K - 1);
+            if count < K {
+                count += 1;
+            }
+            while pos > 0 && val > top[pos - 1].1 {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = (idx, val);
+        }
+    }
+    if count == 0 {
+        return ([(0, 0.0); K], 0);
+    }
+    let max = top[0].1;
+    let inv_sum = exp_sum_kernel(simd)(logits, max).recip();
+    if !inv_sum.is_finite() || inv_sum <= 0.0 {
+        return ([(0, 0.0); K], 0);
+    }
+    let mut out = [(0_usize, 0.0_f32); K];
+    for i in 0..count {
+        out[i] = (top[i].0, (top[i].1 - max).exp() * inv_sum);
+    }
+    (out, count)
 }
 
 type ExpSum = fn(&[f32], f32) -> f32;
@@ -257,6 +325,9 @@ struct Buffers {
     low: Vec<f32>,
     chain_keys: Vec<f32>,
     chain_values: Vec<f32>,
+    tree_hidden: Vec<f32>,
+    tree_keys: Vec<f32>,
+    tree_values: Vec<f32>,
     scores: Vec<f32>,
 }
 
@@ -483,6 +554,7 @@ impl DraftHead {
     /// cleared first). `embed` gives a token's input embedding. With
     /// `options.backoff > 0`, consecutive attempts that draft nothing make
     /// the next 1, 2, 4, ... (at most `backoff`) calls skip the attempt.
+    #[cfg(test)]
     pub(crate) fn draft<'e>(
         &self,
         st: &mut DraftState,
@@ -512,6 +584,7 @@ impl DraftHead {
         Ok(())
     }
 
+    #[cfg(test)]
     fn draft_chain<'e>(
         &self,
         st: &mut DraftState,
@@ -575,6 +648,200 @@ impl DraftHead {
             std::mem::swap(&mut hidden, &mut b.h);
         }
         st.buf.chain_hidden = hidden;
+        Ok(())
+    }
+
+    /// EAGLE-2 best-first draft tree of up to `max_nodes` drafted tokens and
+    /// depth at most `max_depth` after the newest verified position. Every
+    /// node's path probability is at least `node_floor`, and a tree is emitted
+    /// only when its expected accepted tokens (`sum path_prob`) reaches
+    /// `options.confidence`.
+    pub(crate) fn draft_tree<'e>(
+        &self,
+        st: &mut DraftState,
+        max_nodes: usize,
+        max_depth: usize,
+        embed: impl Fn(u32) -> &'e [f32],
+        out: &mut DraftTree,
+        simd: Simd,
+    ) -> Result<()> {
+        out.clear();
+        let max_nodes = max_nodes.min(MAX_TREE - 1);
+        let max_depth = max_depth.min(max_nodes);
+        if st.len == 0 || max_nodes == 0 || max_depth == 0 {
+            return Ok(());
+        }
+        if st.skip > 0 {
+            st.skip -= 1;
+            return Ok(());
+        }
+        self.draft_tree_inner(st, max_nodes, max_depth, embed, out, simd)?;
+        let backoff = st.options.backoff;
+        if out.drafted() == 0 {
+            st.failures += 1;
+            if backoff > 0 {
+                st.skip = (1_usize << (st.failures - 1).min(16)).min(backoff);
+            }
+        } else {
+            st.failures = 0;
+        }
+        Ok(())
+    }
+
+    /// Runs the transformer block + vocabulary head on the current `buf.attn`
+    /// and `parent_hidden`, writing the next hidden state into `buf.h` and
+    /// vocabulary logits into `buf.logits`.
+    fn block_and_logits(&self, st: &mut DraftState, parent_hidden: &[f32], simd: Simd) -> Result<()> {
+        let b = &mut st.buf;
+        b.projected.resize(DIM, 0.0);
+        self.o.linear(&b.attn, 1, &mut b.projected, &mut st.scratch, simd)?;
+        b.h.clear();
+        b.h.extend(parent_hidden.iter().zip(&b.projected).map(|(x, y)| x + y));
+        b.normed.resize(DIM, 0.0);
+        rms(&b.h, &mut b.normed);
+        b.gated.resize(FFN, 0.0);
+        let fused = self.w13.linear_glu(&b.normed, 1, &mut b.gated, &mut st.scratch, simd)?;
+        debug_assert!(fused, "1-row W13 GLU always uses the fused path");
+        self.w2.linear(&b.gated, 1, &mut b.projected, &mut st.scratch, simd)?;
+        for (x, y) in b.h.iter_mut().zip(&b.projected) {
+            *x += y;
+        }
+        kernels::rms_norm(&b.h, &mut b.normed, DIM, 1e-5, Some(&self.norm));
+        b.logits.resize(self.vocab.len(), 0.0);
+        self.head
+            .logits(&b.normed, &mut b.low, &mut b.logits, &mut st.scratch, simd)
+    }
+
+    fn draft_tree_inner<'e>(
+        &self,
+        st: &mut DraftState,
+        max_nodes: usize,
+        max_depth: usize,
+        embed: impl Fn(u32) -> &'e [f32],
+        out: &mut DraftTree,
+        simd: Simd,
+    ) -> Result<()> {
+        let base = st.len - 1;
+        let confidence = st.options.confidence;
+        let (node_floor, expand_floor) = if confidence >= 1.0 {
+            (1.0, 1.0)
+        } else if st.options.path_gate {
+            (confidence, confidence)
+        } else {
+            // Nodes above `node_floor` are worth verifying as leaves (zero extra
+            // draft-head steps); only nodes above `expand_floor` pay another
+            // draft-head expansion step.
+            (confidence * 0.50, confidence * 0.70)
+        };
+        let k = HEADS * HEAD_DIM;
+
+        let mut tree_hidden = std::mem::take(&mut st.buf.tree_hidden);
+        tree_hidden.resize(MAX_TREE * DIM, 0.0);
+        let mut tree_keys = std::mem::take(&mut st.buf.tree_keys);
+        tree_keys.resize(MAX_TREE * KV_WIDTH, 0.0);
+        let mut tree_values = std::mem::take(&mut st.buf.tree_values);
+        tree_values.resize(MAX_TREE * KV_WIDTH, 0.0);
+
+        // Root step (node 0): uses the cached query of the newest verified position.
+        st.buf.qkv.resize(QKV, 0.0);
+        st.buf.qkv[..k].copy_from_slice(&st.query);
+        st.buf.chain_keys.clear();
+        st.buf.chain_values.clear();
+        attend(st, base + 1, simd);
+        let mut root_in = std::mem::take(&mut st.buf.chain_hidden);
+        root_in.clear();
+        root_in.extend_from_slice(&st.hidden);
+        let res = self.block_and_logits(st, &root_in, simd);
+        st.buf.chain_hidden = root_in;
+        res?;
+        tree_hidden[..DIM].copy_from_slice(&st.buf.h);
+
+        let (top, top_n) = top_k_probabilities::<TREE_TOP_K>(&st.buf.logits, simd);
+        // (path_prob, parent, token, depth)
+        let mut frontier = [(0.0_f32, 0_u8, 0_u32, 0_u8); MAX_TREE * TREE_TOP_K];
+        let mut frontier_len = 0_usize;
+        for &(idx, prob) in &top[..top_n] {
+            if prob.is_finite() && prob >= node_floor {
+                frontier[frontier_len] = (prob, 0, self.vocab[idx], 1);
+                frontier_len += 1;
+            }
+        }
+        if frontier_len == 0 {
+            st.buf.tree_hidden = tree_hidden;
+            st.buf.tree_keys = tree_keys;
+            st.buf.tree_values = tree_values;
+            return Ok(());
+        }
+
+        out.len = 1;
+        out.parent[0] = 0;
+        out.depth[0] = 0;
+        out.mask[0] = 1;
+        let mut expected_accepted = 0.0_f32;
+        let max_len = 1 + max_nodes;
+
+        while out.len < max_len && frontier_len > 0 {
+            let mut best = 0;
+            for i in 1..frontier_len {
+                if frontier[i].0 > frontier[best].0 {
+                    best = i;
+                }
+            }
+            let (path_prob, parent, token, depth) = frontier[best];
+            frontier_len -= 1;
+            frontier[best] = frontier[frontier_len];
+
+            let u = out.len;
+            out.tokens[u] = token;
+            out.parent[u] = parent;
+            out.depth[u] = depth;
+            out.mask[u] = out.mask[parent as usize] | (1_u8 << u);
+            out.len += 1;
+            expected_accepted += path_prob;
+
+            if out.len >= max_len || (depth as usize) >= max_depth || path_prob < expand_floor {
+                continue;
+            }
+            // Expand node `u`: compute its QKV at `base + depth`, store its KV
+            // slot, attend over verified positions plus its ancestors (including
+            // `u`), and enqueue its highest-probability children.
+            let parent_h = &tree_hidden[parent as usize * DIM..(parent as usize + 1) * DIM];
+            self.qkv(st, 1, parent_h, |_| embed(token), base + depth as usize, simd)?;
+            let kv_at = u * KV_WIDTH..(u + 1) * KV_WIDTH;
+            tree_keys[kv_at.clone()].copy_from_slice(&st.buf.qkv[k..k + KV_WIDTH]);
+            tree_values[kv_at].copy_from_slice(&st.buf.qkv[k + KV_WIDTH..k + 2 * KV_WIDTH]);
+
+            st.buf.chain_keys.clear();
+            st.buf.chain_values.clear();
+            let mut m = out.mask[u] & !1_u8;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let at = a * KV_WIDTH..(a + 1) * KV_WIDTH;
+                st.buf.chain_keys.extend_from_slice(&tree_keys[at.clone()]);
+                st.buf.chain_values.extend_from_slice(&tree_values[at]);
+            }
+            attend(st, base + 1, simd);
+            self.block_and_logits(st, parent_h, simd)?;
+            tree_hidden[u * DIM..(u + 1) * DIM].copy_from_slice(&st.buf.h);
+
+            let (children, child_n) = top_k_probabilities::<TREE_TOP_K>(&st.buf.logits, simd);
+            for &(idx, p) in &children[..child_n] {
+                let child_prob = path_prob * p;
+                if child_prob.is_finite() && child_prob >= node_floor && frontier_len < frontier.len() {
+                    frontier[frontier_len] = (child_prob, u as u8, self.vocab[idx], depth + 1);
+                    frontier_len += 1;
+                }
+            }
+        }
+
+        st.buf.tree_hidden = tree_hidden;
+        st.buf.tree_keys = tree_keys;
+        st.buf.tree_values = tree_values;
+
+        if out.len <= 1 || !expected_accepted.is_finite() || expected_accepted < confidence {
+            out.clear();
+        }
         Ok(())
     }
 }
@@ -1128,5 +1395,55 @@ mod tests {
         let mut drafted = Vec::new();
         head.draft(&mut st, 4, |_| &emb, &mut drafted, Simd::Scalar).unwrap();
         assert!(drafted.is_empty(), "NaN logits must not draft tokens");
+
+        let mut tree = DraftTree::default();
+        head.draft_tree(&mut st, 7, 7, |_| &emb, &mut tree, Simd::Scalar)
+            .unwrap();
+        assert_eq!(tree.drafted(), 0, "NaN logits must not draft a tree");
+    }
+
+    #[test]
+    fn draft_tree_preserves_topology_and_matches_root_of_chain() {
+        let q = |o: usize, i: usize, seed: usize| {
+            let w: Vec<f32> = (0..o * i)
+                .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+                .collect();
+            QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+        };
+        let head = DraftHead {
+            layers: [0, 10, 21],
+            fc: q(DIM, 3 * DIM, 1),
+            qkv: q(QKV, 2 * DIM, 2),
+            o: q(DIM, HEADS * HEAD_DIM, 3),
+            w13: q(2 * FFN, DIM, 4),
+            w2: q(DIM, FFN, 5),
+            head: Head::Dense(q(16, DIM, 6)),
+            norm: vec![1.0; DIM],
+            vocab: (100..116).collect(),
+            inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        };
+        let mut opt = options(DraftKv::Q8, 0);
+        opt.confidence = 0.0;
+        let mut st = DraftState::new(opt);
+        let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
+        let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+        head.push_rows(&mut st, &[101], |_| &features, |_| &emb, Simd::Auto)
+            .unwrap();
+
+        let mut chain = Vec::new();
+        head.draft(&mut st, 4, |_| &emb, &mut chain, Simd::Auto).unwrap();
+        let mut tree = DraftTree::default();
+        head.draft_tree(&mut st, 7, 4, |_| &emb, &mut tree, Simd::Auto).unwrap();
+        assert_eq!(tree.len, 8, "confidence=0 should fill the full 8-node tree");
+        assert_eq!(tree.tokens[1], chain[0], "highest-probability root child matches chain");
+        assert_eq!(tree.mask[0], 1);
+        for r in 1..tree.len {
+            let p = tree.parent[r] as usize;
+            assert!(p < r, "node {r} parent {p} must precede it");
+            assert_eq!(tree.depth[r], tree.depth[p] + 1);
+            assert!(tree.depth[r] <= 4);
+            assert_eq!(tree.mask[r], tree.mask[p] | (1_u8 << r));
+            assert!(head.vocab.contains(&tree.tokens[r]));
+        }
     }
 }

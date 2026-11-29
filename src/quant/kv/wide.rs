@@ -24,6 +24,29 @@ pub(super) struct Queries {
     q1: [__m512; 8],
 }
 
+#[inline(always)]
+unsafe fn dup_half(q: &[f32], c: usize) -> __m512 {
+    unsafe {
+        let half = _mm256_castps_pd(_mm256_loadu_ps(q.as_ptr().add(8 * c)));
+        _mm512_castpd_ps(_mm512_broadcast_f64x4(half))
+    }
+}
+
+#[inline(always)]
+unsafe fn reduce_halves(x: __m512, y: __m512) -> __m512 {
+    unsafe { _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(x, y), _mm512_shuffle_f32x4::<0xDD>(x, y)) }
+}
+
+#[inline(always)]
+unsafe fn reduce_hadd(x: __m512, y: __m512) -> __m512 {
+    unsafe { _mm512_add_ps(_mm512_shuffle_ps::<0xDD>(x, y), _mm512_shuffle_ps::<0x88>(x, y)) }
+}
+
+#[inline(always)]
+unsafe fn reduce_pairs(t: [__m512; 4]) -> __m512 {
+    unsafe { reduce_hadd(reduce_halves(t[0], t[1]), reduce_halves(t[2], t[3])) }
+}
+
 impl Queries {
     /// Loads the 64-value queries `q0` and `q1`.
     ///
@@ -34,17 +57,13 @@ impl Queries {
         debug_assert!(q0.len() >= 64 && q1.len() >= 64);
         // SAFETY: 8 chunks of 8 values lie inside each 64-value query.
         unsafe {
-            let dup = |q: &[f32], c: usize| {
-                let half = _mm256_castps_pd(_mm256_loadu_ps(q.as_ptr().add(8 * c)));
-                _mm512_castpd_ps(_mm512_broadcast_f64x4(half))
-            };
             let mut queries = Self {
                 q0: [_mm512_setzero_ps(); 8],
                 q1: [_mm512_setzero_ps(); 8],
             };
             for c in 0..8 {
-                queries.q0[c] = dup(q0, c);
-                queries.q1[c] = dup(q1, c);
+                queries.q0[c] = dup_half(q0, c);
+                queries.q1[c] = dup_half(q1, c);
             }
             queries
         }
@@ -88,15 +107,9 @@ pub(super) unsafe fn qk8(keys: *const f32, q: &Queries) -> __m512 {
             *t1 = _mm512_add_ps(_mm512_add_ps(b[0], b[1]), _mm512_add_ps(b[2], b[3]));
         }
         // Halves: the low plus the high 128 bits of each key, keys 0-3 from
-        // the first two pairs and 4-7 from the last two.
-        let halves = |x: __m512, y: __m512| {
-            _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(x, y), _mm512_shuffle_f32x4::<0xDD>(x, y))
-        };
-        // Horizontal pair additions within 128-bit lanes (`haddps`).
-        let hadd =
-            |x: __m512, y: __m512| _mm512_add_ps(_mm512_shuffle_ps::<0xDD>(x, y), _mm512_shuffle_ps::<0x88>(x, y));
-        let pairs = |t: [__m512; 4]| hadd(halves(t[0], t[1]), halves(t[2], t[3]));
-        let sums = hadd(pairs(t[0]), pairs(t[1]));
+        // the first two pairs and 4-7 from the last two, then two horizontal
+        // pair additions within 128-bit lanes (`haddps`).
+        let sums = reduce_hadd(reduce_pairs(t[0]), reduce_pairs(t[1]));
         _mm512_permutexvar_ps(_mm512_loadu_si512(IDX.as_ptr().cast()), sums)
     }
 }
