@@ -128,12 +128,24 @@ impl Head {
         scratch: &mut Scratch,
         simd: Simd,
     ) -> Result<()> {
+        self.logits_rows(x, 1, low, logits, scratch, simd)
+    }
+
+    fn logits_rows(
+        &self,
+        x: &[f32],
+        rows: usize,
+        low: &mut Vec<f32>,
+        logits: &mut [f32],
+        scratch: &mut Scratch,
+        simd: Simd,
+    ) -> Result<()> {
         match self {
-            Self::Dense(w) => w.linear(x, 1, logits, scratch, simd),
+            Self::Dense(w) => w.linear(x, rows, logits, scratch, simd),
             Self::Factored { down, up, rank } => {
-                low.resize(*rank, 0.0);
-                down.linear(x, 1, low, scratch, simd)?;
-                up.linear(low, 1, logits, scratch, simd)
+                low.resize(rows * *rank, 0.0);
+                down.linear(x, rows, low, scratch, simd)?;
+                up.linear(low, rows, logits, scratch, simd)
             }
         }
     }
@@ -308,6 +320,19 @@ impl DraftState {
             buf: Buffers::default(),
         }
     }
+
+    /// Consumes one backoff skip when active and reports whether this state
+    /// has verified positions and is ready to draft on this step.
+    pub(crate) fn ready_to_draft(&mut self) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -329,6 +354,14 @@ struct Buffers {
     tree_keys: Vec<f32>,
     tree_values: Vec<f32>,
     scores: Vec<f32>,
+}
+
+/// Reusable scratch buffers for multi-page batched [`DraftHead`] updates and
+/// root-step drafting across continuous-batching rows.
+#[derive(Default)]
+pub(crate) struct BatchDraftScratch {
+    scratch: Scratch,
+    buf: Buffers,
 }
 
 fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
@@ -844,6 +877,292 @@ impl DraftHead {
         }
         Ok(())
     }
+
+    /// Record verified positions across several pages in one `fc` + `qkv`
+    /// weight pass: `tokens_per_page[p]` holds page `p`'s newly verified
+    /// tokens, and `features(p, r)` returns the 3-layer target features for
+    /// token `r` of page `p`.
+    pub(crate) fn push_rows_batch<'f, 'e>(
+        &self,
+        states: &mut [&mut DraftState],
+        tokens_per_page: &[&[u32]],
+        features: impl Fn(usize, usize) -> &'f [f32],
+        embedding: impl Fn(u32) -> &'e [f32],
+        work: &mut BatchDraftScratch,
+        simd: Simd,
+    ) -> Result<()> {
+        let pages = states.len();
+        debug_assert_eq!(pages, tokens_per_page.len());
+        let total_rows: usize = tokens_per_page.iter().map(|t| t.len()).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        if pages == 1 {
+            return self.push_rows(states[0], tokens_per_page[0], |r| features(0, r), embedding, simd);
+        }
+        let b = &mut work.buf;
+        b.fused_in.resize(total_rows * 3 * DIM, 0.0);
+        let mut flat_row = 0;
+        for (p, tokens) in tokens_per_page.iter().enumerate() {
+            for r in 0..tokens.len() {
+                let f = features(p, r);
+                ensure!(f.len() == 3 * DIM, "draft head feature shape");
+                for l in 0..3 {
+                    let at = (flat_row * 3 + l) * DIM;
+                    rms(&f[l * DIM..(l + 1) * DIM], &mut b.fused_in[at..at + DIM]);
+                }
+                flat_row += 1;
+            }
+        }
+        b.h.resize(total_rows * DIM, 0.0);
+        self.fc
+            .linear(&b.fused_in, total_rows, &mut b.h, &mut work.scratch, simd)?;
+        b.a.resize(total_rows * 2 * DIM, 0.0);
+        flat_row = 0;
+        for tokens in tokens_per_page {
+            for &tok in *tokens {
+                let a = &mut b.a[flat_row * 2 * DIM..(flat_row + 1) * 2 * DIM];
+                rms(embedding(tok), &mut a[..DIM]);
+                rms(&b.h[flat_row * DIM..(flat_row + 1) * DIM], &mut a[DIM..]);
+                flat_row += 1;
+            }
+        }
+        b.qkv.resize(total_rows * QKV, 0.0);
+        self.qkv.linear(&b.a, total_rows, &mut b.qkv, &mut work.scratch, simd)?;
+        let k = HEADS * HEAD_DIM;
+        let mut head = [0.0_f32; HEAD_DIM];
+        flat_row = 0;
+        for (p, tokens) in tokens_per_page.iter().enumerate() {
+            if tokens.is_empty() {
+                continue;
+            }
+            let st = &mut *states[p];
+            let base_pos = st.len;
+            for r in 0..tokens.len() {
+                let factors = self.rope_factors(base_pos + r);
+                for h_idx in 0..HEADS + KV_HEADS {
+                    let x = &mut b.qkv[flat_row * QKV + h_idx * HEAD_DIM..flat_row * QKV + (h_idx + 1) * HEAD_DIM];
+                    rms(x, &mut head);
+                    x.copy_from_slice(&head);
+                    Self::apply_rope(x, &factors);
+                }
+                let row_kv = &b.qkv[flat_row * QKV + k..][..2 * KV_WIDTH];
+                st.kv.push(&row_kv[..KV_WIDTH], &row_kv[KV_WIDTH..]);
+                flat_row += 1;
+            }
+            let last_flat = flat_row - 1;
+            st.query.copy_from_slice(&b.qkv[last_flat * QKV..last_flat * QKV + k]);
+            st.hidden.copy_from_slice(&b.h[last_flat * DIM..(last_flat + 1) * DIM]);
+            st.token = *tokens.last().unwrap();
+            st.len += tokens.len();
+        }
+        Ok(())
+    }
+
+    /// Evaluates the root draft step for `states` in one shared attention
+    /// barrier and one multi-row weight pass (`O`, `W13 GLU`, `W2`, `Head`),
+    /// leaving row `p`'s root hidden state in `work.buf.h[p * DIM..]` and root
+    /// logits in `work.buf.logits[p * vocab_len..]`.
+    pub(crate) fn draft_roots_batch(
+        &self,
+        states: &[&DraftState],
+        work: &mut BatchDraftScratch,
+        simd: Simd,
+    ) -> Result<()> {
+        let rows = states.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let b = &mut work.buf;
+        attend_roots_batch(states, b, simd);
+        b.projected.resize(rows * DIM, 0.0);
+        self.o
+            .linear(&b.attn, rows, &mut b.projected, &mut work.scratch, simd)?;
+        b.h.resize(rows * DIM, 0.0);
+        for (p, st) in states.iter().enumerate() {
+            let at = p * DIM..(p + 1) * DIM;
+            for ((dst, &x), &y) in b.h[at.clone()].iter_mut().zip(&st.hidden).zip(&b.projected[at]) {
+                *dst = x + y;
+            }
+        }
+        b.normed.resize(rows * DIM, 0.0);
+        for p in 0..rows {
+            let at = p * DIM..(p + 1) * DIM;
+            rms(&b.h[at.clone()], &mut b.normed[at]);
+        }
+        b.gated.resize(rows * FFN, 0.0);
+        let fused = self
+            .w13
+            .linear_glu(&b.normed, rows, &mut b.gated, &mut work.scratch, simd)?;
+        debug_assert!(fused, "batch root W13 GLU uses fused path for <= 8 rows");
+        self.w2
+            .linear(&b.gated, rows, &mut b.projected, &mut work.scratch, simd)?;
+        for (x, y) in b.h.iter_mut().zip(&b.projected) {
+            *x += y;
+        }
+        kernels::rms_norm(&b.h, &mut b.normed, DIM, 1e-5, Some(&self.norm));
+        b.logits.resize(rows * self.vocab.len(), 0.0);
+        self.head
+            .logits_rows(&b.normed, rows, &mut b.low, &mut b.logits, &mut work.scratch, simd)
+    }
+
+    /// Builds one page's draft tree starting from its precomputed root hidden
+    /// state (`root_h`, `DIM`) and root logits (`root_logits`, `vocab_len`)
+    /// produced by [`DraftHead::draft_roots_batch`], updating `st`'s backoff
+    /// state identically to [`DraftHead::draft_tree`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_tree_from_root<'e>(
+        &self,
+        st: &mut DraftState,
+        root_h: &[f32],
+        root_logits: &[f32],
+        max_nodes: usize,
+        max_depth: usize,
+        embed: impl Fn(u32) -> &'e [f32],
+        out: &mut DraftTree,
+        simd: Simd,
+    ) -> Result<()> {
+        out.clear();
+        let max_nodes = max_nodes.min(MAX_TREE - 1);
+        let max_depth = max_depth.min(max_nodes);
+        if st.len == 0 || max_nodes == 0 || max_depth == 0 {
+            return Ok(());
+        }
+        let base = st.len - 1;
+        let confidence = st.options.confidence;
+        let (node_floor, expand_floor) = if confidence >= 1.0 {
+            (1.0, 1.0)
+        } else if st.options.path_gate {
+            (confidence, confidence)
+        } else {
+            (confidence * 0.50, confidence * 0.70)
+        };
+        let (top, top_n) = top_k_probabilities::<TREE_TOP_K>(root_logits, simd);
+        let mut frontier = [(0.0_f32, 0_u8, 0_u32, 0_u8); MAX_TREE * TREE_TOP_K];
+        let mut frontier_len = 0_usize;
+        for &(idx, prob) in &top[..top_n] {
+            if prob.is_finite() && prob >= node_floor {
+                frontier[frontier_len] = (prob, 0, self.vocab[idx], 1);
+                frontier_len += 1;
+            }
+        }
+        if frontier_len > 0 {
+            let max_len = 1 + max_nodes;
+            out.len = 1;
+            out.parent[0] = 0;
+            out.depth[0] = 0;
+            out.mask[0] = 1;
+            let mut expected_accepted = 0.0_f32;
+            // Fast path when only 1 draft node is allowed: zero extra DraftHead steps.
+            if max_len == 2 || max_depth == 1 {
+                while out.len < max_len && frontier_len > 0 {
+                    let mut best = 0;
+                    for i in 1..frontier_len {
+                        if frontier[i].0 > frontier[best].0 {
+                            best = i;
+                        }
+                    }
+                    let (path_prob, parent, token, depth) = frontier[best];
+                    frontier_len -= 1;
+                    frontier[best] = frontier[frontier_len];
+                    let u = out.len;
+                    out.tokens[u] = token;
+                    out.parent[u] = parent;
+                    out.depth[u] = depth;
+                    out.mask[u] = out.mask[parent as usize] | (1_u8 << u);
+                    out.len += 1;
+                    expected_accepted += path_prob;
+                }
+            } else {
+                let k = HEADS * HEAD_DIM;
+                let mut tree_hidden = std::mem::take(&mut st.buf.tree_hidden);
+                tree_hidden.resize(MAX_TREE * DIM, 0.0);
+                tree_hidden[..DIM].copy_from_slice(root_h);
+                let mut tree_keys = std::mem::take(&mut st.buf.tree_keys);
+                tree_keys.resize(MAX_TREE * KV_WIDTH, 0.0);
+                let mut tree_values = std::mem::take(&mut st.buf.tree_values);
+                tree_values.resize(MAX_TREE * KV_WIDTH, 0.0);
+
+                while out.len < max_len && frontier_len > 0 {
+                    let mut best = 0;
+                    for i in 1..frontier_len {
+                        if frontier[i].0 > frontier[best].0 {
+                            best = i;
+                        }
+                    }
+                    let (path_prob, parent, token, depth) = frontier[best];
+                    frontier_len -= 1;
+                    frontier[best] = frontier[frontier_len];
+
+                    let u = out.len;
+                    out.tokens[u] = token;
+                    out.parent[u] = parent;
+                    out.depth[u] = depth;
+                    out.mask[u] = out.mask[parent as usize] | (1_u8 << u);
+                    out.len += 1;
+                    expected_accepted += path_prob;
+
+                    if out.len >= max_len || (depth as usize) >= max_depth || path_prob < expand_floor {
+                        continue;
+                    }
+                    let parent_h = &tree_hidden[parent as usize * DIM..(parent as usize + 1) * DIM];
+                    self.qkv(st, 1, parent_h, |_| embed(token), base + depth as usize, simd)?;
+                    let kv_at = u * KV_WIDTH..(u + 1) * KV_WIDTH;
+                    tree_keys[kv_at.clone()].copy_from_slice(&st.buf.qkv[k..k + KV_WIDTH]);
+                    tree_values[kv_at].copy_from_slice(&st.buf.qkv[k + KV_WIDTH..k + 2 * KV_WIDTH]);
+
+                    st.buf.chain_keys.clear();
+                    st.buf.chain_values.clear();
+                    let mut m = out.mask[u] & !1_u8;
+                    while m != 0 {
+                        let a = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        let at = a * KV_WIDTH..(a + 1) * KV_WIDTH;
+                        st.buf.chain_keys.extend_from_slice(&tree_keys[at.clone()]);
+                        st.buf.chain_values.extend_from_slice(&tree_values[at]);
+                    }
+                    attend(st, base + 1, simd);
+                    self.block_and_logits(st, parent_h, simd)?;
+                    tree_hidden[u * DIM..(u + 1) * DIM].copy_from_slice(&st.buf.h);
+
+                    let (children, child_n) = top_k_probabilities::<TREE_TOP_K>(&st.buf.logits, simd);
+                    for &(idx, p) in &children[..child_n] {
+                        let child_prob = path_prob * p;
+                        if child_prob.is_finite() && child_prob >= node_floor && frontier_len < frontier.len() {
+                            frontier[frontier_len] = (child_prob, u as u8, self.vocab[idx], depth + 1);
+                            frontier_len += 1;
+                        }
+                    }
+                }
+                st.buf.tree_hidden = tree_hidden;
+                st.buf.tree_keys = tree_keys;
+                st.buf.tree_values = tree_values;
+            }
+            if out.len <= 1 || !expected_accepted.is_finite() || expected_accepted < confidence {
+                out.clear();
+            }
+        }
+        let backoff = st.options.backoff;
+        if out.drafted() == 0 {
+            st.failures += 1;
+            if backoff > 0 {
+                st.skip = (1_usize << (st.failures - 1).min(16)).min(backoff);
+            }
+        } else {
+            st.failures = 0;
+        }
+        Ok(())
+    }
+
+    /// Returns `(root_hidden, root_logits)` slices for page `p` from a prior
+    /// [`DraftHead::draft_roots_batch`] call.
+    pub(crate) fn batch_root_outputs<'a>(&self, work: &'a BatchDraftScratch, p: usize) -> (&'a [f32], &'a [f32]) {
+        let v = self.vocab.len();
+        (
+            &work.buf.h[p * DIM..(p + 1) * DIM],
+            &work.buf.logits[p * v..(p + 1) * v],
+        )
+    }
 }
 
 /// Attention of the current query (`buf.qkv` queries) over the first
@@ -933,6 +1252,98 @@ fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
             });
         }
     }
+}
+
+/// Root-step attention across `states` (`1..=MAX_TREE` pages) in one
+/// `team::for_each(states.len() * KV_HEADS, ...)` barrier, writing each page's
+/// `HEADS * HEAD_DIM` output into `b.attn`.
+fn attend_roots_batch(states: &[&DraftState], b: &mut Buffers, simd: Simd) {
+    let pages = states.len();
+    let mut starts = [0_usize; MAX_TREE];
+    let mut totals = [0_usize; MAX_TREE];
+    let mut score_off = [0_usize; MAX_TREE];
+    let mut total_scores = 0_usize;
+    for (p, st) in states.iter().enumerate() {
+        let bases = st.len;
+        let start = match st.options.window {
+            0 => 0,
+            window => bases.saturating_sub(window),
+        };
+        let n = bases - start;
+        starts[p] = start;
+        totals[p] = n;
+        score_off[p] = total_scores;
+        total_scores += HEADS * n;
+    }
+    b.attn.clear();
+    b.attn.resize(pages * HEADS * HEAD_DIM, 0.0);
+    b.scores.resize(total_scores, 0.0);
+    let out = crate::team::SharedMut::new(&mut b.attn);
+    let scores = crate::team::SharedMut::new(&mut b.scores);
+    let dot = kernels::dot_kernel(simd.resolved());
+    let axpy = kernels::axpy_kernel(simd.resolved());
+    let scale = (HEAD_DIM as f32).sqrt().recip();
+    let q8_kernel = q8_group_kernel(simd);
+    crate::team::for_each(pages * KV_HEADS, |task| {
+        let (p, g) = (task / KV_HEADS, task % KV_HEADS);
+        let st = states[p];
+        let start = starts[p];
+        let bases = st.len;
+        let n = totals[p];
+        let q = &st.query[..HEADS * HEAD_DIM];
+        let out_base = p * HEADS * HEAD_DIM;
+        let sc_base = score_off[p];
+        match &st.kv {
+            Kv::F32 { keys, values } => {
+                for h in [2 * g, 2 * g + 1] {
+                    // SAFETY: (p, h)'s scores and outputs are disjoint per task.
+                    let (s, o) = unsafe {
+                        (
+                            scores.slice(sc_base + h * n, n),
+                            out.slice(out_base + h * HEAD_DIM, HEAD_DIM),
+                        )
+                    };
+                    let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                    let mut max = f32::NEG_INFINITY;
+                    for (t, s) in s.iter_mut().enumerate() {
+                        let k = &keys[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        *s = dot(qh, k) * scale;
+                        max = max.max(*s);
+                    }
+                    let mut sum = 0.0;
+                    for s in s.iter_mut() {
+                        *s = (*s - max).exp();
+                        sum += *s;
+                    }
+                    for (t, &prob) in s.iter().enumerate() {
+                        let v = &values[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        axpy(prob / sum, v, o);
+                    }
+                }
+            }
+            Kv::Q8(kv) => {
+                let rows = start * HEAD_DIM..bases * HEAD_DIM;
+                let job = GroupJob {
+                    q: &q[2 * g * HEAD_DIM..(2 * g + 2) * HEAD_DIM],
+                    keys: &kv.keys[g][rows.clone()],
+                    key_scales: &kv.key_scales[g][start..bases],
+                    values: &kv.values[g][rows],
+                    value_scales: &kv.value_scales[g][start..bases],
+                    chain_keys: &[],
+                    chain_values: &[],
+                    group: g,
+                };
+                // SAFETY: (p, g)'s two heads' scores and outputs are disjoint per task.
+                let (s, o) = unsafe {
+                    (
+                        scores.slice(sc_base + 2 * g * n, 2 * n),
+                        out.slice(out_base + 2 * g * HEAD_DIM, 2 * HEAD_DIM),
+                    )
+                };
+                q8_kernel(&job, s, o);
+            }
+        }
+    });
 }
 
 /// One KV group's inputs to [`group_q8`].
@@ -1445,5 +1856,54 @@ mod tests {
             assert_eq!(tree.mask[r], tree.mask[p] | (1_u8 << r));
             assert!(head.vocab.contains(&tree.tokens[r]));
         }
+
+        // Batched push_rows_batch + draft_roots_batch + draft_tree_from_root
+        // must match per-page push_rows + draft_tree across heterogeneous pages.
+        let features2: Vec<f32> = (0..3 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
+        let emb2: Vec<f32> = (0..DIM).map(|i| ((i * 11 + 3) % 29) as f32 * 0.04 - 0.5).collect();
+        let mut s1 = DraftState::new(opt);
+        let mut s2 = DraftState::new(opt);
+        head.push_rows(&mut s1, &[101], |_| &features, |_| &emb, Simd::Auto)
+            .unwrap();
+        head.push_rows(&mut s2, &[102], |_| &features2, |_| &emb2, Simd::Auto)
+            .unwrap();
+        let mut t1_ref = DraftTree::default();
+        let mut t2_ref = DraftTree::default();
+        head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+            .unwrap();
+        head.draft_tree(&mut s2, 3, 3, |_| &emb2, &mut t2_ref, Simd::Auto)
+            .unwrap();
+
+        let mut b1 = DraftState::new(opt);
+        let mut b2 = DraftState::new(opt);
+        let mut work = BatchDraftScratch::default();
+        {
+            let mut states = [&mut b1, &mut b2];
+            let toks: [&[u32]; 2] = [&[101], &[102]];
+            head.push_rows_batch(
+                &mut states,
+                &toks,
+                |p, _| if p == 0 { &features } else { &features2 },
+                |t| if t == 101 { &emb } else { &emb2 },
+                &mut work,
+                Simd::Auto,
+            )
+            .unwrap();
+        }
+        head.draft_roots_batch(&[&b1, &b2], &mut work, Simd::Auto).unwrap();
+        let mut t1_bat = DraftTree::default();
+        let mut t2_bat = DraftTree::default();
+        let (h0, l0) = head.batch_root_outputs(&work, 0);
+        head.draft_tree_from_root(&mut b1, h0, l0, 3, 3, |_| &emb, &mut t1_bat, Simd::Auto)
+            .unwrap();
+        let (h1, l1) = head.batch_root_outputs(&work, 1);
+        head.draft_tree_from_root(&mut b2, h1, l1, 3, 3, |_| &emb2, &mut t2_bat, Simd::Auto)
+            .unwrap();
+        assert_eq!(t1_bat.len, t1_ref.len);
+        assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);
+        assert_eq!(t1_bat.mask[..t1_bat.len], t1_ref.mask[..t1_ref.len]);
+        assert_eq!(t2_bat.len, t2_ref.len);
+        assert_eq!(t2_bat.tokens[1..t2_bat.len], t2_ref.tokens[1..t2_ref.len]);
+        assert_eq!(t2_bat.mask[..t2_bat.len], t2_ref.mask[..t2_ref.len]);
     }
 }

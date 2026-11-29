@@ -91,6 +91,9 @@ pub(super) struct Rows<'r, F> {
     /// Persistent decode team held across consecutive joint decode steps and
     /// released before any inline prefill (`start`).
     team: Option<DecodeTeam<'r>>,
+    /// Reusable multi-page scratch for batched [`crate::draft_head::DraftHead`]
+    /// updates and root drafting.
+    draft_batch: crate::draft_head::BatchDraftScratch,
 }
 
 impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
@@ -122,6 +125,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             selected: Vec::with_capacity(rows),
             alone: None,
             team: None,
+            draft_batch: crate::draft_head::BatchDraftScratch::default(),
         }
     }
 }
@@ -234,71 +238,168 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 let mut base_positions = [0_usize; crate::head_screen::MAX_ROWS];
                 let mut total_rows = 0_usize;
 
+                // 1. Batch `DraftHead::push_rows` across all active pages with
+                // pending verified features in one `fc` + `qkv` weight pass.
+                if let Some(h) = head {
+                    let mut taken: [Option<crate::draft_head::DraftState>; crate::head_screen::MAX_ROWS] =
+                        Default::default();
+                    let mut feed_pages = [0_usize; crate::head_screen::MAX_ROWS];
+                    let mut feed_count = 0_usize;
+                    for &page in pages {
+                        let row = self.rows[page].as_mut().context("a decoding page has a row")?;
+                        if let Some(spec) = row.spec.as_mut()
+                            && !spec.fed.is_empty()
+                            && let Some(st) = spec.head_state.take()
+                        {
+                            taken[feed_count] = Some(st);
+                            feed_pages[feed_count] = page;
+                            feed_count += 1;
+                        }
+                    }
+                    if feed_count > 0 {
+                        let mut state_refs: Vec<&mut crate::draft_head::DraftState> = Vec::with_capacity(feed_count);
+                        for slot in &mut taken[..feed_count] {
+                            state_refs.push(slot.as_mut().unwrap());
+                        }
+                        let mut tok_slices: [&[u32]; crate::head_screen::MAX_ROWS] =
+                            [&[]; crate::head_screen::MAX_ROWS];
+                        let mut sess_idx = [0_usize; crate::head_screen::MAX_ROWS];
+                        for i in 0..feed_count {
+                            let row = self.rows[feed_pages[i]].as_ref().unwrap();
+                            sess_idx[i] = row.session;
+                            tok_slices[i] = &row.spec.as_ref().unwrap().fed;
+                        }
+                        let rows_ref = &self.rows;
+                        let sessions_ref = &self.sessions;
+                        let model = &runner.model;
+                        let res = h.push_rows_batch(
+                            &mut state_refs,
+                            &tok_slices[..feed_count],
+                            |p, r| {
+                                let row = rows_ref[feed_pages[p]].as_ref().unwrap();
+                                let fed_row = row.spec.as_ref().unwrap().fed_rows[r];
+                                sessions_ref[sess_idx[p]].features().expect("captured").row(fed_row)
+                            },
+                            |t| model.embedding_row(t),
+                            &mut self.draft_batch,
+                            simd,
+                        );
+                        drop(state_refs);
+                        for i in 0..feed_count {
+                            let spec = self.rows[feed_pages[i]].as_mut().unwrap().spec.as_mut().unwrap();
+                            spec.head_state = taken[i].take();
+                            if res.is_ok() {
+                                spec.fed.clear();
+                                spec.fed_rows.clear();
+                            }
+                        }
+                        res?;
+                    }
+                }
+
+                // 2. Run n-gram drafts first; collect pages that want the
+                // trained draft head and batch their root step in one pass.
+                let mut ngram_used = [false; crate::head_screen::MAX_ROWS];
+                let mut head_root_slot = [None; crate::head_screen::MAX_ROWS];
+                let mut root_pages = [0_usize; crate::head_screen::MAX_ROWS];
+                let mut root_count = 0_usize;
                 for (p, &page) in pages.iter().enumerate() {
                     let row = self.rows[page].as_mut().context("a decoding page has a row")?;
                     let session = &self.sessions[row.session];
                     base_lens[p] = session.len;
                     base_positions[p] = session.next_position;
+                    if let Some(spec) = row.spec.as_mut() {
+                        let pages_left = pages.len() - p;
+                        let max_share = remaining_extra.div_ceil(pages_left).min(max_draft);
+                        let rem_budget = row.generation.max_new_tokens.saturating_sub(row.generation.len() + 1);
+                        let rem_cache = session.remaining_capacity().saturating_sub(1);
+                        let cap_depth = rem_budget.min(max_share.min(rem_cache));
+                        spec.draft_buf.clear();
+                        spec.tree.clear();
+                        if cap_depth > 0 {
+                            use crate::config::Drafter;
+                            if drafter != Drafter::Head || head.is_none() {
+                                spec.ngram.propose(
+                                    &row.generation.tokens,
+                                    cap_depth,
+                                    history.as_deref(),
+                                    &mut spec.draft_buf,
+                                );
+                            }
+                            if !spec.draft_buf.is_empty() {
+                                ngram_used[p] = true;
+                            } else if drafter != Drafter::Ngram
+                                && head.is_some()
+                                && let Some(st) = spec.head_state.as_mut()
+                                && st.ready_to_draft()
+                            {
+                                head_root_slot[p] = Some(root_count);
+                                root_pages[root_count] = page;
+                                root_count += 1;
+                            }
+                        }
+                    }
+                }
+                if root_count > 0
+                    && let Some(h) = head
+                {
+                    let mut state_refs: Vec<&crate::draft_head::DraftState> = Vec::with_capacity(root_count);
+                    for &page in &root_pages[..root_count] {
+                        let st = self.rows[page]
+                            .as_ref()
+                            .unwrap()
+                            .spec
+                            .as_ref()
+                            .unwrap()
+                            .head_state
+                            .as_ref()
+                            .unwrap();
+                        state_refs.push(st);
+                    }
+                    h.draft_roots_batch(&state_refs, &mut self.draft_batch, simd)?;
+                }
+
+                // 3. Finalize each page's draft tree with dynamic slot rollover
+                // and pack into the joint verification arrays.
+                for (p, &page) in pages.iter().enumerate() {
+                    let row = self.rows[page].as_mut().context("a decoding page has a row")?;
+                    let session = &self.sessions[row.session];
                     let root_token = row.generation.last();
                     if let Some(spec) = row.spec.as_mut() {
-                        if let (Some(h), Some(state)) = (head, spec.head_state.as_mut())
-                            && !spec.fed.is_empty()
-                        {
-                            let features = session.features().expect("captured");
-                            let model = &runner.model;
-                            h.push_rows(
-                                state,
-                                &spec.fed,
-                                |r| features.row(spec.fed_rows[r]),
-                                |t| model.embedding_row(t),
-                                simd,
-                            )?;
-                            spec.fed.clear();
-                            spec.fed_rows.clear();
-                        }
                         let pages_left = pages.len() - p;
                         let share = remaining_extra.div_ceil(pages_left).min(max_draft);
                         let rem_budget = row.generation.max_new_tokens.saturating_sub(row.generation.len() + 1);
                         let rem_cache = session.remaining_capacity().saturating_sub(1);
                         let tree_nodes = share.min(rem_cache);
                         let tree_depth = rem_budget.min(tree_nodes);
-                        spec.draft_buf.clear();
-                        spec.tree.clear();
-                        if tree_depth > 0 {
-                            use crate::config::Drafter;
-                            if drafter != Drafter::Head || head.is_none() {
-                                spec.ngram.propose(
-                                    &row.generation.tokens,
-                                    tree_depth,
-                                    history.as_deref(),
-                                    &mut spec.draft_buf,
-                                );
+                        if ngram_used[p] && tree_depth > 0 {
+                            let k = spec.draft_buf.len().min(tree_depth);
+                            spec.tree.len = 1 + k;
+                            spec.tree.parent[0] = 0;
+                            spec.tree.depth[0] = 0;
+                            spec.tree.mask[0] = 1;
+                            for j in 1..=k {
+                                spec.tree.tokens[j] = spec.draft_buf[j - 1];
+                                spec.tree.parent[j] = (j - 1) as u8;
+                                spec.tree.depth[j] = j as u8;
+                                spec.tree.mask[j] = ((1_u16 << (j + 1)) - 1) as u8;
                             }
-                            if !spec.draft_buf.is_empty() {
-                                let k = spec.draft_buf.len();
-                                spec.tree.len = 1 + k;
-                                spec.tree.parent[0] = 0;
-                                spec.tree.depth[0] = 0;
-                                spec.tree.mask[0] = 1;
-                                for j in 1..=k {
-                                    spec.tree.tokens[j] = spec.draft_buf[j - 1];
-                                    spec.tree.parent[j] = (j - 1) as u8;
-                                    spec.tree.depth[j] = j as u8;
-                                    spec.tree.mask[j] = ((1_u16 << (j + 1)) - 1) as u8;
-                                }
-                            } else if drafter != Drafter::Ngram
-                                && let (Some(h), Some(state)) = (head, spec.head_state.as_mut())
-                            {
-                                let model = &runner.model;
-                                h.draft_tree(
-                                    state,
-                                    tree_nodes,
-                                    tree_depth,
-                                    |t| model.embedding_row(t),
-                                    &mut spec.tree,
-                                    simd,
-                                )?;
-                            }
+                        } else if let (Some(slot), Some(h), Some(state)) =
+                            (head_root_slot[p], head, spec.head_state.as_mut())
+                            && tree_depth > 0
+                        {
+                            let (root_h, root_logits) = h.batch_root_outputs(&self.draft_batch, slot);
+                            let model = &runner.model;
+                            h.draft_tree_from_root(
+                                state,
+                                root_h,
+                                root_logits,
+                                tree_nodes,
+                                tree_depth,
+                                |t| model.embedding_row(t),
+                                &mut spec.tree,
+                                simd,
+                            )?;
                         }
                         if spec.tree.drafted() == 0 {
                             spec.tree.len = 1;
