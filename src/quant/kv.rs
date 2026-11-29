@@ -1749,6 +1749,341 @@ impl SplitPrefix {
             });
         }
     }
+
+    /// Decodes speculative draft trees across `1..=MAX_ROWS` independent split
+    /// caches (`row_counts[p]` rows for `caches[p]`, total rows `<= MAX_ROWS`)
+    /// in a single `team::for_each` barrier per layer. Every row's output is
+    /// bitwise identical to calling [`SplitPrefix::attention_decode_tree`] on
+    /// its cache alone.
+    #[allow(clippy::needless_range_loop)]
+    pub fn attention_decode_batch_trees(
+        caches: &[&SplitPrefix],
+        q: &[f32],
+        row_counts: &[usize],
+        masks: &[u8],
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: Simd,
+    ) {
+        let pages = caches.len();
+        assert!((1..=MAX_ROWS).contains(&pages) && row_counts.len() == pages);
+        let first = caches[0];
+        let width = first.heads * 64;
+        let total_rows: usize = row_counts.iter().sum();
+        assert!((1..=MAX_ROWS).contains(&total_rows));
+        assert_eq!(masks.len(), total_rows);
+        assert_eq!(q.len(), total_rows * width);
+        assert_eq!(output.len(), q.len());
+        assert_eq!(sinks.len(), first.heads);
+        let uniform = caches
+            .iter()
+            .all(|c| c.heads == first.heads && c.kv_heads == first.kv_heads && c.rotated == first.rotated);
+        let selected = simd.resolved();
+        #[cfg(target_arch = "x86_64")]
+        let vector =
+            selected != Simd::Scalar && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+        #[cfg(target_arch = "aarch64")]
+        let vector = selected == Simd::Neon;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let vector = false;
+
+        if !uniform || !vector || pages == 1 {
+            let mut off = 0;
+            for (p, &cache) in caches.iter().enumerate() {
+                let n = row_counts[p];
+                cache.attention_decode_tree(
+                    &q[off * width..(off + n) * width],
+                    n,
+                    &masks[off..off + n],
+                    sinks,
+                    &mut output[off * width..(off + n) * width],
+                    simd,
+                );
+                off += n;
+            }
+            return;
+        }
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            #[cfg(target_arch = "x86_64")]
+            let wide = kernels::wide_rows(simd);
+            #[cfg(not(target_arch = "x86_64"))]
+            let wide = false;
+            let groups = first.kv_heads;
+            let mut row_off = [0_usize; MAX_ROWS];
+            let mut page_base = [0_usize; MAX_ROWS];
+            let mut page_linear = [false; MAX_ROWS];
+            let mut page_batched = [false; MAX_ROWS];
+            let mut page_chunks = [0_usize; MAX_ROWS];
+            let mut page_per_chunk = [0_usize; MAX_ROWS];
+            let mut task_start = [0_usize; MAX_ROWS];
+            let mut parts_start = [0_usize; MAX_ROWS];
+            let mut ancestors = [[0_u8; MAX_ROWS]; MAX_ROWS];
+            let mut row_totals = [0_usize; MAX_ROWS];
+
+            let mut off = 0;
+            let mut total_tasks = 0;
+            let mut total_parts = 0;
+            for p in 0..pages {
+                let cache = caches[p];
+                let n = row_counts[p];
+                assert!((1..=MAX_ROWS).contains(&n) && n <= cache.tail_len.max(1));
+                row_off[p] = off;
+                let last = cache.prefix_len + cache.tail_len;
+                let base = last - n;
+                page_base[p] = base;
+                let valid_bits = if n == 8 { u8::MAX } else { (1_u8 << n) - 1 };
+                let mut linear = true;
+                for i in 0..n {
+                    let m = masks[off + i];
+                    assert!(
+                        (m & !valid_bits) == 0 && ((m >> i) & 1) != 0,
+                        "invalid tree mask {m:#x} for page {p} row {i} of {n}"
+                    );
+                    if m != ((1_u16 << (i + 1)) - 1) as u8 {
+                        linear = false;
+                    }
+                    let (anc, count) = unpack_mask(m);
+                    ancestors[off + i] = anc;
+                    row_totals[off + i] = base + count;
+                }
+                page_linear[p] = linear;
+                let partition = |total: usize| {
+                    let tiles = total.div_ceil(TILE);
+                    let chunks = cache.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+                    (chunks, tiles.div_ceil(chunks))
+                };
+                let key = partition(row_totals[off]);
+                let same_partition = (1..n).all(|i| partition(row_totals[off + i]) == key);
+                if same_partition {
+                    let (chunks, per_chunk) = key;
+                    page_batched[p] = true;
+                    page_chunks[p] = chunks;
+                    page_per_chunk[p] = per_chunk;
+                    task_start[p] = total_tasks;
+                    parts_start[p] = total_parts;
+                    total_tasks += groups * chunks;
+                    total_parts += n * groups * chunks;
+                }
+                off += n;
+            }
+
+            first.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
+                if total_tasks > 0 {
+                    VERIFY_PARTS.with(|cell| {
+                        let mut parts_buf = cell.borrow_mut();
+                        if parts_buf.len() < total_parts {
+                            parts_buf.resize(total_parts, Partial::EMPTY);
+                        }
+                        let parts = &mut parts_buf[..total_parts];
+                        let shared = crate::team::SharedMut::new(parts);
+                        crate::team::for_each(total_tasks, |task| {
+                            let mut p = 0;
+                            while p < pages {
+                                if page_batched[p] && task < task_start[p] + groups * page_chunks[p] {
+                                    break;
+                                }
+                                p += 1;
+                            }
+                            let cache = caches[p];
+                            let n = row_counts[p];
+                            let roff = row_off[p];
+                            let chunks = page_chunks[p];
+                            let per_chunk = page_per_chunk[p];
+                            let local_task = task - task_start[p];
+                            let (g, chunk) = (local_task / chunks, local_task % chunks);
+                            let chunk_start = chunk * per_chunk * TILE;
+                            let chunk_limit = (chunk + 1) * per_chunk * TILE;
+                            if n == 1 {
+                                let total = row_totals[roff];
+                                let qbase = roff * width;
+                                let span = Span {
+                                    prefix_len: cache.prefix_len,
+                                    group: g,
+                                    tail_base: g * cache.tail_capacity,
+                                    start: chunk_start.min(total),
+                                    end: chunk_limit.min(total),
+                                    q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                    q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                                };
+                                // SAFETY: disjoint element owned by this task.
+                                let part = unsafe { &mut shared.slice(parts_start[p] + g * chunks + chunk, 1)[0] };
+                                // SAFETY: native vector ISA checked above; span fits stores.
+                                unsafe {
+                                    match (&cache.records, &cache.tail) {
+                                        (Records::F32(d), Records::F32(t)) => pair_entry(
+                                            &F32Rec::<RECORD>(d),
+                                            &F32Rec::<TAIL_RECORD>(t),
+                                            &span,
+                                            part,
+                                            cache.fast_exp,
+                                            wide,
+                                        ),
+                                        (Records::Q8 { codes, scales }, Records::Q8 { codes: tc, scales: ts }) => {
+                                            pair_entry(
+                                                &Q8Rec::<RECORD> { codes, scales },
+                                                &Q8Rec::<TAIL_RECORD> { codes: tc, scales: ts },
+                                                &span,
+                                                part,
+                                                cache.fast_exp,
+                                                wide,
+                                            )
+                                        }
+                                        (Records::Q16 { codes, scales }, Records::Q16 { codes: tc, scales: ts }) => {
+                                            pair_entry(
+                                                &Q16Rec::<RECORD> { codes, scales },
+                                                &Q16Rec::<TAIL_RECORD> { codes: tc, scales: ts },
+                                                &span,
+                                                part,
+                                                cache.fast_exp,
+                                                wide,
+                                            )
+                                        }
+                                        (Records::Q4 { codes, scales }, Records::Q4 { codes: tc, scales: ts }) => {
+                                            pair_entry(
+                                                &Q4Rec::<RECORD> { codes, scales },
+                                                &Q4Rec::<TAIL_RECORD> { codes: tc, scales: ts },
+                                                &span,
+                                                part,
+                                                cache.fast_exp,
+                                                wide,
+                                            )
+                                        }
+                                        _ => unreachable!("tail storage matches the prefix"),
+                                    }
+                                }
+                                return;
+                            }
+                            let mut local = [Partial::EMPTY; MAX_ROWS];
+                            if page_linear[p] {
+                                let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                                    let row = roff + i.min(n - 1);
+                                    let t = row_totals[row];
+                                    let qbase = row * width;
+                                    Span {
+                                        prefix_len: cache.prefix_len,
+                                        group: g,
+                                        tail_base: g * cache.tail_capacity,
+                                        start: chunk_start.min(t),
+                                        end: chunk_limit.min(t),
+                                        q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                        q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                                    }
+                                });
+                                // SAFETY: native vector ISA checked above; spans fit stores.
+                                unsafe {
+                                    cache.dispatch(&mut RowsKernel {
+                                        spans: &spans[..n],
+                                        parts: &mut local[..n],
+                                        fast_exp: cache.fast_exp,
+                                        wide,
+                                    })
+                                };
+                            } else {
+                                let base = page_base[p];
+                                let shared_tile_end = (base / TILE) * TILE;
+                                let full_end = chunk_limit.min(shared_tile_end);
+                                if chunk_start < full_end {
+                                    let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                                        let row = roff + i.min(n - 1);
+                                        let qbase = row * width;
+                                        Span {
+                                            prefix_len: cache.prefix_len,
+                                            group: g,
+                                            tail_base: g * cache.tail_capacity,
+                                            start: chunk_start,
+                                            end: full_end,
+                                            q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                            q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                                        }
+                                    });
+                                    // SAFETY: native vector ISA checked above; spans fit stores.
+                                    unsafe {
+                                        cache.dispatch(&mut RowsKernel {
+                                            spans: &spans[..n],
+                                            parts: &mut local[..n],
+                                            fast_exp: cache.fast_exp,
+                                            wide,
+                                        })
+                                    };
+                                }
+                                let rem_start = chunk_start.max(full_end);
+                                let any_rem = (0..n).any(|i| chunk_limit.min(row_totals[roff + i]) > rem_start);
+                                if any_rem {
+                                    let trees: [TreeTailSpan<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                                        let row = roff + i.min(n - 1);
+                                        let row_end = chunk_limit.min(row_totals[row]);
+                                        let qbase = row * width;
+                                        TreeTailSpan {
+                                            span: Span {
+                                                prefix_len: cache.prefix_len,
+                                                group: g,
+                                                tail_base: g * cache.tail_capacity,
+                                                start: rem_start.min(row_end),
+                                                end: row_end,
+                                                q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                                                q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                                            },
+                                            base,
+                                            ancestors: ancestors[row],
+                                        }
+                                    });
+                                    // SAFETY: native vector ISA checked above; mapped keys fit stores.
+                                    unsafe {
+                                        cache.dispatch(&mut TreeTailKernel {
+                                            trees: &trees[..n],
+                                            parts: &mut local[..n],
+                                            fast_exp: cache.fast_exp,
+                                            wide,
+                                        })
+                                    };
+                                }
+                            }
+                            for (i, part) in local[..n].iter().enumerate() {
+                                // SAFETY: element belongs to this task alone.
+                                unsafe {
+                                    shared.slice(parts_start[p] + (i * groups + g) * chunks + chunk, 1)[0] = *part;
+                                }
+                            }
+                        });
+                        for p in 0..pages {
+                            if !page_batched[p] {
+                                continue;
+                            }
+                            let n = row_counts[p];
+                            let roff = row_off[p];
+                            let chunks = page_chunks[p];
+                            let pstart = parts_start[p];
+                            for i in 0..n {
+                                caches[p].merge(
+                                    &parts[pstart + i * groups * chunks..pstart + (i + 1) * groups * chunks],
+                                    chunks,
+                                    sinks,
+                                    &mut output[(roff + i) * width..(roff + i + 1) * width],
+                                );
+                            }
+                        }
+                    });
+                }
+                for p in 0..pages {
+                    if page_batched[p] {
+                        continue;
+                    }
+                    let n = row_counts[p];
+                    let roff = row_off[p];
+                    caches[p].tree_stored(
+                        &q[roff * width..(roff + n) * width],
+                        n,
+                        &masks[roff..roff + n],
+                        sinks,
+                        &mut output[roff * width..(roff + n) * width],
+                        simd,
+                    );
+                }
+            });
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

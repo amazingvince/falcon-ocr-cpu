@@ -352,6 +352,10 @@ impl Session {
     pub(crate) fn is_split(&self) -> bool {
         self.layers.iter().all(|l| matches!(l, LayerCache::Split(_)))
     }
+    /// Resolved SIMD backend of this session.
+    pub(crate) fn simd(&self) -> kernels::Simd {
+        self.simd
+    }
     /// Number of positions still available in the cache.
     pub(crate) fn remaining_capacity(&self) -> usize {
         self.capacity - self.len

@@ -660,7 +660,7 @@ impl Runner {
         )?;
         if let Some(head) = &self.draft_head
             && self.speculation.is_some()
-            && decoder == Decoder::Page
+            && (decoder == Decoder::Page || self.config.batch_size <= crate::head_screen::MAX_ROWS)
             && teacher_tokens.is_empty()
             && !trace.enabled()
         {
