@@ -146,7 +146,7 @@ fn detect_performance() -> Option<usize> {
                         }
                     }
                     Err(_) if cpu >= logical_cpus() => break,
-                    Err(_) => continue,
+                    Err(_) => {}
                 }
             }
             let top = capacities.iter().map(|&(_, c)| c).max()?;

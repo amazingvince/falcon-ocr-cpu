@@ -5,6 +5,9 @@ $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 function Run($cmd) { Write-Host "> $cmd"; Invoke-Expression $cmd; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 Run 'cargo fmt --all -- --check'
+if (Get-Command rustdoc-checker -ErrorAction SilentlyContinue) {
+    Run 'rustdoc-checker src --strict --mode docs'
+}
 Run 'cargo clippy --release --all-targets --locked -- -D warnings'
 Run 'cargo test --release --tests --locked'
 Run 'python tools/check_links.py'

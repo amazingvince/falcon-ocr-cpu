@@ -382,6 +382,7 @@ impl QuantLinear {
         self.dequantize_row_with_simd(row, output, crate::kernels::Simd::Auto);
     }
 
+    /// Row `row` of the reconstructed weights using explicit `simd` selection.
     pub(crate) fn dequantize_row_with_simd(&self, row: usize, output: &mut [f32], simd: crate::kernels::Simd) {
         assert!(row < self.out_dim);
         assert_eq!(output.len(), self.in_dim);

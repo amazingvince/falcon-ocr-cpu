@@ -4,6 +4,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
+if command -v rustdoc-checker >/dev/null 2>&1; then
+  rustdoc-checker src --strict --mode docs
+fi
 cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --tests --locked
 py=python3

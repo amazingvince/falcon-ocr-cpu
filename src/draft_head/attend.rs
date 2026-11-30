@@ -94,6 +94,7 @@ pub(super) enum Kv {
     Q8(Box<Q8Kv>),
 }
 
+/// Per-KV-head symmetric `i8` keys/values and per-position scales.
 #[derive(Default)]
 pub(super) struct Q8Kv {
     keys: [Vec<i8>; KV_HEADS],
@@ -112,10 +113,12 @@ impl Default for Kv {
 }
 
 impl Kv {
+    /// Empty draft KV cache in `mode`.
     pub(super) fn new(mode: DraftKv) -> Self {
         Self::with_capacity(mode, 0)
     }
 
+    /// Empty draft KV cache in `mode` preallocated for `capacity` positions.
     pub(super) fn with_capacity(mode: DraftKv, capacity: usize) -> Self {
         match mode {
             DraftKv::F32 => Self::F32 {

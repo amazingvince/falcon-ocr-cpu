@@ -43,9 +43,13 @@ const HEAD_DIM: usize = 64;
 const FFN: usize = 2304;
 const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
 const QKV: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
+/// Safetensors metadata format string for unpacked v1 (3-layer concat) draft heads.
 pub(crate) const FORMAT: &str = "falcon-ocr-draft-head-v1";
+/// Safetensors metadata format string for unpacked v2 (Layer-Skip Fusion) draft heads.
 pub(crate) const FORMAT_V2: &str = "falcon-ocr-draft-head-v2";
+/// Safetensors metadata format string for prepacked `W4G32-Asym` v1 draft heads.
 pub(crate) const PACKED_FORMAT: &str = "falcon-ocr-draft-head-w4g32-v1";
+/// Safetensors metadata format string for prepacked `W4G32-Asym` v2 draft heads.
 pub(crate) const PACKED_FORMAT_V2: &str = "falcon-ocr-draft-head-w4g32-v2";
 const GROUP: usize = 64;
 /// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens).
@@ -563,6 +567,7 @@ impl DraftHead {
         Ok(())
     }
 
+    /// Propose up to `limit` linear draft tokens from `st` into `out`.
     #[cfg(test)]
     pub(crate) fn draft<'e>(
         &self,

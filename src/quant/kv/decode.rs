@@ -132,11 +132,20 @@ const TAIL: Layout = Layout {
 
 use crate::simd::Simd as Isa;
 
-/// Eight decoded FP32 values of one `W`-element record, at an offset that is
-/// a multiple of 8, as a vector of instruction set `S`.
+/// Split-cache record reader yielding decoded `f32` SIMD vectors from `W`-element records.
 pub(super) trait RecordStore {
+    /// Eight decoded `f32` values from `record` starting at `offset` (a multiple of 8).
+    ///
+    /// # Safety
+    /// The calling function must enable the features required by `S`, and
+    /// `record` and `offset..offset + 8` must be in bounds of the store.
     unsafe fn load8<S: Isa>(&self, record: usize, offset: usize) -> S::V;
 
+    /// Thirty-two decoded `f32` values from `record` starting at `offset` (a multiple of 32).
+    ///
+    /// # Safety
+    /// The calling function must enable the features required by `S`, and
+    /// `record` and `offset..offset + 32` must be in bounds of the store.
     #[inline(always)]
     unsafe fn load32<S: Isa>(&self, record: usize, offset: usize) -> [S::V; 4] {
         unsafe {
@@ -149,6 +158,11 @@ pub(super) trait RecordStore {
         }
     }
 
+    /// Thirty-two decoded `f32` values from `record` starting at `offset` as two AVX-512 vectors.
+    ///
+    /// # Safety
+    /// The calling function must enable `avx512f`, and `record` and
+    /// `offset..offset + 32` must be in bounds of the store.
     #[cfg(target_arch = "x86_64")]
     unsafe fn load32_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 2];
 }
