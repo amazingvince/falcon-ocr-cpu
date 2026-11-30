@@ -665,7 +665,7 @@ impl Runner {
             && teacher_tokens.is_empty()
             && !trace.enabled()
         {
-            session.capture_features(&head.layers());
+            session.capture_features(head.layers());
         }
         let mut hidden = Vec::new();
         let image_projection_ms = self.model.embed(&tokens, Some(&prepared.patches), simd, &mut hidden)?;

@@ -43,6 +43,9 @@ const FFN: usize = 2304;
 const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
 const QKV: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
 const FORMAT: &str = "falcon-ocr-draft-head-v1";
+const FORMAT_V2: &str = "falcon-ocr-draft-head-v2";
+const PACKED_FORMAT: &str = "falcon-ocr-draft-head-w4g32-v1";
+const PACKED_FORMAT_V2: &str = "falcon-ocr-draft-head-w4g32-v2";
 const GROUP: usize = 64;
 /// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens).
 pub(crate) const MAX_TREE: usize = crate::head_screen::MAX_ROWS;
@@ -78,7 +81,7 @@ impl DraftTree {
 
 /// The loaded head (shared by every page of a runner).
 pub(crate) struct DraftHead {
-    layers: [usize; 3],
+    layers: Vec<usize>,
     fc: QuantLinear,
     qkv: QuantLinear,
     o: QuantLinear,
@@ -382,7 +385,11 @@ fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<
 
 fn quantized(tensors: &SafeTensors<'_>, name: &str, out_dim: usize, in_dim: usize) -> Result<QuantLinear> {
     let w = tensor_f32(tensors, name, &[out_dim, in_dim])?;
-    QuantLinear::quantize(&w, out_dim, in_dim, GROUP).map_err(|e| anyhow::anyhow!("draft head {name}: {e}"))
+    if in_dim.is_multiple_of(32) {
+        QuantLinear::quantize_w4g32_asym(&w, out_dim, in_dim).map_err(|e| anyhow::anyhow!("draft head {name}: {e}"))
+    } else {
+        QuantLinear::quantize(&w, out_dim, in_dim, GROUP).map_err(|e| anyhow::anyhow!("draft head {name}: {e}"))
+    }
 }
 
 fn rms(src: &[f32], dst: &mut [f32]) {
@@ -399,22 +406,51 @@ impl DraftHead {
         ensure!(end <= bytes.len(), "draft head header out of bounds");
         let header: serde_json::Value = serde_json::from_slice(&bytes[8..end])?;
         let meta = |key: &str| header["__metadata__"][key].as_str();
-        ensure!(
-            meta("format") == Some(FORMAT),
-            "{} is not a {FORMAT} file",
-            path.display()
-        );
+        let packed = match meta("format") {
+            Some(FORMAT | FORMAT_V2) => false,
+            Some(PACKED_FORMAT | PACKED_FORMAT_V2) => true,
+            other => anyhow::bail!("unsupported draft head format {other:?} in {}", path.display()),
+        };
         ensure!(
             meta("image") == Some("false"),
             "only text-only draft heads are supported"
+        );
+        ensure!(
+            matches!(meta("num_layers"), None | Some("1")),
+            "only single-layer draft heads are supported"
+        );
+        ensure!(
+            matches!(meta("vis_mode"), None | Some("none")),
+            "visual-context draft heads are not supported by this loader"
         );
         let layers: Vec<usize> = meta("layers")
             .context("draft head layers missing")?
             .split(',')
             .map(str::parse)
             .collect::<std::result::Result<_, _>>()?;
-        ensure!(layers.len() == 3, "draft head needs three feature layers");
+        ensure!(!layers.is_empty(), "draft head needs at least one feature layer");
+        let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
+        let matrix = |name: &str, rows, cols| {
+            if packed {
+                crate::model::packed_w4_matrix(&tensors, name, (rows, cols))
+            } else {
+                quantized(&tensors, name, rows, cols)
+            }
+        };
+        let block_matrix = |name: &str, rows, cols| {
+            let b0 = format!("blocks.0.{name}");
+            let probe = if packed {
+                format!("{}.qweight", b0.strip_suffix(".weight").unwrap_or(&b0))
+            } else {
+                b0.clone()
+            };
+            if tensors.tensor(&probe).is_ok() {
+                matrix(&b0, rows, cols)
+            } else {
+                matrix(name, rows, cols)
+            }
+        };
         let vocab_view = tensors.tensor("vocab_ids")?;
         ensure!(vocab_view.dtype() == Dtype::I32, "draft vocab must be int32");
         ensure!(vocab_view.shape().len() == 1, "draft vocab must be 1D");
@@ -430,13 +466,17 @@ impl DraftHead {
         let v = vocab.len();
         let theta = 10000_f32;
         Ok(Self {
-            layers: [layers[0], layers[1], layers[2]],
-            fc: quantized(&tensors, "fc.weight", DIM, 3 * DIM)?,
-            qkv: quantized(&tensors, "qkv.weight", QKV, 2 * DIM)?,
-            o: quantized(&tensors, "o.weight", DIM, HEADS * HEAD_DIM)?,
-            w13: quantized(&tensors, "w13.weight", 2 * FFN, DIM)?,
-            w2: quantized(&tensors, "w2.weight", DIM, FFN)?,
-            head: match tensors.tensor("head_down.weight") {
+            layers,
+            fc: matrix("fc.weight", DIM, n_feat * DIM)?,
+            qkv: block_matrix("qkv.weight", QKV, 2 * DIM)?,
+            o: block_matrix("o.weight", DIM, HEADS * HEAD_DIM)?,
+            w13: block_matrix("w13.weight", 2 * FFN, DIM)?,
+            w2: block_matrix("w2.weight", DIM, FFN)?,
+            head: match tensors.tensor(if packed {
+                "head_down.qweight"
+            } else {
+                "head_down.weight"
+            }) {
                 Ok(down) => {
                     let rank = down.shape().first().copied().unwrap_or(0);
                     ensure!(
@@ -444,12 +484,12 @@ impl DraftHead {
                         "draft head rank {rank} is not a multiple of {GROUP}"
                     );
                     Head::Factored {
-                        down: quantized(&tensors, "head_down.weight", rank, DIM)?,
-                        up: quantized(&tensors, "head_up.weight", v, rank)?,
+                        down: matrix("head_down.weight", rank, DIM)?,
+                        up: matrix("head_up.weight", v, rank)?,
                         rank,
                     }
                 }
-                Err(_) => Head::Dense(quantized(&tensors, "head.weight", v, DIM)?),
+                Err(_) => Head::Dense(matrix("head.weight", v, DIM)?),
             },
             norm: tensor_f32(&tensors, "norm.weight", &[DIM])?,
             vocab,
@@ -483,8 +523,8 @@ impl DraftHead {
     }
 
     /// The target layers whose outputs the head reads (0-based).
-    pub(crate) fn layers(&self) -> [usize; 3] {
-        self.layers
+    pub(crate) fn layers(&self) -> &[usize] {
+        &self.layers
     }
 
     /// Precompute the 32 `(sin, cos)` rotary pairs for position `pos`.
@@ -553,12 +593,13 @@ impl DraftHead {
         if rows == 0 {
             return Ok(());
         }
-        st.buf.fused_in.resize(rows * 3 * DIM, 0.0);
+        let n_feat = self.layers.len();
+        st.buf.fused_in.resize(rows * n_feat * DIM, 0.0);
         for r in 0..rows {
             let f = features(r);
-            ensure!(f.len() == 3 * DIM, "draft head feature shape");
-            for l in 0..3 {
-                let at = (r * 3 + l) * DIM;
+            ensure!(f.len() == n_feat * DIM, "draft head feature shape");
+            for l in 0..n_feat {
+                let at = (r * n_feat + l) * DIM;
                 rms(&f[l * DIM..(l + 1) * DIM], &mut st.buf.fused_in[at..at + DIM]);
             }
         }
@@ -900,15 +941,16 @@ impl DraftHead {
         if pages == 1 {
             return self.push_rows(states[0], tokens_per_page[0], |r| features(0, r), embedding, simd);
         }
+        let n_feat = self.layers.len();
         let b = &mut work.buf;
-        b.fused_in.resize(total_rows * 3 * DIM, 0.0);
+        b.fused_in.resize(total_rows * n_feat * DIM, 0.0);
         let mut flat_row = 0;
         for (p, tokens) in tokens_per_page.iter().enumerate() {
             for r in 0..tokens.len() {
                 let f = features(p, r);
-                ensure!(f.len() == 3 * DIM, "draft head feature shape");
-                for l in 0..3 {
-                    let at = (flat_row * 3 + l) * DIM;
+                ensure!(f.len() == n_feat * DIM, "draft head feature shape");
+                for l in 0..n_feat {
+                    let at = (flat_row * n_feat + l) * DIM;
                     rms(&f[l * DIM..(l + 1) * DIM], &mut b.fused_in[at..at + DIM]);
                 }
                 flat_row += 1;
@@ -1006,152 +1048,364 @@ impl DraftHead {
             .logits_rows(&b.normed, rows, &mut b.low, &mut b.logits, &mut work.scratch, simd)
     }
 
-    /// Builds one page's draft tree starting from its precomputed root hidden
-    /// state (`root_h`, `DIM`) and root logits (`root_logits`, `vocab_len`)
-    /// produced by [`DraftHead::draft_roots_batch`], updating `st`'s backoff
-    /// state identically to [`DraftHead::draft_tree`].
+    /// Global cross-page best-first EAGLE-2 tree expansion across `states` (`1..=MAX_TREE` pages),
+    /// allocating up to `global_budget` total draft nodes across all pages to the globally highest
+    /// cumulative path probabilities from a prior [`DraftHead::draft_roots_batch`] call.
+    ///
+    /// Eliminates fixed per-page slot starvation at `batch_size >= 2` (e.g., when `batch = 4`
+    /// and `MAX_ROWS = 8`, high-confidence pages automatically expand to depth 2..4 using slots
+    /// that uncertain pages would otherwise leave unused or waste on low-probability proposals).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft_tree_from_root<'e>(
+    pub(crate) fn draft_trees_global_batch<'a, E>(
         &self,
-        st: &mut DraftState,
-        root_h: &[f32],
-        root_logits: &[f32],
-        max_nodes: usize,
-        max_depth: usize,
-        embed: impl Fn(u32) -> &'e [f32],
-        out: &mut DraftTree,
+        states: &mut [&mut DraftState],
+        work: &mut BatchDraftScratch,
+        max_nodes: &[usize],
+        max_depth: &[usize],
+        global_budget: usize,
+        embed: E,
+        trees: &mut [&mut DraftTree],
         simd: Simd,
-    ) -> Result<()> {
-        out.clear();
-        let max_nodes = max_nodes.min(MAX_TREE - 1);
-        let max_depth = max_depth.min(max_nodes);
-        if st.len == 0 || max_nodes == 0 || max_depth == 0 {
+    ) -> Result<()>
+    where
+        E: Fn(u32) -> &'a [f32],
+    {
+        let pages = states.len();
+        ensure!(
+            pages > 0 && pages <= MAX_TREE && trees.len() == pages && max_nodes.len() == pages && max_depth.len() == pages,
+            "global draft batch size mismatch"
+        );
+        for t in trees.iter_mut() {
+            t.clear();
+        }
+        if global_budget == 0 {
             return Ok(());
         }
-        let base = st.len - 1;
-        let confidence = st.options.confidence;
-        let (node_floor, expand_floor) = if confidence >= 1.0 {
-            (1.0, 1.0)
-        } else if st.options.path_gate {
-            (confidence, confidence)
-        } else {
-            (confidence * 0.50, confidence * 0.70)
-        };
-        let (top, top_n) = top_k_probabilities::<TREE_TOP_K>(root_logits, simd);
-        let mut frontier = [(0.0_f32, 0_u8, 0_u32, 0_u8); MAX_TREE * TREE_TOP_K];
+
+        // Per-page working buffers taken out of each DraftState and restored at the end.
+        let mut bases = [0_usize; MAX_TREE];
+        let mut node_floors = [1.0_f32; MAX_TREE];
+        let mut expand_floors = [1.0_f32; MAX_TREE];
+        let mut confidences = [1.0_f32; MAX_TREE];
+        let mut page_max_len = [1_usize; MAX_TREE];
+        let mut page_max_depth = [0_usize; MAX_TREE];
+        let mut expected_accepted = [0.0_f32; MAX_TREE];
+        let mut tree_hidden: [Vec<f32>; MAX_TREE] = Default::default();
+        let mut tree_keys: [Vec<f32>; MAX_TREE] = Default::default();
+        let mut tree_values: [Vec<f32>; MAX_TREE] = Default::default();
+
+        // Global frontier entries: (path_prob, page_idx, parent_node, token, depth)
+        let mut frontier = [(0.0_f32, 0_u8, 0_u8, 0_u32, 0_u8); MAX_TREE * MAX_TREE * TREE_TOP_K];
         let mut frontier_len = 0_usize;
-        for &(idx, prob) in &top[..top_n] {
-            if prob.is_finite() && prob >= node_floor {
-                frontier[frontier_len] = (prob, 0, self.vocab[idx], 1);
-                frontier_len += 1;
+        // Phase A: collect each page's top-1 root candidate so confident depth-1 roots
+        // claim verifier slots FIRST with zero sequential DraftHead calls!
+        let mut root_top1 = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+        let mut root_top1_len = 0_usize;
+        let mut root_extra = [(0.0_f32, 0_u8, 0_u32); MAX_TREE * TREE_TOP_K];
+        let mut root_extra_len = 0_usize;
+
+        for p in 0..pages {
+            let st = &mut *states[p];
+            if st.len == 0 || max_nodes[p] == 0 || max_depth[p] == 0 {
+                continue;
+            }
+            if st.skip > 0 {
+                st.skip -= 1;
+                continue;
+            }
+            bases[p] = st.len - 1;
+            let conf = st.options.confidence;
+            confidences[p] = conf;
+            let (nf, ef) = if conf >= 1.0 {
+                (1.0, 1.0)
+            } else if st.options.path_gate {
+                (conf, conf)
+            } else {
+                (conf * 0.50, conf * 0.70)
+            };
+            node_floors[p] = nf;
+            expand_floors[p] = ef;
+            let cap_nodes = max_nodes[p].min(MAX_TREE - 1).min(global_budget);
+            page_max_len[p] = 1 + cap_nodes;
+            page_max_depth[p] = max_depth[p].min(cap_nodes);
+
+            let (root_h, root_logits) = self.batch_root_outputs(work, p);
+            let (top, top_n) = top_k_probabilities::<TREE_TOP_K>(root_logits, simd);
+            let mut seeded = false;
+            for (rank, &(idx, prob)) in top[..top_n].iter().enumerate() {
+                if prob.is_finite() && prob >= nf {
+                    if rank == 0 && prob >= conf {
+                        root_top1[root_top1_len] = (prob, p as u8, self.vocab[idx]);
+                        root_top1_len += 1;
+                    } else if root_extra_len < root_extra.len() {
+                        root_extra[root_extra_len] = (prob, p as u8, self.vocab[idx]);
+                        root_extra_len += 1;
+                    }
+                    seeded = true;
+                }
+            }
+            if seeded {
+                trees[p].len = 1;
+                trees[p].parent[0] = 0;
+                trees[p].depth[0] = 0;
+                trees[p].mask[0] = 1;
+                let mut th = std::mem::take(&mut st.buf.tree_hidden);
+                th.resize(MAX_TREE * DIM, 0.0);
+                th[..DIM].copy_from_slice(root_h);
+                tree_hidden[p] = th;
+                let mut tk = std::mem::take(&mut st.buf.tree_keys);
+                tk.resize(MAX_TREE * KV_WIDTH, 0.0);
+                tree_keys[p] = tk;
+                let mut tv = std::mem::take(&mut st.buf.tree_values);
+                tv.resize(MAX_TREE * KV_WIDTH, 0.0);
+                tree_values[p] = tv;
             }
         }
-        if frontier_len > 0 {
-            let max_len = 1 + max_nodes;
-            out.len = 1;
-            out.parent[0] = 0;
-            out.depth[0] = 0;
-            out.mask[0] = 1;
-            let mut expected_accepted = 0.0_f32;
-            // Fast path when only 1 draft node is allowed: zero extra DraftHead steps.
-            if max_len == 2 || max_depth == 1 {
-                while out.len < max_len && frontier_len > 0 {
-                    let mut best = 0;
-                    for i in 1..frontier_len {
-                        if frontier[i].0 > frontier[best].0 {
-                            best = i;
+
+        // Phase A: greedily place depth-1 top-1 root tokens across pages in descending
+        // probability order. When `root_top1_len >= global_budget` (e.g. batch=4 with all
+        // 4 pages confident), this finishes with ZERO extra sequential DraftHead passes!
+        let k_off = HEADS * HEAD_DIM;
+        let mut total_drafted = 0_usize;
+        let mut expand_res: Result<()> = Ok(());
+        root_top1[..root_top1_len].sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut placed_roots = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+        let mut placed_roots_len = 0_usize;
+        for &(prob, p_u8, token) in &root_top1[..root_top1_len] {
+            if total_drafted >= global_budget {
+                break;
+            }
+            let p = p_u8 as usize;
+            if trees[p].len >= page_max_len[p] || page_max_depth[p] < 1 {
+                continue;
+            }
+            let u = trees[p].len; // 1
+            trees[p].tokens[u] = token;
+            trees[p].parent[u] = 0;
+            trees[p].depth[u] = 1;
+            trees[p].mask[u] = trees[p].mask[0] | (1_u8 << u);
+            trees[p].len += 1;
+            total_drafted += 1;
+            expected_accepted[p] += prob;
+            placed_roots[placed_roots_len] = (prob, p_u8, token);
+            placed_roots_len += 1;
+        }
+
+        // Phase B: ONLY when unused rollover slots remain (`total_drafted < global_budget`),
+        // expand confident depth-1 roots + secondary root branches in global best-first order!
+        if total_drafted < global_budget {
+            for &(prob, p_u8, token) in &root_extra[..root_extra_len] {
+                if frontier_len < frontier.len() {
+                    frontier[frontier_len] = (prob, p_u8, 0, token, 1);
+                    frontier_len += 1;
+                }
+            }
+            // Batch-expand all eligible placed depth-1 roots in ONE shared weight pass
+            // (`qkv`, `o`, `w13_glu`, `w2`, `head`) instead of N sequential 1-row streams!
+            let mut exp = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+            let mut exp_len = 0_usize;
+            for &(prob, p_u8, token) in &placed_roots[..placed_roots_len] {
+                let p = p_u8 as usize;
+                if trees[p].len < page_max_len[p] && page_max_depth[p] >= 2 && prob >= expand_floors[p] {
+                    exp[exp_len] = (prob, p_u8, token);
+                    exp_len += 1;
+                }
+            }
+            if exp_len > 0 {
+                let exp_slice = &exp[..exp_len];
+                let b = &mut work.buf;
+                b.a.resize(exp_len * 2 * DIM, 0.0);
+                for (r, &(_, p_u8, token)) in exp_slice.iter().enumerate() {
+                    let p = p_u8 as usize;
+                    let a_row = &mut b.a[r * 2 * DIM..(r + 1) * 2 * DIM];
+                    rms(embed(token), &mut a_row[..DIM]);
+                    rms(&tree_hidden[p][..DIM], &mut a_row[DIM..]);
+                }
+                b.qkv.resize(exp_len * QKV, 0.0);
+                if let Err(e) = self.qkv.linear(&b.a, exp_len, &mut b.qkv, &mut work.scratch, simd) {
+                    expand_res = Err(e);
+                } else {
+                    b.attn.resize(exp_len * k_off, 0.0);
+                    let mut head_tmp = [0.0_f32; HEAD_DIM];
+                    for (r, &(_, p_u8, _)) in exp_slice.iter().enumerate() {
+                        let p = p_u8 as usize;
+                        let factors = self.rope_factors(bases[p] + 1);
+                        let row_qkv = &mut b.qkv[r * QKV..(r + 1) * QKV];
+                        for h_idx in 0..HEADS + KV_HEADS {
+                            let x = &mut row_qkv[h_idx * HEAD_DIM..(h_idx + 1) * HEAD_DIM];
+                            rms(x, &mut head_tmp);
+                            x.copy_from_slice(&head_tmp);
+                            Self::apply_rope(x, &factors);
+                        }
+                        let kv_at = KV_WIDTH..2 * KV_WIDTH;
+                        tree_keys[p][kv_at.clone()].copy_from_slice(&row_qkv[k_off..k_off + KV_WIDTH]);
+                        tree_values[p][kv_at].copy_from_slice(&row_qkv[k_off + KV_WIDTH..k_off + 2 * KV_WIDTH]);
+                        let st = &mut *states[p];
+                        st.buf.qkv.resize(QKV, 0.0);
+                        st.buf.qkv[..k_off].copy_from_slice(&row_qkv[..k_off]);
+                        st.buf.chain_keys.clear();
+                        st.buf.chain_values.clear();
+                        st.buf.chain_keys.extend_from_slice(&tree_keys[p][KV_WIDTH..2 * KV_WIDTH]);
+                        st.buf.chain_values.extend_from_slice(&tree_values[p][KV_WIDTH..2 * KV_WIDTH]);
+                        attend(st, bases[p] + 1, simd);
+                        b.attn[r * k_off..(r + 1) * k_off].copy_from_slice(&st.buf.attn[..k_off]);
+                    }
+                    b.projected.resize(exp_len * DIM, 0.0);
+                    let mut step_err = self.o.linear(&b.attn, exp_len, &mut b.projected, &mut work.scratch, simd);
+                    if step_err.is_ok() {
+                        b.h.resize(exp_len * DIM, 0.0);
+                        b.normed.resize(exp_len * DIM, 0.0);
+                        for (r, &(_, p_u8, _)) in exp_slice.iter().enumerate() {
+                            let p = p_u8 as usize;
+                            let at = r * DIM..(r + 1) * DIM;
+                            for ((dst, &x), &y) in b.h[at.clone()]
+                                .iter_mut()
+                                .zip(&tree_hidden[p][..DIM])
+                                .zip(&b.projected[at.clone()])
+                            {
+                                *dst = x + y;
+                            }
+                            rms(&b.h[at.clone()], &mut b.normed[at]);
+                        }
+                        b.gated.resize(exp_len * FFN, 0.0);
+                        step_err = self
+                            .w13
+                            .linear_glu(&b.normed, exp_len, &mut b.gated, &mut work.scratch, simd)
+                            .map(|_| ());
+                    }
+                    if step_err.is_ok() {
+                        step_err = self.w2.linear(&b.gated, exp_len, &mut b.projected, &mut work.scratch, simd);
+                    }
+                    if step_err.is_ok() {
+                        for (x, y) in b.h.iter_mut().zip(&b.projected) {
+                            *x += y;
+                        }
+                        for (r, &(_, p_u8, _)) in exp_slice.iter().enumerate() {
+                            let p = p_u8 as usize;
+                            tree_hidden[p][DIM..2 * DIM].copy_from_slice(&b.h[r * DIM..(r + 1) * DIM]);
+                        }
+                        kernels::rms_norm(&b.h, &mut b.normed, DIM, 1e-5, Some(&self.norm));
+                        let v = self.vocab.len();
+                        b.logits.resize(exp_len * v, 0.0);
+                        step_err = self
+                            .head
+                            .logits_rows(&b.normed, exp_len, &mut b.low, &mut b.logits, &mut work.scratch, simd);
+                        if step_err.is_ok() {
+                            for (r, &(prob, p_u8, _)) in exp_slice.iter().enumerate() {
+                                let p = p_u8 as usize;
+                                let (children, child_n) =
+                                    top_k_probabilities::<TREE_TOP_K>(&b.logits[r * v..(r + 1) * v], simd);
+                                for &(idx, cp) in &children[..child_n] {
+                                    let child_prob = prob * cp;
+                                    if child_prob.is_finite()
+                                        && child_prob >= node_floors[p]
+                                        && frontier_len < frontier.len()
+                                    {
+                                        frontier[frontier_len] = (child_prob, p_u8, 1, self.vocab[idx], 2);
+                                        frontier_len += 1;
+                                    }
+                                }
+                            }
                         }
                     }
-                    let (path_prob, parent, token, depth) = frontier[best];
-                    frontier_len -= 1;
-                    frontier[best] = frontier[frontier_len];
-                    let u = out.len;
-                    out.tokens[u] = token;
-                    out.parent[u] = parent;
-                    out.depth[u] = depth;
-                    out.mask[u] = out.mask[parent as usize] | (1_u8 << u);
-                    out.len += 1;
-                    expected_accepted += path_prob;
+                    if let Err(e) = step_err {
+                        expand_res = Err(e);
+                    }
+                }
+            }
+        }
+
+        while expand_res.is_ok() && total_drafted < global_budget && frontier_len > 0 {
+            let mut best = 0;
+            for i in 1..frontier_len {
+                if frontier[i].0 > frontier[best].0 {
+                    best = i;
+                }
+            }
+            let (path_prob, p_u8, parent, token, depth) = frontier[best];
+            frontier_len -= 1;
+            frontier[best] = frontier[frontier_len];
+
+            let p = p_u8 as usize;
+            if trees[p].len >= page_max_len[p] || (depth as usize) > page_max_depth[p] {
+                continue;
+            }
+            let u = trees[p].len;
+            trees[p].tokens[u] = token;
+            trees[p].parent[u] = parent;
+            trees[p].depth[u] = depth;
+            trees[p].mask[u] = trees[p].mask[parent as usize] | (1_u8 << u);
+            trees[p].len += 1;
+            total_drafted += 1;
+            expected_accepted[p] += path_prob;
+
+            if total_drafted >= global_budget
+                || trees[p].len >= page_max_len[p]
+                || (depth as usize) >= page_max_depth[p]
+                || path_prob < expand_floors[p]
+            {
+                continue;
+            }
+
+            let st = &mut *states[p];
+            let parent_h = &tree_hidden[p][parent as usize * DIM..(parent as usize + 1) * DIM];
+            if let Err(e) = self.qkv(st, 1, parent_h, |_| embed(token), bases[p] + depth as usize, simd) {
+                expand_res = Err(e);
+                break;
+            }
+            let kv_at = u * KV_WIDTH..(u + 1) * KV_WIDTH;
+            tree_keys[p][kv_at.clone()].copy_from_slice(&st.buf.qkv[k_off..k_off + KV_WIDTH]);
+            tree_values[p][kv_at].copy_from_slice(&st.buf.qkv[k_off + KV_WIDTH..k_off + 2 * KV_WIDTH]);
+
+            st.buf.chain_keys.clear();
+            st.buf.chain_values.clear();
+            let mut m = trees[p].mask[u] & !1_u8;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let at = a * KV_WIDTH..(a + 1) * KV_WIDTH;
+                st.buf.chain_keys.extend_from_slice(&tree_keys[p][at.clone()]);
+                st.buf.chain_values.extend_from_slice(&tree_values[p][at]);
+            }
+            attend(st, bases[p] + 1, simd);
+            if let Err(e) = self.block_and_logits(st, parent_h, simd) {
+                expand_res = Err(e);
+                break;
+            }
+            tree_hidden[p][u * DIM..(u + 1) * DIM].copy_from_slice(&st.buf.h);
+
+            let (children, child_n) = top_k_probabilities::<TREE_TOP_K>(&st.buf.logits, simd);
+            for &(idx, prob) in &children[..child_n] {
+                let child_prob = path_prob * prob;
+                if child_prob.is_finite() && child_prob >= node_floors[p] && frontier_len < frontier.len() {
+                    frontier[frontier_len] = (child_prob, p_u8, u as u8, self.vocab[idx], depth + 1);
+                    frontier_len += 1;
+                }
+            }
+        }
+
+        // Restore per-page buffers and apply confidence gate / backoff.
+        for p in 0..pages {
+            let st = &mut *states[p];
+            if !tree_hidden[p].is_empty() {
+                st.buf.tree_hidden = std::mem::take(&mut tree_hidden[p]);
+                st.buf.tree_keys = std::mem::take(&mut tree_keys[p]);
+                st.buf.tree_values = std::mem::take(&mut tree_values[p]);
+            }
+            if trees[p].len <= 1 || !expected_accepted[p].is_finite() || expected_accepted[p] < confidences[p] {
+                trees[p].clear();
+            }
+            let backoff = st.options.backoff;
+            if trees[p].drafted() == 0 {
+                st.failures += 1;
+                if backoff > 0 {
+                    st.skip = (1_usize << (st.failures - 1).min(16)).min(backoff);
                 }
             } else {
-                let k = HEADS * HEAD_DIM;
-                let mut tree_hidden = std::mem::take(&mut st.buf.tree_hidden);
-                tree_hidden.resize(MAX_TREE * DIM, 0.0);
-                tree_hidden[..DIM].copy_from_slice(root_h);
-                let mut tree_keys = std::mem::take(&mut st.buf.tree_keys);
-                tree_keys.resize(MAX_TREE * KV_WIDTH, 0.0);
-                let mut tree_values = std::mem::take(&mut st.buf.tree_values);
-                tree_values.resize(MAX_TREE * KV_WIDTH, 0.0);
-
-                while out.len < max_len && frontier_len > 0 {
-                    let mut best = 0;
-                    for i in 1..frontier_len {
-                        if frontier[i].0 > frontier[best].0 {
-                            best = i;
-                        }
-                    }
-                    let (path_prob, parent, token, depth) = frontier[best];
-                    frontier_len -= 1;
-                    frontier[best] = frontier[frontier_len];
-
-                    let u = out.len;
-                    out.tokens[u] = token;
-                    out.parent[u] = parent;
-                    out.depth[u] = depth;
-                    out.mask[u] = out.mask[parent as usize] | (1_u8 << u);
-                    out.len += 1;
-                    expected_accepted += path_prob;
-
-                    if out.len >= max_len || (depth as usize) >= max_depth || path_prob < expand_floor {
-                        continue;
-                    }
-                    let parent_h = &tree_hidden[parent as usize * DIM..(parent as usize + 1) * DIM];
-                    self.qkv(st, 1, parent_h, |_| embed(token), base + depth as usize, simd)?;
-                    let kv_at = u * KV_WIDTH..(u + 1) * KV_WIDTH;
-                    tree_keys[kv_at.clone()].copy_from_slice(&st.buf.qkv[k..k + KV_WIDTH]);
-                    tree_values[kv_at].copy_from_slice(&st.buf.qkv[k + KV_WIDTH..k + 2 * KV_WIDTH]);
-
-                    st.buf.chain_keys.clear();
-                    st.buf.chain_values.clear();
-                    let mut m = out.mask[u] & !1_u8;
-                    while m != 0 {
-                        let a = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        let at = a * KV_WIDTH..(a + 1) * KV_WIDTH;
-                        st.buf.chain_keys.extend_from_slice(&tree_keys[at.clone()]);
-                        st.buf.chain_values.extend_from_slice(&tree_values[at]);
-                    }
-                    attend(st, base + 1, simd);
-                    self.block_and_logits(st, parent_h, simd)?;
-                    tree_hidden[u * DIM..(u + 1) * DIM].copy_from_slice(&st.buf.h);
-
-                    let (children, child_n) = top_k_probabilities::<TREE_TOP_K>(&st.buf.logits, simd);
-                    for &(idx, p) in &children[..child_n] {
-                        let child_prob = path_prob * p;
-                        if child_prob.is_finite() && child_prob >= node_floor && frontier_len < frontier.len() {
-                            frontier[frontier_len] = (child_prob, u as u8, self.vocab[idx], depth + 1);
-                            frontier_len += 1;
-                        }
-                    }
-                }
-                st.buf.tree_hidden = tree_hidden;
-                st.buf.tree_keys = tree_keys;
-                st.buf.tree_values = tree_values;
-            }
-            if out.len <= 1 || !expected_accepted.is_finite() || expected_accepted < confidence {
-                out.clear();
+                st.failures = 0;
             }
         }
-        let backoff = st.options.backoff;
-        if out.drafted() == 0 {
-            st.failures += 1;
-            if backoff > 0 {
-                st.skip = (1_usize << (st.failures - 1).min(16)).min(backoff);
-            }
-        } else {
-            st.failures = 0;
-        }
-        Ok(())
+        expand_res
     }
 
     /// Returns `(root_hidden, root_logits)` slices for page `p` from a prior
@@ -1590,6 +1844,47 @@ mod tests {
     /// keys and values, full or windowed), a whole step, and the feed of one
     /// position.
     #[test]
+    #[ignore = "needs matching FALCON_OCR_DRAFT_HEAD and FALCON_OCR_DRAFT_PACKED files"]
+    fn prepacked_head_matches_loader_quantization() {
+        let load = |var: &str| {
+            let path = std::env::var_os(var).expect("set draft artifact path");
+            let start = std::time::Instant::now();
+            let head = DraftHead::load(Path::new(&path)).unwrap();
+            println!("{var} load: {:?}", start.elapsed());
+            head
+        };
+        let a = load("FALCON_OCR_DRAFT_HEAD");
+        let b = load("FALCON_OCR_DRAFT_PACKED");
+        assert_eq!(a.layers, b.layers);
+        assert_eq!(a.vocab, b.vocab);
+        assert_eq!(a.norm, b.norm);
+        for (label, left, right) in [
+            ("fc", &a.fc, &b.fc),
+            ("qkv", &a.qkv, &b.qkv),
+            ("o", &a.o, &b.o),
+            ("w13", &a.w13, &b.w13),
+            ("w2", &a.w2, &b.w2),
+        ] {
+            assert!(left.raw_parts() == right.raw_parts(), "{label} packed weights differ");
+        }
+        match (&a.head, &b.head) {
+            (Head::Dense(x), Head::Dense(y)) => assert!(x.raw_parts() == y.raw_parts()),
+            (
+                Head::Factored { down: x, up: u, rank },
+                Head::Factored {
+                    down: y,
+                    up: v,
+                    rank: r,
+                },
+            ) => {
+                assert_eq!(rank, r);
+                assert!(x.raw_parts() == y.raw_parts() && u.raw_parts() == v.raw_parts());
+            }
+            _ => panic!("different vocabulary projection types"),
+        }
+    }
+
+    #[test]
     #[ignore = "timing probe; needs FALCON_OCR_DRAFT_HEAD; run in release with --nocapture"]
     fn draft_step_profile() {
         let path = std::path::PathBuf::from(std::env::var("FALCON_OCR_DRAFT_HEAD").expect("FALCON_OCR_DRAFT_HEAD"));
@@ -1774,30 +2069,34 @@ mod tests {
     #[test]
     fn draft_head_validation_rejects_bad_vocab_and_layers() {
         let q = |o: usize, i: usize| QuantLinear::quantize(&vec![0.0_f32; o * i], o, i, GROUP).unwrap();
-        let make = |layers: [usize; 3], vocab: Vec<u32>| DraftHead {
-            layers,
-            fc: q(DIM, 3 * DIM),
-            qkv: q(QKV, 2 * DIM),
-            o: q(DIM, HEADS * HEAD_DIM),
-            w13: q(2 * FFN, DIM),
-            w2: q(DIM, FFN),
-            head: Head::Dense(q(vocab.len(), DIM)),
-            norm: vec![1.0; DIM],
-            vocab,
-            inv_freq: [1.0; HEAD_DIM / 2],
+        let make = |layers: Vec<usize>, vocab: Vec<u32>| {
+            let n_feat = layers.len();
+            DraftHead {
+                layers,
+                fc: q(DIM, n_feat * DIM),
+                qkv: q(QKV, 2 * DIM),
+                o: q(DIM, HEADS * HEAD_DIM),
+                w13: q(2 * FFN, DIM),
+                w2: q(DIM, FFN),
+                head: Head::Dense(q(vocab.len(), DIM)),
+                norm: vec![1.0; DIM],
+                vocab,
+                inv_freq: [1.0; HEAD_DIM / 2],
+            }
         };
         let cfg: crate::config::ModelConfig =
             serde_json::from_str(include_str!("../tests/fixtures/model-config.json")).unwrap();
-        assert!(make([0, 10, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
-        assert!(make([0, 10, cfg.n_layers], vec![1, 2]).check_model(&cfg).is_err());
+        assert!(make(vec![0, 10, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
+        assert!(make(vec![2, 11, 19, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
+        assert!(make(vec![0, 10, cfg.n_layers], vec![1, 2]).check_model(&cfg).is_err());
         assert!(
-            make([0, 10, 21], vec![cfg.vocab_size as u32])
+            make(vec![0, 10, 21], vec![cfg.vocab_size as u32])
                 .check_model(&cfg)
                 .is_err()
         );
 
         // NaN logits must stop drafting even with confidence == 0.0.
-        let head = make([0, 10, 21], vec![1, 2]);
+        let head = make(vec![0, 10, 21], vec![1, 2]);
         let mut st = DraftState::new(options(DraftKv::F32, 0));
         let nan_features = vec![f32::NAN; 3 * DIM];
         let emb = vec![1.0_f32; DIM];
@@ -1822,7 +2121,7 @@ mod tests {
             QuantLinear::quantize(&w, o, i, GROUP).unwrap()
         };
         let head = DraftHead {
-            layers: [0, 10, 21],
+            layers: vec![0, 10, 21],
             fc: q(DIM, 3 * DIM, 1),
             qkv: q(QKV, 2 * DIM, 2),
             o: q(DIM, HEADS * HEAD_DIM, 3),
@@ -1893,17 +2192,91 @@ mod tests {
         head.draft_roots_batch(&[&b1, &b2], &mut work, Simd::Auto).unwrap();
         let mut t1_bat = DraftTree::default();
         let mut t2_bat = DraftTree::default();
-        let (h0, l0) = head.batch_root_outputs(&work, 0);
-        head.draft_tree_from_root(&mut b1, h0, l0, 3, 3, |_| &emb, &mut t1_bat, Simd::Auto)
+        {
+            let mut states = [&mut b1, &mut b2];
+            let mut trees = [&mut t1_bat, &mut t2_bat];
+            head.draft_trees_global_batch(
+                &mut states,
+                &mut work,
+                &[3, 3],
+                &[3, 3],
+                6,
+                |t| if t == 101 { &emb } else { &emb2 },
+                &mut trees,
+                Simd::Auto,
+            )
             .unwrap();
-        let (h1, l1) = head.batch_root_outputs(&work, 1);
-        head.draft_tree_from_root(&mut b2, h1, l1, 3, 3, |_| &emb2, &mut t2_bat, Simd::Auto)
-            .unwrap();
+        }
         assert_eq!(t1_bat.len, t1_ref.len);
         assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);
         assert_eq!(t1_bat.mask[..t1_bat.len], t1_ref.mask[..t1_ref.len]);
         assert_eq!(t2_bat.len, t2_ref.len);
         assert_eq!(t2_bat.tokens[1..t2_bat.len], t2_ref.tokens[1..t2_ref.len]);
         assert_eq!(t2_bat.mask[..t2_bat.len], t2_ref.mask[..t2_ref.len]);
+    }
+
+    #[test]
+    fn four_layer_draft_head_push_and_tree_batch_match() {
+        let q = |o: usize, i: usize, seed: usize| {
+            let w: Vec<f32> = (0..o * i)
+                .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+                .collect();
+            QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+        };
+        let head = DraftHead {
+            layers: vec![2, 11, 19, 21],
+            fc: q(DIM, 4 * DIM, 7),
+            qkv: q(QKV, 2 * DIM, 2),
+            o: q(DIM, HEADS * HEAD_DIM, 3),
+            w13: q(2 * FFN, DIM, 4),
+            w2: q(DIM, FFN, 5),
+            head: Head::Dense(q(16, DIM, 6)),
+            norm: vec![1.0; DIM],
+            vocab: (100..116).collect(),
+            inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        };
+        let mut opt = options(DraftKv::Q8, 0);
+        opt.confidence = 0.0;
+        let f1: Vec<f32> = (0..4 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
+        let f2: Vec<f32> = (0..4 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
+        let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+        let mut s1 = DraftState::new(opt);
+        let mut s2 = DraftState::new(opt);
+        head.push_rows(&mut s1, &[101], |_| &f1, |_| &emb, Simd::Auto).unwrap();
+        head.push_rows(&mut s2, &[102], |_| &f2, |_| &emb, Simd::Auto).unwrap();
+        let mut t1_ref = DraftTree::default();
+        let mut t2_ref = DraftTree::default();
+        head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto).unwrap();
+        head.draft_tree(&mut s2, 3, 3, |_| &emb, &mut t2_ref, Simd::Auto).unwrap();
+
+        let mut b1 = DraftState::new(opt);
+        let mut b2 = DraftState::new(opt);
+        let mut work = BatchDraftScratch::default();
+        {
+            let mut states = [&mut b1, &mut b2];
+            let toks: [&[u32]; 2] = [&[101], &[102]];
+            head.push_rows_batch(
+                &mut states,
+                &toks,
+                |p, _| if p == 0 { &f1 } else { &f2 },
+                |_| &emb,
+                &mut work,
+                Simd::Auto,
+            )
+            .unwrap();
+        }
+        head.draft_roots_batch(&[&b1, &b2], &mut work, Simd::Auto).unwrap();
+        let mut t1_bat = DraftTree::default();
+        let mut t2_bat = DraftTree::default();
+        {
+            let mut states = [&mut b1, &mut b2];
+            let mut trees = [&mut t1_bat, &mut t2_bat];
+            head.draft_trees_global_batch(&mut states, &mut work, &[3, 3], &[3, 3], 6, |_| &emb, &mut trees, Simd::Auto)
+                .unwrap();
+        }
+        assert_eq!(t1_bat.len, t1_ref.len);
+        assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);
+        assert_eq!(t2_bat.len, t2_ref.len);
+        assert_eq!(t2_bat.tokens[1..t2_bat.len], t2_ref.tokens[1..t2_ref.len]);
     }
 }
