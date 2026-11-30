@@ -188,3 +188,42 @@ fn native_matches_portable_bitwise() {
         }
     }
 }
+
+#[test]
+fn u4g32_dot_matches_portable_and_avx512_bitwise() {
+    for groups in [1usize, 2, 4, 24, 72] {
+        let len = groups * 32;
+        let x = values(len * 4, 17 + groups as u32);
+        let packed: Vec<u8> = (0..groups * 16).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let sz: Vec<u32> = (0..groups)
+            .map(|g| {
+                let s = (((g * 31 % 97) as f32 + 1.0) / 512.0).to_bits() >> 16;
+                let z = ((((g * 19 % 83) as f32 - 41.0) / 128.0).to_bits()) & 0xFFFF_0000;
+                s | z
+            })
+            .collect();
+        let p4 = unsafe { dot_u4g32_rows::<Portable, 4>(&x, len, &packed, &sz) };
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn run_avx2(x: &[f32], stride: usize, p: &[u8], sz: &[u32]) -> [f32; 4] {
+                unsafe { dot_u4g32_rows::<Avx2, 4>(x, stride, p, sz) }
+            }
+            let a2 = unsafe { run_avx2(&x, len, &packed, &sz) };
+            assert_eq!(a2.map(f32::to_bits), p4.map(f32::to_bits), "avx2 groups={groups}");
+            if std::is_x86_feature_detected!("avx512f") {
+                #[target_feature(enable = "avx2,fma,avx512f")]
+                unsafe fn run_avx512(x: &[f32], stride: usize, p: &[u8], sz: &[u32]) -> [f32; 4] {
+                    unsafe { dot_u4g32_rows_avx512::<4>(x, stride, p, sz) }
+                }
+                let a512 = unsafe { run_avx512(&x, len, &packed, &sz) };
+                assert_eq!(a512.map(f32::to_bits), p4.map(f32::to_bits), "avx512 groups={groups}");
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let neon = unsafe { dot_u4g32_rows::<Neon, 4>(&x, len, &packed, &sz) };
+            assert_eq!(neon.map(f32::to_bits), p4.map(f32::to_bits), "neon groups={groups}");
+        }
+    }
+}

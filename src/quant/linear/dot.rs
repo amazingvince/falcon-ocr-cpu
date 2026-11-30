@@ -1,6 +1,8 @@
 //! Dot-product kernels of the quantized layer: the single- and multi-row
 //! decode dots per code type and instruction set, and their selection.
 
+use std::sync::OnceLock;
+
 type DotQ<C> = fn(&[f32], &[C], &[f32]) -> f32;
 /// `out[r] = dot(x[r * stride..], codes, scales)` for `rows <= 8`, bitwise
 /// the single-row [`DotQ`] per row, decoding the weights once.
@@ -30,32 +32,85 @@ pub(super) enum Dot {
     U4G32(DotU4G32),
 }
 
-/// `output[k] = fl(codes[k] * scales[k / group])`, bitwise identical to scalar
-/// dequantization on every backend.
-pub(super) fn fill_row<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
-    debug_assert_eq!(codes.len(), output.len());
+/// Cached vector ISA level for quantized row decode and dequantization,
+/// detected once per process and respecting explicit `Simd` overrides.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuantIsa {
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx512f") {
-        // SAFETY: AVX-512F detected above; slice lengths match.
-        unsafe { fill_row_avx512(codes, scales, group, output) };
-        return;
-    }
+    Avx512,
     #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 detected above; slice lengths match.
-        unsafe { fill_row_avx2(codes, scales, group, output) };
-        return;
-    }
+    Avx2,
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is baseline on aarch64; slice lengths match.
-        unsafe { fill_row_simd::<crate::simd::Neon, C>(codes, scales, group, output) };
-        return;
+    Neon,
+    Scalar,
+}
+
+impl QuantIsa {
+    #[inline]
+    fn host() -> Self {
+        static HOST: OnceLock<QuantIsa> = OnceLock::new();
+        *HOST.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                    if std::is_x86_feature_detected!("avx512f") {
+                        return Self::Avx512;
+                    }
+                    return Self::Avx2;
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                return Self::Neon;
+            }
+            #[allow(unreachable_code)]
+            Self::Scalar
+        })
     }
-    #[cfg(not(target_arch = "aarch64"))]
-    for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
-        for (dst, &code) in out_chunk.iter_mut().zip(code_chunk) {
-            *dst = code.to_f32() * scale;
+
+    #[inline]
+    fn for_simd(simd: crate::kernels::Simd) -> Self {
+        match simd {
+            crate::kernels::Simd::Scalar => Self::Scalar,
+            crate::kernels::Simd::Auto => Self::host(),
+            #[cfg(target_arch = "x86_64")]
+            crate::kernels::Simd::Avx2 => match Self::host() {
+                Self::Avx512 | Self::Avx2 => Self::Avx2,
+                Self::Scalar => Self::Scalar,
+            },
+            #[cfg(target_arch = "aarch64")]
+            crate::kernels::Simd::Neon => Self::Neon,
+            _ => Self::Scalar,
+        }
+    }
+}
+
+/// `output[k] = fl(codes[k] * scales[k / group])`, bitwise identical to scalar
+/// dequantization on every backend and obeying `simd`.
+pub(super) fn fill_row<C: crate::simd::QCode>(
+    codes: &[C],
+    scales: &[f32],
+    group: usize,
+    output: &mut [f32],
+    simd: crate::kernels::Simd,
+) {
+    debug_assert_eq!(codes.len(), output.len());
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx512` guarantees AVX-512F; slice lengths match.
+        QuantIsa::Avx512 => unsafe { fill_row_avx512(codes, scales, group, output) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx2` guarantees AVX2; slice lengths match.
+        QuantIsa::Avx2 => unsafe { fill_row_avx2(codes, scales, group, output) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; slice lengths match.
+        QuantIsa::Neon => unsafe { fill_row_simd::<crate::simd::Neon, C>(codes, scales, group, output) },
+        QuantIsa::Scalar => {
+            for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
+                for (dst, &code) in out_chunk.iter_mut().zip(code_chunk) {
+                    *dst = code.to_f32() * scale;
+                }
+            }
         }
     }
 }
@@ -118,85 +173,73 @@ unsafe fn fill_row_avx512<C: crate::simd::QCode>(codes: &[C], scales: &[f32], gr
 
 /// The dot kernel for code type `C`, `group` and the selected backend.
 pub(super) fn select_dot<C: crate::simd::QCode>(group: usize, simd: crate::kernels::Simd) -> DotQ<C> {
-    let selected = simd.resolved();
-    #[cfg(target_arch = "x86_64")]
-    if selected != crate::kernels::Simd::Scalar
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
-        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
-            return match group {
-                // SAFETY (all): AVX2/FMA/AVX512F detected above.
-                32 => |x, c, s| unsafe { dot_q_avx512::<C, 32>(x, c, s) },
-                64 => |x, c, s| unsafe { dot_q_avx512::<C, 64>(x, c, s) },
-                _ => |x, c, s| unsafe { dot_q_avx512::<C, 128>(x, c, s) },
-            };
-        }
-        return match group {
-            // SAFETY (all): AVX2/FMA detected above.
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
+        QuantIsa::Avx512 => match group {
+            // SAFETY (all): `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+            32 => |x, c, s| unsafe { dot_q_avx512::<C, 32>(x, c, s) },
+            64 => |x, c, s| unsafe { dot_q_avx512::<C, 64>(x, c, s) },
+            _ => |x, c, s| unsafe { dot_q_avx512::<C, 128>(x, c, s) },
+        },
+        #[cfg(target_arch = "x86_64")]
+        QuantIsa::Avx2 => match group {
+            // SAFETY (all): `QuantIsa::Avx2` guarantees AVX2/FMA.
             32 => |x, c, s| unsafe { dot_q_avx2::<C, 32>(x, c, s) },
             64 => |x, c, s| unsafe { dot_q_avx2::<C, 64>(x, c, s) },
             _ => |x, c, s| unsafe { dot_q_avx2::<C, 128>(x, c, s) },
-        };
-    }
-    #[cfg(target_arch = "aarch64")]
-    if selected == crate::kernels::Simd::Neon {
-        return match group {
+        },
+        #[cfg(target_arch = "aarch64")]
+        QuantIsa::Neon => match group {
             // SAFETY (all): NEON is baseline on aarch64.
             32 => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 32>(x, c, s) },
             64 => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 64>(x, c, s) },
             _ => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 128>(x, c, s) },
-        };
-    }
-    let _ = selected;
-    match group {
-        32 => dot_q_scalar::<C, 32>,
-        64 => dot_q_scalar::<C, 64>,
-        _ => dot_q_scalar::<C, 128>,
+        },
+        QuantIsa::Scalar => match group {
+            32 => dot_q_scalar::<C, 32>,
+            64 => dot_q_scalar::<C, 64>,
+            _ => dot_q_scalar::<C, 128>,
+        },
     }
 }
 
 /// The multi-row dot for code type `C`, `group` and the selected backend
 /// (vector backends only; the scalar path keeps per-row dots).
 pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::kernels::Simd) -> Option<DotRowsQ<C>> {
-    let selected = simd.resolved();
-    #[cfg(target_arch = "x86_64")]
-    if selected != crate::kernels::Simd::Scalar
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
         // Under `Auto` with AVX-512F, 16-lane ZMM ops decode each 32-element
         // weight block in two loads and fit all 1..=8 rows in 2..=16 ZMM
         // accumulators, bitwise identical to `dot_rows_avx2`.
-        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
-            return Some(match group {
-                // SAFETY (all): AVX2/FMA/AVX512F detected above.
-                32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 32>(x, st, n, c, s, o) },
-                64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 64>(x, st, n, c, s, o) },
-                _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 128>(x, st, n, c, s, o) },
-            });
-        }
-        return Some(match group {
-            // SAFETY (all): AVX2/FMA detected above.
+        QuantIsa::Avx512 => Some(match group {
+            // SAFETY (all): `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+            32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 32>(x, st, n, c, s, o) },
+            64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 64>(x, st, n, c, s, o) },
+            _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 128>(x, st, n, c, s, o) },
+        }),
+        #[cfg(target_arch = "x86_64")]
+        QuantIsa::Avx2 => Some(match group {
+            // SAFETY (all): `QuantIsa::Avx2` guarantees AVX2/FMA.
             32 => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 32>(x, st, n, c, s, o) },
             64 => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 64>(x, st, n, c, s, o) },
             _ => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 128>(x, st, n, c, s, o) },
-        });
-    }
-    #[cfg(target_arch = "aarch64")]
-    if selected == crate::kernels::Simd::Neon {
-        return Some(match group {
+        }),
+        #[cfg(target_arch = "aarch64")]
+        QuantIsa::Neon => Some(match group {
             // SAFETY (all): NEON is baseline on aarch64.
             32 => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 32>(x, st, n, c, s, o) },
             64 => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 64>(x, st, n, c, s, o) },
             _ => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 128>(x, st, n, c, s, o) },
-        });
+        }),
+        QuantIsa::Scalar => {
+            let _ = group;
+            None
+        }
     }
-    let _ = (group, selected);
-    None
 }
 
 /// Rows in groups of up to three (12 accumulators fit AVX2's registers).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
     x: &[f32],
@@ -350,25 +393,57 @@ pub(super) fn pack_bf16_sz(scale_bf16: u16, zero_bf16: u16) -> u32 {
 
 /// Reconstructs one row of 4-bit asymmetric group-32 weights:
 /// `output[g * 32 + j] = fl(q_lo * scale + zero)` and
-/// `output[g * 32 + 16 + j] = fl(q_hi * scale + zero)`.
-pub(super) fn fill_row_u4g32(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+/// `output[g * 32 + 16 + j] = fl(q_hi * scale + zero)`, bitwise identical across
+/// every backend and obeying `simd`.
+pub(super) fn fill_row_u4g32(packed: &[u8], sz: &[u32], output: &mut [f32], simd: crate::kernels::Simd) {
     debug_assert_eq!(packed.len() * 2, output.len());
     debug_assert_eq!(sz.len() * 32, output.len());
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
-        // SAFETY: AVX-512F + FMA detected above; slice lengths checked above.
-        unsafe { fill_row_u4g32_avx512(packed, sz, output) };
-        return;
-    }
-    for (g, (&word, bytes)) in sz.iter().zip(packed.chunks_exact(16)).enumerate() {
-        let (scale, zero) = unpack_bf16_sz(word);
-        let dst = &mut output[g * 32..(g + 1) * 32];
-        for j in 0..16 {
-            let b = bytes[j];
-            dst[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
-            dst[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx512` guarantees AVX-512F + FMA; slice lengths checked above.
+        QuantIsa::Avx512 => unsafe { fill_row_u4g32_avx512(packed, sz, output) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx2` guarantees AVX2 + FMA; slice lengths checked above.
+        QuantIsa::Avx2 => unsafe { fill_row_u4g32_avx2(packed, sz, output) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64; slice lengths checked above.
+        QuantIsa::Neon => unsafe { fill_row_u4g32_simd::<crate::simd::Neon>(packed, sz, output) },
+        QuantIsa::Scalar => {
+            for (g, (&word, bytes)) in sz.iter().zip(packed.chunks_exact(16)).enumerate() {
+                let (scale, zero) = unpack_bf16_sz(word);
+                let dst = &mut output[g * 32..(g + 1) * 32];
+                for j in 0..16 {
+                    let b = bytes[j];
+                    dst[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
+                    dst[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
+                }
+            }
         }
     }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn fill_row_u4g32_simd<S: crate::simd::Simd>(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    unsafe {
+        let p_ptr = packed.as_ptr();
+        let o_ptr = output.as_mut_ptr();
+        for (g, &word) in sz.iter().enumerate() {
+            let (scale, zero) = unpack_bf16_sz(word);
+            let sv = S::splat(scale);
+            let zv = S::splat(zero);
+            let q = S::load_u4x32(p_ptr.add(g * 16));
+            for (j, qv) in q.into_iter().enumerate() {
+                S::store(o_ptr.add(g * 32 + 8 * j), S::fma(qv, sv, zv));
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fill_row_u4g32_avx2(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    unsafe { fill_row_u4g32_simd::<crate::simd::Avx2>(packed, sz, output) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -383,7 +458,7 @@ unsafe fn fill_row_u4g32_avx512(packed: &[u8], sz: &[u32], output: &mut [f32]) {
             let (scale, zero) = unpack_bf16_sz(word);
             let sv = _mm512_set1_ps(scale);
             let zv = _mm512_set1_ps(zero);
-            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
+            let raw = _mm_loadu_si128(p_ptr.add(g * 16).cast());
             let lo = _mm_and_si128(raw, mask_0f);
             let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
             let w_lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo)), sv, zv);
@@ -395,178 +470,67 @@ unsafe fn fill_row_u4g32_avx512(packed: &[u8], sz: &[u32], output: &mut [f32]) {
 }
 
 /// Selects the single-row dot kernel for 4-bit asymmetric group-32 weights.
+/// Every vector ISA (`Avx512`, `Avx2`, `Neon`) uses the exact same `simd::dot`
+/// `(a0 + a1) + (a2 + a3)` accumulator tree and agrees bit-for-bit with
+/// `simd::Portable`; `Scalar` uses `kernels::dot_scalar`'s ascending sum.
 pub(super) fn select_dot_u4g32(simd: crate::kernels::Simd) -> DotU4G32 {
-    let selected = simd.resolved();
-    #[cfg(target_arch = "x86_64")]
-    if selected != crate::kernels::Simd::Scalar
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
-        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX2/FMA/AVX512F detected above.
-            return |x, p, sz| unsafe { dot_u4g32_avx512(x, p, sz) };
-        }
-        // SAFETY: AVX2/FMA detected above.
-        return |x, p, sz| unsafe { dot_u4g32_avx2(x, p, sz) };
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+        QuantIsa::Avx512 => |x, p, sz| unsafe { dot_u4g32_avx512(x, p, sz) },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx2` guarantees AVX2/FMA.
+        QuantIsa::Avx2 => |x, p, sz| unsafe { dot_u4g32_avx2(x, p, sz) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64.
+        QuantIsa::Neon => |x, p, sz| unsafe { crate::simd::dot_u4g32_rows::<crate::simd::Neon, 1>(x, 0, p, sz)[0] },
+        QuantIsa::Scalar => dot_u4g32_scalar,
     }
-    let _ = selected;
-    dot_u4g32_scalar
 }
 
 /// Selects the multi-row dot kernel for 4-bit asymmetric group-32 weights.
 pub(super) fn select_dot_rows_u4g32(simd: crate::kernels::Simd) -> Option<DotRowsU4G32> {
-    let selected = simd.resolved();
-    #[cfg(target_arch = "x86_64")]
-    if selected != crate::kernels::Simd::Scalar
-        && std::is_x86_feature_detected!("avx2")
-        && std::is_x86_feature_detected!("fma")
-    {
-        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
-            // SAFETY: AVX2/FMA/AVX512F detected above.
-            return Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx512(x, st, n, p, sz, o) });
-        }
-        // SAFETY: AVX2/FMA detected above.
-        return Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx2(x, st, n, p, sz, o) });
+    match QuantIsa::for_simd(simd) {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+        QuantIsa::Avx512 => Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx512(x, st, n, p, sz, o) }),
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `QuantIsa::Avx2` guarantees AVX2/FMA.
+        QuantIsa::Avx2 => Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx2(x, st, n, p, sz, o) }),
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on aarch64.
+        QuantIsa::Neon => Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32::<crate::simd::Neon>(x, st, n, p, sz, o) }),
+        QuantIsa::Scalar => None,
     }
-    let _ = selected;
-    None
 }
 
+/// `kernels::dot_scalar` over `fl(q * scale + zero)` weights in ascending `k`
+/// order, matching `kernels::linear_with_simd(..., Simd::Scalar)` bit-for-bit.
 fn dot_u4g32_scalar(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
     let mut sum = 0.0f32;
-    for (g, (&word, bytes)) in sz.iter().zip(packed.chunks_exact(16)).enumerate() {
+    for ((xg, bytes), &word) in x.chunks_exact(32).zip(packed.chunks_exact(16)).zip(sz) {
         let (scale, zero) = unpack_bf16_sz(word);
-        let xg = &x[g * 32..(g + 1) * 32];
         for j in 0..16 {
-            let b = bytes[j];
-            sum = xg[j].mul_add(((b & 0x0F) as f32).mul_add(scale, zero), sum);
-            sum = xg[16 + j].mul_add(((b >> 4) as f32).mul_add(scale, zero), sum);
+            sum += xg[j] * ((bytes[j] & 0x0F) as f32).mul_add(scale, zero);
+        }
+        for j in 0..16 {
+            sum += xg[16 + j] * ((bytes[j] >> 4) as f32).mul_add(scale, zero);
         }
     }
     sum
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_u4g32_rows_avx512_const<const R: usize>(x: &[f32], stride: usize, packed: &[u8], sz: &[u32]) -> [f32; R] {
-    use std::arch::x86_64::*;
-    debug_assert_eq!(packed.len(), sz.len() * 16);
-    unsafe {
-        let mask_0f = _mm_set1_epi8(0x0F);
-        let mut acc_lo = [_mm512_setzero_ps(); R];
-        let mut acc_hi = [_mm512_setzero_ps(); R];
-        let p_ptr = packed.as_ptr();
-        let x_ptr = x.as_ptr();
-        for (g, &word) in sz.iter().enumerate() {
-            let (scale, zero) = unpack_bf16_sz(word);
-            let sv = _mm512_set1_ps(scale);
-            let zv = _mm512_set1_ps(zero);
-            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
-            let lo = _mm_and_si128(raw, mask_0f);
-            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
-            let w_lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo)), sv, zv);
-            let w_hi = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi)), sv, zv);
-            let base = g * 32;
-            for r in 0..R {
-                let row_ptr = x_ptr.add(r * stride + base);
-                acc_lo[r] = _mm512_fmadd_ps(_mm512_loadu_ps(row_ptr), w_lo, acc_lo[r]);
-                acc_hi[r] = _mm512_fmadd_ps(_mm512_loadu_ps(row_ptr.add(16)), w_hi, acc_hi[r]);
-            }
-        }
-        let mut out = [0.0f32; R];
-        for r in 0..R {
-            out[r] = _mm512_reduce_add_ps(_mm512_add_ps(acc_lo[r], acc_hi[r]));
-        }
-        out
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
-    unsafe { dot_u4g32_rows_avx512_const::<1>(x, 0, packed, sz)[0] }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
-    debug_assert!((1..=8).contains(&rows));
-    unsafe {
-        match rows {
-            1 => out[0] = dot_u4g32_rows_avx512_const::<1>(x, stride, packed, sz)[0],
-            2 => out[..2].copy_from_slice(&dot_u4g32_rows_avx512_const::<2>(x, stride, packed, sz)),
-            3 => out[..3].copy_from_slice(&dot_u4g32_rows_avx512_const::<3>(x, stride, packed, sz)),
-            4 => out[..4].copy_from_slice(&dot_u4g32_rows_avx512_const::<4>(x, stride, packed, sz)),
-            5 => out[..5].copy_from_slice(&dot_u4g32_rows_avx512_const::<5>(x, stride, packed, sz)),
-            6 => out[..6].copy_from_slice(&dot_u4g32_rows_avx512_const::<6>(x, stride, packed, sz)),
-            7 => out[..7].copy_from_slice(&dot_u4g32_rows_avx512_const::<7>(x, stride, packed, sz)),
-            _ => out.copy_from_slice(&dot_u4g32_rows_avx512_const::<8>(x, stride, packed, sz)),
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_u4g32_rows_avx2_const<const R: usize>(x: &[f32], stride: usize, packed: &[u8], sz: &[u32]) -> [f32; R] {
-    use std::arch::x86_64::*;
-    unsafe {
-        let mask_0f = _mm_set1_epi8(0x0F);
-        let mut acc0 = [_mm256_setzero_ps(); R];
-        let mut acc1 = [_mm256_setzero_ps(); R];
-        let p_ptr = packed.as_ptr();
-        let x_ptr = x.as_ptr();
-        for (g, &word) in sz.iter().enumerate() {
-            let (scale, zero) = unpack_bf16_sz(word);
-            let sv = _mm256_set1_ps(scale);
-            let zv = _mm256_set1_ps(zero);
-            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
-            let lo = _mm_and_si128(raw, mask_0f);
-            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
-            let w0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), sv, zv);
-            let w1 = _mm256_fmadd_ps(
-                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo))),
-                sv,
-                zv,
-            );
-            let w2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), sv, zv);
-            let w3 = _mm256_fmadd_ps(
-                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi))),
-                sv,
-                zv,
-            );
-            let base = g * 32;
-            for r in 0..R {
-                let rp = x_ptr.add(r * stride + base);
-                acc0[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp), w0, acc0[r]);
-                acc1[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(8)), w1, acc1[r]);
-                acc0[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(16)), w2, acc0[r]);
-                acc1[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(24)), w3, acc1[r]);
-            }
-        }
-        let mut out = [0.0f32; R];
-        for r in 0..R {
-            let s = _mm256_add_ps(acc0[r], acc1[r]);
-            let hi = _mm256_extractf128_ps::<1>(s);
-            let lo = _mm256_castps256_ps128(s);
-            let v = _mm_add_ps(lo, hi);
-            let shuf = _mm_movehdup_ps(v);
-            let sums = _mm_add_ps(v, shuf);
-            let shuf2 = _mm_movehl_ps(shuf, sums);
-            out[r] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
-        }
-        out
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
-    unsafe { dot_u4g32_rows_avx2_const::<1>(x, 0, packed, sz)[0] }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn dot_rows_u4g32<S: crate::simd::Simd>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    packed: &[u8],
+    sz: &[u32],
+    out: &mut [f32; 8],
+) {
+    use crate::simd::dot_u4g32_rows;
     debug_assert!((1..=8).contains(&rows));
     let mut r = 0;
     unsafe {
@@ -574,18 +538,55 @@ unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u
             let xr = &x[r * stride..];
             match rows - r {
                 1 => {
-                    out[r] = dot_u4g32_rows_avx2_const::<1>(xr, stride, packed, sz)[0];
+                    out[r] = dot_u4g32_rows::<S, 1>(xr, stride, packed, sz)[0];
                     r += 1;
                 }
                 2 => {
-                    out[r..r + 2].copy_from_slice(&dot_u4g32_rows_avx2_const::<2>(xr, stride, packed, sz));
+                    out[r..r + 2].copy_from_slice(&dot_u4g32_rows::<S, 2>(xr, stride, packed, sz));
                     r += 2;
                 }
                 _ => {
-                    out[r..r + 3].copy_from_slice(&dot_u4g32_rows_avx2_const::<3>(xr, stride, packed, sz));
+                    out[r..r + 3].copy_from_slice(&dot_u4g32_rows::<S, 3>(xr, stride, packed, sz));
                     r += 3;
                 }
             }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    unsafe { crate::simd::dot_u4g32_rows::<crate::simd::Avx2, 1>(x, 0, packed, sz)[0] }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
+    unsafe { dot_rows_u4g32::<crate::simd::Avx2>(x, stride, rows, packed, sz, out) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    unsafe { crate::simd::dot_u4g32_rows_avx512::<1>(x, 0, packed, sz)[0] }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
+    use crate::simd::dot_u4g32_rows_avx512;
+    debug_assert!((1..=8).contains(&rows));
+    unsafe {
+        match rows {
+            1 => out[0] = dot_u4g32_rows_avx512::<1>(x, stride, packed, sz)[0],
+            2 => out[..2].copy_from_slice(&dot_u4g32_rows_avx512::<2>(x, stride, packed, sz)),
+            3 => out[..3].copy_from_slice(&dot_u4g32_rows_avx512::<3>(x, stride, packed, sz)),
+            4 => out[..4].copy_from_slice(&dot_u4g32_rows_avx512::<4>(x, stride, packed, sz)),
+            5 => out[..5].copy_from_slice(&dot_u4g32_rows_avx512::<5>(x, stride, packed, sz)),
+            6 => out[..6].copy_from_slice(&dot_u4g32_rows_avx512::<6>(x, stride, packed, sz)),
+            7 => out[..7].copy_from_slice(&dot_u4g32_rows_avx512::<7>(x, stride, packed, sz)),
+            _ => out.copy_from_slice(&dot_u4g32_rows_avx512::<8>(x, stride, packed, sz)),
         }
     }
 }

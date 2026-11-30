@@ -289,6 +289,15 @@ impl Tuner {
         }
     }
 
+    /// Record a speculative verification step of `rows` rows on `sizes[index]`
+    /// so verify-dominated runs (`DraftHead`) still advance tuning and compare
+    /// like-with-like row counts via [`Self::comparable`], while also recording
+    /// `verify_median_ms`.
+    pub(crate) fn record_verify_step(&mut self, index: usize, ms: f64, rows: usize) {
+        self.record_verify(index, ms);
+        self.record(index, ms, rows);
+    }
+
     /// The report, once the tuner has chosen.
     pub(crate) fn report(&self) -> Option<&TuneReport> {
         self.report.as_ref()
@@ -608,5 +617,28 @@ mod tests {
             tuner.record(idx, ms, rows);
         }
         assert_eq!(tuner.chosen(), Some(16));
+    }
+
+    #[test]
+    fn verify_only_speculative_steps_advance_tuner_and_record_report() {
+        let mut tuner = Tuner::new(vec![8, 12, 16], 1);
+        let cost = |size: usize| match size {
+            8 => 14.0,
+            12 => 11.1,
+            _ => 11.0,
+        };
+        let mut steps = 0;
+        while tuner.chosen().is_none() {
+            let index = tuner.current();
+            let size = tuner.sizes()[index];
+            tuner.record_verify_step(index, cost(size), 5);
+            steps += 1;
+            assert!(steps < 500, "verify-only run must converge");
+        }
+        assert_eq!(tuner.chosen(), Some(12));
+        let report = tuner.take_report().unwrap();
+        assert_eq!(report.chosen, 12);
+        assert_eq!(report.median_ms, vec![14.0, 11.1, 11.0]);
+        assert_eq!(report.verify_median_ms, vec![Some(14.0), Some(11.1), Some(11.0)]);
     }
 }

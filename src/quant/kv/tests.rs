@@ -1025,3 +1025,309 @@ fn batched_tree_decode_matches_single_row_bitwise() {
         }
     }
 }
+
+#[test]
+fn seal_and_tail_append_agree_bitwise_across_all_isas() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let isas = backends();
+    for (p, generated) in [(1, 1), (7, 3), (32, 4), (127, 2), (128, 5), (259, 6)] {
+        let (mut k, mut v, _) = fixture(&c, p, p * 11 + 3);
+        // Include an all-zero block and tiny subnormal-scale values to exercise scale clamping.
+        if p >= 2 {
+            k[..c.query_dim()].fill(0.0);
+            v[..c.kv_dim()].fill(1e-39);
+        }
+        let tail_k: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| {
+                if i < 64 {
+                    0.0
+                } else {
+                    ((i * 17 + 5) % 53) as f32 / 41.0 - 0.6
+                }
+            })
+            .collect();
+        let tail_v: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * 23 + 9) % 59) as f32 / 43.0 - 0.6)
+            .collect();
+        for storage in storages() {
+            let mut ref_cache =
+                SplitPrefix::seal_with_simd(&k, &v, p, p + generated, &c, storage, None, Simd::Scalar).unwrap();
+            for (tk, tv) in tail_k.chunks_exact(c.kv_dim()).zip(tail_v.chunks_exact(c.kv_dim())) {
+                ref_cache.push_unique(tk, tv);
+            }
+            let ref_records: Vec<u32> = (0..p * c.n_kv_heads)
+                .flat_map(|rec| (0..RECORD).map(move |elem| (rec, elem)))
+                .map(|(rec, elem)| ref_cache.value(rec, elem).to_bits())
+                .collect();
+            let (ref_tk, ref_tv) = dequantized_tail(&ref_cache);
+            let ref_tk_bits: Vec<u32> = ref_tk.iter().map(|x| x.to_bits()).collect();
+            let ref_tv_bits: Vec<u32> = ref_tv.iter().map(|x| x.to_bits()).collect();
+
+            for &isa in &isas {
+                let mut cache = SplitPrefix::seal_with_simd(&k, &v, p, p + generated, &c, storage, None, isa).unwrap();
+                for (tk, tv) in tail_k.chunks_exact(c.kv_dim()).zip(tail_v.chunks_exact(c.kv_dim())) {
+                    cache.push_unique(tk, tv);
+                }
+                let got_records: Vec<u32> = (0..p * c.n_kv_heads)
+                    .flat_map(|rec| (0..RECORD).map(move |elem| (rec, elem)))
+                    .map(|(rec, elem)| cache.value(rec, elem).to_bits())
+                    .collect();
+                assert_eq!(got_records, ref_records, "prefix {storage:?} {isa:?} p={p}");
+                let (got_tk, got_tv) = dequantized_tail(&cache);
+                let got_tk_bits: Vec<u32> = got_tk.iter().map(|x| x.to_bits()).collect();
+                let got_tv_bits: Vec<u32> = got_tv.iter().map(|x| x.to_bits()).collect();
+                assert_eq!(got_tk_bits, ref_tk_bits, "tail K {storage:?} {isa:?} p={p}");
+                assert_eq!(got_tv_bits, ref_tv_bits, "tail V {storage:?} {isa:?} p={p}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_exp_agrees_bitwise_across_vector_isas_and_self_consistent_on_all_backends() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let qdim = c.query_dim();
+    let isas = backends();
+    let vec_isas: Vec<Simd> = isas.iter().copied().filter(|&s| s != Simd::Scalar).collect();
+    let sinks: Vec<_> = (0..c.n_heads).map(|h| h as f32 * 0.21 - 0.85).collect();
+    let masks: [u8; 5] = [0b00001, 0b00011, 0b00101, 0b01011, 0b10101];
+
+    for (p, generated) in [(19_usize, 6_usize), (125, 5), (128, 7), (301, 6)] {
+        let (k, v, _) = fixture(&c, p, p + 29);
+        let tk: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * 17 + 3) % 43) as f32 / 57.0 - 0.35)
+            .collect();
+        let tv: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * 23 + 7) % 47) as f32 / 61.0 - 0.35)
+            .collect();
+        let qs: Vec<f32> = (0..5 * qdim)
+            .map(|i| ((i * 31 + 11) % 61) as f32 / 23.0 - 1.3)
+            .collect();
+
+        for storage in storages() {
+            for chunks in [1, 4] {
+                let mut cache = SplitPrefix::seal(&k, &v, p, p + generated, &c, storage, None)
+                    .unwrap()
+                    .with_chunks(chunks)
+                    .with_fast_exp(true);
+
+                // 1. Single-row decode at prefix-only (`t = 0`), partial tail (`t = 1`,
+                //    `generated - 1`), and full tail (`t = generated`), comparing all vector
+                //    ISAs (`Avx2` vs wide AVX-512 `Auto`) bitwise, and `Scalar` within 1e-4.
+                let mut row_snapshots: Vec<Vec<Vec<u32>>> = vec![vec![Vec::new(); 5]; isas.len()];
+                for t in 0..=generated {
+                    let end = p + t;
+                    let check_step = t == 0 || t == 1 || t + 5 >= generated;
+                    if check_step {
+                        let mut scalar_out = vec![f32::NAN; qdim];
+                        cache.attention_decode(&qs[..qdim], end, &sinks, &mut scalar_out, Simd::Scalar);
+                        if let Some(&first_vec) = vec_isas.first() {
+                            let mut ref_vec = vec![f32::NAN; qdim];
+                            cache.attention_decode(&qs[..qdim], end, &sinks, &mut ref_vec, first_vec);
+                            let ref_bits: Vec<u32> = ref_vec.iter().map(|x| x.to_bits()).collect();
+                            for (a, b) in scalar_out.iter().zip(&ref_vec) {
+                                assert!(
+                                    (a - b).abs() <= 1e-4 * (1.0 + b.abs()),
+                                    "scalar vs vec fast_exp {storage:?} chunks={chunks} p={p} end={end}: {a} vs {b}"
+                                );
+                            }
+                            for &isa in &vec_isas {
+                                let mut got = vec![f32::NAN; qdim];
+                                cache.attention_decode(&qs[..qdim], end, &sinks, &mut got, isa);
+                                assert_eq!(
+                                    got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                                    ref_bits,
+                                    "single fast_exp {storage:?} chunks={chunks} {isa:?} p={p} end={end}"
+                                );
+                            }
+                        }
+                    }
+                    // Also record single-row outputs for the final 5 positions (`generated - 4..=generated`)
+                    // so we can verify `attention_decode_rows` bitwise against single-row decode on EVERY ISA!
+                    if t + 4 >= generated {
+                        let r = t - (generated - 4);
+                        for (isa_idx, &isa) in isas.iter().enumerate() {
+                            let mut out_r = vec![f32::NAN; qdim];
+                            cache.attention_decode(&qs[r * qdim..(r + 1) * qdim], end, &sinks, &mut out_r, isa);
+                            row_snapshots[isa_idx][r] = out_r.iter().map(|x| x.to_bits()).collect();
+                        }
+                    }
+                    if t < generated {
+                        let d = c.kv_dim();
+                        cache.push_unique(&tk[t * d..(t + 1) * d], &tv[t * d..(t + 1) * d]);
+                    }
+                }
+
+                // 2. Multi-row verification (`attention_decode_rows`) with `fast_exp = true`:
+                //    bitwise equal to 5 single-row `attention_decode` calls on EVERY ISA, and
+                //    bitwise equal across all vector ISAs.
+                let mut ref_vec_rows: Option<Vec<u32>> = None;
+                for (isa_idx, &isa) in isas.iter().enumerate() {
+                    let mut got = vec![f32::NAN; 5 * qdim];
+                    cache.attention_decode_rows(&qs, 5, &sinks, &mut got, isa);
+                    let got_bits: Vec<u32> = got.iter().map(|x| x.to_bits()).collect();
+                    let expected_single: Vec<u32> =
+                        (0..5).flat_map(|r| row_snapshots[isa_idx][r].iter().copied()).collect();
+                    assert_eq!(
+                        got_bits, expected_single,
+                        "rows vs single fast_exp {storage:?} chunks={chunks} {isa:?} p={p}"
+                    );
+                    if isa != Simd::Scalar {
+                        if let Some(ref ref_bits) = ref_vec_rows {
+                            assert_eq!(
+                                &got_bits, ref_bits,
+                                "rows fast_exp {storage:?} chunks={chunks} {isa:?} p={p}"
+                            );
+                        } else {
+                            ref_vec_rows = Some(got_bits);
+                        }
+                    }
+                }
+
+                // 3. Tree verification (`attention_decode_tree`) with `fast_exp = true` across vector ISAs.
+                if let Some(&first_vec) = vec_isas.first() {
+                    let mut ref_tree = vec![f32::NAN; 5 * qdim];
+                    cache.attention_decode_tree(&qs, 5, &masks, &sinks, &mut ref_tree, first_vec);
+                    let ref_tree_bits: Vec<u32> = ref_tree.iter().map(|x| x.to_bits()).collect();
+                    for &isa in &vec_isas {
+                        let mut got = vec![f32::NAN; 5 * qdim];
+                        cache.attention_decode_tree(&qs, 5, &masks, &sinks, &mut got, isa);
+                        assert_eq!(
+                            got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                            ref_tree_bits,
+                            "tree fast_exp {storage:?} chunks={chunks} {isa:?} p={p}"
+                        );
+                    }
+                }
+
+                // 4. Batched single-row and batched tree decode with `fast_exp = true`
+                //    across heterogeneous tail lengths: bitwise equal to per-page calls on
+                //    EVERY ISA, and bitwise equal across all vector ISAs.
+                let short_gen = generated - 2;
+                let mut cache_short = SplitPrefix::seal(&k, &v, p, p + generated, &c, storage, None)
+                    .unwrap()
+                    .with_chunks(chunks)
+                    .with_fast_exp(true);
+                push_rows(
+                    &mut cache_short,
+                    &c,
+                    &tk[..short_gen * c.kv_dim()],
+                    &tv[..short_gen * c.kv_dim()],
+                );
+                let cache_refs = [&cache_short, &cache];
+                let batch_q = [&qs[..qdim], &qs[qdim..2 * qdim]].concat();
+                let lens = [p + short_gen, p + generated];
+                let batch_tree_q = [&qs[..2 * qdim], &qs[2 * qdim..5 * qdim]].concat();
+                let tree_counts = [2_usize, 3_usize];
+                let tree_masks = [0b01_u8, 0b11, 0b001, 0b011, 0b101];
+
+                let mut ref_vec_b: Option<Vec<u32>> = None;
+                let mut ref_vec_bt: Option<Vec<u32>> = None;
+                for &isa in &isas {
+                    let mut single_a = vec![f32::NAN; qdim];
+                    let mut single_b = vec![f32::NAN; qdim];
+                    cache_short.attention_decode(&batch_q[..qdim], lens[0], &sinks, &mut single_a, isa);
+                    cache.attention_decode(&batch_q[qdim..], lens[1], &sinks, &mut single_b, isa);
+                    let expected_b: Vec<u32> = single_a.iter().chain(&single_b).map(|x| x.to_bits()).collect();
+                    let mut got_b = vec![f32::NAN; 2 * qdim];
+                    SplitPrefix::attention_decode_batch(&cache_refs, &batch_q, &lens, &sinks, &mut got_b, isa);
+                    let got_b_bits: Vec<u32> = got_b.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(
+                        got_b_bits, expected_b,
+                        "batch vs single fast_exp {storage:?} chunks={chunks} {isa:?} p={p}"
+                    );
+
+                    let mut tree_a = vec![f32::NAN; 2 * qdim];
+                    let mut tree_b = vec![f32::NAN; 3 * qdim];
+                    cache_short.attention_decode_tree(
+                        &batch_tree_q[..2 * qdim],
+                        2,
+                        &tree_masks[..2],
+                        &sinks,
+                        &mut tree_a,
+                        isa,
+                    );
+                    cache.attention_decode_tree(
+                        &batch_tree_q[2 * qdim..],
+                        3,
+                        &tree_masks[2..],
+                        &sinks,
+                        &mut tree_b,
+                        isa,
+                    );
+                    let expected_bt: Vec<u32> = tree_a.iter().chain(&tree_b).map(|x| x.to_bits()).collect();
+                    let mut got_bt = vec![f32::NAN; 5 * qdim];
+                    SplitPrefix::attention_decode_batch_trees(
+                        &cache_refs,
+                        &batch_tree_q,
+                        &tree_counts,
+                        &tree_masks,
+                        &sinks,
+                        &mut got_bt,
+                        isa,
+                    );
+                    let got_bt_bits: Vec<u32> = got_bt.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(
+                        got_bt_bits, expected_bt,
+                        "batch_trees vs single tree fast_exp {storage:?} chunks={chunks} {isa:?} p={p}"
+                    );
+
+                    if isa != Simd::Scalar {
+                        if let Some(ref rb) = ref_vec_b {
+                            assert_eq!(&got_b_bits, rb, "batch fast_exp {storage:?} chunks={chunks} {isa:?}");
+                        } else {
+                            ref_vec_b = Some(got_b_bits);
+                        }
+                        if let Some(ref rbt) = ref_vec_bt {
+                            assert_eq!(
+                                &got_bt_bits, rbt,
+                                "batch_trees fast_exp {storage:?} chunks={chunks} {isa:?}"
+                            );
+                        } else {
+                            ref_vec_bt = Some(got_bt_bits);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn all_neg_infinity_sinks_and_zero_keys_never_produce_nan() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let qdim = c.query_dim();
+    let p = 16;
+    let v = vec![1.0_f32; p * c.kv_dim()];
+    // Positive queries against positive keys when sinks = -inf still stay finite,
+    // and `-inf` sinks with huge negative scores (`q·k = -1e6`, `exp(-1e6) == 0`,
+    // `sink = -inf`) exercise `denominator == 0.0` + `new_max == -inf` without NaN.
+    let mut k_neg = vec![0.0_f32; p * qdim];
+    for x in &mut k_neg {
+        *x = -1000.0;
+    }
+    let q_pos = vec![1000.0_f32; 2 * qdim];
+    let sinks = vec![f32::NEG_INFINITY; c.n_heads];
+    for fast_exp in [false, true] {
+        let mut cache = SplitPrefix::seal(&k_neg, &v, p, p + 2, &c, F32_PLAIN, None)
+            .unwrap()
+            .with_fast_exp(fast_exp);
+        let tk = vec![-1000.0_f32; 2 * c.kv_dim()];
+        let tv = vec![1.0_f32; 2 * c.kv_dim()];
+        push_rows(&mut cache, &c, &tk, &tv);
+        for isa in backends() {
+            let mut out1 = vec![f32::NAN; qdim];
+            cache.attention_decode(&q_pos[..qdim], p + 2, &sinks, &mut out1, isa);
+            assert!(out1.iter().all(|x| x.is_finite()), "single fast_exp={fast_exp} {isa:?}");
+            let mut out2 = vec![f32::NAN; 2 * qdim];
+            cache.attention_decode_rows(&q_pos, 2, &sinks, &mut out2, isa);
+            assert!(out2.iter().all(|x| x.is_finite()), "rows fast_exp={fast_exp} {isa:?}");
+            let mut out_tree = vec![f32::NAN; 2 * qdim];
+            cache.attention_decode_tree(&q_pos, 2, &[0b01, 0b11], &sinks, &mut out_tree, isa);
+            assert!(
+                out_tree.iter().all(|x| x.is_finite()),
+                "tree fast_exp={fast_exp} {isa:?}"
+            );
+        }
+    }
+}

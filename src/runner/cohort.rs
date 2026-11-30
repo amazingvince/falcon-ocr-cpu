@@ -312,11 +312,15 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
-        let Some((mut route, capped)) = route else {
-            return Ok(output);
+        let result = match route {
+            None => output,
+            Some((mut route, capped)) => {
+                let mut result = self.safety_net(output, &mut route, capped, options, trace)?;
+                result.route = Some(route);
+                result
+            }
         };
-        let mut result = self.safety_net(output, &mut route, capped, options, trace)?;
-        result.route = Some(route);
+        self.record_document_page(&result, trace);
         Ok(result)
     }
 
@@ -402,6 +406,7 @@ impl Runner {
                 width: input.prepared.width,
                 height: input.prepared.height,
                 crop: input.prepared.crop,
+                pruned_patches: input.prepared.pruned_patches,
                 input_tokens: input.tokens.len(),
                 generation,
                 finished,
@@ -500,6 +505,7 @@ impl Runner {
                     width: state.width,
                     height: state.height,
                     crop: state.crop,
+                    pruned_patches: state.pruned_patches,
                     input_tokens: state.input_tokens,
                     teacher_forced: false,
                     budget_clamped,
@@ -541,6 +547,7 @@ struct BatchState {
     width: usize,
     height: usize,
     crop: Option<Crop>,
+    pruned_patches: Option<usize>,
     input_tokens: usize,
     generation: Generation,
     finished: bool,

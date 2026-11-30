@@ -124,6 +124,9 @@ pub(super) unsafe fn head<A: Arith>(
             block_max = block_max.max(*logit);
         }
         let new_max = running_max.max(block_max);
+        if new_max == f32::NEG_INFINITY {
+            continue;
+        }
         let rescale = if running_max == f32::NEG_INFINITY {
             0.0
         } else {

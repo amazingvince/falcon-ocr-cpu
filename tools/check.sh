@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
-# Format, lint and unit-test gate; `--smoke` also rebuilds the release binary and
-# checks the exact-mode smoke trace hash (needs artifacts/model and the fixture).
+# Format, lint, unit + integration test, and link gate; `--smoke` also rebuilds the release binary
+# and checks the exact-mode smoke trace hash (needs artifacts/model and the fixture).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
+if command -v rustdoc-checker >/dev/null 2>&1; then
+  rustdoc-checker src --strict --mode docs
+fi
 cargo clippy --release --all-targets --locked -- -D warnings
-cargo test --release --lib --locked
+cargo test --release --tests --locked
+py=python3
+command -v "$py" >/dev/null 2>&1 || py=python
+"$py" tools/check_links.py
 if [[ "${1:-}" == "--smoke" ]]; then
   cargo build --release --locked --bins
   out="$(mktemp -d)"

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved,
-    load_model, model_files_dir, resolve_weights,
+    default_draft_head_path, load_model, model_files_dir, request_uses_w4, resolve_weights,
 };
 use crate::config::{HeadMode, RunnerConfig};
 
@@ -115,8 +115,9 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
         draft_head: {
             let mdir = model_files_dir(request);
-            let w4 = mdir.join(DRAFT_HEAD_W4_FILE);
-            FileStatus::of(if w4.is_file() { w4 } else { mdir.join(DRAFT_HEAD_FILE) })
+            let w4 = request_uses_w4(request);
+            let fallback = mdir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
+            FileStatus::of(default_draft_head_path(&mdir, w4).unwrap_or(fallback))
         },
     };
     let (mut plan, mut load_report) = (None, None);

@@ -1,0 +1,915 @@
+//! Unit and parity tests for [`super::DraftHead`].
+use std::path::Path;
+
+use safetensors::SafeTensors;
+
+use super::{
+    BatchDraftScratch, DIM, DraftHead, DraftOptions, DraftState, DraftTree, FFN, GROUP, HEAD_DIM, HEADS, Head,
+    KV_WIDTH, QKV, Scratch, Simd,
+    attend::{attend, top_probability},
+    tensor_f32,
+};
+use crate::{config::DraftKv, quant::linear::QuantLinear};
+
+fn options(kv: DraftKv, window: usize) -> DraftOptions {
+    DraftOptions {
+        confidence: 0.0,
+        backoff: 0,
+        window,
+        kv,
+        path_gate: false,
+    }
+}
+
+/// The vectorized top-1 probability matches the scalar softmax.
+#[test]
+fn top_probability_matches_scalar_softmax() {
+    for n in [1, 7, 8, 100, 16383] {
+        let logits: Vec<f32> = (0..n).map(|i| ((i * 7919 % 1009) as f32 - 504.0) / 40.0).collect();
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let best = logits.iter().position(|&x| x == max).unwrap();
+        let p = 1.0 / logits.iter().map(|&x| f64::from(x - max).exp()).sum::<f64>();
+        for simd in [Simd::Scalar, Simd::Auto] {
+            let (b, q) = top_probability(&logits, simd);
+            assert_eq!(b, best);
+            assert!(
+                (f64::from(q) - p).abs() < 1e-5 * p.max(1e-3),
+                "{n} {simd:?}: {q} vs {p}"
+            );
+        }
+    }
+}
+
+/// Int8 draft attention stays close to FP32 attention on every backend,
+/// and a window attends to exactly the newest positions.
+#[test]
+fn int8_attention_and_window() {
+    let rows = 300;
+    let chain = 2;
+    let x = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 250.0;
+    let keys: Vec<f32> = (0..rows * KV_WIDTH).map(|i| x(3 * i + 1)).collect();
+    let values: Vec<f32> = (0..rows * KV_WIDTH).map(|i| x(5 * i + 2)).collect();
+    let q: Vec<f32> = (0..QKV).map(|i| x(7 * i + 3)).collect();
+    let chain_keys: Vec<f32> = (0..chain * KV_WIDTH).map(|i| x(11 * i + 4)).collect();
+    let chain_values: Vec<f32> = (0..chain * KV_WIDTH).map(|i| x(13 * i + 5)).collect();
+    let run = |kv, window, simd| {
+        let mut st = DraftState::new(options(kv, window));
+        for t in 0..rows {
+            let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
+            st.kv.push(&keys[at.clone()], &values[at]);
+        }
+        st.len = rows;
+        st.buf.qkv = q.clone();
+        st.buf.chain_keys = chain_keys.clone();
+        st.buf.chain_values = chain_values.clone();
+        attend(&mut st, rows, simd);
+        st.buf.attn
+    };
+    let reference = |start: usize| {
+        let mut out = vec![0.0_f32; HEADS * HEAD_DIM];
+        for h in 0..HEADS {
+            let g = h / 2;
+            let row = |t: usize| -> (&[f32], &[f32]) {
+                let (k, v, r) = if t < rows {
+                    (&keys, &values, t)
+                } else {
+                    (&chain_keys, &chain_values, t - rows)
+                };
+                let at = r * KV_WIDTH + g * HEAD_DIM..r * KV_WIDTH + (g + 1) * HEAD_DIM;
+                (&k[at.clone()], &v[at])
+            };
+            let positions: Vec<usize> = (start..rows + chain).collect();
+            let scores: Vec<f64> = positions
+                .iter()
+                .map(|&t| {
+                    let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                    qh.iter()
+                        .zip(row(t).0)
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                        .sum::<f64>()
+                        / 8.0
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f64 = weights.iter().sum();
+            for (w, &t) in weights.iter().zip(&positions) {
+                for (o, v) in out[h * HEAD_DIM..(h + 1) * HEAD_DIM].iter_mut().zip(row(t).1) {
+                    *o += (w / sum * f64::from(*v)) as f32;
+                }
+            }
+        }
+        out
+    };
+    let error = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0_f32, f32::max);
+    for window in [0, 1, 64, rows, 1000] {
+        let expected = reference(if window == 0 { 0 } else { rows.saturating_sub(window) });
+        let exact = run(DraftKv::F32, window, Simd::Scalar);
+        assert!(
+            error(&exact, &expected) < 1e-4,
+            "f32 window {window}: {}",
+            error(&exact, &expected)
+        );
+        for simd in [Simd::Scalar, Simd::Auto] {
+            let int8 = run(DraftKv::Q8, window, simd);
+            let e = error(&int8, &expected);
+            assert!(e < 0.03, "int8 window {window} {simd:?}: {e}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs matching FALCON_OCR_DRAFT_HEAD and FALCON_OCR_DRAFT_PACKED files"]
+fn prepacked_head_matches_w4_quantization_of_fp32_head() {
+    let raw_path = std::env::var_os("FALCON_OCR_DRAFT_HEAD").expect("set FALCON_OCR_DRAFT_HEAD");
+    let packed_path = std::env::var_os("FALCON_OCR_DRAFT_PACKED").expect("set FALCON_OCR_DRAFT_PACKED");
+    let raw_bytes = std::fs::read(&raw_path).unwrap();
+    let raw_tensors = SafeTensors::deserialize(&raw_bytes).unwrap();
+    let fp32_loaded = DraftHead::load(Path::new(&raw_path)).unwrap();
+    assert_eq!(fp32_loaded.fc.bits(), 8, "FP32 draft heads load as INT8 group-64");
+    let b = DraftHead::load(Path::new(&packed_path)).unwrap();
+    assert_eq!(b.fc.bits(), 4, "prepacked W4 draft heads load as W4G32");
+    assert_eq!(fp32_loaded.layers, b.layers);
+    assert_eq!(fp32_loaded.vocab, b.vocab);
+    assert_eq!(fp32_loaded.norm, b.norm);
+    let check_w4 = |name: &str, out_dim: usize, in_dim: usize, right: &QuantLinear| {
+        let b0 = format!("blocks.0.{name}");
+        let key = if raw_tensors.tensor(&b0).is_ok() {
+            b0.as_str()
+        } else {
+            name
+        };
+        let w = tensor_f32(&raw_tensors, key, &[out_dim, in_dim]).unwrap();
+        let left = QuantLinear::quantize_w4g32_asym(&w, out_dim, in_dim).unwrap();
+        assert!(left.raw_parts() == right.raw_parts(), "{name} packed weights differ");
+    };
+    let n_feat = b.layers.len();
+    check_w4("fc.weight", DIM, n_feat * DIM, &b.fc);
+    check_w4("qkv.weight", QKV, 2 * DIM, &b.qkv);
+    check_w4("o.weight", DIM, HEADS * HEAD_DIM, &b.o);
+    check_w4("w13.weight", 2 * FFN, DIM, &b.w13);
+    check_w4("w2.weight", DIM, FFN, &b.w2);
+}
+
+#[test]
+#[ignore = "timing probe; needs FALCON_OCR_DRAFT_HEAD; run in release with --nocapture"]
+fn draft_step_profile() {
+    let path = std::path::PathBuf::from(std::env::var("FALCON_OCR_DRAFT_HEAD").expect("FALCON_OCR_DRAFT_HEAD"));
+    let head = DraftHead::load(&path).unwrap();
+    let team = crate::team::Team::new(12).unwrap();
+    let _entered = team.enter();
+    let simd = Simd::Auto;
+    let embedding = vec![0.01_f32; DIM];
+    let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();
+    let variants = [
+        ("f32", DraftKv::F32, 0),
+        ("int8", DraftKv::Q8, 0),
+        ("int8 window 1024", DraftKv::Q8, 1024),
+        ("int8 window 256", DraftKv::Q8, 256),
+    ];
+    let mut states: Vec<DraftState> = variants
+        .iter()
+        .map(|&(_, kv, window)| {
+            let mut st = DraftState::new(options(kv, window));
+            for _ in 0..1500 {
+                head.push_rows(&mut st, &[42], |_| &features, |_| &embedding, simd)
+                    .unwrap();
+            }
+            st
+        })
+        .collect();
+    let time = |label: &str, reps: usize, f: &mut dyn FnMut()| {
+        f();
+        let t = std::time::Instant::now();
+        for _ in 0..reps {
+            f();
+        }
+        println!("{label:28} {:.3} ms", t.elapsed().as_secs_f64() * 1e3 / reps as f64);
+    };
+    let mut scratch = Scratch::default();
+    let (x768, x1536, x1024, x2304) = (
+        vec![0.1_f32; DIM],
+        vec![0.1_f32; 2 * DIM],
+        vec![0.1_f32; 1024],
+        vec![0.1_f32; FFN],
+    );
+    let mut out = vec![0.0_f32; 32768];
+    time("fc      2304 -> 768", 300, &mut || {
+        head.fc.linear(&x2304, 1, &mut out[..DIM], &mut scratch, simd).unwrap()
+    });
+    time("qkv     1536 -> 2048", 300, &mut || {
+        head.qkv.linear(&x1536, 1, &mut out[..QKV], &mut scratch, simd).unwrap()
+    });
+    time("o       1024 -> 768", 300, &mut || {
+        head.o.linear(&x1024, 1, &mut out[..DIM], &mut scratch, simd).unwrap()
+    });
+    time("w13      768 -> 4608", 300, &mut || {
+        head.w13
+            .linear(&x768, 1, &mut out[..2 * FFN], &mut scratch, simd)
+            .unwrap()
+    });
+    time("w2      2304 -> 768", 300, &mut || {
+        head.w2.linear(&x2304, 1, &mut out[..DIM], &mut scratch, simd).unwrap()
+    });
+    let v = head.vocab.len();
+    let mut low = Vec::new();
+    time("head     768 -> vocab", 300, &mut || {
+        head.head
+            .logits_rows(&x768, 1, &mut low, &mut out[..v], &mut scratch, simd)
+            .unwrap()
+    });
+    time("softmax top-1 over vocab", 300, &mut || {
+        std::hint::black_box(top_probability(&out[..v], simd));
+    });
+    let mut drafted = Vec::new();
+    for ((label, ..), st) in variants.iter().zip(&mut states) {
+        st.buf.qkv.resize(QKV, 0.1);
+        time(&format!("attention {label}"), 300, &mut || attend(st, 1500, simd));
+        time(&format!("draft step {label}"), 300, &mut || {
+            head.draft(st, 1, |_| &embedding, &mut drafted, simd).unwrap()
+        });
+    }
+    let mut st2 = DraftState::new(options(DraftKv::F32, 0));
+    time("feed one position", 300, &mut || {
+        head.push_rows(&mut st2, &[42], |_| &features, |_| &embedding, simd)
+            .unwrap()
+    });
+}
+
+#[test]
+#[ignore = "needs an exported draft head (FALCON_OCR_DRAFT_HEAD) and artifacts/model"]
+fn matches_the_pytorch_chain() {
+    let path = std::path::PathBuf::from(std::env::var("FALCON_OCR_DRAFT_HEAD").expect("FALCON_OCR_DRAFT_HEAD"));
+    let head = DraftHead::load(&path).unwrap();
+    let fixture: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(path.with_extension("fixture.json")).unwrap()).unwrap();
+    let features: Vec<f32> = fixture["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_f64().unwrap() as f32)
+        .collect();
+    let tokens: Vec<u32> = fixture["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u32)
+        .collect();
+    let bytes = std::fs::read("artifacts/model/model.safetensors").unwrap();
+    let tensors = SafeTensors::deserialize(&bytes).unwrap();
+    let embedding = tensor_f32(&tensors, "tok_embeddings.weight", &[65536, DIM]).unwrap();
+    let embed = |t: u32| &embedding[t as usize * DIM..(t as usize + 1) * DIM];
+    let simd = Simd::Auto;
+    let expected: Vec<(u32, f64)> = fixture["chain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            let top = c["top_logits"].as_array().unwrap();
+            let margin = top[0].as_f64().unwrap() - top[1].as_f64().unwrap();
+            (c["token"].as_u64().unwrap() as u32, margin)
+        })
+        .collect();
+    for kv in [DraftKv::F32, DraftKv::Q8] {
+        let mut st = DraftState::new(options(kv, 0));
+        let row = |i: usize| &features[i * 3 * DIM..(i + 1) * 3 * DIM];
+        head.push_rows(&mut st, &tokens[..4], row, embed, simd).unwrap();
+        head.push_rows(&mut st, &tokens[4..], |r| row(4 + r), embed, simd)
+            .unwrap();
+        let mut out = Vec::new();
+        head.draft(&mut st, 4, embed, &mut out, simd).unwrap();
+        assert_eq!(out.len(), expected.len(), "chain length ({kv:?} keys and values)");
+        for (j, (&drafted, &(token, margin))) in out.iter().zip(&expected).enumerate() {
+            if drafted != token {
+                assert!(
+                    margin < 0.25,
+                    "step {j} ({kv:?} keys and values): drafted {drafted}, PyTorch {token} with margin {margin}"
+                );
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn draft_head_validation_rejects_bad_vocab_and_layers() {
+    let q = |o: usize, i: usize| QuantLinear::quantize(&vec![0.0_f32; o * i], o, i, GROUP).unwrap();
+    let make = |layers: Vec<usize>, vocab: Vec<u32>| {
+        let n_feat = layers.len();
+        DraftHead {
+            layers,
+            fc: q(DIM, n_feat * DIM),
+            qkv: q(QKV, 2 * DIM),
+            o: q(DIM, HEADS * HEAD_DIM),
+            w13: q(2 * FFN, DIM),
+            w2: q(DIM, FFN),
+            head: Head::Dense(q(vocab.len(), DIM)),
+            norm: vec![1.0; DIM],
+            vocab,
+            inv_freq: [1.0; HEAD_DIM / 2],
+        }
+    };
+    let cfg: crate::config::ModelConfig =
+        serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    assert!(
+        make(vec![0, 10, cfg.n_layers - 1], vec![1, 2])
+            .check_model(&cfg)
+            .is_ok()
+    );
+    assert!(
+        make(vec![2, 11, 19, cfg.n_layers - 1], vec![1, 2])
+            .check_model(&cfg)
+            .is_ok()
+    );
+    assert!(make(vec![0, 10, cfg.n_layers], vec![1, 2]).check_model(&cfg).is_err());
+    assert!(
+        make(vec![0, 10, 10], vec![1, 2]).check_model(&cfg).is_err(),
+        "duplicate feature layer indices must be rejected"
+    );
+    assert!(
+        make(vec![0, 10, 21], vec![cfg.vocab_size as u32])
+            .check_model(&cfg)
+            .is_err()
+    );
+
+    // NaN logits must stop drafting even with confidence == 0.0.
+    let head = make(vec![0, 10, 21], vec![1, 2]);
+    let mut st = DraftState::new(options(DraftKv::F32, 0));
+    let nan_features = vec![f32::NAN; 3 * DIM];
+    let emb = vec![1.0_f32; DIM];
+    head.push_rows(&mut st, &[1], |_| &nan_features, |_| &emb, Simd::Scalar)
+        .unwrap();
+    let mut drafted = Vec::new();
+    head.draft(&mut st, 4, |_| &emb, &mut drafted, Simd::Scalar).unwrap();
+    assert!(drafted.is_empty(), "NaN logits must not draft tokens");
+
+    let mut tree = DraftTree::default();
+    head.draft_tree(&mut st, 7, 7, |_| &emb, &mut tree, Simd::Scalar)
+        .unwrap();
+    assert_eq!(tree.drafted(), 0, "NaN logits must not draft a tree");
+}
+
+#[test]
+fn draft_tree_preserves_topology_and_matches_root_of_chain() {
+    let q = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q(DIM, 3 * DIM, 1),
+        qkv: q(QKV, 2 * DIM, 2),
+        o: q(DIM, HEADS * HEAD_DIM, 3),
+        w13: q(2 * FFN, DIM, 4),
+        w2: q(DIM, FFN, 5),
+        head: Head::Dense(q(16, DIM, 6)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+    };
+    let mut opt = options(DraftKv::Q8, 0);
+    opt.confidence = 0.0;
+    let mut st = DraftState::new(opt);
+    let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
+    let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    head.push_rows(&mut st, &[101], |_| &features, |_| &emb, Simd::Auto)
+        .unwrap();
+
+    let mut chain = Vec::new();
+    head.draft(&mut st, 4, |_| &emb, &mut chain, Simd::Auto).unwrap();
+    let mut tree = DraftTree::default();
+    head.draft_tree(&mut st, 7, 4, |_| &emb, &mut tree, Simd::Auto).unwrap();
+    assert_eq!(tree.len, 8, "confidence=0 should fill the full 8-node tree");
+    assert_eq!(tree.tokens[1], chain[0], "highest-probability root child matches chain");
+    assert_eq!(tree.mask[0], 1);
+    for r in 1..tree.len {
+        let p = tree.parent[r] as usize;
+        assert!(p < r, "node {r} parent {p} must precede it");
+        assert_eq!(tree.depth[r], tree.depth[p] + 1);
+        assert!(tree.depth[r] <= 4);
+        assert_eq!(tree.mask[r], tree.mask[p] | (1_u8 << r));
+        assert!(head.vocab.contains(&tree.tokens[r]));
+    }
+
+    let features2: Vec<f32> = (0..3 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
+    let emb2: Vec<f32> = (0..DIM).map(|i| ((i * 11 + 3) % 29) as f32 * 0.04 - 0.5).collect();
+    let mut s1 = DraftState::new(opt);
+    let mut s2 = DraftState::new(opt);
+    head.push_rows(&mut s1, &[101], |_| &features, |_| &emb, Simd::Auto)
+        .unwrap();
+    head.push_rows(&mut s2, &[102], |_| &features2, |_| &emb2, Simd::Auto)
+        .unwrap();
+    let mut t1_ref = DraftTree::default();
+    let mut t2_ref = DraftTree::default();
+    head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+        .unwrap();
+    head.draft_tree(&mut s2, 3, 3, |_| &emb2, &mut t2_ref, Simd::Auto)
+        .unwrap();
+
+    let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
+    let mut work = BatchDraftScratch::default();
+    let toks: [&[u32]; 2] = [&[101], &[102]];
+    head.push_rows_batch(
+        &mut b_states,
+        &toks,
+        |p, _| if p == 0 { &features } else { &features2 },
+        |t| if t == 101 { &emb } else { &emb2 },
+        &mut work,
+        Simd::Auto,
+    )
+    .unwrap();
+    head.draft_roots_batch(&b_states, &mut work, Simd::Auto).unwrap();
+    let mut b_trees = [DraftTree::default(), DraftTree::default()];
+    head.draft_trees_global_batch(
+        &mut b_states,
+        &mut work,
+        &[3, 3],
+        &[3, 3],
+        6,
+        |t| if t == 101 { &emb } else { &emb2 },
+        &mut b_trees,
+        Simd::Auto,
+    )
+    .unwrap();
+    let [t1_bat, t2_bat] = b_trees;
+    assert_eq!(t1_bat.len, t1_ref.len);
+    assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);
+    assert_eq!(t1_bat.mask[..t1_bat.len], t1_ref.mask[..t1_ref.len]);
+    assert_eq!(t2_bat.len, t2_ref.len);
+    assert_eq!(t2_bat.tokens[1..t2_bat.len], t2_ref.tokens[1..t2_ref.len]);
+    assert_eq!(t2_bat.mask[..t2_bat.len], t2_ref.mask[..t2_ref.len]);
+}
+
+#[test]
+fn four_layer_draft_head_push_and_tree_batch_match() {
+    let q = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![2, 11, 19, 21],
+        fc: q(DIM, 4 * DIM, 7),
+        qkv: q(QKV, 2 * DIM, 2),
+        o: q(DIM, HEADS * HEAD_DIM, 3),
+        w13: q(2 * FFN, DIM, 4),
+        w2: q(DIM, FFN, 5),
+        head: Head::Dense(q(16, DIM, 6)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+    };
+    let mut opt = options(DraftKv::Q8, 0);
+    opt.confidence = 0.0;
+    let f1: Vec<f32> = (0..4 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
+    let f2: Vec<f32> = (0..4 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
+    let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    let mut s1 = DraftState::new(opt);
+    let mut s2 = DraftState::new(opt);
+    head.push_rows(&mut s1, &[101], |_| &f1, |_| &emb, Simd::Auto).unwrap();
+    head.push_rows(&mut s2, &[102], |_| &f2, |_| &emb, Simd::Auto).unwrap();
+    let mut t1_ref = DraftTree::default();
+    let mut t2_ref = DraftTree::default();
+    head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+        .unwrap();
+    head.draft_tree(&mut s2, 3, 3, |_| &emb, &mut t2_ref, Simd::Auto)
+        .unwrap();
+
+    let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
+    let mut work = BatchDraftScratch::default();
+    let toks: [&[u32]; 2] = [&[101], &[102]];
+    head.push_rows_batch(
+        &mut b_states,
+        &toks,
+        |p, _| if p == 0 { &f1 } else { &f2 },
+        |_| &emb,
+        &mut work,
+        Simd::Auto,
+    )
+    .unwrap();
+    head.draft_roots_batch(&b_states, &mut work, Simd::Auto).unwrap();
+    let mut b_trees = [DraftTree::default(), DraftTree::default()];
+    head.draft_trees_global_batch(
+        &mut b_states,
+        &mut work,
+        &[3, 3],
+        &[3, 3],
+        6,
+        |_| &emb,
+        &mut b_trees,
+        Simd::Auto,
+    )
+    .unwrap();
+    let [t1_bat, t2_bat] = b_trees;
+    assert_eq!(t1_bat.len, t1_ref.len);
+    assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);
+    assert_eq!(t2_bat.len, t2_ref.len);
+    assert_eq!(t2_bat.tokens[1..t2_bat.len], t2_ref.tokens[1..t2_ref.len]);
+}
+
+#[test]
+fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
+    let q = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    for factored in [false, true] {
+        let head_proj = if factored {
+            Head::Factored {
+                down: q(64, DIM, 8),
+                up: q(24, 64, 9),
+                rank: 64,
+            }
+        } else {
+            Head::Dense(q(24, DIM, 6))
+        };
+        let head = DraftHead {
+            layers: vec![0, 10, 21],
+            fc: q(DIM, 3 * DIM, 1),
+            qkv: q(QKV, 2 * DIM, 2),
+            o: q(DIM, HEADS * HEAD_DIM, 3),
+            w13: q(2 * FFN, DIM, 4),
+            w2: q(DIM, FFN, 5),
+            head: head_proj,
+            norm: (0..DIM).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect(),
+            vocab: (200..224).collect(),
+            inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        };
+        let row_counts = [1_usize, 3, 2, 5];
+        let feats: Vec<Vec<f32>> = row_counts
+            .iter()
+            .enumerate()
+            .map(|(p, &n)| {
+                (0..n * 3 * DIM)
+                    .map(|i| ((i * (p + 11) + 7) % 41) as f32 * 0.025 - 0.5)
+                    .collect()
+            })
+            .collect();
+        let toks: Vec<Vec<u32>> = row_counts
+            .iter()
+            .enumerate()
+            .map(|(p, &n)| (0..n).map(|r| 200 + ((p * 5 + r * 3) % 24) as u32).collect())
+            .collect();
+        let embs: Vec<Vec<f32>> = (0..24)
+            .map(|v| (0..DIM).map(|i| ((i * (v + 7) + 3) % 37) as f32 * 0.03 - 0.5).collect())
+            .collect();
+        let emb_of = |t: u32| &embs[(t - 200) as usize][..];
+
+        for kv_mode in [DraftKv::F32, DraftKv::Q8] {
+            for simd in [Simd::Scalar, Simd::Avx2, Simd::Neon, Simd::Auto]
+                .into_iter()
+                .filter(|s| s.validate().is_ok())
+            {
+                let opt = options(kv_mode, 4);
+                let mut singles: Vec<DraftState> = (0..4).map(|_| head.new_state(opt, 16)).collect();
+                for p in 0..4 {
+                    head.push_rows(
+                        &mut singles[p],
+                        &toks[p],
+                        |r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
+                        emb_of,
+                        simd,
+                    )
+                    .unwrap();
+                }
+
+                let mut batched: Vec<DraftState> = (0..4).map(|_| head.new_state(opt, 16)).collect();
+                let mut work = BatchDraftScratch::default();
+                head.reserve_batch_scratch(&mut work, 4, 16);
+                let tok_refs: Vec<&[u32]> = toks.iter().map(Vec::as_slice).collect();
+                head.push_rows_batch(
+                    &mut batched,
+                    &tok_refs,
+                    |p, r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
+                    emb_of,
+                    &mut work,
+                    simd,
+                )
+                .unwrap();
+
+                for p in 0..4 {
+                    assert_eq!(batched[p].len, singles[p].len);
+                    assert_eq!(batched[p].token, singles[p].token);
+                    assert_eq!(
+                        batched[p].hidden.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        singles[p].hidden.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "hidden page {p} {kv_mode:?} {simd:?}"
+                    );
+                    assert_eq!(
+                        batched[p].query.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        singles[p].query.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "query page {p} {kv_mode:?} {simd:?}"
+                    );
+                }
+
+                head.draft_roots_batch(&batched, &mut work, simd).unwrap();
+                let k_off = HEADS * HEAD_DIM;
+                for (p, st) in singles.iter_mut().enumerate() {
+                    st.buf.qkv.resize(QKV, 0.0);
+                    st.buf.qkv[..k_off].copy_from_slice(&st.query);
+                    st.buf.chain_keys.clear();
+                    st.buf.chain_values.clear();
+                    super::attend::attend(st, st.len, simd);
+                    head.forward_block_rows(1, |_| &st.hidden, &mut st.buf, &mut st.scratch, simd)
+                        .unwrap();
+                    let (bat_h, bat_logits) = head.batch_root_outputs(&work, p);
+                    assert_eq!(
+                        bat_h.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        st.buf.h[..DIM].iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "root_h page {p} factored={factored} {kv_mode:?} {simd:?}"
+                    );
+                    assert_eq!(
+                        bat_logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        st.buf.logits.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        "root_logits page {p} factored={factored} {kv_mode:?} {simd:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_quantization() {
+    use super::{Dtype, FORMAT, FORMAT_V2, PACKED_FORMAT};
+    use safetensors::tensor::TensorView;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let vocab_bytes: Vec<u8> = (10_i32..74).flat_map(|v| v.to_le_bytes()).collect();
+    let f32_bytes = |n: usize| -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| (((i * 13 % 29) as f32 - 14.0) * 0.01).to_le_bytes())
+            .collect()
+    };
+    let bf16_bytes = |n: usize, val: f32| -> Vec<u8> {
+        let b = ((val.to_bits() >> 16) as u16).to_le_bytes();
+        (0..n).flat_map(|_| b).collect()
+    };
+
+    let write_fp32_head = |name: &str, fmt: &str, layers: &str, extra_meta: &[(&str, &str)]| {
+        let n_feat = layers.split(',').filter(|s| !s.is_empty()).count();
+        let fc = f32_bytes(DIM * n_feat * DIM);
+        let qkv = f32_bytes(QKV * 2 * DIM);
+        let o = f32_bytes(DIM * HEADS * HEAD_DIM);
+        let w13 = f32_bytes(2 * FFN * DIM);
+        let w2 = f32_bytes(DIM * FFN);
+        let head_w = f32_bytes(64 * DIM);
+        let norm = f32_bytes(DIM);
+        let views = vec![
+            (
+                "fc.weight",
+                TensorView::new(Dtype::F32, vec![DIM, n_feat * DIM], &fc).unwrap(),
+            ),
+            (
+                "qkv.weight",
+                TensorView::new(Dtype::F32, vec![QKV, 2 * DIM], &qkv).unwrap(),
+            ),
+            (
+                "o.weight",
+                TensorView::new(Dtype::F32, vec![DIM, HEADS * HEAD_DIM], &o).unwrap(),
+            ),
+            (
+                "w13.weight",
+                TensorView::new(Dtype::F32, vec![2 * FFN, DIM], &w13).unwrap(),
+            ),
+            ("w2.weight", TensorView::new(Dtype::F32, vec![DIM, FFN], &w2).unwrap()),
+            (
+                "head.weight",
+                TensorView::new(Dtype::F32, vec![64, DIM], &head_w).unwrap(),
+            ),
+            ("norm.weight", TensorView::new(Dtype::F32, vec![DIM], &norm).unwrap()),
+            (
+                "vocab_ids",
+                TensorView::new(Dtype::I32, vec![64], &vocab_bytes).unwrap(),
+            ),
+        ];
+        let mut meta = HashMap::from([
+            ("format".to_owned(), fmt.to_owned()),
+            ("image".to_owned(), "false".to_owned()),
+            ("layers".to_owned(), layers.to_owned()),
+        ]);
+        for &(k, v) in extra_meta {
+            meta.insert(k.to_owned(), v.to_owned());
+        }
+        let path = dir.path().join(name);
+        safetensors::serialize_to_file(views, Some(meta), &path).unwrap();
+        path
+    };
+
+    // 1. Published v1 FP32 head loads as INT8 group-64 (NOT 4-bit RTN).
+    let v1_ok = write_fp32_head("v1_ok.safetensors", FORMAT, "0,10,21", &[]);
+    let loaded_v1 = DraftHead::load(&v1_ok).unwrap();
+    assert_eq!(loaded_v1.fc.bits(), 8, "FP32 draft head must stay INT8 group-64");
+    assert_eq!(loaded_v1.fc.group_size(), 64);
+
+    // 2. v1 rejects != 3 layers and duplicate layers.
+    let v1_four = write_fp32_head("v1_four.safetensors", FORMAT, "0,7,14,21", &[]);
+    assert!(DraftHead::load(&v1_four).is_err(), "v1 must reject 4 layers");
+    let v1_dup = write_fp32_head("v1_dup.safetensors", FORMAT, "0,10,10", &[]);
+    assert!(DraftHead::load(&v1_dup).is_err(), "duplicate layers must fail");
+
+    // 3. v2 accepts 4 layers when n_feat_layers matches (or is absent) and rejects mismatch.
+    let v2_ok = write_fp32_head("v2_ok.safetensors", FORMAT_V2, "2,11,19,21", &[("n_feat_layers", "4")]);
+    let loaded_v2 = DraftHead::load(&v2_ok).unwrap();
+    assert_eq!(loaded_v2.layers(), &[2, 11, 19, 21]);
+    assert_eq!(loaded_v2.fc.bits(), 8);
+    let v2_bad = write_fp32_head("v2_bad.safetensors", FORMAT_V2, "2,11,19,21", &[("n_feat_layers", "3")]);
+    assert!(DraftHead::load(&v2_bad).is_err(), "mismatched n_feat_layers must fail");
+
+    // 4. Prepacked W4 head loads at 4-bit group-32.
+    let w4_qw = |rows: usize, cols: usize| vec![0x73_u8; rows * (cols / 2)];
+    let norm = f32_bytes(DIM);
+    let fc_qw = w4_qw(DIM, 3 * DIM);
+    let fc_s = bf16_bytes(DIM * (3 * DIM / 32), 0.125);
+    let fc_z = bf16_bytes(DIM * (3 * DIM / 32), -0.5);
+    let qkv_qw = w4_qw(QKV, 2 * DIM);
+    let qkv_s = bf16_bytes(QKV * (2 * DIM / 32), 0.125);
+    let qkv_z = bf16_bytes(QKV * (2 * DIM / 32), -0.5);
+    let o_qw = w4_qw(DIM, HEADS * HEAD_DIM);
+    let o_s = bf16_bytes(DIM * (HEADS * HEAD_DIM / 32), 0.125);
+    let o_z = bf16_bytes(DIM * (HEADS * HEAD_DIM / 32), -0.5);
+    let w13_qw = w4_qw(2 * FFN, DIM);
+    let w13_s = bf16_bytes(2 * FFN * (DIM / 32), 0.125);
+    let w13_z = bf16_bytes(2 * FFN * (DIM / 32), -0.5);
+    let w2_qw = w4_qw(DIM, FFN);
+    let w2_s = bf16_bytes(DIM * (FFN / 32), 0.125);
+    let w2_z = bf16_bytes(DIM * (FFN / 32), -0.5);
+    let hd_qw = w4_qw(64, DIM);
+    let hd_s = bf16_bytes(64 * (DIM / 32), 0.125);
+    let hd_z = bf16_bytes(64 * (DIM / 32), -0.5);
+
+    let packed_path = dir.path().join("packed_w4.safetensors");
+    safetensors::serialize_to_file(
+        vec![
+            (
+                "fc.qweight",
+                TensorView::new(Dtype::U8, vec![DIM, 3 * DIM / 2], &fc_qw).unwrap(),
+            ),
+            (
+                "fc.scales",
+                TensorView::new(Dtype::BF16, vec![DIM, 3 * DIM / 32], &fc_s).unwrap(),
+            ),
+            (
+                "fc.zeros",
+                TensorView::new(Dtype::BF16, vec![DIM, 3 * DIM / 32], &fc_z).unwrap(),
+            ),
+            (
+                "qkv.qweight",
+                TensorView::new(Dtype::U8, vec![QKV, DIM], &qkv_qw).unwrap(),
+            ),
+            (
+                "qkv.scales",
+                TensorView::new(Dtype::BF16, vec![QKV, 2 * DIM / 32], &qkv_s).unwrap(),
+            ),
+            (
+                "qkv.zeros",
+                TensorView::new(Dtype::BF16, vec![QKV, 2 * DIM / 32], &qkv_z).unwrap(),
+            ),
+            (
+                "o.qweight",
+                TensorView::new(Dtype::U8, vec![DIM, HEADS * HEAD_DIM / 2], &o_qw).unwrap(),
+            ),
+            (
+                "o.scales",
+                TensorView::new(Dtype::BF16, vec![DIM, HEADS * HEAD_DIM / 32], &o_s).unwrap(),
+            ),
+            (
+                "o.zeros",
+                TensorView::new(Dtype::BF16, vec![DIM, HEADS * HEAD_DIM / 32], &o_z).unwrap(),
+            ),
+            (
+                "w13.qweight",
+                TensorView::new(Dtype::U8, vec![2 * FFN, DIM / 2], &w13_qw).unwrap(),
+            ),
+            (
+                "w13.scales",
+                TensorView::new(Dtype::BF16, vec![2 * FFN, DIM / 32], &w13_s).unwrap(),
+            ),
+            (
+                "w13.zeros",
+                TensorView::new(Dtype::BF16, vec![2 * FFN, DIM / 32], &w13_z).unwrap(),
+            ),
+            (
+                "w2.qweight",
+                TensorView::new(Dtype::U8, vec![DIM, FFN / 2], &w2_qw).unwrap(),
+            ),
+            (
+                "w2.scales",
+                TensorView::new(Dtype::BF16, vec![DIM, FFN / 32], &w2_s).unwrap(),
+            ),
+            (
+                "w2.zeros",
+                TensorView::new(Dtype::BF16, vec![DIM, FFN / 32], &w2_z).unwrap(),
+            ),
+            (
+                "head.qweight",
+                TensorView::new(Dtype::U8, vec![64, DIM / 2], &hd_qw).unwrap(),
+            ),
+            (
+                "head.scales",
+                TensorView::new(Dtype::BF16, vec![64, DIM / 32], &hd_s).unwrap(),
+            ),
+            (
+                "head.zeros",
+                TensorView::new(Dtype::BF16, vec![64, DIM / 32], &hd_z).unwrap(),
+            ),
+            ("norm.weight", TensorView::new(Dtype::F32, vec![DIM], &norm).unwrap()),
+            (
+                "vocab_ids",
+                TensorView::new(Dtype::I32, vec![64], &vocab_bytes).unwrap(),
+            ),
+        ],
+        Some(HashMap::from([
+            ("format".to_owned(), PACKED_FORMAT.to_owned()),
+            ("image".to_owned(), "false".to_owned()),
+            ("layers".to_owned(), "0,10,21".to_owned()),
+        ])),
+        &packed_path,
+    )
+    .unwrap();
+    let loaded_w4 = DraftHead::load(&packed_path).unwrap();
+    assert_eq!(loaded_w4.fc.bits(), 4);
+    assert_eq!(loaded_w4.fc.group_size(), 32);
+}
+
+#[test]
+fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() {
+    let q = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q(DIM, 3 * DIM, 1),
+        qkv: q(QKV, 2 * DIM, 2),
+        o: q(DIM, HEADS * HEAD_DIM, 3),
+        w13: q(2 * FFN, DIM, 4),
+        w2: q(DIM, FFN, 5),
+        head: Head::Dense(q(16, DIM, 6)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+    };
+    let mut opt = options(DraftKv::Q8, 8);
+    opt.confidence = 0.0;
+    let f1: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
+    let f2: Vec<f32> = (0..3 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
+    let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+
+    let mut states = [DraftState::new(opt), DraftState::new(opt)];
+    let mut work = BatchDraftScratch::default();
+    head.push_rows_batch(
+        &mut states,
+        &[&[101], &[102]],
+        |p, _| if p == 0 { &f1 } else { &f2 },
+        |_| &emb,
+        &mut work,
+        Simd::Auto,
+    )
+    .unwrap();
+    // With global_budget == 1, only one page gets the single root slot; the
+    // budget-starved second page must NOT suffer backoff failure!
+    head.draft_roots_batch(&states, &mut work, Simd::Auto).unwrap();
+    let mut trees = [DraftTree::default(), DraftTree::default()];
+    head.draft_trees_global_batch(
+        &mut states,
+        &mut work,
+        &[3, 3],
+        &[3, 3],
+        1,
+        |_| &emb,
+        &mut trees,
+        Simd::Auto,
+    )
+    .unwrap();
+    assert_eq!(trees[0].drafted() + trees[1].drafted(), 1);
+    assert_eq!((states[0].failures, states[0].skip), (0, 0));
+    assert_eq!((states[1].failures, states[1].skip), (0, 0));
+
+    // A page with active skip > 0 decrements skip without incrementing failures.
+    states[0].skip = 2;
+    states[0].failures = 1;
+    head.draft_roots_batch(&states, &mut work, Simd::Auto).unwrap();
+    head.draft_trees_global_batch(
+        &mut states,
+        &mut work,
+        &[3, 3],
+        &[3, 3],
+        4,
+        |_| &emb,
+        &mut trees,
+        Simd::Auto,
+    )
+    .unwrap();
+    assert_eq!(trees[0].drafted(), 0);
+    assert_eq!((states[0].skip, states[0].failures), (1, 1));
+    assert!(trees[1].drafted() > 0);
+}

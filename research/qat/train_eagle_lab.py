@@ -530,7 +530,7 @@ def load_frozen_student_overlay(
     s_model.eval()
     rot_mats = tq.build_kv_rotation_matrices(device)
     # Weights are already exact dequantized grid values, so w8_layers=empty & we use w_mode=0 (no re-quant).
-    wrapper = v2.QATFalconV2(s_model, mod, kv_q8_layers, set(), rot_mats, is_teacher=False).eval()
+    wrapper = v2.QATFalconV2(s_model, mod, set(), kv_q8_layers, rot_mats, is_teacher=False).eval()
     print(f"[eagle-lab] loaded exact overlay {overlay_path.name} ({n_w8} W8, {n_w4} W4, kv_q8={sorted(kv_q8_layers)})", flush=True)
     return mod, config, wrapper
 
@@ -763,7 +763,7 @@ def main():
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
     p.add_argument("--overlay", type=pathlib.Path, required=True, help="Bit-exact W4/W8 target overlay safetensors")
     p.add_argument("--init-safetensors", type=pathlib.Path, required=True, help="Warm-start v1 draft-head.safetensors")
-    p.add_argument("--index", type=pathlib.Path, default=pathlib.Path("/mnt/e/falcon-ocr-qat/v25_english_index.jsonl"))
+    p.add_argument("--index", type=pathlib.Path, required=True, help="JSONL training index")
     p.add_argument("--run", type=pathlib.Path, required=True)
     p.add_argument("--layers", type=str, default="2,11,19", help="Target feature layers (e.g. '2,11,19' or '2,11,19,21')")
     p.add_argument("--num-layers", type=int, default=1, help="Number of stacked EAGLE-3 decoder blocks")

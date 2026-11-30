@@ -203,8 +203,10 @@ pub struct GenerationOptions {
     /// smallest size: a larger one never crops.
     #[serde(default)]
     pub crop_margins: Option<u32>,
-    /// Opt-in pruning of uniform blank-background interior 16x16 patches while
-    /// preserving each kept patch's exact 2D spatial RoPE coordinate (`--prune-patches`).
+    /// Opt-in pruning of uniform blank-background 16x16 patches while
+    /// preserving each kept patch's exact 2D spatial RoPE coordinate
+    /// (`--prune-patches`). Changes the model input and output, so off by
+    /// default; results report `OcrResult::pruned_patches`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_patches: Option<crate::preprocess::BlankPatchPrune>,
 }
@@ -231,8 +233,8 @@ impl GenerationOptions {
             "require 0 < min_dimension <= max_dimension"
         );
         ensure!(
-            self.max_dimension >= 16 && self.max_dimension.is_multiple_of(16),
-            "max_dimension must be a positive multiple of 16"
+            (16..=16384).contains(&self.max_dimension) && self.max_dimension.is_multiple_of(16),
+            "max_dimension must be a multiple of 16 in 16..=16384"
         );
         ensure!(self.max_new_tokens > 0, "max_new_tokens must be positive");
         if let Some(pad) = self.crop_margins {

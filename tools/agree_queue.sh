@@ -8,7 +8,13 @@
 set -u
 out=$1 pages=$2 steps=$3
 shift 3
-bin=${AGREE_BIN:-./target/release/falcon-ocr-eval.exe}
+if [[ -n "${AGREE_BIN:-}" ]]; then
+  bin="$AGREE_BIN"
+elif [[ -x ./target/release/falcon-ocr-eval ]]; then
+  bin=./target/release/falcon-ocr-eval
+else
+  bin=./target/release/falcon-ocr-eval.exe
+fi
 ref=${AGREE_REFERENCE:-artifacts/phase4/checks/calibration-reference.json}
 mkdir -p "$out"
 mapfile -t PAGES < <(tr -d '\r' < "$pages")

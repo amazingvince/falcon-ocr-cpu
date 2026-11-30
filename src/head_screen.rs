@@ -78,7 +78,59 @@ pub(crate) enum Screened {
 fn gamma(n: usize) -> f64 {
     let u = f64::from(f32::EPSILON) / 2.0;
     let nu = n as f64 * u;
+    assert!(nu < 1.0, "gamma dimension overflow");
     nu / (1.0 - nu)
+}
+
+fn expected_kappa(dim: usize) -> f64 {
+    let groups = dim / GROUP;
+    (0.5 * (1.0 + 2f64.powi(-20)) + gamma(dim) * 127.5 * (1.0 + 2f64.powi(-20)) + gamma(dim + groups + 8) * 127.0)
+        * (1.0 + 1e-3)
+        + 2e-3
+}
+
+/// Vector backend resolved once per [`ScreenedHead`] call from `Simd`.
+#[derive(Clone, Copy)]
+enum ScreenIsa {
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    Portable,
+}
+
+impl ScreenIsa {
+    fn for_simd(simd: crate::kernels::Simd) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+            let (avx512, avx2) = *FEATURES.get_or_init(|| {
+                (
+                    std::is_x86_feature_detected!("avx512f"),
+                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
+                )
+            });
+            match simd {
+                crate::kernels::Simd::Auto if avx512 && avx2 => Self::Avx512,
+                crate::kernels::Simd::Auto | crate::kernels::Simd::Avx2 if avx2 => Self::Avx2,
+                _ => Self::Portable,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            match simd {
+                crate::kernels::Simd::Auto | crate::kernels::Simd::Neon => Self::Neon,
+                _ => Self::Portable,
+            }
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = simd;
+            Self::Portable
+        }
+    }
 }
 
 impl ScreenedHead {
@@ -102,11 +154,7 @@ impl ScreenedHead {
             .map(|((codes, scales), row)| quantize_row(row, codes, scales))
             .try_reduce(|| 0.0_f32, |a, b| Ok(a.max(b)))?;
         ensure!(weight_abs_max.is_finite(), "screened head weights must be finite");
-        let n = dim;
-        let kappa =
-            (0.5 * (1.0 + 2f64.powi(-20)) + gamma(n) * 127.5 * (1.0 + 2f64.powi(-20)) + gamma(n + groups + 8) * 127.0)
-                * (1.0 + 1e-3)
-                + 2e-3;
+        let kappa = expected_kappa(dim);
         ensure!(kappa < 0.53, "screened head bound is unexpectedly loose");
         let kappa_f32 = (kappa as f32).next_up();
         Ok(Self {
@@ -131,18 +179,32 @@ impl ScreenedHead {
         weight_abs_max: f32,
         kappa: f32,
     ) -> Result<Self> {
-        ensure!(vocab > 0 && dim > 0 && dim.is_multiple_of(GROUP), "mapped screen shape");
         ensure!(
-            weight_abs_max.is_finite() && kappa.is_finite() && kappa > 0.0 && kappa < 0.53,
+            vocab > 0 && vocab <= u32::MAX as usize && dim > 0 && dim.is_multiple_of(GROUP),
+            "mapped screen shape"
+        );
+        let min_kappa = (expected_kappa(dim) as f32).next_up();
+        ensure!(
+            weight_abs_max.is_finite()
+                && weight_abs_max >= 0.0
+                && kappa.is_finite()
+                && kappa >= min_kappa
+                && kappa < 0.53,
             "mapped screen constants"
         );
         let groups = dim / GROUP;
+        let code_len = vocab
+            .checked_mul(dim)
+            .ok_or_else(|| anyhow::anyhow!("mapped screen shape overflow"))?;
+        let scale_len = vocab
+            .checked_mul(groups)
+            .ok_or_else(|| anyhow::anyhow!("mapped screen scales overflow"))?;
         Ok(Self {
             vocab,
             dim,
             groups,
-            codes: crate::buf::Buf::mapped(map, codes, vocab * dim)?,
-            scales: crate::buf::Buf::mapped(map, scales, vocab * groups)?,
+            codes: crate::buf::Buf::mapped(map, codes, code_len)?,
+            scales: crate::buf::Buf::mapped(map, scales, scale_len)?,
             weight_abs_max,
             kappa,
         })
@@ -162,13 +224,21 @@ impl ScreenedHead {
     ///
     /// `fp32` is the authoritative `[vocab][dim]` head and `dot` the exact
     /// reference kernel used for full-head logits (`kernels::dot_kernel`).
-    pub(crate) fn select(&self, x: &[f32], fp32: &[f32], dot: Dot, scratch: &mut HeadScratch) -> Screened {
+    pub(crate) fn select(
+        &self,
+        x: &[f32],
+        fp32: &[f32],
+        simd: crate::kernels::Simd,
+        dot: Dot,
+        scratch: &mut HeadScratch,
+    ) -> Screened {
         assert_eq!(x.len(), self.dim, "screened head input width");
         assert_eq!(fp32.len(), self.vocab * self.dim, "screened head FP32 shape");
         let fallback = Screened::Fallback { candidates: 0 };
         if !self.prepare(x, scratch) {
             return fallback;
         }
+        let isa = ScreenIsa::for_simd(simd);
         let norms = &scratch.norms;
         let (dim, groups, kappa, vocab) = (self.dim, self.groups, self.kappa, self.vocab);
         let upper_all = crate::team::SharedMut::new(&mut scratch.upper);
@@ -180,9 +250,9 @@ impl ScreenedHead {
             let rows = start..start + upper.len();
             let codes = &self.codes[rows.start * dim..rows.end * dim];
             let scales = &self.scales[rows.start * groups..rows.end * groups];
-            // SAFETY: the native vector ISA was detected above; slices are
+            // SAFETY: `isa` was validated by `ScreenIsa::for_simd`; slices are
             // whole rows of this block.
-            let lower_max = unsafe { screen_block_native(x, codes, scales, norms, kappa, upper) };
+            let lower_max = unsafe { screen_block_dispatch(isa, x, codes, scales, norms, kappa, upper) };
             // SAFETY: one maximum slot per block.
             unsafe { lower_all.slice(block, 1)[0] = lower_max };
         });
@@ -192,13 +262,7 @@ impl ScreenedHead {
     /// Input checks and per-group L1 norms (rounded up) into `scratch`;
     /// `false` when the proof's assumptions do not hold for `x`.
     fn prepare(&self, x: &[f32], scratch: &mut HeadScratch) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        let vector = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
-        #[cfg(target_arch = "aarch64")]
-        let vector = true;
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        let vector = false;
-        if !vector || !x.iter().all(|v| v.is_finite()) {
+        if !x.iter().all(|v| v.is_finite()) {
             return false;
         }
         // Every FP32 logit is provably finite below this; beyond it, let the full
@@ -269,11 +333,13 @@ impl ScreenedHead {
     /// reading each screen row once for all of them; `out[r]` is exactly what
     /// `select` returns for input `r` (the token is the exact FP32 argmax,
     /// whatever the screen's evaluation order).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_rows(
         &self,
         xs: &[f32],
         rows: usize,
         fp32: &[f32],
+        simd: crate::kernels::Simd,
         dot: Dot,
         scratch: &mut [HeadScratch],
         out: &mut [Screened],
@@ -294,6 +360,7 @@ impl ScreenedHead {
         if n == 0 {
             return;
         }
+        let isa = ScreenIsa::for_simd(simd);
         let (groups, kappa, vocab) = (self.groups, self.kappa, self.vocab);
         let uppers: [crate::team::SharedMut<f32>; MAX_ROWS] = std::array::from_fn(|i| {
             if i < n {
@@ -327,10 +394,10 @@ impl ScreenedHead {
                         &mut []
                     }
                 });
-                // SAFETY: the native vector ISA was checked by `prepare`; slices
+                // SAFETY: `isa` was validated by `ScreenIsa::for_simd`; slices
                 // are whole rows of this block.
                 let lower = unsafe {
-                    screen_block_rows_native(&inputs[..n], &norms[..n], codes, scales, kappa, &mut upper[..n])
+                    screen_block_rows_dispatch(isa, &inputs[..n], &norms[..n], codes, scales, kappa, &mut upper[..n])
                 };
                 for (i, value) in lower[..n].iter().enumerate() {
                     // SAFETY: one maximum slot per (input, block).
@@ -362,7 +429,11 @@ fn quantize_row(row: &[f32], codes: &mut [i8], scales: &mut [f32]) -> Result<f32
         let scale = if maximum == 0.0 {
             0.0
         } else {
-            ((f64::from(maximum) / 127.0) as f32).max(f32::from_bits(1))
+            let mut s = ((f64::from(maximum) / 127.0) as f32).max(f32::from_bits(1));
+            if s < f32::MIN_POSITIVE && f64::from(s) * 127.0 < f64::from(maximum) {
+                s = s.next_up();
+            }
+            s
         };
         *scale_out = scale;
         let tolerance = f64::from(scale) * 0.5 * (1.0 + 2f64.powi(-20));
@@ -694,8 +765,8 @@ unsafe fn screen_block_rows_avx2(
     unsafe { screen_block_rows::<crate::simd::Avx2, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 
-#[cfg(target_arch = "x86_64")]
-unsafe fn screen_block_rows_native(
+unsafe fn screen_block_rows_dispatch(
+    isa: ScreenIsa,
     inputs: &[&[f32]],
     norms: &[&[f32]],
     codes: &[i8],
@@ -703,33 +774,19 @@ unsafe fn screen_block_rows_native(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    if std::is_x86_feature_detected!("avx512f") {
-        unsafe { screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper) }
-    } else {
-        unsafe { screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper) }
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        ScreenIsa::Avx512 => unsafe { screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper) },
+        #[cfg(target_arch = "x86_64")]
+        ScreenIsa::Avx2 => unsafe { screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper) },
+        #[cfg(target_arch = "aarch64")]
+        ScreenIsa::Neon => unsafe {
+            screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper)
+        },
+        ScreenIsa::Portable => unsafe {
+            screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper)
+        },
     }
-}
-#[cfg(target_arch = "aarch64")]
-unsafe fn screen_block_rows_native(
-    inputs: &[&[f32]],
-    norms: &[&[f32]],
-    codes: &[i8],
-    scales: &[f32],
-    kappa: f32,
-    upper: &mut [&mut [f32]],
-) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper) }
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe fn screen_block_rows_native(
-    inputs: &[&[f32]],
-    norms: &[&[f32]],
-    codes: &[i8],
-    scales: &[f32],
-    kappa: f32,
-    upper: &mut [&mut [f32]],
-) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -745,8 +802,8 @@ unsafe fn screen_block_avx2(
     unsafe { screen_block::<crate::simd::Avx2>(x, codes, scales, norms, kappa, upper) }
 }
 
-#[cfg(target_arch = "x86_64")]
-unsafe fn screen_block_native(
+unsafe fn screen_block_dispatch(
+    isa: ScreenIsa,
     x: &[f32],
     codes: &[i8],
     scales: &[f32],
@@ -754,34 +811,18 @@ unsafe fn screen_block_native(
     kappa: f32,
     upper: &mut [f32],
 ) -> f32 {
-    if std::is_x86_feature_detected!("avx512f") {
-        let mut up = [upper];
-        unsafe { screen_block_avx512_n::<1>(&[x], &[norms], codes, scales, kappa, &mut up)[0] }
-    } else {
-        unsafe { screen_block_avx2(x, codes, scales, norms, kappa, upper) }
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        ScreenIsa::Avx512 => {
+            let mut up = [upper];
+            unsafe { screen_block_avx512_n::<1>(&[x], &[norms], codes, scales, kappa, &mut up)[0] }
+        }
+        #[cfg(target_arch = "x86_64")]
+        ScreenIsa::Avx2 => unsafe { screen_block_avx2(x, codes, scales, norms, kappa, upper) },
+        #[cfg(target_arch = "aarch64")]
+        ScreenIsa::Neon => unsafe { screen_block::<crate::simd::Neon>(x, codes, scales, norms, kappa, upper) },
+        ScreenIsa::Portable => unsafe { screen_block::<crate::simd::Portable>(x, codes, scales, norms, kappa, upper) },
     }
-}
-#[cfg(target_arch = "aarch64")]
-unsafe fn screen_block_native(
-    x: &[f32],
-    codes: &[i8],
-    scales: &[f32],
-    norms: &[f32],
-    kappa: f32,
-    upper: &mut [f32],
-) -> f32 {
-    unsafe { screen_block::<crate::simd::Neon>(x, codes, scales, norms, kappa, upper) }
-}
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-unsafe fn screen_block_native(
-    x: &[f32],
-    codes: &[i8],
-    scales: &[f32],
-    norms: &[f32],
-    kappa: f32,
-    upper: &mut [f32],
-) -> f32 {
-    unsafe { screen_block::<crate::simd::Portable>(x, codes, scales, norms, kappa, upper) }
 }
 
 #[cfg(test)]
@@ -873,15 +914,12 @@ mod tests {
                     }
                 }
                 let expected = full_argmax(&x, &head, dim, dot);
-                match screened.select(&x, &head, dot, &mut scratch) {
+                match screened.select(&x, &head, simd, dot, &mut scratch) {
                     Screened::Token { token, candidates } => {
                         assert_eq!(token, expected, "{simd:?} trial {trial}");
                         assert!(candidates >= 1);
                     }
-                    Screened::Fallback { .. } => {
-                        #[cfg(target_arch = "x86_64")]
-                        assert!(!std::is_x86_feature_detected!("avx2"), "unexpected fallback");
-                    }
+                    Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} trial {trial}"),
                 }
             }
         }
@@ -910,10 +948,10 @@ mod tests {
                 }
                 let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
                 let mut joint = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-                screened.select_rows(&xs, rows, &head, dot, &mut scratch, &mut joint);
+                screened.select_rows(&xs, rows, &head, simd, dot, &mut scratch, &mut joint);
                 let mut single_scratch = HeadScratch::default();
                 for r in 0..rows {
-                    let single = screened.select(&xs[r * dim..(r + 1) * dim], &head, dot, &mut single_scratch);
+                    let single = screened.select(&xs[r * dim..(r + 1) * dim], &head, simd, dot, &mut single_scratch);
                     assert_eq!(joint[r], single, "{simd:?} rows {rows} row {r}");
                 }
             }
@@ -961,20 +999,42 @@ mod tests {
         let mut x = vec![0.5_f32; dim];
         x[7] = f32::NAN;
         assert!(matches!(
-            screened.select(&x, &head, dot, &mut scratch),
+            screened.select(&x, &head, Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
         // All-zero input ties every row; the candidate limit forces fallback.
         let zero = vec![0.0_f32; dim];
         assert!(matches!(
-            screened.select(&zero, &head, dot, &mut scratch),
+            screened.select(&zero, &head, Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
         let huge = vec![f32::MAX / 4.0; dim];
         assert!(matches!(
-            screened.select(&huge, &head, dot, &mut scratch),
+            screened.select(&huge, &head, Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
+    }
+
+    #[test]
+    fn subnormal_row_scale_rounds_up_preserving_argmax() {
+        let dim = 128;
+        let mut head = vec![0.0_f32; 2 * dim];
+        head[64] = 1.0;
+        head[dim] = f32::from_bits(190);
+        let screened = ScreenedHead::build(&head, 2, dim).unwrap();
+        let mut x = vec![0.0_f32; dim];
+        x[0] = 1.0e20;
+        x[64] = 2.2e-23;
+        let mut scratch = HeadScratch::default();
+        for simd in backends() {
+            let dot = dot_kernel(simd);
+            let expected = full_argmax(&x, &head, dim, dot);
+            assert_eq!(expected, 1);
+            match screened.select(&x, &head, simd, dot, &mut scratch) {
+                Screened::Token { token, .. } => assert_eq!(token, 1, "{simd:?}"),
+                Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?}"),
+            }
+        }
     }
 
     #[test]

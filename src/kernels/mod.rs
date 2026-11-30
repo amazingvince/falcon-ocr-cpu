@@ -70,9 +70,12 @@ pub(crate) fn wide_rows(simd: Simd) -> bool {
 pub enum PrefillProjection {
     /// FP32 GEMM (the `gemm` crate) over FP32 weights.
     GemmF32,
-    /// Quantized codes dequantized into FP32 panels, AVX2/FMA tiles.
+    /// Quantized codes dequantized into FP32 panels, 16-lane AVX-512F tiles
+    /// (bitwise identical to [`Self::PanelAvx2`]).
+    PanelAvx512,
+    /// Quantized codes dequantized into FP32 panels, AVX2/FMA (or NEON) tiles.
     PanelAvx2,
-    /// 8-bit codes into INT16 panels, INT16 activations, AVX512-VNNI
+    /// 8-bit or 4-bit codes into INT16 panels, INT16 activations, AVX512-VNNI
     /// (`panel_i16`).
     PanelI16Vnni,
     /// The INT16 panels on AVX2, bitwise the same as `PanelI16Vnni`.
@@ -153,6 +156,7 @@ impl std::fmt::Display for PrefillProjection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::GemmF32 => "gemm-f32",
+            Self::PanelAvx512 => "panel-avx512",
             Self::PanelAvx2 => "panel-avx2",
             Self::PanelI16Vnni => "panel-i16-vnni",
             Self::PanelI16Avx2 => "panel-i16-avx2",
@@ -214,11 +218,11 @@ pub fn prefill_plan(
         _ => PrefillSoftmax::Online,
     });
     let static_fp32 = panel && fp32_softmax == PrefillSoftmax::Static;
-    // 8-bit bodies (fast mode) run the prefill projections with INT16
-    // activations and the attention in BF16 where the CPU has AVX512-BF16
-    // (`attention_prefill_bf16`). INT16 panels take codes in groups of 64
-    // and separate FP32 exceptions; groups of 32 keep FP32 projection
-    // panels (`QuantLinear::prefill` asserts as much).
+    // 4-bit (W4 QAT, groups of 32) and 8-bit (fast mode, groups of 64) bodies
+    // run the prefill projections with INT16 activations and the attention in
+    // BF16 where the CPU has AVX512-BF16 (`attention_prefill_bf16`). Matrices
+    // that do not fit INT16 panels (e.g. 8-bit groups of 32) keep FP32
+    // projection panels (`QuantLinear::prefill` asserts as much).
     let bf16_attention = panel && matches!(body_bits, Some(4 | 8)) && simd == Simd::Auto && bf16_available();
     let i16 = panel
         && matches!(body_bits, Some(4 | 8))
@@ -228,13 +232,14 @@ pub fn prefill_plan(
         PrefillProjection::GemmF32
     } else if i16 && let Some(isa) = i16_projection(simd) {
         isa
+    } else if wide_attention(simd) {
+        PrefillProjection::PanelAvx512
     } else {
         PrefillProjection::PanelAvx2
     };
     let attention = if bf16_attention && prefill_bf16 != PrefillBf16::Off {
-        // The static kernel interleaves its probabilities with AVX512BW, as
-        // the stored BF16 rows do.
-        if softmax == PrefillSoftmax::Static && prefill_bf16_rows_available() {
+        // The static kernel interleaves its probabilities with AVX512BW.
+        if softmax == PrefillSoftmax::Static && bf16_static_available() {
             PrefillAttention::Bf16Static
         } else {
             PrefillAttention::Bf16
@@ -360,6 +365,18 @@ fn avx512bf16_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bf16")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Whether BF16 static-shift prefill attention (`bf16::static_shift`) runs here.
+pub(crate) fn bf16_static_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        avx512bf16_available() && std::is_x86_feature_detected!("avx512bw")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

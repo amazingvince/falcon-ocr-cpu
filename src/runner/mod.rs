@@ -126,6 +126,10 @@ pub struct OcrResult {
     /// and `height` stay those of the final model input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crop: Option<Crop>,
+    /// Blank 16x16 patches dropped when `GenerationOptions::prune_patches` was
+    /// set (`0` when pruning left the page whole).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pruned_patches: Option<usize>,
     /// The fast-mode attempt that this near-exact rerun replaced
     /// (`falcon-ocr run --escalate`, `escalate::Escalation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,10 +257,10 @@ impl<'a> DecodeTeam<'a> {
             auto.tuner.lock().unwrap().record(self.index, ms, rows);
         }
     }
-    /// Report a draft-verification step (several rows) on the selected team.
-    fn record_verify(&self, ms: f64) {
+    /// Report a draft-verification step (`rows` rows) on the selected team.
+    fn record_verify(&self, ms: f64, rows: usize) {
         if let Decode::Auto(auto) = &self.runner.decode {
-            auto.tuner.lock().unwrap().record_verify(self.index, ms);
+            auto.tuner.lock().unwrap().record_verify_step(self.index, ms, rows);
         }
     }
 }
@@ -373,6 +377,17 @@ impl Runner {
             .as_ref()
             .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()))
     }
+    /// Record a completed page's final tokens (post-`safety_net`) for cross-page
+    /// n-gram drafting when speculation is active and untraced.
+    pub(super) fn record_document_page(&self, result: &OcrResult, trace: &dyn Trace) {
+        if self.speculation.is_some()
+            && !result.teacher_forced
+            && !trace.enabled()
+            && let Some(mut history) = self.document_history()
+        {
+            history.push_page(&result.token_ids);
+        }
+    }
     /// The automatically chosen decode thread count, once tuning finished.
     pub fn decode_threads_chosen(&self) -> Option<usize> {
         match &self.decode {
@@ -448,14 +463,17 @@ impl Runner {
         options.validate()?;
         let start = Instant::now();
         let (source, decode_ms) = decode_file(path.as_ref())?;
-        if options.route {
+        let result = if options.route {
             let first_at = |max| source.first_resize(options.min_dimension, max);
-            return self.recognize_routed(&first_at, decode_ms, options, trace, start);
-        }
-        let first = source.first_resize(options.min_dimension, options.max_dimension)?;
-        // Free the decoded page before generation; only its first resize is needed.
-        drop(source);
-        self.recognize_first(first, decode_ms, options, trace, start)
+            self.recognize_routed(&first_at, decode_ms, options, trace, start)?
+        } else {
+            let first = source.first_resize(options.min_dimension, options.max_dimension)?;
+            // Free the decoded page before generation; only its first resize is needed.
+            drop(source);
+            self.recognize_first(first, decode_ms, options, trace, start)?
+        };
+        self.record_document_page(&result, trace);
+        Ok(result)
     }
     /// Teacher-forced run over `teacher` (for example a reference run's
     /// token IDs): every step feeds the forced token, and a trace whose
@@ -495,12 +513,15 @@ impl Runner {
     ) -> Result<OcrResult> {
         options.validate()?;
         let start = Instant::now();
-        if options.route {
+        let result = if options.route {
             let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
-            return self.recognize_routed(&first_at, 0., options, trace, start);
-        }
-        let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
-        self.recognize_first(first, 0., options, trace, start)
+            self.recognize_routed(&first_at, 0., options, trace, start)?
+        } else {
+            let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
+            self.recognize_first(first, 0., options, trace, start)?
+        };
+        self.record_document_page(&result, trace);
+        Ok(result)
     }
 
     /// `--max-dimension auto` / `--max-dimension adaptive`: route the page from
@@ -600,16 +621,19 @@ impl Runner {
             total_ms: routed.timings.total_ms,
         });
         let mut scoped = PrefixedTrace::new(trace, "rerun");
-        let rerun_opts = if options.route_policy == RoutePolicy::Adaptive || route.prune_patches.is_some() {
+        let rerun_options = if options.route_policy == RoutePolicy::Adaptive {
             // Adaptive fallback always reads the unpruned, uncropped full CAP page.
             GenerationOptions {
                 crop_margins: None,
                 ..options.dense_cap()
             }
         } else {
-            options.at(router::CAP)
+            GenerationOptions {
+                prune_patches: None,
+                ..options.at(router::CAP)
+            }
         };
-        let mut rerun = self.recognize_first(capped, 0., &rerun_opts, &mut scoped, Instant::now())?;
+        let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
         rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
         rerun.timings.total_ms += routed.timings.total_ms;
         Ok(rerun)
@@ -738,7 +762,7 @@ impl Runner {
             && teacher_tokens.is_empty()
             && !trace.enabled()
         {
-            session.capture_features(head.layers());
+            session.capture_features(head.layers(), c.dim);
         }
         let mut hidden = Vec::new();
         let image_projection_ms = self.model.embed(&tokens, Some(&prepared.patches), simd, &mut hidden)?;
@@ -746,9 +770,18 @@ impl Runner {
             prepared.patches = Vec::new();
         }
         crate::model::report_memory(self.config.tuning.phases, "embed");
+        let decode_rows = if decoder == Decoder::Page
+            && self.speculation.is_some()
+            && teacher_tokens.is_empty()
+            && !trace.enabled()
+        {
+            crate::head_screen::MAX_ROWS
+        } else {
+            1
+        };
         let screen = self.head == HeadMode::Screened && teacher_tokens.is_empty();
         if screen {
-            session.reserve_screened_head(&self.model);
+            session.reserve_screened_head(&self.model, decode_rows);
         }
         let transformer_started = Instant::now();
         let next = self
@@ -776,8 +809,8 @@ impl Runner {
         }
         if self.model.profile().memory_hygiene() {
             if decoder == Decoder::Page {
-                session.prepare_small_decode(c);
-                hidden = Vec::with_capacity(c.dim);
+                session.prepare_small_decode(c, decode_rows);
+                hidden = Vec::with_capacity(decode_rows * c.dim);
             }
             prepared.positions_hw = Vec::new();
             (pos_t, pos_hw) = (Vec::new(), Vec::new());
@@ -852,6 +885,7 @@ impl Runner {
             width: prepared.width,
             height: prepared.height,
             crop: prepared.crop,
+            pruned_patches: prepared.pruned_patches,
             input_tokens: page.input_tokens,
             teacher_forced: !teacher_tokens.is_empty(),
             budget_clamped: page.budget_clamped,
@@ -939,6 +973,7 @@ impl Runner {
             patches,
             positions_hw,
             crop: None,
+            pruned_patches: None,
         };
         let (computed_temporal, computed_spatial) = positions(&tokens, &prepared.positions_hw, &self.model.config)?;
         let reference_temporal = read_ids("pos_t")?;
@@ -1006,11 +1041,16 @@ struct Prefilled {
 }
 
 /// Runs compared with a reference of the whole page (tensor traces, teacher
-/// scoring) refuse the margin crop, which changes the model input.
+/// scoring) refuse margin cropping and blank-patch pruning, which change the
+/// model input.
 fn require_uncropped(options: &GenerationOptions, run: &str) -> Result<()> {
     ensure!(
         options.crop_margins.is_none(),
         "{run} compares with the uncropped page; margin cropping (crop_margins, --crop-margins) changes the model input"
+    );
+    ensure!(
+        options.prune_patches.is_none(),
+        "{run} compares with the unpruned page; blank-patch pruning (prune_patches, --prune-patches) changes the model input"
     );
     Ok(())
 }
@@ -1132,5 +1172,11 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("--crop-margins"), "{error}");
+        let pruned = GenerationOptions {
+            prune_patches: Some(crate::preprocess::BlankPatchPrune::Safe),
+            ..GenerationOptions::default()
+        };
+        let prune_err = require_uncropped(&pruned, "a tensor trace").unwrap_err().to_string();
+        assert!(prune_err.contains("--prune-patches"), "{prune_err}");
     }
 }

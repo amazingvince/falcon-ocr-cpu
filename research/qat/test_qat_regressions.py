@@ -10,7 +10,8 @@ from torch import nn
 from safetensors import safe_open
 from safetensors.torch import load_file
 
-from research.qat import train_qat as tq, train_qat_v2 as v2, train_draft_qat as draft
+from research.qat import train_qat as tq, train_qat_v2 as v2, train_qat_v3_sparse as sp, train_draft_qat as draft
+from research.qat import trim_draft_vocab
 from research.qat.crop_views import paired_split, margin_box
 from research.qat import paired_run
 from research.qat.pack_draft_head import pack
@@ -209,6 +210,141 @@ class QatRegressions(unittest.TestCase):
             self.assertTrue(torch.equal(restored.scales["L0_wqkv"], bank.scales["L0_wqkv"]))
             v2.restore_lsq(restored, master, meta, policy)
             self.assertTrue(torch.equal(restored.scales["L0_wqkv"], old_scales))
+
+    def test_blank_patch_keep_mask_matches_rust_histogram_and_halo_rules(self):
+        import numpy as np
+
+        def make_pv_pm(rgb_u8: np.ndarray) -> tuple[torch.Tensor, torch.Tensor]:
+            h, w, _ = rgb_u8.shape
+            # Match Rust `preprocess/mod.rs` normalization: `(f32(f64(v)/255.0) - 0.5) / 0.5`.
+            scaled = (rgb_u8.astype(np.float64) / 255.0).astype(np.float32)
+            norm = (scaled - 0.5) / 0.5
+            pv = torch.from_numpy(norm)[None, None]
+            pm = torch.ones((1, 1, h, w), dtype=torch.bool)
+            return pv, pm
+
+        # 1. Exact float32 round-trip at `bg = 255` boundary (`255 - 23 = 232` is NOT ink;
+        #    truncating `254.99998 -> 254` or miscomputing percentile would shift the threshold).
+        page_boundary = np.full((64, 64, 3), 255, dtype=np.uint8)
+        page_boundary[20, 36] = 232  # contrast 23 < 24 -> no ink; only stride anchors kept
+        pv_b, pm_b = make_pv_pm(page_boundary)
+        mask_b = sp.compute_keep_patch_mask_from_pv(pv_b, pm_b, "safe")
+        expected_b = [i == 0 for i in range(16)]  # only (0, 0) anchor on 4x4 grid with stride=4
+        self.assertEqual(mask_b.tolist(), expected_b)
+
+        # 2. Deterministic 64x64 (4x4 patches) page with single ink patch at (py=1, px=2):
+        #    Matches the exact synthetic grid tested in Rust `preprocess::tests`.
+        page = np.full((64, 64, 3), 245, dtype=np.uint8)
+        page[20, 36] = 20
+        pv, pm = make_pv_pm(page)
+        safe_mask = sp.compute_keep_patch_mask_from_pv(pv, pm, "safe")
+        expected_safe = [
+            True, True, True, True,
+            False, True, True, True,
+            False, True, True, True,
+            False, False, False, False,
+        ]
+        self.assertEqual(safe_mask.tolist(), expected_safe)
+
+        aggr_mask = sp.compute_keep_patch_mask_from_pv(pv, pm, "aggr")
+        expected_aggr = [
+            True, False, False, True,
+            False, False, True, False,
+            False, False, False, False,
+            True, False, False, True,
+        ]
+        self.assertEqual(aggr_mask.tolist(), expected_aggr)
+
+        # 3. Sparse anchor-only page (< 15% kept: 4 / 36 = 11.1% on 96x96 pure-white page).
+        white_96 = np.full((96, 96, 3), 255, dtype=np.uint8)
+        pv_w, pm_w = make_pv_pm(white_96)
+        sparse_mask = sp.compute_keep_patch_mask_from_pv(pv_w, pm_w, "safe")
+        self.assertIsNotNone(sparse_mask)
+        self.assertEqual(int(sparse_mask.sum()), 4)
+        expected_sparse = [(r % 4 == 0 and c % 4 == 0) for r in range(6) for c in range(6)]
+        self.assertEqual(sparse_mask.tolist(), expected_sparse)
+
+        # 4. Dark background (`bg < 160`) and fully dense pages return `None`.
+        dark = np.full((64, 64, 3), 40, dtype=np.uint8)
+        self.assertIsNone(sp.compute_keep_patch_mask_from_pv(*make_pv_pm(dark), "safe"))
+        dense = np.full((32, 32, 3), 245, dtype=np.uint8)
+        for py in range(2):
+            for px in range(2):
+                dense[py * 16 + 2, px * 16 + 2] = 10
+        self.assertIsNone(sp.compute_keep_patch_mask_from_pv(*make_pv_pm(dense), "safe"))
+
+    def test_pack_sparse_view_keeps_coords_paired_and_rejects_mismatch(self):
+        import numpy as np
+
+        cfg = SimpleNamespace(temporal_patch_size=1, spatial_patch_size=16, img_id=99)
+        raw = np.full((32, 32, 3), 255, dtype=np.uint8)
+        pv = torch.from_numpy(((raw.astype(np.float32) / 255.0) - 0.5) / 0.5)[None, None]
+        pm = torch.ones((1, 1, 32, 32), dtype=torch.bool)
+        tokens = torch.tensor([[1, 99, 99, 99, 99, 2]], dtype=torch.long)
+        pos_t = torch.tensor([[0, 1, 1, 1, 1, 2]], dtype=torch.long)
+        pos_hw = torch.tensor([[[float("nan"), float("nan")], [-1.0, -1.0], [-1.0, 1.0], [1.0, -1.0], [1.0, 1.0], [float("nan"), float("nan")]]])
+        batch = {"tokens": tokens, "pos_t": pos_t, "pos_hw": pos_hw, "pixel_values": pv, "pixel_mask": pm}
+        out = sp.pack_sparse_view(cfg, batch, [7, 8], "safe")
+        # On 2x2 pure white with safe (stride=4), only patch (0,0) at [-1, -1] is kept.
+        self.assertEqual(out["valid_patches"].shape[0], 1)
+        self.assertEqual(out["tokens"][0, : out["prompt_len"]].tolist(), [1, 99, 2])
+        self.assertEqual(out["pos_hw"][0, 1].tolist(), [-1.0, -1.0])
+
+        bad_batch = dict(batch, tokens=torch.tensor([[1, 99, 99, 2]], dtype=torch.long))
+        with self.assertRaisesRegex(ValueError, "img_id count"):
+            sp.pack_sparse_view(cfg, bad_batch, [7], "safe")
+
+    def test_mode_seeking_loss_uses_frozen_fp32_head_and_trim_vocab_handles_none_meta(self):
+        import json
+        import sys
+        from safetensors.numpy import save_file as save_np
+        import numpy as np
+
+        torch.manual_seed(7)
+        fp32_w = torch.randn(11, 4, dtype=torch.float32)
+        bf16_corrupted = torch.zeros(11, 4, dtype=torch.bfloat16)
+        teacher = SimpleNamespace(
+            fp32_output_weight=fp32_w,
+            model=SimpleNamespace(output=SimpleNamespace(weight=bf16_corrupted)),
+        )
+        student = SimpleNamespace(model=SimpleNamespace(output=SimpleNamespace(weight=fp32_w)))
+        sh = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
+        th = torch.randn(5, 4, dtype=torch.bfloat16)
+        loss, fkl_s, flips, n = sp.mode_seeking_chunked_loss(
+            student, teacher, sh, th, fkl_w=0.5, rkl_w=0.3, hard_ce_w=0.2, chunk=2
+        )
+        t_lg = th.float() @ fp32_w.T
+        s_lg = sh.float() @ fp32_w.T
+        t_lp = t_lg.log_softmax(-1)
+        s_lp = s_lg.log_softmax(-1)
+        expected = (
+            0.5 * (t_lp.exp() * (t_lp - s_lp)).sum(-1)
+            + 0.3 * (s_lp.exp() * (s_lp - t_lp)).sum(-1)
+            + 0.2 * torch.nn.functional.cross_entropy(s_lg, t_lg.argmax(-1), reduction="none")
+        ).mean()
+        torch.testing.assert_close(loss, expected)
+        self.assertEqual(n, 5)
+        self.assertEqual(flips, int((s_lg.argmax(-1) != t_lg.argmax(-1)).sum()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            head_p = tmp_p / "head.safetensors"
+            idx_p = tmp_p / "index.jsonl"
+            out_dir = tmp_p / "trimmed"
+            save_np(
+                {
+                    "vocab_ids": np.array([10, 20, 30, 40], dtype=np.int32),
+                    "head.weight": np.arange(16, dtype=np.float32).reshape(4, 4),
+                },
+                str(head_p),
+                metadata=None,
+            )
+            idx_p.write_text(json.dumps({"token_ids": [30, 30, 10, 40, 40, 40]}) + "\n", encoding="utf-8")
+            with patch.object(sys, "argv", ["trim_draft_vocab.py", "--head", str(head_p), "--index", str(idx_p), "--out", str(out_dir), "--sizes", "2"]):
+                trim_draft_vocab.main()
+            with safe_open(str(out_dir / "draft-2.safetensors"), framework="np") as trimmed:
+                self.assertEqual(trimmed.get_tensor("vocab_ids").tolist(), [30, 40])
+                self.assertEqual(trimmed.metadata()["draft_vocab"], "2")
 
 
 if __name__ == "__main__":

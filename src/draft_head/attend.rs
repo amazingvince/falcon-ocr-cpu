@@ -1,0 +1,454 @@
+//! Attention and softmax helpers for [`super::DraftHead`].
+use crate::{
+    config::DraftKv,
+    kernels::{self, Simd},
+};
+
+use super::{Buffers, DraftState, HEAD_DIM, HEADS, KV_HEADS, KV_WIDTH, MAX_TREE};
+
+/// The index of the largest logit and its softmax probability.
+#[cfg(test)]
+pub(super) fn top_probability(logits: &[f32], simd: Simd) -> (usize, f32) {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let best = logits.iter().position(|&x| x == max).unwrap_or(0);
+    (best, exp_sum_kernel(simd)(logits, max).recip())
+}
+
+/// Up to `K` largest-logit entries and their softmax probabilities, in
+/// descending order. Returns `count = 0` when any logit is nonfinite.
+pub(super) fn top_k_probabilities<const K: usize>(logits: &[f32], simd: Simd) -> ([(usize, f32); K], usize) {
+    let mut top = [(0_usize, f32::NEG_INFINITY); K];
+    let mut count = 0_usize;
+    for (idx, &val) in logits.iter().enumerate() {
+        if !val.is_finite() {
+            return ([(0, 0.0); K], 0);
+        }
+        if count < K || val > top[K - 1].1 {
+            let mut pos = count.min(K - 1);
+            if count < K {
+                count += 1;
+            }
+            while pos > 0 && val > top[pos - 1].1 {
+                top[pos] = top[pos - 1];
+                pos -= 1;
+            }
+            top[pos] = (idx, val);
+        }
+    }
+    if count == 0 {
+        return ([(0, 0.0); K], 0);
+    }
+    let max = top[0].1;
+    let inv_sum = exp_sum_kernel(simd)(logits, max).recip();
+    if !inv_sum.is_finite() || inv_sum <= 0.0 {
+        return ([(0, 0.0); K], 0);
+    }
+    let mut out = [(0_usize, 0.0_f32); K];
+    for i in 0..count {
+        out[i] = (top[i].0, (top[i].1 - max).exp() * inv_sum);
+    }
+    (out, count)
+}
+
+type ExpSum = fn(&[f32], f32) -> f32;
+
+fn exp_sum_kernel(simd: Simd) -> ExpSum {
+    match simd.resolved() {
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2 => |x, shift| unsafe { exp_sum_avx2(x, shift) },
+        #[cfg(target_arch = "aarch64")]
+        Simd::Neon => |x, shift| unsafe { exp_sum::<crate::simd::Neon>(x, shift) },
+        _ => |x, shift| unsafe { exp_sum::<crate::simd::Portable>(x, shift) },
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sum_avx2(x: &[f32], shift: f32) -> f32 {
+    unsafe { exp_sum::<crate::simd::Avx2Fast>(x, shift) }
+}
+
+#[inline(always)]
+unsafe fn exp_sum<S: crate::simd::Simd>(x: &[f32], shift: f32) -> f32 {
+    unsafe {
+        let s = S::splat(shift);
+        let mut acc = S::zero();
+        let mut chunks = x.chunks_exact(8);
+        for chunk in &mut chunks {
+            acc = S::add(acc, S::exp_fast(S::sub(S::load(chunk.as_ptr()), s)));
+        }
+        S::sum(acc)
+            + chunks
+                .remainder()
+                .iter()
+                .map(|&v| crate::simd::exp_poly(v - shift))
+                .sum::<f32>()
+    }
+}
+
+/// The key and value of every verified position.
+pub(super) enum Kv {
+    /// FP32 rows `[position][512]`.
+    F32 { keys: Vec<f32>, values: Vec<f32> },
+    /// Int8 codes with one scale per 64-value row, KV-group-major.
+    Q8(Box<Q8Kv>),
+}
+
+/// Per-KV-head symmetric `i8` keys/values and per-position scales.
+#[derive(Default)]
+pub(super) struct Q8Kv {
+    keys: [Vec<i8>; KV_HEADS],
+    key_scales: [Vec<f32>; KV_HEADS],
+    values: [Vec<i8>; KV_HEADS],
+    value_scales: [Vec<f32>; KV_HEADS],
+}
+
+impl Default for Kv {
+    fn default() -> Self {
+        Self::F32 {
+            keys: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+impl Kv {
+    /// Empty draft KV cache in `mode`.
+    pub(super) fn new(mode: DraftKv) -> Self {
+        Self::with_capacity(mode, 0)
+    }
+
+    /// Empty draft KV cache in `mode` preallocated for `capacity` positions.
+    pub(super) fn with_capacity(mode: DraftKv, capacity: usize) -> Self {
+        match mode {
+            DraftKv::F32 => Self::F32 {
+                keys: Vec::with_capacity(capacity * KV_WIDTH),
+                values: Vec::with_capacity(capacity * KV_WIDTH),
+            },
+            DraftKv::Q8 => {
+                let mut q = Box::<Q8Kv>::default();
+                if capacity > 0 {
+                    for g in 0..KV_HEADS {
+                        q.keys[g].reserve(capacity * HEAD_DIM);
+                        q.key_scales[g].reserve(capacity);
+                        q.values[g].reserve(capacity * HEAD_DIM);
+                        q.value_scales[g].reserve(capacity);
+                    }
+                }
+                Self::Q8(q)
+            }
+        }
+    }
+
+    /// Append one position's key and value (`512` each).
+    pub(super) fn push(&mut self, key: &[f32], value: &[f32]) {
+        match self {
+            Self::F32 { keys, values } => {
+                keys.extend_from_slice(key);
+                values.extend_from_slice(value);
+            }
+            Self::Q8(q) => {
+                for g in 0..KV_HEADS {
+                    let at = g * HEAD_DIM..(g + 1) * HEAD_DIM;
+                    quantize_row(&key[at.clone()], &mut q.keys[g], &mut q.key_scales[g]);
+                    quantize_row(&value[at], &mut q.values[g], &mut q.value_scales[g]);
+                }
+            }
+        }
+    }
+}
+
+fn quantize_row(x: &[f32], codes: &mut Vec<i8>, scales: &mut Vec<f32>) {
+    let max = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+    let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
+    codes.extend(x.iter().map(|&v| (v * inverse).round().clamp(-127.0, 127.0) as i8));
+    scales.push(max / 127.0);
+}
+
+/// Attention of the current query (`buf.qkv` queries) over the first `bases`
+/// verified keys (only the newest `options.window` of them when set) and the
+/// chain keys, into `buf.attn`.
+pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
+    let start = match st.options.window {
+        0 => 0,
+        window => bases.saturating_sub(window),
+    };
+    let n = bases - start;
+    let b = &mut st.buf;
+    let total = n + b.chain_keys.len() / KV_WIDTH;
+    b.attn.clear();
+    b.attn.resize(HEADS * HEAD_DIM, 0.0);
+    b.scores.resize(HEADS * total, 0.0);
+    let q = &b.qkv[..HEADS * HEAD_DIM];
+    let (chain_keys, chain_values) = (&b.chain_keys[..], &b.chain_values[..]);
+    let out = crate::team::SharedMut::new(&mut b.attn);
+    let scores = crate::team::SharedMut::new(&mut b.scores);
+    match &st.kv {
+        Kv::F32 { keys, values } => {
+            let dot = kernels::dot_kernel(simd.resolved());
+            let axpy = kernels::axpy_kernel(simd.resolved());
+            let scale = (HEAD_DIM as f32).sqrt().recip();
+            crate::team::for_each(KV_HEADS, |g| {
+                let key = |t: usize| {
+                    let (src, row) = if t < n {
+                        (&keys[..], start + t)
+                    } else {
+                        (chain_keys, t - n)
+                    };
+                    &src[row * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
+                };
+                let value = |t: usize| {
+                    let (src, row) = if t < n {
+                        (&values[..], start + t)
+                    } else {
+                        (chain_values, t - n)
+                    };
+                    &src[row * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
+                };
+                for h in [2 * g, 2 * g + 1] {
+                    let (s, o) = unsafe { (scores.slice(h * total, total), out.slice(h * HEAD_DIM, HEAD_DIM)) };
+                    let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                    let mut max = f32::NEG_INFINITY;
+                    for (t, s) in s.iter_mut().enumerate() {
+                        *s = dot(qh, key(t)) * scale;
+                        max = max.max(*s);
+                    }
+                    let shift = if max == f32::NEG_INFINITY { 0.0 } else { max };
+                    let mut sum = 0.0;
+                    for s in s.iter_mut() {
+                        *s = (*s - shift).exp();
+                        sum += *s;
+                    }
+                    for (t, &p) in s.iter().enumerate() {
+                        axpy(p / sum, value(t), o);
+                    }
+                }
+            });
+        }
+        Kv::Q8(kv) => {
+            let kernel = q8_group_kernel(simd);
+            crate::team::for_each(KV_HEADS, |g| {
+                let rows = start * HEAD_DIM..bases * HEAD_DIM;
+                let job = GroupJob {
+                    q: &q[2 * g * HEAD_DIM..(2 * g + 2) * HEAD_DIM],
+                    keys: &kv.keys[g][rows.clone()],
+                    key_scales: &kv.key_scales[g][start..bases],
+                    values: &kv.values[g][rows],
+                    value_scales: &kv.value_scales[g][start..bases],
+                    chain_keys,
+                    chain_values,
+                    group: g,
+                };
+                let (s, o) = unsafe {
+                    (
+                        scores.slice(2 * g * total, 2 * total),
+                        out.slice(2 * g * HEAD_DIM, 2 * HEAD_DIM),
+                    )
+                };
+                kernel(&job, s, o);
+            });
+        }
+    }
+}
+
+/// Root-step attention across `states` (`1..=MAX_TREE` pages) in one
+/// `team::for_each(states.len() * KV_HEADS, ...)` barrier.
+pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: Simd) {
+    let pages = states.len();
+    let mut starts = [0_usize; MAX_TREE];
+    let mut totals = [0_usize; MAX_TREE];
+    let mut score_off = [0_usize; MAX_TREE];
+    let mut total_scores = 0_usize;
+    for (p, st) in states.iter().enumerate() {
+        let bases = st.len;
+        let start = match st.options.window {
+            0 => 0,
+            window => bases.saturating_sub(window),
+        };
+        let n = bases - start;
+        starts[p] = start;
+        totals[p] = n;
+        score_off[p] = total_scores;
+        total_scores += HEADS * n;
+    }
+    b.attn.clear();
+    b.attn.resize(pages * HEADS * HEAD_DIM, 0.0);
+    b.scores.resize(total_scores, 0.0);
+    let out = crate::team::SharedMut::new(&mut b.attn);
+    let scores = crate::team::SharedMut::new(&mut b.scores);
+    let dot = kernels::dot_kernel(simd.resolved());
+    let axpy = kernels::axpy_kernel(simd.resolved());
+    let scale = (HEAD_DIM as f32).sqrt().recip();
+    let q8_kernel = q8_group_kernel(simd);
+    crate::team::for_each(pages * KV_HEADS, |task| {
+        let (p, g) = (task / KV_HEADS, task % KV_HEADS);
+        let st = &states[p];
+        let start = starts[p];
+        let bases = st.len;
+        let n = totals[p];
+        let q = &st.query[..HEADS * HEAD_DIM];
+        let out_base = p * HEADS * HEAD_DIM;
+        let sc_base = score_off[p];
+        match &st.kv {
+            Kv::F32 { keys, values } => {
+                for h in [2 * g, 2 * g + 1] {
+                    let (s, o) = unsafe {
+                        (
+                            scores.slice(sc_base + h * n, n),
+                            out.slice(out_base + h * HEAD_DIM, HEAD_DIM),
+                        )
+                    };
+                    let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                    let mut max = f32::NEG_INFINITY;
+                    for (t, s) in s.iter_mut().enumerate() {
+                        let k = &keys[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        *s = dot(qh, k) * scale;
+                        max = max.max(*s);
+                    }
+                    let shift = if max == f32::NEG_INFINITY { 0.0 } else { max };
+                    let mut sum = 0.0;
+                    for s in s.iter_mut() {
+                        *s = (*s - shift).exp();
+                        sum += *s;
+                    }
+                    for (t, &prob) in s.iter().enumerate() {
+                        let v = &values[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        axpy(prob / sum, v, o);
+                    }
+                }
+            }
+            Kv::Q8(kv) => {
+                let rows = start * HEAD_DIM..bases * HEAD_DIM;
+                let job = GroupJob {
+                    q: &q[2 * g * HEAD_DIM..(2 * g + 2) * HEAD_DIM],
+                    keys: &kv.keys[g][rows.clone()],
+                    key_scales: &kv.key_scales[g][start..bases],
+                    values: &kv.values[g][rows],
+                    value_scales: &kv.value_scales[g][start..bases],
+                    chain_keys: &[],
+                    chain_values: &[],
+                    group: g,
+                };
+                let (s, o) = unsafe {
+                    (
+                        scores.slice(sc_base + 2 * g * n, 2 * n),
+                        out.slice(out_base + 2 * g * HEAD_DIM, 2 * HEAD_DIM),
+                    )
+                };
+                q8_kernel(&job, s, o);
+            }
+        }
+    });
+}
+
+struct GroupJob<'a> {
+    q: &'a [f32],
+    keys: &'a [i8],
+    key_scales: &'a [f32],
+    values: &'a [i8],
+    value_scales: &'a [f32],
+    chain_keys: &'a [f32],
+    chain_values: &'a [f32],
+    group: usize,
+}
+
+type GroupKernel = fn(&GroupJob<'_>, &mut [f32], &mut [f32]);
+
+fn q8_group_kernel(simd: Simd) -> GroupKernel {
+    match simd.resolved() {
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2 => |job, s, o| unsafe { group_q8_avx2(job, s, o) },
+        #[cfg(target_arch = "aarch64")]
+        Simd::Neon => |job, s, o| unsafe { group_q8::<crate::simd::Neon>(job, s, o) },
+        _ => |job, s, o| unsafe { group_q8::<crate::simd::Portable>(job, s, o) },
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn group_q8_avx2(job: &GroupJob<'_>, scores: &mut [f32], out: &mut [f32]) {
+    unsafe { group_q8::<crate::simd::Avx2Fast>(job, scores, out) }
+}
+
+#[inline(always)]
+unsafe fn dot2<S: crate::simd::Simd>(q0: *const f32, q1: *const f32, key: impl Fn(usize) -> S::V) -> (f32, f32) {
+    unsafe {
+        let (mut a0, mut a1) = (S::zero(), S::zero());
+        for c in (0..HEAD_DIM).step_by(8) {
+            let k = key(c);
+            a0 = S::fma(S::load(q0.add(c)), k, a0);
+            a1 = S::fma(S::load(q1.add(c)), k, a1);
+        }
+        (S::sum(a0), S::sum(a1))
+    }
+}
+
+#[inline(always)]
+unsafe fn pv2<S: crate::simd::Simd>(
+    o: &mut [[S::V; HEAD_DIM / 8]; 2],
+    p0: f32,
+    p1: f32,
+    value: impl Fn(usize) -> S::V,
+) {
+    unsafe {
+        let (p0, p1) = (S::splat(p0), S::splat(p1));
+        let [o0, o1] = o;
+        for (c, (a0, a1)) in o0.iter_mut().zip(o1).enumerate() {
+            let v = value(8 * c);
+            *a0 = S::fma(p0, v, *a0);
+            *a1 = S::fma(p1, v, *a1);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn group_q8<S: crate::simd::Simd>(job: &GroupJob<'_>, scores: &mut [f32], out: &mut [f32]) {
+    let bases = job.key_scales.len();
+    let chain = job.chain_keys.len() / KV_WIDTH;
+    let n = bases + chain;
+    assert!(scores.len() == 2 * n && out.len() == 2 * HEAD_DIM && job.q.len() == 2 * HEAD_DIM);
+    assert!(job.keys.len() == bases * HEAD_DIM && job.values.len() == bases * HEAD_DIM);
+    assert!(job.value_scales.len() == bases && job.chain_values.len() == job.chain_keys.len());
+    assert!(chain == 0 || (job.group + 1) * HEAD_DIM <= KV_WIDTH);
+    let scale = (HEAD_DIM as f32).sqrt().recip();
+    let (s0, s1) = scores.split_at_mut(n);
+    unsafe {
+        let (q0, q1) = (job.q.as_ptr(), job.q.as_ptr().add(HEAD_DIM));
+        for t in 0..bases {
+            let k = job.keys.as_ptr().add(t * HEAD_DIM);
+            let (d0, d1) = dot2::<S>(q0, q1, |c| S::load_i8(k.add(c)));
+            let f = job.key_scales[t] * scale;
+            s0[t] = d0 * f;
+            s1[t] = d1 * f;
+        }
+        for r in 0..chain {
+            let k = job.chain_keys.as_ptr().add(r * KV_WIDTH + job.group * HEAD_DIM);
+            let (d0, d1) = dot2::<S>(q0, q1, |c| S::load(k.add(c)));
+            s0[bases + r] = d0 * scale;
+            s1[bases + r] = d1 * scale;
+        }
+        let max = |s: &[f32]| s.iter().fold(f32::NEG_INFINITY, |m, &x| m.max(x));
+        let (m0, m1) = (max(s0), max(s1));
+        let sh0 = if m0 == f32::NEG_INFINITY { 0.0 } else { m0 };
+        let sh1 = if m1 == f32::NEG_INFINITY { 0.0 } else { m1 };
+        S::exp_shifted(s0, sh0);
+        S::exp_shifted(s1, sh1);
+        let (sum0, sum1): (f32, f32) = (s0.iter().sum(), s1.iter().sum());
+        let mut o = [[S::zero(); HEAD_DIM / 8]; 2];
+        for t in 0..bases {
+            let v = job.values.as_ptr().add(t * HEAD_DIM);
+            let f = job.value_scales[t];
+            pv2::<S>(&mut o, s0[t] * f, s1[t] * f, |c| S::load_i8(v.add(c)));
+        }
+        for r in 0..chain {
+            let v = job.chain_values.as_ptr().add(r * KV_WIDTH + job.group * HEAD_DIM);
+            pv2::<S>(&mut o, s0[bases + r], s1[bases + r], |c| S::load(v.add(c)));
+        }
+        for (h, (o, sum)) in o.iter().zip([sum0, sum1]).enumerate() {
+            let inverse = S::splat(sum.recip());
+            for (c, &v) in o.iter().enumerate() {
+                S::store(out.as_mut_ptr().add(h * HEAD_DIM + 8 * c), S::mul(v, inverse));
+            }
+        }
+    }
+}

@@ -18,8 +18,8 @@ pub use crop::{Crop, margin_crop, prepare_first_cropped, prepare_first_cropped_p
 pub(crate) use resample::{Filter, resize_gray};
 use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
 
-/// Opt-in pruning of uniform blank-background interior 16x16 patches while
-/// preserving every kept patch's exact original 2D spatial RoPE coordinate.
+/// Opt-in pruning of uniform blank-background 16x16 patches while preserving
+/// every kept patch's exact original 2D spatial RoPE coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BlankPatchPrune {
@@ -47,6 +47,8 @@ pub const PATCH_SIZE: usize = 16;
 pub const PATCH_VALUES: usize = PATCH_SIZE * PATCH_SIZE * 3;
 const MIN_PIXELS: u64 = 56 * 56;
 const MAX_PIXELS: u64 = 28 * 28 * 1280 * 10;
+/// The most pixels the pinned Pillow opens (`2 * 89_478_485`).
+const PILLOW_MAX_PIXELS: u64 = 2 * 89_478_485;
 
 /// Resized image dimensions, normalized patches and their positions.
 #[derive(Debug, Clone)]
@@ -61,6 +63,9 @@ pub struct PreparedImage {
     /// The margin crop this input was cut to after the first resize
     /// ([`prepare_first_cropped`]), if one was applied.
     pub crop: Option<Crop>,
+    /// Blank 16x16 patches dropped when [`BlankPatchPrune`] was requested
+    /// (`Some(0)` when pruning left the page whole, `None` when not requested).
+    pub pruned_patches: Option<usize>,
 }
 
 /// Apply both resize stages, normalization and patch packing to an RGB image.
@@ -83,6 +88,10 @@ pub fn first_resize_rgb(image: &RgbImage, min_dimension: u32, max_dimension: u32
     ensure!(
         first_width > 0 && first_height > 0,
         "the upstream aspect-preserving resize produces a zero dimension"
+    );
+    ensure!(
+        (first_width as u64) * (first_height as u64) <= PILLOW_MAX_PIXELS,
+        "first resize {first_width} x {first_height} exceeds maximum {PILLOW_MAX_PIXELS} pixels"
     );
     Ok(resize_bicubic(image, first_width, first_height))
 }
@@ -174,6 +183,10 @@ impl SourceImage {
         ensure!(
             w > 0 && h > 0,
             "the upstream aspect-preserving resize produces a zero dimension"
+        );
+        ensure!(
+            (w as u64) * (h as u64) <= PILLOW_MAX_PIXELS,
+            "first resize {w} x {h} exceeds maximum {PILLOW_MAX_PIXELS} pixels"
         );
         let resize = (w, h) != (width, height);
         Ok(match &self.pixels {
@@ -289,11 +302,6 @@ fn pillow_rgba8(decoded: &DynamicImage, depth: u8) -> RgbaImage {
 struct JpegInfo {
     components: u8,
 }
-
-/// The most pixels the pinned Pillow opens: above twice its
-/// `MAX_IMAGE_PIXELS` (89,478,485) it raises `DecompressionBombError`.
-#[cfg(feature = "turbojpeg")]
-const PILLOW_MAX_PIXELS: u64 = 2 * 89_478_485;
 
 /// Refuse a JPEG whose header claims more pixels than the pinned Pillow
 /// opens ([`PILLOW_MAX_PIXELS`]): the `turbojpeg` crate allocates the output
@@ -429,15 +437,15 @@ fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPat
         }
     }
     let kept = keep.iter().filter(|&&k| k).count();
-    if kept == n_patches || kept * 100 < n_patches * 15 {
+    if kept == 0 || kept == n_patches {
         return None;
     }
     Some(keep)
 }
 
 /// Align, resize, normalize, and optionally prune uniform blank-background
-/// interior 16×16 patches from a pre-resized RGB image while keeping exact 2D
-/// spatial coordinates.
+/// 16×16 patches from a pre-resized RGB image while keeping exact 2D spatial
+/// coordinates.
 pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPatchPrune>) -> Result<PreparedImage> {
     let (first_width, first_height) = first.dimensions();
     let (final_width, final_height) = aligned_dimensions(first_width, first_height)?;
@@ -446,6 +454,7 @@ pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPa
     let height = final_height as usize;
     let grid_width = width / PATCH_SIZE;
     let grid_height = height / PATCH_SIZE;
+    let total_patches = grid_width * grid_height;
 
     // Transformers rescales in FP64, casts to FP32, then normalizes in FP32.
     // A lookup preserves those rounding boundaries without per-pixel divisions.
@@ -457,7 +466,8 @@ pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPa
     let keep = prune.and_then(|mode| blank_patch_keep_mask(raw, width, height, mode));
     let kept_count = keep
         .as_ref()
-        .map_or(grid_width * grid_height, |m| m.iter().filter(|&&k| k).count());
+        .map_or(total_patches, |m| m.iter().filter(|&&k| k).count());
+    let pruned_patches = prune.map(|_| total_patches - kept_count);
 
     let xlim = (grid_width as f32 / grid_height as f32).sqrt();
     let ylim = (grid_height as f32 / grid_width as f32).sqrt();
@@ -490,6 +500,7 @@ pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPa
         patches,
         positions_hw,
         crop: None,
+        pruned_patches,
     })
 }
 
@@ -884,17 +895,64 @@ mod tests {
         let safe = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Safe)).unwrap();
         let aggr = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Aggressive)).unwrap();
         assert_eq!(full.positions_hw.len(), 256);
+        assert_eq!(full.pruned_patches, None);
         assert!(safe.positions_hw.len() < full.positions_hw.len());
         assert!(aggr.positions_hw.len() < safe.positions_hw.len());
+        assert_eq!(safe.pruned_patches, Some(256 - safe.positions_hw.len()));
+        assert_eq!(aggr.pruned_patches, Some(256 - aggr.positions_hw.len()));
         assert_eq!(safe.patches.len(), safe.positions_hw.len() * PATCH_VALUES);
         assert_eq!(aggr.patches.len(), aggr.positions_hw.len() * PATCH_VALUES);
-        // Every kept coordinate must match the exact coordinate in `full`
-        for pos in &safe.positions_hw {
-            assert!(full.positions_hw.contains(pos), "coordinate drifted: {pos:?}");
+        // Every kept coordinate AND its 768 normalized pixel values must match
+        // the exact grid cell in `full` (not merely `contains`).
+        for pruned in [&safe, &aggr] {
+            let mut cursor = 0usize;
+            for (k, &pos) in pruned.positions_hw.iter().enumerate() {
+                let idx = full.positions_hw[cursor..]
+                    .iter()
+                    .position(|&p| p == pos)
+                    .expect("kept coordinate must appear in ascending scan order")
+                    + cursor;
+                cursor = idx + 1;
+                let got_patch = &pruned.patches[k * PATCH_VALUES..(k + 1) * PATCH_VALUES];
+                let ref_patch = &full.patches[idx * PATCH_VALUES..(idx + 1) * PATCH_VALUES];
+                assert_eq!(
+                    got_patch.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_patch.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "patch {k} pixels did not match full patch {idx} at {pos:?}"
+                );
+            }
         }
-        // Dark background page must remain untouched
+        // Very sparse white page (< 15% kept) still prunes down to its anchor + ink + halo mask.
+        let sparse = RgbImage::from_pixel(256, 256, image::Rgb([255, 255, 255]));
+        let sparse_safe = prepare_resized_rgb_pruned(&sparse, Some(BlankPatchPrune::Safe)).unwrap();
+        assert_eq!(
+            sparse_safe.positions_hw.len(),
+            16,
+            "4x4 stride-4 anchor grid on 16x16 patches"
+        );
+        assert_eq!(sparse_safe.pruned_patches, Some(240));
+        // Dark background page must remain untouched and report Some(0) pruned patches.
         let dark = RgbImage::from_pixel(256, 256, image::Rgb([40, 40, 40]));
         let dark_pruned = prepare_resized_rgb_pruned(&dark, Some(BlankPatchPrune::Safe)).unwrap();
         assert_eq!(dark_pruned.positions_hw.len(), 256);
+        assert_eq!(dark_pruned.pruned_patches, Some(0));
+
+        // Exact 4x4 grid fixture cross-checked bit-for-bit in `research/qat/test_qat_regressions.py`:
+        // 64x64 background (245, 245, 245) with one ink pixel (20, 20, 20) at (x=36, y=20) -> patch (1, 2).
+        let mut grid64 = RgbImage::from_pixel(64, 64, image::Rgb([245, 245, 245]));
+        grid64.put_pixel(36, 20, image::Rgb([20, 20, 20]));
+        assert_eq!(
+            blank_patch_keep_mask(grid64.as_raw(), 64, 64, BlankPatchPrune::Safe).unwrap(),
+            vec![
+                true, true, true, true, false, true, true, true, false, true, true, true, false, false, false, false,
+            ]
+        );
+        assert_eq!(
+            blank_patch_keep_mask(grid64.as_raw(), 64, 64, BlankPatchPrune::Aggressive).unwrap(),
+            vec![
+                true, false, false, true, false, false, true, false, false, false, false, false, true, false, false,
+                true,
+            ]
+        );
     }
 }

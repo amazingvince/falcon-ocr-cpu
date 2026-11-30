@@ -3,7 +3,7 @@
 //! against an f64 reference; plus a timing probe.
 use super::*;
 use crate::config::PrefillSoftmax;
-use crate::kernels::attention::prefill64::bf16::{compact_prefill, pair_rows, qk_lanes, to_bf16};
+use crate::kernels::attention::prefill64::bf16::{compact_prefill, pair_row_64, pair_rows, qk_lanes, to_bf16};
 use crate::kernels::attention::prefill64::mask_lanes;
 use crate::kernels::attention::prefill64::test_data::{normalized, operands, reference_errors, values};
 use crate::kernels::{Bf16Kv, CompactKv, Geometry, PrefillOptions};
@@ -79,7 +79,7 @@ fn packed_operands(query_len: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>,
             let odd = (2 * p + 1 < query_len).then(|| v[((2 * p + 1) * kv_heads + kv_head) * HEAD_DIM..].as_ptr());
             let dst = value_pairs[(kv_head * pairs + p) * HEAD_DIM..].as_mut_ptr();
             // SAFETY: as above.
-            unsafe { pair_rows::<4>(even, odd, dst) };
+            unsafe { pair_row_64(even, odd, dst) };
         }
     }
     (q, k, v, sinks, keys, value_pairs)

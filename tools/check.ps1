@@ -1,12 +1,16 @@
-# Format, lint and unit-test gate; -Smoke also rebuilds the release binary and
-# checks the exact-mode smoke trace hash (needs artifacts/model and the fixture).
+# Format, lint, unit + integration test, and link gate; -Smoke also rebuilds the release binary
+# and checks the exact-mode smoke trace hash (needs artifacts/model and the fixture).
 param([switch]$Smoke)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 function Run($cmd) { Write-Host "> $cmd"; Invoke-Expression $cmd; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 Run 'cargo fmt --all -- --check'
+if (Get-Command rustdoc-checker -ErrorAction SilentlyContinue) {
+    Run 'rustdoc-checker src --strict --mode docs'
+}
 Run 'cargo clippy --release --all-targets --locked -- -D warnings'
-Run 'cargo test --release --lib --locked'
+Run 'cargo test --release --tests --locked'
+Run 'python tools/check_links.py'
 if ($Smoke) {
     Run 'cargo build --release --locked --bins'
     $out = Join-Path ([System.IO.Path]::GetTempPath()) ([System.IO.Path]::GetRandomFileName())

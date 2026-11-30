@@ -184,7 +184,7 @@ pub(in crate::kernels) unsafe fn compact_prefill(
                         let odd = (2 * p + 1 < total)
                             .then(|| v[(2 * p + 1) * shape.kv_width + kv_head * HEAD_DIM..].as_ptr());
                         // SAFETY: as above; both rows hold 64 values.
-                        unsafe { pair_rows::<4>(even, odd, row.as_mut_ptr()) };
+                        unsafe { pair_row_64(even, odd, row.as_mut_ptr()) };
                     }
                 });
             (&keys_bf16[..], &value_pairs[..])
@@ -252,8 +252,15 @@ unsafe fn to_bf16(src: *const f32, dst: *mut u16) {
     }
 }
 
+/// `dst[i] = bf16(even[i]) | bf16(odd[i]) << 16` for 64 values; safe entry
+/// point across the `avx512f,avx512bf16` target-feature boundary.
+#[target_feature(enable = "avx512f,avx512bf16")]
+unsafe fn pair_row_64(even: *const f32, odd: Option<*const f32>, dst: *mut u32) {
+    unsafe { pair_rows::<4>(even, odd, dst) }
+}
+
 /// `dst[i] = bf16(even[i]) | bf16(odd[i]) << 16` for `16 * V` values; a
-/// missing odd row is zero.
+/// missing odd row is zero. Callers must already have `avx512f,avx512bf16` enabled.
 #[inline(always)]
 unsafe fn pair_rows<const V: usize>(even: *const f32, odd: Option<*const f32>, dst: *mut u32) {
     unsafe {
@@ -772,7 +779,7 @@ mod tests {
                 for p in 0..pairs {
                     let even = v[(2 * p * kv_heads + kv_head) * 64..].as_ptr();
                     let odd = (2 * p + 1 < total).then(|| v[((2 * p + 1) * kv_heads + kv_head) * 64..].as_ptr());
-                    unsafe { pair_rows::<4>(even, odd, value_pairs[(kv_head * pairs + p) * 64..].as_mut_ptr()) };
+                    unsafe { pair_row_64(even, odd, value_pairs[(kv_head * pairs + p) * 64..].as_mut_ptr()) };
                 }
             }
             let mut fused = vec![f32::NAN; q.len()];

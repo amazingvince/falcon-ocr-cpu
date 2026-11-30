@@ -5,8 +5,8 @@ use falcon_ocr::{
     AdaptivePipeline, BatchSize, CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner,
     RunnerConfig, WeightLayout,
     auto::{
-        HostInfo, ModelRequest, WeightsPlan, load_model, model_files_dir, recommend_batch_size, resolve_weights,
-        with_default_draft_head,
+        HostInfo, ModelRequest, WeightsPlan, load_model, model_files_dir, recommend_batch_size, request_uses_w4,
+        resolve_weights, with_default_draft_head_for_mode,
     },
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
@@ -39,13 +39,14 @@ macro_rules! note {
 #[command(version, about = "Falcon-OCR v1.5 CPU runner")]
 struct Cli {
     /// Model directory: the FP32 checkpoint and/or the published kernel-ready
-    /// files (fp32, int16-g64 or int8-gptq-g64).
+    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32).
     #[arg(long, default_value = "artifacts/model", global = true)]
     model: PathBuf,
     /// What to optimize for [default: near-exact]. Loads the kernel-ready
     /// file for the mode from --model when present, otherwise the FP32
-    /// checkpoint. Near-exact and fast quantize at load; fast needs the
-    /// GPTQ overlay.
+    /// checkpoint. Near-exact and fast quantize at load (fast needs the
+    /// GPTQ overlay); experimental `w4` requires the packed QAT file or
+    /// `--w4-artifact`.
     #[arg(long, value_enum, global = true)]
     mode: Option<Mode>,
     /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
@@ -63,10 +64,10 @@ struct Cli {
     /// Experimental extra weight copy for AVX2 batch decode; prefill/row1 unchanged.
     #[arg(long, value_enum, default_value = "unpacked", global = true, hide = true)]
     weight_layout: WeightLayout,
-    /// Kernel-ready model file written by `pack` (exact, near-exact or fast;
-    /// the file decides the mode). Mapped and used in place: fast startup, no
-    /// FP32 checkpoint needed. The tokenizer is read from the file's folder
-    /// when it holds tokenizer.json, otherwise from --model.
+    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
+    /// experimental w4; the file decides the mode). Mapped and used in place:
+    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
+    /// file's folder when it holds tokenizer.json, otherwise from --model.
     #[arg(long, global = true)]
     model_file: Option<PathBuf>,
     /// With --model-file: check the digest of every tensor first.
@@ -109,8 +110,8 @@ enum Command {
     },
     /// Verify the checkpoint hash and tensor contract.
     Inspect,
-    /// Write a kernel-ready model file for --mode exact, near-exact (default)
-    /// or fast.
+    /// Write a kernel-ready model file for --mode exact, near-exact (default),
+    /// fast or w4.
     Pack {
         #[arg(long)]
         output: PathBuf,
@@ -155,9 +156,10 @@ enum Command {
         /// its crop (docs/MODES.md).
         #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
         crop_margins: Option<u32>,
-        /// Prune uniform blank-background interior 16x16 patches while keeping
-        /// exact 2D spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
-        /// `aggressive` = no halo + stride-3 anchor). Off by default.
+        /// Prune uniform blank-background 16x16 patches while keeping exact 2D
+        /// spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
+        /// `aggressive` = no halo + stride-3 anchor). Changes the model input
+        /// and output, so off by default; each result reports `pruned_patches`.
         #[arg(long, value_enum)]
         prune_patches: Option<PrunePatchesArg>,
         /// Print each page's text instead of its JSON record (with --output,
@@ -240,7 +242,7 @@ fn main() -> Result<()> {
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
             if cli.w4_artifact.is_some() && mode.is_none() {
-                None
+                Some(Mode::W4)
             } else {
                 Some(mode.unwrap_or(Mode::NearExact))
             }
@@ -268,7 +270,12 @@ fn main() -> Result<()> {
     // The published draft head next to the model files drafts unless a
     // drafter was chosen; traces run without speculation, so never use it.
     let explicit = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
-    let config = with_default_draft_head(config, &model_files_dir(&request), explicit);
+    let draft_mode = if request_uses_w4(&request) {
+        Some(Mode::W4)
+    } else {
+        request.mode
+    };
+    let config = with_default_draft_head_for_mode(config, &model_files_dir(&request), draft_mode, explicit);
     if let Command::Doctor { text, load, probe } = &cli.command {
         return print_doctor(&request, &config, *text, *load, *probe);
     }
@@ -309,7 +316,7 @@ fn main() -> Result<()> {
         Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
         _ => None,
     };
-    if matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
+    if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
     let model = Arc::new(load_model(&plan, cli.verify_model_file)?);
