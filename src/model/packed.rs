@@ -35,6 +35,11 @@ pub const PACKED_FORMAT: &str = "falcon-ocr-kernel-v1";
 pub const PACKED_FORMAT_EXCEPTIONS: &str = "falcon-ocr-kernel-v2";
 /// Format tag of kernel-ready files with unquantized FP32 body matrices.
 pub const PACKED_FORMAT_FP32: &str = "falcon-ocr-kernel-fp32-v1";
+/// Format tag of kernel-ready files with QAT W4G32 asymmetric / mixed W8G64
+/// body matrices: each body matrix is either W4G32 asymmetric
+/// (`__qweight` U8 `[out, in/2]` + `__sz` U32 `[out, in/32]`) or W8G64
+/// symmetric (`__codes` I8 `[out, in]` + `__scales` F32 `[out, in/64]`).
+pub const PACKED_FORMAT_W4: &str = "falcon-ocr-kernel-w4-v1";
 /// The body matrices of a layer, in writer and digest order.
 pub(super) const BODY: [&str; 4] = ["attention.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2"];
 /// Tensor suffixes of a body matrix's exception columns and values.
@@ -53,6 +58,8 @@ impl Model {
         let profile = self.profile;
         let format = if profile.weights == Weights::F32 {
             PackedFormat::Fp32
+        } else if profile.weights == Weights::Int4 {
+            PackedFormat::MixedW4
         } else {
             PackedFormat::Quantized {
                 exceptions: self.exception_bytes() > 0,
@@ -117,10 +124,19 @@ impl Model {
                     .quantized
                     .as_ref()
                     .with_context(|| format!("layer {i} {name} is not quantized"))?;
-                ensure!(
-                    *bits.get_or_insert(q.bits()) == q.bits() && q.group_size() == 64,
-                    "mixed packing formats"
-                );
+                if format == PackedFormat::MixedW4 {
+                    ensure!(
+                        (q.bits() == 4 && q.group_size() == 32) || (q.bits() == 8 && q.group_size() == 64),
+                        "unsupported mixed-W4 matrix format: bits={} group={}",
+                        q.bits(),
+                        q.group_size()
+                    );
+                } else {
+                    ensure!(
+                        *bits.get_or_insert(q.bits()) == q.bits() && q.group_size() == 64,
+                        "mixed packing formats"
+                    );
+                }
                 tensors.extend(matrix_tensors(&format!("layers.{i}.{name}"), q));
             }
         }
@@ -142,11 +158,24 @@ impl Model {
         metadata.insert("profile".to_owned(), profile.label().to_owned());
         let weight_bits = if format == PackedFormat::Fp32 {
             32
+        } else if format == PackedFormat::MixedW4 {
+            4
         } else {
             bits.unwrap_or(8)
         };
         metadata.insert("weight_bits".to_owned(), weight_bits.to_string());
-        if matches!(format, PackedFormat::Quantized { .. }) {
+        if format == PackedFormat::MixedW4 {
+            metadata.insert("group_size".to_owned(), "32".to_owned());
+            if let Some(facts) = self.qat_overlay
+                && facts.kv_q8_layers != 0
+            {
+                let kv_list: Vec<String> = (0..c.n_layers)
+                    .filter(|&i| (facts.kv_q8_layers & (1u32 << i)) != 0)
+                    .map(|i| i.to_string())
+                    .collect();
+                metadata.insert("kv_q8_layers".to_owned(), kv_list.join(","));
+            }
+        } else if matches!(format, PackedFormat::Quantized { .. }) {
             metadata.insert("group_size".to_owned(), "64".to_owned());
         }
         metadata.insert("source_sha256".to_owned(), self.weights_sha256.clone());
@@ -232,20 +261,36 @@ impl Model {
         let golden = fp32("freqs_cis_golden", &[c.n_heads, c.head_dim / 4, 2])?;
         let shapes = body_shapes(c);
         let mut layers = Vec::with_capacity(c.n_layers);
+        let mut mixed_body_bytes = 0usize;
+        let mut mixed_has_w8 = false;
         for i in 0..c.n_layers {
             let mut body = Vec::with_capacity(4);
             for (name, &(out, input)) in BODY.iter().zip(&shapes) {
                 let prefix = format!("layers.{i}.{name}");
-                let PackedFormat::Quantized { exceptions } = format else {
-                    body.push(fp32(&format!("{prefix}.weight"), &[out, input])?);
-                    continue;
-                };
-                let q = map_matrix(&tensors, &map, &prefix, (out, input), bits, exceptions)?;
-                // Quantized matrices are only read through their codes.
-                body.push(Weight {
-                    range: 0..0,
-                    quantized: Some(Arc::new(q)),
-                });
+                match format {
+                    PackedFormat::Fp32 => {
+                        body.push(fp32(&format!("{prefix}.weight"), &[out, input])?);
+                    }
+                    PackedFormat::Quantized { exceptions } => {
+                        let q = map_matrix(&tensors, &map, &prefix, (out, input), bits, exceptions)?;
+                        // Quantized matrices are only read through their codes.
+                        body.push(Weight {
+                            range: 0..0,
+                            quantized: Some(Arc::new(q)),
+                        });
+                    }
+                    PackedFormat::MixedW4 => {
+                        let q = map_mixed_w4_matrix(&tensors, &map, &prefix, (out, input))?;
+                        mixed_body_bytes += q.payload_bytes();
+                        if q.bits() == 8 {
+                            mixed_has_w8 = true;
+                        }
+                        body.push(Weight {
+                            range: 0..0,
+                            quantized: Some(Arc::new(q)),
+                        });
+                    }
+                }
             }
             let mut body = body.into_iter();
             layers.push(Layer {
@@ -256,6 +301,23 @@ impl Model {
                 sinks: fp32(&format!("layers.{i}.attention.sinks"), &[c.n_heads])?,
             });
         }
+        let qat_overlay = if format == PackedFormat::MixedW4 {
+            let mut kv_q8_layers = 0u32;
+            if let Some(list) = meta.get("kv_q8_layers") {
+                for id in list.split(',').filter(|s| !s.trim().is_empty()) {
+                    let i: usize = id.trim().parse().context("invalid packed kv_q8_layers")?;
+                    ensure!(i < c.n_layers && i < u32::BITS as usize, "invalid packed Q8 KV layer {i}");
+                    kv_q8_layers |= 1 << i;
+                }
+            }
+            Some(super::QatOverlayFacts {
+                kv_q8_layers,
+                body_bytes: mixed_body_bytes,
+                has_w8: mixed_has_w8,
+            })
+        } else {
+            None
+        };
         let screen = crate::head_screen::ScreenedHead::from_mapped(
             c.vocab_size,
             c.dim,
@@ -268,11 +330,20 @@ impl Model {
         if verify {
             // Recompute in the tensor order `write_packed` hashes.
             let names = tensors.names();
-            let order = packed_order(&config, format, |matrix| {
-                names
-                    .iter()
-                    .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
-            });
+            let order = packed_order(
+                &config,
+                format,
+                |matrix| {
+                    names
+                        .iter()
+                        .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
+                },
+                |matrix| {
+                    names
+                        .iter()
+                        .any(|n| n.strip_suffix(".__qweight") == Some(matrix))
+                },
+            );
             ensure!(names.len() == order.len(), "packed file has unexpected tensors");
             let digest = packed_digest(
                 order
@@ -298,7 +369,7 @@ impl Model {
             screened,
             profile,
             quantize_ms: started.elapsed().as_secs_f64() * 1000.0,
-            qat_overlay: None,
+            qat_overlay,
             overlay_sha256: meta.get("w8_artifact_sha256").cloned(),
             source: super::WeightsSource::Packed {
                 path: path.as_ref().to_path_buf(),
@@ -313,6 +384,7 @@ impl Model {
 enum PackedFormat {
     Fp32,
     Quantized { exceptions: bool },
+    MixedW4,
 }
 
 impl PackedFormat {
@@ -322,6 +394,7 @@ impl PackedFormat {
             Self::Fp32 => PACKED_FORMAT_FP32,
             Self::Quantized { exceptions: false } => PACKED_FORMAT,
             Self::Quantized { exceptions: true } => PACKED_FORMAT_EXCEPTIONS,
+            Self::MixedW4 => PACKED_FORMAT_W4,
         }
     }
 }
@@ -332,17 +405,22 @@ fn packed_format(meta: &HashMap<String, String>) -> Option<PackedFormat> {
         Some(PACKED_FORMAT_FP32) => Some(PackedFormat::Fp32),
         Some(PACKED_FORMAT) => Some(PackedFormat::Quantized { exceptions: false }),
         Some(PACKED_FORMAT_EXCEPTIONS) => Some(PackedFormat::Quantized { exceptions: true }),
+        Some(PACKED_FORMAT_W4) => Some(PackedFormat::MixedW4),
         _ => None,
     }
 }
 
-/// Parse the stored profile, requiring FP32 weights for the FP32 format.
+/// Parse the stored profile, requiring matching weight storage for the format.
 fn packed_profile(meta: &HashMap<String, String>, format: PackedFormat) -> Result<Profile> {
     let label = meta.get("profile").context("packed metadata profile missing")?;
     let profile =
         <Profile as clap::ValueEnum>::from_str(label, false).map_err(|e| anyhow::anyhow!("packed profile: {e}"))?;
     ensure!(
         format != PackedFormat::Fp32 || profile.weights == Weights::F32,
+        "packed weight format"
+    );
+    ensure!(
+        format != PackedFormat::MixedW4 || profile.weights == Weights::Int4,
         "packed weight format"
     );
     Ok(profile)
@@ -358,6 +436,9 @@ fn validate_weight_format(meta: &HashMap<String, String>, format: PackedFormat, 
         PackedFormat::Fp32 => profile.weights == Weights::F32 && !meta.contains_key("group_size"),
         PackedFormat::Quantized { .. } => {
             profile.quantizes_body() && meta.get("group_size").map(String::as_str) == Some("64")
+        }
+        PackedFormat::MixedW4 => {
+            profile.weights == Weights::Int4 && meta.get("group_size").map(String::as_str) == Some("32")
         }
     };
     ensure!(bits == profile.weight_bits() && matches_format, "packed weight format");
@@ -401,6 +482,12 @@ fn tensor_range(
 fn matrix_tensors<'a>(prefix: &str, q: &'a QuantLinear) -> Vec<(String, Dtype, Vec<usize>, &'a [u8])> {
     let (out, input) = q.dimensions();
     let (codes, scales) = q.raw_parts();
+    if q.bits() == 4 {
+        return vec![
+            (format!("{prefix}.__qweight"), Dtype::U8, vec![out, input / 2], codes),
+            (format!("{prefix}.__sz"), Dtype::U32, vec![out, input / 32], scales),
+        ];
+    }
     let dtype = if q.bits() == 8 { Dtype::I8 } else { Dtype::I16 };
     let mut tensors = vec![
         (format!("{prefix}.__codes"), dtype, vec![out, input], codes),
@@ -422,6 +509,24 @@ fn matrix_tensors<'a>(prefix: &str, q: &'a QuantLinear) -> Vec<(String, Dtype, V
         ));
     }
     tensors
+}
+
+/// Map one body matrix of a mixed-W4 kernel-ready file (`PACKED_FORMAT_W4`):
+/// either W4G32 asymmetric (`__qweight` + `__sz`) or W8G64 (`__codes` + `__scales`).
+fn map_mixed_w4_matrix(
+    tensors: &SafeTensors<'_>,
+    map: &Arc<Mmap>,
+    prefix: &str,
+    (out, input): (usize, usize),
+) -> Result<QuantLinear> {
+    let qw_name = format!("{prefix}.__qweight");
+    if tensors.tensor(&qw_name).is_ok() {
+        let packed = tensor_range(tensors, map, &qw_name, Dtype::U8, &[out, input / 2])?;
+        let sz = tensor_range(tensors, map, &format!("{prefix}.__sz"), Dtype::U32, &[out, input / 32])?;
+        QuantLinear::from_mapped_u4g32(out, input, map, packed, sz)
+    } else {
+        map_matrix(tensors, map, prefix, (out, input), 8, false)
+    }
 }
 
 /// Map body matrix `prefix` (`[out, input]`, `bits`-bit codes, G64) of a
@@ -521,8 +626,14 @@ pub(super) fn tensor_bytes_with_suffix(
 
 /// Tensor names in the order `write_packed` pushes (and hashes) them;
 /// `exceptions(prefix)` says whether body matrix `layers.{i}.{matrix}` has
-/// exception columns (unused for FP32 bodies).
-fn packed_order(c: &ModelConfig, format: PackedFormat, exceptions: impl Fn(&str) -> bool) -> Vec<String> {
+/// exception columns, and `is_w4(prefix)` says whether a `MixedW4` matrix
+/// uses 4-bit asymmetric storage (`__qweight`/`__sz`) vs W8G64 (`__codes`/`__scales`).
+fn packed_order(
+    c: &ModelConfig,
+    format: PackedFormat,
+    exceptions: impl Fn(&str) -> bool,
+    is_w4: impl Fn(&str) -> bool,
+) -> Vec<String> {
     let mut names = vec![
         "tok_embeddings.weight".to_owned(),
         "img_projector.weight".to_owned(),
@@ -534,14 +645,24 @@ fn packed_order(c: &ModelConfig, format: PackedFormat, exceptions: impl Fn(&str)
         names.push(format!("layers.{i}.attention.sinks"));
         for name in BODY {
             let prefix = format!("layers.{i}.{name}");
-            if format == PackedFormat::Fp32 {
-                names.push(format!("{prefix}.weight"));
-                continue;
-            }
-            names.push(format!("{prefix}.__codes"));
-            names.push(format!("{prefix}.__scales"));
-            if exceptions(&prefix) {
-                names.extend(EXCEPTION_SUFFIXES.map(|suffix| format!("{prefix}{suffix}")));
+            match format {
+                PackedFormat::Fp32 => names.push(format!("{prefix}.weight")),
+                PackedFormat::MixedW4 => {
+                    if is_w4(&prefix) {
+                        names.push(format!("{prefix}.__qweight"));
+                        names.push(format!("{prefix}.__sz"));
+                    } else {
+                        names.push(format!("{prefix}.__codes"));
+                        names.push(format!("{prefix}.__scales"));
+                    }
+                }
+                PackedFormat::Quantized { .. } => {
+                    names.push(format!("{prefix}.__codes"));
+                    names.push(format!("{prefix}.__scales"));
+                    if exceptions(&prefix) {
+                        names.extend(EXCEPTION_SUFFIXES.map(|suffix| format!("{prefix}{suffix}")));
+                    }
+                }
             }
         }
     }
@@ -748,10 +869,11 @@ mod tests {
             Some(PackedFormat::Quantized { exceptions: true })
         );
         assert_eq!(format(PACKED_FORMAT_FP32), Some(PackedFormat::Fp32));
+        assert_eq!(format(PACKED_FORMAT_W4), Some(PackedFormat::MixedW4));
         assert_eq!(format("falcon-ocr-kernel-v3"), None);
         let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
         // Without exception columns: the v1 order, unchanged.
-        let v1 = packed_order(&c, PackedFormat::Quantized { exceptions: false }, |_| false);
+        let v1 = packed_order(&c, PackedFormat::Quantized { exceptions: false }, |_| false, |_| false);
         assert_eq!(v1.len(), 5 + 22 * 9 + 2);
         assert_eq!(
             v1[5..8],
@@ -761,9 +883,12 @@ mod tests {
                 "layers.0.attention.wqkv.__scales"
             ]
         );
-        let v2 = packed_order(&c, PackedFormat::Quantized { exceptions: true }, |matrix| {
-            matrix == "layers.3.feed_forward.w2"
-        });
+        let v2 = packed_order(
+            &c,
+            PackedFormat::Quantized { exceptions: true },
+            |matrix| matrix == "layers.3.feed_forward.w2",
+            |_| false,
+        );
         assert_eq!(v2.len(), v1.len() + 2);
         let at = v2
             .iter()
@@ -777,8 +902,23 @@ mod tests {
                 "layers.4.attention.sinks"
             ]
         );
-        let fp32 = packed_order(&c, PackedFormat::Fp32, |_| panic!("FP32 has no exception columns"));
+        let fp32 = packed_order(
+            &c,
+            PackedFormat::Fp32,
+            |_| panic!("FP32 has no exception columns"),
+            |_| false,
+        );
         assert_eq!(fp32.len(), 5 + 22 * 5 + 2);
+        let w4 = packed_order(&c, PackedFormat::MixedW4, |_| false, |m| !m.starts_with("layers.5."));
+        assert_eq!(w4.len(), v1.len());
+        assert_eq!(
+            w4[5..8],
+            [
+                "layers.0.attention.sinks",
+                "layers.0.attention.wqkv.__qweight",
+                "layers.0.attention.wqkv.__sz"
+            ]
+        );
         assert_eq!(
             fp32[5..11],
             [
@@ -877,5 +1017,38 @@ mod tests {
             packed_digest([(name, data.as_slice()), ("norm.weight", changed.as_slice())].into_iter()),
             packed_digest([("norm.weight", changed.as_slice()), (name, data.as_slice())].into_iter())
         );
+    }
+
+    #[test]
+    fn mixed_w4_body_matrices_round_trip_bitwise() {
+        let (out, input) = (32, 128);
+        let w: Vec<f32> = (0..out * input)
+            .map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 977.0)
+            .collect();
+        let q4 = QuantLinear::quantize_w4g32_asym(&w, out, input).unwrap();
+        let q8 = QuantLinear::quantize(&w, out, input, 64).unwrap();
+        let (p4, p8) = ("layers.0.attention.wqkv", "layers.5.attention.wqkv");
+        let mut tensors = matrix_tensors(p4, &q4);
+        tensors.extend(matrix_tensors(p8, &q8));
+        let views: Vec<_> = tensors
+            .iter()
+            .map(|(n, dt, sh, d)| (n.clone(), safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap()))
+            .collect();
+        let bytes = safetensors::serialize(views, None).unwrap();
+        let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        map.copy_from_slice(&bytes);
+        let map = Arc::new(map.make_read_only().unwrap());
+        let parsed = SafeTensors::deserialize(&map).unwrap();
+        let m4 = map_mixed_w4_matrix(&parsed, &map, p4, (out, input)).unwrap();
+        let m8 = map_mixed_w4_matrix(&parsed, &map, p8, (out, input)).unwrap();
+        assert_eq!(q4.raw_parts(), m4.raw_parts());
+        assert_eq!(q8.raw_parts(), m8.raw_parts());
+        let x: Vec<f32> = (0..2 * input).map(|i| ((i * 31 % 151) as f32 - 75.0) / 97.0).collect();
+        for (orig, mapped) in [(&q4, &m4), (&q8, &m8)] {
+            let (mut a, mut b) = (vec![0.0; 2 * out], vec![f32::NAN; 2 * out]);
+            orig.linear(&x, 2, &mut a, &mut Scratch::default(), Simd::Auto).unwrap();
+            mapped.linear(&x, 2, &mut b, &mut Scratch::default(), Simd::Auto).unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

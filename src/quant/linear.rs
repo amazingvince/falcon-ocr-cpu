@@ -643,6 +643,38 @@ impl QuantLinear {
         })
     }
 
+    /// Map a W4G32 asymmetric matrix directly from a kernel-ready model file
+    /// (`packed` split-half U8 nibbles `[out_dim, in_dim / 2]` and interleaved
+    /// BF16 `(scale, zero)` U32 words `[out_dim, in_dim / 32]`).
+    pub(crate) fn from_mapped_u4g32(
+        out_dim: usize,
+        in_dim: usize,
+        map: &std::sync::Arc<memmap2::Mmap>,
+        packed: std::ops::Range<usize>,
+        sz: std::ops::Range<usize>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            out_dim > 0 && in_dim > 0 && in_dim.is_multiple_of(32),
+            "invalid mapped W4G32 matrix shape {out_dim}x{in_dim}"
+        );
+        let packed_len = out_dim
+            .checked_mul(in_dim / 2)
+            .ok_or_else(|| anyhow::anyhow!("mapped W4G32 packed shape overflow"))?;
+        let sz_len = out_dim
+            .checked_mul(in_dim / 32)
+            .ok_or_else(|| anyhow::anyhow!("mapped W4G32 sz shape overflow"))?;
+        let packed = crate::buf::Buf::mapped(map, packed, packed_len)?;
+        let sz = crate::buf::Buf::mapped(map, sz, sz_len)?;
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_size: 32,
+            codes: Codes::U4G32Asym { packed, sz },
+            scales: crate::buf::Buf::Owned(Vec::new()),
+            exceptions: None,
+        })
+    }
+
     /// Group size of the scales.
     pub(crate) fn group_size(&self) -> usize {
         self.group_size

@@ -9,8 +9,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, load_model, model_files_dir,
-    resolve_weights,
+    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved,
+    load_model, model_files_dir, resolve_weights,
 };
 use crate::config::{HeadMode, RunnerConfig};
 
@@ -41,11 +41,17 @@ pub struct Files {
     pub packed_exact: FileStatus,
     pub packed_near_exact: FileStatus,
     pub packed_fast: FileStatus,
+    #[serde(default = "missing_packed_w4")]
+    pub packed_w4: FileStatus,
     pub checkpoint: FileStatus,
     pub overlay: FileStatus,
     pub tokenizer: FileStatus,
     #[serde(default = "missing_draft_head")]
     pub draft_head: FileStatus,
+}
+
+fn missing_packed_w4() -> FileStatus {
+    FileStatus::of(PathBuf::from(Mode::W4.packed_file_name().unwrap_or_default()))
 }
 
 fn missing_draft_head() -> FileStatus {
@@ -98,6 +104,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         packed_exact: FileStatus::of(dir.join(Mode::Exact.packed_file_name().unwrap_or_default())),
         packed_near_exact: FileStatus::of(dir.join(Mode::NearExact.packed_file_name().unwrap_or_default())),
         packed_fast: FileStatus::of(dir.join(Mode::Fast.packed_file_name().unwrap_or_default())),
+        packed_w4: FileStatus::of(dir.join(Mode::W4.packed_file_name().unwrap_or_default())),
         checkpoint: FileStatus::of(dir.join("model.safetensors")),
         overlay: FileStatus::of(
             request
@@ -105,7 +112,11 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 .map_or_else(|| dir.join(DEFAULT_OVERLAY), Path::to_path_buf),
         ),
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
-        draft_head: FileStatus::of(model_files_dir(request).join(DRAFT_HEAD_FILE)),
+        draft_head: {
+            let mdir = model_files_dir(request);
+            let w4 = mdir.join(DRAFT_HEAD_W4_FILE);
+            FileStatus::of(if w4.is_file() { w4 } else { mdir.join(DRAFT_HEAD_FILE) })
+        },
     };
     let (mut plan, mut load_report) = (None, None);
     let error = match resolve_weights(request) {
@@ -179,6 +190,7 @@ impl std::fmt::Display for Doctor {
             ("packed exact", Some(&self.files.packed_exact)),
             ("packed near-exact", Some(&self.files.packed_near_exact)),
             ("packed fast", Some(&self.files.packed_fast)),
+            ("packed w4", Some(&self.files.packed_w4)),
             ("checkpoint", Some(&self.files.checkpoint)),
             ("overlay", Some(&self.files.overlay)),
             ("tokenizer", Some(&self.files.tokenizer)),

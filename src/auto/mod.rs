@@ -34,13 +34,21 @@ pub enum Mode {
     /// softmax); failed its held-out budget on handwriting loops and degraded
     /// scans.
     Fast,
+    /// Mixed 4-bit QAT (W4G32 asymmetric, W8G64 on layers 5-8) body weights
+    /// and 4-bit rotated KV cache (Q4Rot): smallest footprint (~562 MB packed)
+    /// and fastest CPU throughput (~1,289-1,499 pages/hour on Ryzen 9 7950X
+    /// with `--crop-margins --max-dimension 1280 --prune-patches`).
+    W4,
 }
 
 /// The GPTQ overlay `Mode::Fast` reads from the model directory by default.
 pub const DEFAULT_OVERLAY: &str = "w8-gptq.safetensors";
-/// The published draft head, used automatically when it sits next to the
+/// The published FP32 draft head, used automatically when it sits next to the
 /// model files ([`with_default_draft_head`]).
 pub const DRAFT_HEAD_FILE: &str = "falcon-ocr-v1.5-draft-head.safetensors";
+/// The published prepacked W4G32 draft head (14.8 MB, ~8 ms load), preferred
+/// over [`DRAFT_HEAD_FILE`] when both sit next to the model files.
+pub const DRAFT_HEAD_W4_FILE: &str = "falcon-ocr-v1.5-draft-head-w4.safetensors";
 
 /// The folder that holds the model files of `request`: the model file's
 /// folder, else the model directory.
@@ -54,12 +62,16 @@ pub fn model_files_dir(request: &ModelRequest<'_>) -> PathBuf {
 }
 
 /// `config` drafting with the published draft head when `dir` holds
-/// [`DRAFT_HEAD_FILE`], speculation is on and the caller chose no drafter
-/// (`explicit`: `--drafter` or `--draft-head` was given). Drafts never
-/// change tokens; the head only makes decoding faster.
+/// [`DRAFT_HEAD_W4_FILE`] or [`DRAFT_HEAD_FILE`], speculation is on and the
+/// caller chose no drafter (`explicit`: `--drafter` or `--draft-head` was
+/// given). Drafts never change tokens; the head only makes decoding faster.
 pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, explicit: bool) -> RunnerConfig {
-    let path = dir.join(DRAFT_HEAD_FILE);
-    if explicit || config.speculation.is_none() || config.draft_head.is_some() || !path.is_file() {
+    if explicit || config.speculation.is_none() || config.draft_head.is_some() {
+        return config;
+    }
+    let w4 = dir.join(DRAFT_HEAD_W4_FILE);
+    let path = if w4.is_file() { w4 } else { dir.join(DRAFT_HEAD_FILE) };
+    if !path.is_file() {
         return config;
     }
     RunnerConfig {
@@ -76,6 +88,7 @@ impl Mode {
             Self::Exact => "exact",
             Self::NearExact => "near-exact",
             Self::Fast => "fast",
+            Self::W4 => "w4",
         }
     }
     /// The weight/cache profile: `split_exact` picks the split FP32 cache for
@@ -87,6 +100,7 @@ impl Mode {
             Self::Exact => Profile::REFERENCE,
             Self::NearExact => Profile::W16_BODY_KV_Q16,
             Self::Fast => Profile::W8_BODY_KV_Q8,
+            Self::W4 => Profile::new(Weights::Int4, Kv::Q4Rot),
         }
     }
     /// The mode a profile belongs to, if it is one of the shipped ones.
@@ -95,6 +109,7 @@ impl Mode {
             (Weights::F32, Kv::Compact | Kv::F32Split) => Some(Self::Exact),
             (Weights::Int16, Kv::Q16) => Some(Self::NearExact),
             (Weights::Int8, Kv::Q8) => Some(Self::Fast),
+            (Weights::Int4, Kv::Q4Rot) => Some(Self::W4),
             _ => None,
         }
     }
@@ -104,6 +119,7 @@ impl Mode {
             Self::Exact => Some("falcon-ocr-v1.5-fp32.safetensors"),
             Self::NearExact => Some("falcon-ocr-v1.5-int16-g64.safetensors"),
             Self::Fast => Some("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+            Self::W4 => Some("falcon-ocr-v1.5-int4-qat-g32.safetensors"),
         }
     }
 }
@@ -463,11 +479,18 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             dir.join(DEFAULT_OVERLAY).display()
         );
     }
+    if mode == Mode::W4 {
+        ensure!(
+            request.allow_rtn || request.allow_unverified_weights,
+            "w4 mode needs falcon-ocr-v1.5-int4-qat-g32.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu \
+             in the model directory, or pass --w4-artifact <overlay> with the FP32 checkpoint"
+        );
+    }
     Ok(WeightsPlan {
         allow_unverified_weights: request.allow_unverified_weights,
         source: WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
-            rtn: mode == Mode::Fast && overlay.is_none(),
+            rtn: (mode == Mode::Fast || mode == Mode::W4) && overlay.is_none(),
             overlay,
         },
         mode: Some(mode),

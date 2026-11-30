@@ -220,7 +220,11 @@ fn main() -> Result<()> {
                 cli.model_file.is_none(),
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
-            Some(mode.unwrap_or(Mode::NearExact))
+            if cli.w4_artifact.is_some() && mode.is_none() {
+                None
+            } else {
+                Some(mode.unwrap_or(Mode::NearExact))
+            }
         }
         (_, mode) => mode,
     };
