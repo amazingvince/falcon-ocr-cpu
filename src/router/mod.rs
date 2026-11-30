@@ -402,6 +402,40 @@ struct Trees {
     models: Vec<Model>,
 }
 
+fn parse_model(raw: &RawModel) -> Result<Model> {
+    let mut trees = Vec::with_capacity(raw.trees.len());
+    for tree in &raw.trees {
+        let nodes = tree
+            .iter()
+            .map(|node| match node[..] {
+                [value] => Ok(Node::Leaf(value)),
+                [feature, threshold, left, right] => {
+                    let index = |v: f64, bound: usize| {
+                        ensure!(
+                            v >= 0.0 && v.fract() == 0.0 && (v as usize) < bound,
+                            "bad router tree node"
+                        );
+                        Ok(v as usize)
+                    };
+                    Ok(Node::Split {
+                        feature: index(feature, FEATURES.len())?,
+                        threshold,
+                        left: index(left, tree.len())?,
+                        right: index(right, tree.len())?,
+                    })
+                }
+                _ => anyhow::bail!("bad router tree node"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!nodes.is_empty(), "empty router tree");
+        trees.push(nodes);
+    }
+    Ok(Model {
+        baseline: raw.baseline,
+        trees,
+    })
+}
+
 fn parse(json: &str) -> Result<Trees> {
     let file: ModelFile = serde_json::from_str(json).context("parsing the router trees")?;
     ensure!(file.version == 2 && file.cap == CAP, "unsupported router trees");
@@ -409,44 +443,51 @@ fn parse(json: &str) -> Result<Trees> {
     let mut models = Vec::new();
     for size in SIZES {
         let raw = file.models.get(&size.to_string()).context("router trees lack a size")?;
-        let mut trees = Vec::with_capacity(raw.trees.len());
-        for tree in &raw.trees {
-            let nodes = tree
-                .iter()
-                .map(|node| match node[..] {
-                    [value] => Ok(Node::Leaf(value)),
-                    [feature, threshold, left, right] => {
-                        let index = |v: f64, bound: usize| {
-                            ensure!(
-                                v >= 0.0 && v.fract() == 0.0 && (v as usize) < bound,
-                                "bad router tree node"
-                            );
-                            Ok(v as usize)
-                        };
-                        Ok(Node::Split {
-                            feature: index(feature, FEATURES.len())?,
-                            threshold,
-                            left: index(left, tree.len())?,
-                            right: index(right, tree.len())?,
-                        })
-                    }
-                    _ => anyhow::bail!("bad router tree node"),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(!nodes.is_empty(), "empty router tree");
-            trees.push(nodes);
-        }
-        models.push(Model {
-            baseline: raw.baseline,
-            trees,
-        });
+        models.push(parse_model(raw)?);
     }
     Ok(Trees { models })
+}
+
+/// Ordered tier keys inside `trees_w4.json` (cheapest to most expensive).
+const W4_TIER_KEYS: [&str; 6] = [
+    "768_safe",
+    "1024_aggr",
+    "1024_safe",
+    "1280_aggr",
+    "1280_safe",
+    "1536_safe",
+];
+
+struct W4Trees {
+    /// Six binary GBDTs in [`W4_TIER_KEYS`] order.
+    models: [Model; 6],
+}
+
+fn parse_w4(json: &str) -> Result<W4Trees> {
+    let file: ModelFile = serde_json::from_str(json).context("parsing the W4 router trees")?;
+    ensure!(file.version == 3 && file.cap == CAP, "unsupported W4 router trees");
+    ensure!(file.features == FEATURES, "W4 router trees use different statistics");
+    let mut models = Vec::with_capacity(W4_TIER_KEYS.len());
+    for key in W4_TIER_KEYS {
+        let raw = file
+            .models
+            .get(key)
+            .with_context(|| format!("W4 router trees lack tier {key}"))?;
+        models.push(parse_model(raw)?);
+    }
+    Ok(W4Trees {
+        models: models.try_into().ok().expect("6 W4 router models"),
+    })
 }
 
 fn trees() -> &'static Trees {
     static TREES: OnceLock<Trees> = OnceLock::new();
     TREES.get_or_init(|| parse(include_str!("trees.json")).expect("the embedded router trees are valid"))
+}
+
+fn w4_trees() -> &'static W4Trees {
+    static TREES: OnceLock<W4Trees> = OnceLock::new();
+    TREES.get_or_init(|| parse_w4(include_str!("trees_w4.json")).expect("the embedded W4 router trees are valid"))
 }
 
 /// The router's choice for one page.
@@ -521,22 +562,72 @@ pub fn route_adaptive(
 ) -> Route {
     let started = std::time::Instant::now();
     let x = statistics(page);
-    let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
     let line = x[LINE_HEIGHT_PX];
     let content_long = crop_margins
         .and_then(|pad| margin_crop(page, pad))
         .map_or_else(|| x[0].max(x[1]), |crop| crop.width.max(crop.height) as f64);
-    let (max_dimension, adaptive_prune) = choose_adaptive(&x, &scores, content_long, mode);
+    let (max_dimension, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
+        let std_scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
+        let w4 = w4_trees();
+        let w4_scores: [f64; 6] = std::array::from_fn(|i| w4.models[i].raw(&x));
+        let (dim, prune) = choose_w4_adaptive(&x, &w4_scores, &std_scores, content_long);
+        (dim, prune, std_scores[0], std_scores[1])
+    } else {
+        let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
+        let (dim, prune) = choose_adaptive(&x, &scores, content_long, mode);
+        (dim, prune, scores[0], scores[1])
+    };
     let prune_patches = explicit_prune.or(adaptive_prune);
     Route {
         max_dimension,
-        score_768: scores[0],
-        score_1024: scores[1],
+        score_768,
+        score_1024,
         line_height_px: line,
         statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
         prune_patches,
         safety_net: None,
     }
+}
+
+/// Ensemble adaptive router for `Mode::W4` combining the W4-native 6-head GBDT
+/// (`trees_w4.json`, trained on exact W4 decode-flip + numeric-flip outcomes)
+/// with the free-running multi-resolution GBDTs (`trees.json`) and optical
+/// prose/slide/density guards. Calibrated on unseen `router-dev` (389 pages:
+/// `-0.73 pt` CER vs 1536, lowest `>2 pt` regressions).
+fn choose_w4_adaptive(
+    x: &Statistics,
+    w4_scores: &[f64; 6],
+    std_scores: &[f64],
+    content_long: f64,
+) -> (u32, Option<BlankPatchPrune>) {
+    let pw = w4_scores.map(sigmoid);
+    let p768_std = sigmoid(std_scores[0]);
+    let p1024_std = sigmoid(std_scores[1]);
+    let line = x[LINE_HEIGHT_PX];
+    let eff_line = |size: u32| line * (size as f64 / content_long.max(1.0)).min(1.0);
+    let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
+    let dense_or_math =
+        x[SMALL_BLOBS] >= 1.1 || x[LOSS_1024] >= 45.0 || x[LINE_HEIGHT_P10] < 0.0035 || x[GRAY_MEAN] < 190.0;
+    let light_bg = x[GRAY_MEAN] >= 180.0;
+    let clean_prose = !dense_or_math && !slide_like && x[SATURATION] < 12.0 && x[GRAY_MEAN] >= 200.0;
+
+    if pw[0] >= 0.80 && p768_std >= 0.50 && eff_line(768) >= 9.0 && !slide_like && !dense_or_math {
+        return (768, light_bg.then_some(BlankPatchPrune::Safe));
+    }
+    if pw[1] >= 0.78 && p1024_std >= 0.55 && eff_line(1024) >= LINE_FLOOR_PX && clean_prose {
+        return (1024, Some(BlankPatchPrune::Aggressive));
+    }
+    if pw[2] >= 0.70 && p1024_std >= 0.50 && eff_line(1024) >= LINE_FLOOR_PX {
+        return (1024, (!slide_like && light_bg).then_some(BlankPatchPrune::Safe));
+    }
+    if pw[3] >= 0.75 && p1024_std >= 0.40 && eff_line(1280) >= LINE_FLOOR_PX && clean_prose {
+        return (1280, Some(BlankPatchPrune::Aggressive));
+    }
+    if pw[4] >= 0.65 && p1024_std >= 0.35 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
+        return (1280, light_bg.then_some(BlankPatchPrune::Safe));
+    }
+    let prune = (pw[5] >= 0.50 && !slide_like && light_bg).then_some(BlankPatchPrune::Safe);
+    (CAP, prune)
 }
 
 fn sigmoid(logit: f64) -> f64 {
@@ -756,6 +847,9 @@ mod tests {
         let t = trees();
         assert_eq!(t.models.len(), SIZES.len());
         assert!(t.models.iter().all(|m| !m.trees.is_empty()));
+        let w4 = w4_trees();
+        assert_eq!(w4.models.len(), W4_TIER_KEYS.len());
+        assert!(w4.models.iter().all(|m| !m.trees.is_empty()));
     }
 
     #[test]

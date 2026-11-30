@@ -347,6 +347,38 @@ impl std::fmt::Display for DecodeThreads {
     }
 }
 
+/// `--batch-size`: a fixed continuous-batch concurrency (`1..=8`), or `auto`
+/// to choose a host-aware batch size from physical/performance cores, SIMD
+/// width, model memory footprint, available RAM, and input page count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchSize {
+    /// Automatically size concurrency to the host's CPU cores, RAM, and workload.
+    Auto,
+    /// Explicit batch size (`1..=8`).
+    Fixed(usize),
+}
+impl std::str::FromStr for BatchSize {
+    type Err = String;
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        match value.parse::<usize>() {
+            Ok(n) if (1..=8).contains(&n) => Ok(Self::Fixed(n)),
+            _ => Err(format!("expected `auto` or a batch size in 1..=8, got `{value}`")),
+        }
+    }
+}
+impl std::fmt::Display for BatchSize {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fixed(n) => write!(f, "{n}"),
+        }
+    }
+}
+
 /// `--max-dimension`: a fixed resolution cap in pixels, `auto` for the
 /// standard `{768, 1024, 1536}` resolution router, or `adaptive` for the
 /// 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning router.

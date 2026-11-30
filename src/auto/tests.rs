@@ -809,3 +809,120 @@ fn escalation_prefill_matches_a_near_exact_runner_across_tuning_choices() {
         }
     }
 }
+
+#[test]
+fn recommend_batch_size_adapts_to_cores_ram_mode_and_pages() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mk_host = |physical: usize, perf: Option<usize>, avx512: bool| HostInfo {
+        os: "test".into(),
+        arch: "x86_64".into(),
+        logical_cpus: physical * 2,
+        physical_cores: physical,
+        smt: true,
+        performance_cores: perf,
+        features: CpuFeatures {
+            avx2: true,
+            avx512f: avx512,
+            ..CpuFeatures::default()
+        },
+    };
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(2, None, false),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(4, None, false),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        2
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(4, None, false),
+            0,
+            Some(Mode::Exact),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(8, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(32 * GIB),
+            Some(50)
+        ),
+        3
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(64 * GIB),
+            Some(118)
+        ),
+        4
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(64, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(128 * GIB),
+            Some(500)
+        ),
+        6
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(2 * GIB),
+            Some(50)
+        ),
+        2
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(1536 * 1024 * 1024),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(64 * GIB),
+            Some(2)
+        ),
+        2
+    );
+}

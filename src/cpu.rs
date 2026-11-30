@@ -223,6 +223,108 @@ fn detect_performance() -> Option<usize> {
     None
 }
 
+/// Total physical RAM installed on this host, in bytes, when the OS reports it.
+pub fn total_memory_bytes() -> Option<u64> {
+    memory_info().map(|(total, _)| total)
+}
+
+/// Currently available physical RAM on this host, in bytes, when the OS reports it.
+pub fn available_memory_bytes() -> Option<u64> {
+    memory_info().map(|(_, avail)| avail)
+}
+
+#[cfg(windows)]
+fn memory_info() -> Option<(u64, u64)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status.dw_length` is initialized to the exact struct size.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ull_total_phys > 0).then_some((status.ull_total_phys, status.ull_avail_phys))
+}
+
+#[cfg(target_os = "linux")]
+fn memory_info() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total_kb = None;
+    let mut avail_kb = None;
+    let mut free_kb = None;
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val) = parts.next().and_then(|v| v.parse::<u64>().ok()) else {
+            continue;
+        };
+        match key {
+            "MemTotal:" => total_kb = Some(val),
+            "MemAvailable:" => avail_kb = Some(val),
+            "MemFree:" => free_kb = Some(val),
+            _ => {}
+        }
+    }
+    let total = total_kb?.checked_mul(1024)?;
+    let avail = avail_kb.or(free_kb)?.checked_mul(1024)?.min(total);
+    (total > 0).then_some((total, avail))
+}
+
+#[cfg(target_os = "macos")]
+fn memory_info() -> Option<(u64, u64)> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const std::ffi::c_char,
+            old: *mut std::ffi::c_void,
+            old_len: *mut usize,
+            new: *mut std::ffi::c_void,
+            new_len: usize,
+        ) -> i32;
+    }
+    let mut total: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a 64-bit unsigned integer sysctl.
+    let status = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut total as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || total == 0 {
+        return None;
+    }
+    // Conservative available-RAM estimate on macOS without Mach host_statistics64.
+    Some((total, total * 6 / 10))
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn memory_info() -> Option<(u64, u64)> {
+    None
+}
+
 /// Memory read bandwidth, GB/s per pass: `bytes` of memory (touched first)
 /// summed by `threads` threads, `passes` times.
 pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> Vec<f64> {
@@ -275,6 +377,14 @@ mod tests {
                 performance >= 1 && performance < physical,
                 "{performance} of {physical}"
             );
+        }
+    }
+
+    #[test]
+    fn memory_detection_reports_sane_bounds() {
+        if let (Some(total), Some(avail)) = (super::total_memory_bytes(), super::available_memory_bytes()) {
+            assert!(total >= 64 * 1024 * 1024, "total={total}");
+            assert!(avail > 0 && avail <= total, "avail={avail} total={total}");
         }
     }
 

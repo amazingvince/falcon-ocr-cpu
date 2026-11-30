@@ -236,6 +236,95 @@ impl HostInfo {
     }
 }
 
+/// Choose a host-aware continuous-batch size (`1..=8`) for `--batch-size auto`
+/// and `--adaptive` from CPU topology, SIMD width, active model mode,
+/// speculation, available physical RAM, and optional input page count.
+///
+/// Small CPUs (<= 3 effective cores) or RAM-constrained hosts fall back to `1`
+/// or `2` instead of thrashing L3 cache or swapping; mid-range 6-11 core hosts
+/// use `2..=3`; workstation 12-23 core hosts use `4` for W4/Fast; and 24+ core
+/// servers scale up to `6` (keeping speculation within the 16-row tree budget).
+pub fn recommend_batch_size(
+    host: &HostInfo,
+    threads: usize,
+    mode: Option<Mode>,
+    speculating: bool,
+    available_ram_bytes: Option<u64>,
+    pages: Option<usize>,
+) -> usize {
+    let eff_threads = if threads == 0 { host.logical_cpus } else { threads };
+    let eff_cores = host
+        .performance_cores
+        .unwrap_or(host.physical_cores)
+        .min(eff_threads)
+        .max(1);
+    let fast_simd = host.features.avx512f || host.features.neon;
+    let light_model = matches!(mode, Some(Mode::W4 | Mode::Fast));
+
+    let by_cores: usize = match eff_cores {
+        0..=3 => 1,
+        4..=5 => {
+            if light_model {
+                2
+            } else {
+                1
+            }
+        }
+        6..=7 => {
+            if light_model && fast_simd {
+                3
+            } else {
+                2
+            }
+        }
+        8..=11 => {
+            if light_model {
+                3
+            } else {
+                2
+            }
+        }
+        12..=23 => match mode {
+            Some(Mode::W4 | Mode::Fast) => 4,
+            Some(Mode::NearExact) => 3,
+            _ => 2,
+        },
+        _ => match mode {
+            // Draft-tree verification shares a 16-row ceiling across active pages:
+            // above 4 rows on <32 cores, extra pages crowd out draft depth.
+            Some(Mode::W4 | Mode::Fast) if speculating && eff_cores < 32 => 4,
+            Some(Mode::W4 | Mode::Fast) => 6,
+            Some(Mode::NearExact) => 4,
+            _ => 3,
+        },
+    };
+
+    // Approximate resident base + per-active-row KV/workspace bytes.
+    const MIB: u64 = 1024 * 1024;
+    let (base_bytes, per_row_bytes): (u64, u64) = match mode {
+        Some(Mode::W4) => (1100 * MIB, 160 * MIB),
+        Some(Mode::Fast) => (1250 * MIB, 280 * MIB),
+        Some(Mode::NearExact) => (1550 * MIB, 520 * MIB),
+        Some(Mode::Exact) | None => (2200 * MIB, 960 * MIB),
+    };
+    let by_ram: usize = match available_ram_bytes {
+        Some(avail) => {
+            // Leave at least 20% headroom (minimum 512 MiB) so the OS never swaps.
+            let headroom = (avail / 5).max(512 * MIB);
+            let usable = avail.saturating_sub(headroom);
+            if usable <= base_bytes + per_row_bytes {
+                1
+            } else {
+                ((usable - base_bytes) / per_row_bytes).clamp(1, 8) as usize
+            }
+        }
+        None => 8,
+    };
+
+    let by_pages = pages.unwrap_or(8).max(1);
+    by_cores.min(by_ram).min(by_pages).clamp(1, 8)
+}
+
 /// Which weights a run loads: the source, and the mode and profile it yields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightsPlan {

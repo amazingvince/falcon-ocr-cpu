@@ -6,7 +6,7 @@ use clap::{ArgAction, Args};
 
 use crate::{
     auto::{self, ModelRequest},
-    config::{Backend, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
+    config::{Backend, BatchSize, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
 };
 
 /// Runner flags of both binaries. Every flag is optional: an unset flag keeps
@@ -23,9 +23,11 @@ pub struct RunnerArgs {
     /// AVX2 panels. `scalar` is for debugging [default: auto].
     #[arg(long, value_enum, global = true)]
     pub backend: Option<Backend>,
-    /// Requests decoded jointly, 1..=8 [default: 1].
+    /// Requests decoded jointly: `1..=8`, or `auto` to size concurrency from
+    /// this host's CPU cores, available RAM, and model footprint [default: 1;
+    /// `auto` under `run --adaptive`].
     #[arg(long, global = true)]
-    pub batch_size: Option<usize>,
+    pub batch_size: Option<BatchSize>,
     /// FP32 greedy head [default: screened for recognition, full for traces
     /// and falcon-ocr-eval]: `screened` selects the same tokens as `full`
     /// through an exact INT8 screen (53 MB extra); traces always record full
@@ -112,10 +114,22 @@ impl RunnerArgs {
             Some(max_draft) => Some(Speculation { max_draft, min_match }),
             None => base.speculation.map(|s| Speculation { min_match, ..s }),
         };
+        let batch_size = match self.batch_size {
+            Some(BatchSize::Fixed(n)) => n,
+            Some(BatchSize::Auto) => auto::recommend_batch_size(
+                auto::HostInfo::detect(),
+                self.threads.unwrap_or(base.threads),
+                None,
+                speculation.is_some(),
+                crate::cpu::available_memory_bytes(),
+                None,
+            ),
+            None => base.batch_size,
+        };
         Ok(RunnerConfig {
             threads: self.threads.unwrap_or(base.threads),
             backend: self.backend.unwrap_or(base.backend),
-            batch_size: self.batch_size.unwrap_or(base.batch_size),
+            batch_size,
             head: self.head.unwrap_or(base.head),
             repetition_stop: self.stop_repetition.unwrap_or(base.repetition_stop),
             decode_threads: self.decode_threads.unwrap_or(base.decode_threads),

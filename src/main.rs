@@ -2,9 +2,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use falcon_ocr::{
-    AdaptivePipeline, CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
-    WeightLayout,
-    auto::{ModelRequest, WeightsPlan, load_model, model_files_dir, resolve_weights, with_default_draft_head},
+    AdaptivePipeline, BatchSize, CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner,
+    RunnerConfig, WeightLayout,
+    auto::{
+        HostInfo, ModelRequest, WeightsPlan, load_model, model_files_dir, recommend_batch_size, resolve_weights,
+        with_default_draft_head,
+    },
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
     model::WeightsSource,
@@ -214,11 +217,15 @@ fn main() -> Result<()> {
     falcon_ocr::cpu::return_large_frees_to_os();
     let cli = Cli::parse();
     let start = Instant::now();
-    let batch_size = cli.runner.batch_size.unwrap_or(1);
+    let batch_is_one = match cli.runner.batch_size {
+        Some(BatchSize::Fixed(n)) => n == 1,
+        Some(BatchSize::Auto) => false,
+        None => !matches!(cli.command, Command::Run { adaptive: true, .. }),
+    };
     // Exact recognition uses the split FP32 cache (bit-identical to compact,
     // about 7% faster decode); traces and batches keep the reference loader.
     let split_exact = matches!(cli.command, Command::Run { .. } | Command::Doctor { .. })
-        && batch_size == 1
+        && batch_is_one
         && cli.cache_layout.is_none_or(|layout| layout == CacheLayout::Compact)
         && cli.weight_layout == WeightLayout::Unpacked;
     let mode = match (&cli.command, cli.mode) {
@@ -271,6 +278,33 @@ fn main() -> Result<()> {
     // run that cannot start leaves no output.
     let job = RunJob::new(&cli.command, &config)?;
     let plan = resolve_weights(&request)?;
+    let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
+        || (cli.runner.batch_size.is_none() && job.as_ref().is_some_and(|j| j.adaptive.is_some()));
+    let mut config = config;
+    if auto_batch {
+        let host = HostInfo::detect();
+        let avail_ram = falcon_ocr::cpu::available_memory_bytes();
+        let pages = job.as_ref().map(|j| j.inputs.len());
+        let chosen = recommend_batch_size(
+            host,
+            config.threads,
+            plan.mode,
+            config.speculation.is_some(),
+            avail_ram,
+            pages,
+        );
+        config.batch_size = chosen;
+        let ram_note = avail_ram.map_or_else(
+            || "unknown RAM".to_owned(),
+            |b| format!("{:.1} GiB available RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)),
+        );
+        note!(
+            "auto batch size: {chosen} ({} physical cores, {ram_note}, mode {}, {} pages)",
+            host.performance_cores.unwrap_or(host.physical_cores),
+            plan.mode.map_or("research", Mode::label),
+            pages.unwrap_or(0)
+        );
+    }
     let escalation_plan = match &job {
         Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
         _ => None,

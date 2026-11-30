@@ -50,8 +50,9 @@ mod tune;
 
 pub use auto::{HostInfo, Mode, Resolved};
 pub use config::{
-    Backend, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode, MaxDimension,
-    ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning, WeightLayout,
+    Backend, BatchSize, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode,
+    MaxDimension, ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning,
+    WeightLayout,
 };
 pub use model::{Model, WeightsSource};
 pub use router::RoutePolicy;

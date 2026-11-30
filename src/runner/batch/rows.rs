@@ -6,18 +6,19 @@ use anyhow::{Context, Result};
 
 use super::{
     super::{
-        DecodeTeam, Decoder, OcrResult, Prefilled, Runner, Timings,
+        DecodeTeam, Decoder, FinishReason, OcrResult, Prefilled, Runner, Timings,
         cohort::{BatchInput, Planned, PreparedPage},
         generate::{Generation, Page},
-        select,
+        select, validate_prepared_bounds,
     },
     feed::{Alone, Feed},
-    schedule::Engine,
+    schedule::{Engine, FinishOutcome},
 };
 use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session},
-    preprocess::Crop,
+    preprocess::{Crop, prepare_first_cropped_pruned},
+    router::{self, RoutePolicy, RoutedAttempt},
     trace::NoTrace,
 };
 
@@ -157,33 +158,11 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             draft_profile: runner.config.tuning.phases.then(DraftProfile::default),
         }
     }
-}
 
-impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
-    type Output = OcrResult;
-
-    fn ready(&mut self, page: usize) -> bool {
-        self.feed.ready(page)
-    }
-
-    fn start(&mut self, page: usize, alone: bool) -> Result<bool> {
-        // Drop the decode team before any inline prefill or single-page run
-        // so its workers park and do not share cores with prefill.
-        self.team = None;
-        let started = if alone {
-            match self.feed.take_alone(page)? {
-                // Nothing would share its steps: it runs as a single page
-                // does, drafts included (its tokens are the same either way).
-                Alone::Prepared(prepared) => {
-                    let result = self.runner.run_page(prepared, self.options, &mut NoTrace)?;
-                    self.alone = Some((page, result));
-                    return Ok(false);
-                }
-                Alone::Prefilled(started) => started,
-            }
-        } else {
-            self.feed.take(page)?
-        };
+    /// Install a prefilled page into slot `page`, wiring its speculative state
+    /// when split-cache drafting is active. Returns `true` while it needs
+    /// further decode steps.
+    fn install_started(&mut self, page: usize, started: Started) -> bool {
         let spec = if !started.finished
             && started.session.is_split()
             && let Some((max_draft, min_match)) = self.runner.speculation
@@ -216,6 +195,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         } else {
             None
         };
+        let still_decoding = !started.finished;
         self.sessions.push(started.session);
         self.rows[page] = Some(Row {
             session: self.sessions.len() - 1,
@@ -230,7 +210,70 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             decoding: None,
             spec,
         });
-        Ok(!started.finished)
+        still_decoding
+    }
+
+    /// Turn a finished [`Row`] into its [`OcrResult`], attaching any recorded
+    /// route and adding any prior safety-net attempt's time.
+    fn finalize_row(&self, row: Row) -> Result<OcrResult> {
+        if self.runner.speculation.is_some()
+            && let Some(mut history) = self.runner.document_history()
+        {
+            history.push_page(&row.generation.tokens);
+        }
+        let mut timings = row.timings;
+        timings.decode_ms = row
+            .decoding
+            .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
+        timings.time_to_first_token_ms = timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
+        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        let mut result = self.runner.finish_result(Page {
+            tokens: row.generation.tokens,
+            reason: row.generation.reason,
+            width: row.width,
+            height: row.height,
+            crop: row.crop,
+            input_tokens: row.input_tokens,
+            teacher_forced: false,
+            budget_clamped: row.budget_clamped,
+            timings,
+        })?;
+        if let Some((route, _)) = row.route {
+            if let Some(attempt) = &route.safety_net {
+                result.timings.total_ms += attempt.total_ms;
+            }
+            result.route = Some(route);
+        }
+        Ok(result)
+    }
+}
+
+impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
+    type Output = OcrResult;
+
+    fn ready(&mut self, page: usize) -> bool {
+        self.feed.ready(page)
+    }
+
+    fn start(&mut self, page: usize, alone: bool) -> Result<bool> {
+        // Drop the decode team before any inline prefill or single-page run
+        // so its workers park and do not share cores with prefill.
+        self.team = None;
+        let started = if alone {
+            match self.feed.take_alone(page)? {
+                // Nothing would share its steps: it runs as a single page
+                // does, drafts included (its tokens are the same either way).
+                Alone::Prepared(prepared) => {
+                    let result = self.runner.run_page(prepared, self.options, &mut NoTrace)?;
+                    self.alone = Some((page, result));
+                    return Ok(false);
+                }
+                Alone::Prefilled(started) => started,
+            }
+        } else {
+            self.feed.take(page)?
+        };
+        Ok(self.install_started(page, started))
     }
 
     fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()> {
@@ -631,41 +674,77 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         Ok(())
     }
 
-    fn finish(&mut self, page: usize) -> Result<OcrResult> {
+    fn finish(&mut self, page: usize) -> Result<FinishOutcome<OcrResult>> {
         if let Some((_, result)) = self.alone.take_if(|(alone, _)| *alone == page) {
-            return Ok(result);
+            return Ok(FinishOutcome::Done(result));
         }
-        let row = self.rows[page].take().context("a finished page has a row")?;
+        let mut row = self.rows[page].take().context("a finished page has a row")?;
         self.sessions[row.session].retire_cache();
-        // Later pages draft from it, as in a sequential run: a page that runs
-        // alone drafts.
-        if self.runner.speculation.is_some()
-            && let Some(mut history) = self.runner.document_history()
-        {
-            history.push_page(&row.generation.tokens);
+
+        // Non-blocking safety-net re-queue: when a routed, adaptively pruned,
+        // or cropped page ends on Repetition or Length, prefill its uncropped
+        // dense `CAP` image and install it back into the active batch slot so
+        // it decodes jointly alongside the remaining pages instead of stalling
+        // the batch at b=1.
+        let reason = row.generation.reason;
+        let cropped_retry = self.options.route_policy == RoutePolicy::Adaptive
+            && row.crop.is_some()
+            && matches!(reason, FinishReason::Repetition | FinishReason::Length);
+        let needs_rerun = row
+            .route
+            .as_ref()
+            .is_some_and(|(route, capped)| capped.is_some() && (router::needs_rerun(route, reason) || cropped_retry));
+        if needs_rerun && let Some((mut route, Some(capped))) = row.route.take() {
+            let decode_ms = row
+                .decoding
+                .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
+            let attempt_total_ms =
+                row.timings.image_decode_ms + row.timings.preprocessing_ms + row.timings.prefill_ms + decode_ms;
+            route.safety_net = Some(RoutedAttempt {
+                max_dimension: route.max_dimension,
+                finish_reason: reason,
+                output_tokens: row.generation.len(),
+                total_ms: attempt_total_ms,
+            });
+            let rerun_opts = if self.options.route_policy == RoutePolicy::Adaptive || route.prune_patches.is_some() {
+                GenerationOptions {
+                    crop_margins: None,
+                    ..self.options.dense_cap()
+                }
+            } else {
+                self.options.at(router::CAP)
+            };
+            // Drop the decode spin team only for the brief prefill of `capped`.
+            self.team = None;
+            let prep_start = Instant::now();
+            let prepared = prepare_first_cropped_pruned(&capped, rerun_opts.crop_margins, rerun_opts.prune_patches)?;
+            drop(capped);
+            validate_prepared_bounds(&prepared, &rerun_opts)?;
+            let tokens = self.runner.tokenizer.prompt(prepared.positions_hw.len())?;
+            let preprocessing_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
+            let rerun_page = PreparedPage {
+                input: BatchInput {
+                    prepared,
+                    tokens,
+                    image_decode_ms: row.timings.image_decode_ms,
+                    preprocessing_ms,
+                },
+                // `capped = None` prevents any second safety-net trigger.
+                route: Some((route, None)),
+            };
+            let started = self
+                .runner
+                .pool
+                .install(|| self.runner.prefill_row(rerun_page, &rerun_opts))?;
+            if self.install_started(page, started) {
+                return Ok(FinishOutcome::Rerun);
+            }
+            let finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
+            self.sessions[finished_rerun.session].retire_cache();
+            return Ok(FinishOutcome::Done(self.finalize_row(finished_rerun)?));
         }
-        let mut timings = row.timings;
-        timings.decode_ms = row
-            .decoding
-            .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
-        timings.time_to_first_token_ms = timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
-        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
-        let result = self.runner.finish_result(Page {
-            tokens: row.generation.tokens,
-            reason: row.generation.reason,
-            width: row.width,
-            height: row.height,
-            crop: row.crop,
-            input_tokens: row.input_tokens,
-            teacher_forced: false,
-            budget_clamped: row.budget_clamped,
-            timings,
-        })?;
-        // Release the decode team before `finish_batch_page` in case escalation
-        // runs a single-page decode.
-        self.team = None;
-        self.runner
-            .finish_batch_page(result, row.route, self.options, &mut NoTrace)
+
+        Ok(FinishOutcome::Done(self.finalize_row(row)?))
     }
 
     fn abandon(&mut self, page: usize) {
@@ -711,6 +790,9 @@ impl Runner {
             ..
         } = prefilled;
         let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
+        // Use the faster 128-token routed loop stop when a dense 1536 fallback
+        // is ready to catch any premature stop without losing accuracy.
+        generation.set_early_routed_stop(route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
         let finished = generation.push(next_token, &self.tokenizer.stop_ids());
         if finished {
             session.retire_cache();

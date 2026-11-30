@@ -19,6 +19,8 @@ pub(super) struct Generation {
     pub(super) reason: FinishReason,
     /// Stop on repetition loops (off for teacher-forced runs).
     stop_loops: bool,
+    /// Use the shorter 128-token routed loop window when a 1536 dense fallback exists.
+    early_routed_stop: bool,
     pub(super) max_new_tokens: usize,
 }
 
@@ -30,8 +32,14 @@ impl Generation {
             repetition: RepetitionStop::new(),
             reason: FinishReason::Length,
             stop_loops,
+            early_routed_stop: false,
             max_new_tokens,
         }
+    }
+    /// Enable the shorter routed loop stop window on routed/pruned attempts
+    /// that carry a dense `1536` safety-net fallback.
+    pub(super) fn set_early_routed_stop(&mut self, enabled: bool) {
+        self.early_routed_stop = enabled;
     }
     /// Record `token`. True once the page is finished: a stop token, a
     /// repetition loop (when enabled), or the output budget (the reason then
@@ -42,7 +50,11 @@ impl Generation {
             self.reason = FinishReason::Eos;
             return true;
         }
-        if self.stop_loops && self.repetition.push(&self.tokens) {
+        if self.stop_loops
+            && self
+                .repetition
+                .push_with_early_routed(&self.tokens, self.early_routed_stop)
+        {
             self.reason = FinishReason::Repetition;
             return true;
         }
