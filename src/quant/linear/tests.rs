@@ -177,7 +177,13 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
         q.linear_f32(&x_pre, m, &mut expected_pre).unwrap();
         let mut got_pre = vec![0.0f32; m * out_dim];
         let mut scratch_pre = Scratch::default();
-        let kernel = crate::kernels::prefill_plan(Some(4), false, crate::kernels::Simd::Auto, &crate::config::Tuning::default()).projection;
+        let kernel = crate::kernels::prefill_plan(
+            Some(4),
+            false,
+            crate::kernels::Simd::Auto,
+            &crate::config::Tuning::default(),
+        )
+        .projection;
         q.prefill(
             &x_pre,
             m,
@@ -241,10 +247,8 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
         );
         for r in 0..rows {
             for i in 0..out_dim / 2 {
-                let want = crate::kernels::squared_relu_glu(
-                    y_auto[r * out_dim + 2 * i],
-                    y_auto[r * out_dim + 2 * i + 1],
-                );
+                let want =
+                    crate::kernels::squared_relu_glu(y_auto[r * out_dim + 2 * i], y_auto[r * out_dim + 2 * i + 1]);
                 assert_eq!(g_auto[r * (out_dim / 2) + i].to_bits(), want.to_bits());
             }
         }
@@ -292,10 +296,8 @@ fn wide_16row_decode_matches_single_row_for_u4g32_and_i8() {
             );
             for r in 0..rows {
                 for i in 0..out_dim / 2 {
-                    let want = crate::kernels::squared_relu_glu(
-                        wide[r * out_dim + 2 * i],
-                        wide[r * out_dim + 2 * i + 1],
-                    );
+                    let want =
+                        crate::kernels::squared_relu_glu(wide[r * out_dim + 2 * i], wide[r * out_dim + 2 * i + 1]);
                     assert_eq!(g_wide[r * (out_dim / 2) + i].to_bits(), want.to_bits());
                 }
             }

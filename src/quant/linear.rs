@@ -505,12 +505,7 @@ impl QuantLinear {
     /// Import a 4-bit asymmetric group-32 matrix from packed split-half nibble
     /// bytes (`[out_dim, in_dim / 2]`) and interleaved BF16 `(scale, zero)`
     /// words (`[out_dim, in_dim / 32]`).
-    pub fn from_u4g32_asym_parts(
-        out_dim: usize,
-        in_dim: usize,
-        packed: Vec<u8>,
-        sz: Vec<u32>,
-    ) -> anyhow::Result<Self> {
+    pub fn from_u4g32_asym_parts(out_dim: usize, in_dim: usize, packed: Vec<u8>, sz: Vec<u32>) -> anyhow::Result<Self> {
         ensure!(
             out_dim > 0 && in_dim > 0 && in_dim.is_multiple_of(32),
             "invalid W4G32 shape (in_dim must be a positive multiple of 32)"

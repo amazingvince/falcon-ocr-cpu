@@ -2,7 +2,9 @@
 use crate::{
     config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_first_cropped_pruned},
+    preprocess::{
+        Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_first_cropped_pruned,
+    },
     router::{self, Route, RoutedAttempt},
     tokenizer::OcrTokenizer,
     trace::{NoTrace, PrefixedTrace, Trace},

@@ -306,7 +306,10 @@ impl Model {
             if let Some(list) = meta.get("kv_q8_layers") {
                 for id in list.split(',').filter(|s| !s.trim().is_empty()) {
                     let i: usize = id.trim().parse().context("invalid packed kv_q8_layers")?;
-                    ensure!(i < c.n_layers && i < u32::BITS as usize, "invalid packed Q8 KV layer {i}");
+                    ensure!(
+                        i < c.n_layers && i < u32::BITS as usize,
+                        "invalid packed Q8 KV layer {i}"
+                    );
                     kv_q8_layers |= 1 << i;
                 }
             }
@@ -338,11 +341,7 @@ impl Model {
                         .iter()
                         .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
                 },
-                |matrix| {
-                    names
-                        .iter()
-                        .any(|n| n.strip_suffix(".__qweight") == Some(matrix))
-                },
+                |matrix| names.iter().any(|n| n.strip_suffix(".__qweight") == Some(matrix)),
             );
             ensure!(names.len() == order.len(), "packed file has unexpected tensors");
             let digest = packed_digest(
@@ -1032,7 +1031,12 @@ mod tests {
         tensors.extend(matrix_tensors(p8, &q8));
         let views: Vec<_> = tensors
             .iter()
-            .map(|(n, dt, sh, d)| (n.clone(), safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap()))
+            .map(|(n, dt, sh, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap(),
+                )
+            })
             .collect();
         let bytes = safetensors::serialize(views, None).unwrap();
         let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
@@ -1047,7 +1051,9 @@ mod tests {
         for (orig, mapped) in [(&q4, &m4), (&q8, &m8)] {
             let (mut a, mut b) = (vec![0.0; 2 * out], vec![f32::NAN; 2 * out]);
             orig.linear(&x, 2, &mut a, &mut Scratch::default(), Simd::Auto).unwrap();
-            mapped.linear(&x, 2, &mut b, &mut Scratch::default(), Simd::Auto).unwrap();
+            mapped
+                .linear(&x, 2, &mut b, &mut Scratch::default(), Simd::Auto)
+                .unwrap();
             assert_eq!(a, b);
         }
     }

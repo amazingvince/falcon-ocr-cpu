@@ -1072,7 +1072,11 @@ impl DraftHead {
     {
         let pages = states.len();
         ensure!(
-            pages > 0 && pages <= MAX_TREE && trees.len() == pages && max_nodes.len() == pages && max_depth.len() == pages,
+            pages > 0
+                && pages <= MAX_TREE
+                && trees.len() == pages
+                && max_nodes.len() == pages
+                && max_depth.len() == pages,
             "global draft batch size mismatch"
         );
         for t in trees.iter_mut() {
@@ -1245,13 +1249,19 @@ impl DraftHead {
                         st.buf.qkv[..k_off].copy_from_slice(&row_qkv[..k_off]);
                         st.buf.chain_keys.clear();
                         st.buf.chain_values.clear();
-                        st.buf.chain_keys.extend_from_slice(&tree_keys[p][KV_WIDTH..2 * KV_WIDTH]);
-                        st.buf.chain_values.extend_from_slice(&tree_values[p][KV_WIDTH..2 * KV_WIDTH]);
+                        st.buf
+                            .chain_keys
+                            .extend_from_slice(&tree_keys[p][KV_WIDTH..2 * KV_WIDTH]);
+                        st.buf
+                            .chain_values
+                            .extend_from_slice(&tree_values[p][KV_WIDTH..2 * KV_WIDTH]);
                         attend(st, bases[p] + 1, simd);
                         b.attn[r * k_off..(r + 1) * k_off].copy_from_slice(&st.buf.attn[..k_off]);
                     }
                     b.projected.resize(exp_len * DIM, 0.0);
-                    let mut step_err = self.o.linear(&b.attn, exp_len, &mut b.projected, &mut work.scratch, simd);
+                    let mut step_err = self
+                        .o
+                        .linear(&b.attn, exp_len, &mut b.projected, &mut work.scratch, simd);
                     if step_err.is_ok() {
                         b.h.resize(exp_len * DIM, 0.0);
                         b.normed.resize(exp_len * DIM, 0.0);
@@ -1274,7 +1284,9 @@ impl DraftHead {
                             .map(|_| ());
                     }
                     if step_err.is_ok() {
-                        step_err = self.w2.linear(&b.gated, exp_len, &mut b.projected, &mut work.scratch, simd);
+                        step_err = self
+                            .w2
+                            .linear(&b.gated, exp_len, &mut b.projected, &mut work.scratch, simd);
                     }
                     if step_err.is_ok() {
                         for (x, y) in b.h.iter_mut().zip(&b.projected) {
@@ -1287,9 +1299,14 @@ impl DraftHead {
                         kernels::rms_norm(&b.h, &mut b.normed, DIM, 1e-5, Some(&self.norm));
                         let v = self.vocab.len();
                         b.logits.resize(exp_len * v, 0.0);
-                        step_err = self
-                            .head
-                            .logits_rows(&b.normed, exp_len, &mut b.low, &mut b.logits, &mut work.scratch, simd);
+                        step_err = self.head.logits_rows(
+                            &b.normed,
+                            exp_len,
+                            &mut b.low,
+                            &mut b.logits,
+                            &mut work.scratch,
+                            simd,
+                        );
                         if step_err.is_ok() {
                             for (r, &(prob, p_u8, _)) in exp_slice.iter().enumerate() {
                                 let p = p_u8 as usize;
@@ -2086,8 +2103,16 @@ mod tests {
         };
         let cfg: crate::config::ModelConfig =
             serde_json::from_str(include_str!("../tests/fixtures/model-config.json")).unwrap();
-        assert!(make(vec![0, 10, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
-        assert!(make(vec![2, 11, 19, cfg.n_layers - 1], vec![1, 2]).check_model(&cfg).is_ok());
+        assert!(
+            make(vec![0, 10, cfg.n_layers - 1], vec![1, 2])
+                .check_model(&cfg)
+                .is_ok()
+        );
+        assert!(
+            make(vec![2, 11, 19, cfg.n_layers - 1], vec![1, 2])
+                .check_model(&cfg)
+                .is_ok()
+        );
         assert!(make(vec![0, 10, cfg.n_layers], vec![1, 2]).check_model(&cfg).is_err());
         assert!(
             make(vec![0, 10, 21], vec![cfg.vocab_size as u32])
@@ -2246,8 +2271,10 @@ mod tests {
         head.push_rows(&mut s2, &[102], |_| &f2, |_| &emb, Simd::Auto).unwrap();
         let mut t1_ref = DraftTree::default();
         let mut t2_ref = DraftTree::default();
-        head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto).unwrap();
-        head.draft_tree(&mut s2, 3, 3, |_| &emb, &mut t2_ref, Simd::Auto).unwrap();
+        head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+            .unwrap();
+        head.draft_tree(&mut s2, 3, 3, |_| &emb, &mut t2_ref, Simd::Auto)
+            .unwrap();
 
         let mut b1 = DraftState::new(opt);
         let mut b2 = DraftState::new(opt);
@@ -2271,8 +2298,17 @@ mod tests {
         {
             let mut states = [&mut b1, &mut b2];
             let mut trees = [&mut t1_bat, &mut t2_bat];
-            head.draft_trees_global_batch(&mut states, &mut work, &[3, 3], &[3, 3], 6, |_| &emb, &mut trees, Simd::Auto)
-                .unwrap();
+            head.draft_trees_global_batch(
+                &mut states,
+                &mut work,
+                &[3, 3],
+                &[3, 3],
+                6,
+                |_| &emb,
+                &mut trees,
+                Simd::Auto,
+            )
+            .unwrap();
         }
         assert_eq!(t1_bat.len, t1_ref.len);
         assert_eq!(t1_bat.tokens[1..t1_bat.len], t1_ref.tokens[1..t1_ref.len]);

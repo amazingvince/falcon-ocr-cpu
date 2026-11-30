@@ -47,7 +47,11 @@ fn doctor_reads_projection_bytes_and_kv_policy_from_a_qat_overlay() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::write(dir.join("model.safetensors"), b"stub").unwrap();
-    std::fs::write(dir.join("config.json"), include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        include_str!("../../tests/fixtures/model-config.json"),
+    )
+    .unwrap();
     let path = dir.join("mixed.safetensors");
     let view = safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![64], &[0; 64]).unwrap();
     let meta = std::collections::HashMap::from([
@@ -55,7 +59,11 @@ fn doctor_reads_projection_bytes_and_kv_policy_from_a_qat_overlay() {
         ("kv_q8_layers".into(), "2,11".into()),
     ]);
     safetensors::serialize_to_file(vec![("layers.2.attention.wo.w8_codes", view)], Some(meta), &path).unwrap();
-    let request = ModelRequest { model_dir: dir, w4_artifact: Some(&path), ..Default::default() };
+    let request = ModelRequest {
+        model_dir: dir,
+        w4_artifact: Some(&path),
+        ..Default::default()
+    };
     let mut config = RunnerConfig::default();
     let report = doctor(&request, &config, false, false).unwrap();
     assert_eq!(report.error, None);

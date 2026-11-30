@@ -435,6 +435,9 @@ fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPat
     Some(keep)
 }
 
+/// Align, resize, normalize, and optionally prune uniform blank-background
+/// interior 16×16 patches from a pre-resized RGB image while keeping exact 2D
+/// spatial coordinates.
 pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPatchPrune>) -> Result<PreparedImage> {
     let (first_width, first_height) = first.dimensions();
     let (final_width, final_height) = aligned_dimensions(first_width, first_height)?;

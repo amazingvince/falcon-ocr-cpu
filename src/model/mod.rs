@@ -29,8 +29,8 @@ mod rope;
 
 use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
-pub(crate) use load::{overlay_facts, packed_w4_matrix};
 pub use load::{MemoryReport, QatOverlayFacts};
+pub(crate) use load::{overlay_facts, packed_w4_matrix};
 pub(crate) use packed::packed_facts;
 pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32};
 

@@ -448,12 +448,7 @@ fn dot_u4g32_scalar(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_u4g32_rows_avx512_const<const R: usize>(
-    x: &[f32],
-    stride: usize,
-    packed: &[u8],
-    sz: &[u32],
-) -> [f32; R] {
+unsafe fn dot_u4g32_rows_avx512_const<const R: usize>(x: &[f32], stride: usize, packed: &[u8], sz: &[u32]) -> [f32; R] {
     use std::arch::x86_64::*;
     debug_assert_eq!(packed.len(), sz.len() * 16);
     unsafe {
@@ -494,14 +489,7 @@ unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_rows_u4g32_avx512(
-    x: &[f32],
-    stride: usize,
-    rows: usize,
-    packed: &[u8],
-    sz: &[u32],
-    out: &mut [f32; 8],
-) {
+unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
     debug_assert!((1..=8).contains(&rows));
     unsafe {
         match rows {
@@ -519,12 +507,7 @@ unsafe fn dot_rows_u4g32_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_u4g32_rows_avx2_const<const R: usize>(
-    x: &[f32],
-    stride: usize,
-    packed: &[u8],
-    sz: &[u32],
-) -> [f32; R] {
+unsafe fn dot_u4g32_rows_avx2_const<const R: usize>(x: &[f32], stride: usize, packed: &[u8], sz: &[u32]) -> [f32; R] {
     use std::arch::x86_64::*;
     unsafe {
         let mask_0f = _mm_set1_epi8(0x0F);
@@ -540,9 +523,17 @@ unsafe fn dot_u4g32_rows_avx2_const<const R: usize>(
             let lo = _mm_and_si128(raw, mask_0f);
             let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
             let w0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), sv, zv);
-            let w1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo))), sv, zv);
+            let w1 = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo))),
+                sv,
+                zv,
+            );
             let w2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), sv, zv);
-            let w3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi))), sv, zv);
+            let w3 = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi))),
+                sv,
+                zv,
+            );
             let base = g * 32;
             for r in 0..R {
                 let rp = x_ptr.add(r * stride + base);
@@ -575,14 +566,7 @@ unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_rows_u4g32_avx2(
-    x: &[f32],
-    stride: usize,
-    rows: usize,
-    packed: &[u8],
-    sz: &[u32],
-    out: &mut [f32; 8],
-) {
+unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
     debug_assert!((1..=8).contains(&rows));
     let mut r = 0;
     unsafe {

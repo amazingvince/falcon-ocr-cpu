@@ -335,19 +335,32 @@ pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
 fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let dir = request.model_dir;
     if let Some(path) = request.w4_artifact {
-        ensure!(request.model_file.is_none() && request.w8_artifact.is_none(), "choose one weight artifact");
-        ensure!(request.mode.is_none() && request.profile.is_none(), "the W4 artifact selects its own weight profile");
+        ensure!(
+            request.model_file.is_none() && request.w8_artifact.is_none(),
+            "choose one weight artifact"
+        );
+        ensure!(
+            request.mode.is_none() && request.profile.is_none(),
+            "the W4 artifact selects its own weight profile"
+        );
         require_checkpoint(dir, None)?;
         ensure!(path.is_file(), "W4 overlay missing: {}", path.display());
         return Ok(WeightsPlan {
             allow_unverified_weights: request.allow_unverified_weights,
-            source: WeightsSource::Checkpoint { dir: dir.into(), overlay: Some(path.into()), rtn: false },
+            source: WeightsSource::Checkpoint {
+                dir: dir.into(),
+                overlay: Some(path.into()),
+                rtn: false,
+            },
             mode: None,
             profile: Profile::new(Weights::Int4, Kv::Q4Rot),
         });
     }
     if let Some(path) = request.model_file {
-        ensure!(!request.allow_unverified_weights, "--allow-unverified-weights requires a checkpoint");
+        ensure!(
+            !request.allow_unverified_weights,
+            "--allow-unverified-weights requires a checkpoint"
+        );
         let profile = Model::packed_profile(path)?;
         if let Some(requested) = request.profile {
             ensure!(
@@ -633,7 +646,11 @@ impl ModelFacts {
             Err(error) => ((0, false, false), Some(error)),
         };
         let body_bits = (plan.profile.quantizes_body() && !mixed_body).then(|| {
-            if qat_overlay.is_some_and(|facts| facts.has_w8) { 8 } else { plan.profile.weight_bits() }
+            if qat_overlay.is_some_and(|facts| facts.has_w8) {
+                8
+            } else {
+                plan.profile.weight_bits()
+            }
         });
         let group_size = if groups_of_32 { 32 } else { 64 };
         let dimensions = [
@@ -810,7 +827,8 @@ impl Resolved {
                     budget.weights_per_token = overlay.body_bytes;
                 }
                 if profile.kv == Kv::Q4Rot {
-                    budget.kv_per_position += facts.config.n_kv_heads * 80 * config.tuning.kv_q8_layers.count_ones() as usize;
+                    budget.kv_per_position +=
+                        facts.config.n_kv_heads * 80 * config.tuning.kv_q8_layers.count_ones() as usize;
                 }
                 if profile.kv == Kv::Q16 {
                     // A Q8 layer stores 96 fewer key and 64 fewer value bytes

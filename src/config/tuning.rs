@@ -254,8 +254,10 @@ impl Tuning {
     /// Restore the layer policy used in QAT before planning or sealing the cache.
     pub(crate) fn apply_qat_overlay(&mut self, overlay: Option<crate::model::QatOverlayFacts>) -> Result<()> {
         if let Some(policy) = overlay.filter(|o| o.kv_q8_layers != 0) {
-            ensure!(self.kv_q8_layers == 0 || self.kv_q8_layers == policy.kv_q8_layers,
-                    "kv-layers conflicts with the QAT overlay");
+            ensure!(
+                self.kv_q8_layers == 0 || self.kv_q8_layers == policy.kv_q8_layers,
+                "kv-layers conflicts with the QAT overlay"
+            );
             self.kv_q8_layers = policy.kv_q8_layers;
         }
         Ok(())

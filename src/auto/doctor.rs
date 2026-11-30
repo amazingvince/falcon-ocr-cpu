@@ -108,7 +108,8 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         checkpoint: FileStatus::of(dir.join("model.safetensors")),
         overlay: FileStatus::of(
             request
-                .w4_artifact.or(request.w8_artifact)
+                .w4_artifact
+                .or(request.w8_artifact)
                 .map_or_else(|| dir.join(DEFAULT_OVERLAY), Path::to_path_buf),
         ),
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
@@ -141,7 +142,12 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 });
                 plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
             }
-            overlay_error.map(|e| format!("{} overlay header: {e:#}", if request.w4_artifact.is_some() { "W4" } else { "W8" }))
+            overlay_error.map(|e| {
+                format!(
+                    "{} overlay header: {e:#}",
+                    if request.w4_artifact.is_some() { "W4" } else { "W8" }
+                )
+            })
         }
     };
     let probe = probe.then(|| {
