@@ -57,21 +57,30 @@ pub struct EscalatedAttempt {
     pub prefill: Option<crate::kernels::PrefillPlan>,
 }
 
-/// Whether `result` is reread in near-exact mode: a fast-mode page that the
-/// repetition stop ended.
+/// Whether `result` is reread in near-exact mode: a fast-mode or W4-mode page
+/// that the repetition stop ended.
 pub fn needs_escalation(result: &OcrResult) -> bool {
-    result.mode == Some(Mode::Fast) && result.finish_reason == FinishReason::Repetition
+    matches!(result.mode, Some(Mode::Fast | Mode::W4)) && result.finish_reason == FinishReason::Repetition
 }
 
 /// The options that reread `fast`'s page: `options` at the size `fast` was
-/// read at, so a routed page is reread at its final size (the cap when the
-/// safety net fired) without being routed again.
+/// read at (or full dense `router::CAP` for W4 / safety-net pages), without
+/// routing or interior blank-patch pruning.
 pub fn rerun_options(options: &GenerationOptions, fast: &OcrResult) -> GenerationOptions {
-    match &fast.route {
-        Some(route) if route.safety_net.is_some() => options.at(crate::router::CAP),
-        Some(route) => options.at(route.max_dimension),
-        None => options.clone(),
-    }
+    let mut rerun = if fast.mode == Some(Mode::W4) {
+        GenerationOptions {
+            crop_margins: None,
+            ..options.dense_cap()
+        }
+    } else {
+        match &fast.route {
+            Some(route) if route.safety_net.is_some() => options.at(crate::router::CAP),
+            Some(route) => options.at(route.max_dimension),
+            None => options.clone(),
+        }
+    };
+    rerun.prune_patches = None;
+    rerun
 }
 
 /// `rerun` recording the fast attempt it replaced: its total time includes
@@ -191,6 +200,7 @@ mod tests {
             score_1024: 0.5,
             line_height_px: 12.0,
             statistics_ms: 12.0,
+            prune_patches: None,
             safety_net: safety_net.then_some(RoutedAttempt {
                 max_dimension,
                 finish_reason: FinishReason::Length,
@@ -201,12 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn only_fast_mode_repetition_stops_escalate() {
+    fn only_fast_or_w4_repetition_stops_escalate() {
         use FinishReason::*;
         for (mode, reason, expected) in [
             (Some(Mode::Fast), Repetition, true),
+            (Some(Mode::W4), Repetition, true),
             (Some(Mode::Fast), Length, false),
+            (Some(Mode::W4), Length, false),
             (Some(Mode::Fast), Eos, false),
+            (Some(Mode::W4), Eos, false),
             (Some(Mode::NearExact), Repetition, false),
             (Some(Mode::Exact), Repetition, false),
             (None, Repetition, false),
@@ -217,6 +230,23 @@ mod tests {
                 "{mode:?} {reason:?}"
             );
         }
+    }
+
+    #[test]
+    fn w4_escalation_always_rereads_full_dense_cap() {
+        let options = GenerationOptions {
+            route: true,
+            crop_margins: Some(24),
+            prune_patches: Some(crate::preprocess::BlankPatchPrune::Aggressive),
+            ..GenerationOptions::default()
+        };
+        let mut w4 = result(Some(Mode::W4), FinishReason::Repetition, 1.0);
+        w4.route = Some(route(1024, false));
+        let rerun = rerun_options(&options, &w4);
+        assert!(!rerun.route);
+        assert_eq!(rerun.max_dimension, crate::router::CAP);
+        assert_eq!(rerun.crop_margins, None);
+        assert_eq!(rerun.prune_patches, None);
     }
 
     #[test]

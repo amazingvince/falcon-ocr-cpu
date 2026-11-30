@@ -13,19 +13,36 @@
 //! resampling, and the same few float64 operations in the same order. The
 //! trees (trees.json) come from train_trees.py.
 
-use crate::preprocess::{Filter, luma, resize_gray};
+use crate::{
+    auto::Mode,
+    preprocess::{BlankPatchPrune, Filter, luma, margin_crop, resize_gray},
+};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// The resolution cap the router starts from and falls back to.
 pub const CAP: u32 = 1536;
-/// The candidate resolutions, smallest first.
+/// The candidate resolutions of the standard router, smallest first.
 pub const SIZES: [u32; 2] = [768, 1024];
+/// The candidate resolutions below `CAP` of the adaptive router, smallest first.
+pub const ADAPTIVE_SIZES: [u32; 3] = [768, 1024, 1280];
 /// Median text-line height, in pixels at the target resolution, below which
 /// a page is never routed there.
 pub const LINE_FLOOR_PX: f64 = 8.0;
+
+/// How the resolution router chooses per-page resolution (and optional pruning).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePolicy {
+    /// Existing 3-tier `{768, 1024, 1536}` GBDT router (`--max-dimension auto`).
+    #[default]
+    Standard,
+    /// 4-tier `{768, 1024, 1280, 1536}` resolution + per-page blank-patch pruning
+    /// router with crop-aware scale estimation and layout/math guards (`--max-dimension adaptive`).
+    Adaptive,
+}
 
 /// Names of the router statistics in model input order.
 pub const FEATURES: [&str; 26] = [
@@ -56,7 +73,13 @@ pub const FEATURES: [&str; 26] = [
     "ink_edge_ratio",
     "laplacian",
 ];
+const ASPECT: usize = 2;
+const GRAY_MEAN: usize = 4;
+const SATURATION: usize = 8;
+const LINE_HEIGHT_P10: usize = 13;
 const LINE_HEIGHT_PX: usize = 15;
+const SMALL_BLOBS: usize = 19;
+const LOSS_1024: usize = 20;
 
 const ANALYSIS: u32 = 1024;
 const INK: u8 = 160;
@@ -429,7 +452,7 @@ fn trees() -> &'static Trees {
 /// The router's choice for one page.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Route {
-    /// The chosen maximum dimension: 768, 1024 or `CAP`.
+    /// The chosen maximum dimension: 768, 1024, 1280 or `CAP`.
     pub max_dimension: u32,
     /// Raw (logit) scores of the 768 and 1024 models; routable when >= 0.
     pub score_768: f64,
@@ -437,6 +460,9 @@ pub struct Route {
     /// Median text-line height in pixels of the capped page.
     pub line_height_px: f64,
     pub statistics_ms: f64,
+    /// Blank-patch pruning chosen by the adaptive router for this page, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_patches: Option<BlankPatchPrune>,
     /// Set when the routed run stopped by repetition or length and the page
     /// was rerun at `CAP` (the result is the rerun's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -452,10 +478,11 @@ pub struct RoutedAttempt {
     pub total_ms: f64,
 }
 
-/// A routed page's result that the safety net reruns at `CAP`.
+/// A routed page's result that the safety net reruns at `CAP` (dense).
 pub fn needs_rerun(route: &Route, finish_reason: crate::runner::FinishReason) -> bool {
     use crate::runner::FinishReason;
-    route.max_dimension != CAP && matches!(finish_reason, FinishReason::Repetition | FinishReason::Length)
+    (route.max_dimension != CAP || route.prune_patches.is_some())
+        && matches!(finish_reason, FinishReason::Repetition | FinishReason::Length)
 }
 
 /// Choose the resolution for a page after the first resize at `CAP`.
@@ -470,8 +497,122 @@ pub fn route(page: &RgbImage) -> Route {
         score_1024: scores[1],
         line_height_px: line,
         statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
+        prune_patches: None,
         safety_net: None,
     }
+}
+
+/// Choose both resolution (`768`, `1024`, `1280` or `CAP`) and optional
+/// per-page blank-patch pruning from the `CAP`-resized page, taking an
+/// optional margin crop and active model mode into account.
+///
+/// When `crop_margins` is `Some(pad)` and a margin crop exists on `page`,
+/// effective line heights are computed against the cropped content box's
+/// longer side (matching crop-first preparation), so pages with wide white
+/// margins keep sharper text at lower target dimensions. When `explicit_prune`
+/// is `Some(_)`, that pruning mode is preserved; otherwise the adaptive policy
+/// picks `Aggressive`, `Safe`, or `None` per page based on visual density,
+/// color saturation, and small-blob/resampling-loss guards.
+pub fn route_adaptive(
+    page: &RgbImage,
+    mode: Option<Mode>,
+    crop_margins: Option<u32>,
+    explicit_prune: Option<BlankPatchPrune>,
+) -> Route {
+    let started = std::time::Instant::now();
+    let x = statistics(page);
+    let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
+    let line = x[LINE_HEIGHT_PX];
+    let content_long = crop_margins
+        .and_then(|pad| margin_crop(page, pad))
+        .map_or_else(|| x[0].max(x[1]), |crop| crop.width.max(crop.height) as f64);
+    let (max_dimension, adaptive_prune) = choose_adaptive(&x, &scores, content_long, mode);
+    let prune_patches = explicit_prune.or(adaptive_prune);
+    Route {
+        max_dimension,
+        score_768: scores[0],
+        score_1024: scores[1],
+        line_height_px: line,
+        statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
+        prune_patches,
+        safety_net: None,
+    }
+}
+
+fn sigmoid(logit: f64) -> f64 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// Adaptive 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning
+/// policy calibrated on `router-dev` (389 English OmniDocBench pages).
+fn choose_adaptive(
+    x: &Statistics,
+    scores: &[f64],
+    content_long: f64,
+    mode: Option<Mode>,
+) -> (u32, Option<BlankPatchPrune>) {
+    let p768 = sigmoid(scores[0]);
+    let p1024 = sigmoid(scores[1]);
+    let line = x[LINE_HEIGHT_PX];
+    let eff_line = |size: u32| line * (size as f64 / content_long.max(1.0)).min(1.0);
+
+    let aspect = x[ASPECT];
+    let gray_mean = x[GRAY_MEAN];
+    let saturation = x[SATURATION];
+    let line_p10 = x[LINE_HEIGHT_P10];
+    let small_blobs = x[SMALL_BLOBS];
+    let loss_1024 = x[LOSS_1024];
+
+    // Landscape colorful slides/charts degrade disproportionately at 1280 and
+    // under interior patch pruning; keep them at 1024 (when confident) or 1536.
+    let slide_like = aspect > 1.15 && saturation > 15.0;
+    // Dense formulas, tiny subscripts/footnotes, tight tables, or dark/low-contrast
+    // scans avoid aggressive (no-halo) pruning and keep higher pixel resolution.
+    let dense_or_math = small_blobs >= 1.1 || loss_1024 >= 45.0 || line_p10 < 0.0035 || gray_mean < 190.0;
+    // Safe pruning keeps every ink patch plus a 16-px halo and stride-4 anchors,
+    // so it safely trims uniform blank paper on light-background pages while
+    // skipping dark, low-contrast, or colorful slide backgrounds.
+    let safe_paper = !slide_like && gray_mean >= 180.0;
+    let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
+
+    // W4 QAT was trained on 1280/1536, so require clean layout and slightly larger
+    // effective text height before sending a W4 page all the way down to 768.
+    let (thr_768, floor_768, require_clean_768) = match mode {
+        Some(Mode::W4) => (0.55, 8.5, true),
+        _ => (0.55, LINE_FLOOR_PX, false),
+    };
+
+    if p768 >= thr_768 && eff_line(768) >= floor_768 && !slide_like && (!require_clean_768 || !dense_or_math) {
+        let prune = safe_paper.then_some(BlankPatchPrune::Safe);
+        return (768, prune);
+    }
+
+    if p1024 >= 0.60 && eff_line(1024) >= LINE_FLOOR_PX {
+        let prune = if clean_prose {
+            Some(BlankPatchPrune::Aggressive)
+        } else if safe_paper {
+            Some(BlankPatchPrune::Safe)
+        } else {
+            None
+        };
+        return (1024, prune);
+    }
+
+    if p1024 >= 0.40 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
+        let prune = if clean_prose && gray_mean >= 210.0 {
+            Some(BlankPatchPrune::Aggressive)
+        } else if safe_paper {
+            Some(BlankPatchPrune::Safe)
+        } else {
+            None
+        };
+        return (1280, prune);
+    }
+
+    // Hard pages keep full CAP (1536) resolution; light-background pages still
+    // trim empty paper via Safe halo pruning, while dark/slide pages stay dense.
+    let prune = safe_paper.then_some(BlankPatchPrune::Safe);
+    (CAP, prune)
 }
 
 /// The smallest size whose model says routable (score >= 0, i.e. p >= 0.5)
@@ -615,6 +756,86 @@ mod tests {
         let t = trees();
         assert_eq!(t.models.len(), SIZES.len());
         assert!(t.models.iter().all(|m| !m.trees.is_empty()));
+    }
+
+    #[test]
+    fn feature_index_constants_match_feature_names() {
+        assert_eq!(FEATURES[ASPECT], "aspect");
+        assert_eq!(FEATURES[GRAY_MEAN], "gray_mean");
+        assert_eq!(FEATURES[SATURATION], "saturation");
+        assert_eq!(FEATURES[LINE_HEIGHT_P10], "line_height_p10");
+        assert_eq!(FEATURES[LINE_HEIGHT_PX], "line_height_px");
+        assert_eq!(FEATURES[SMALL_BLOBS], "small_blobs");
+        assert_eq!(FEATURES[LOSS_1024], "loss_1024");
+    }
+
+    #[test]
+    fn adaptive_policy_routes_tiers_guards_and_safety_net() {
+        let mut clean = [0.0; 26];
+        clean[0] = 1100.0;
+        clean[1] = 1536.0;
+        clean[ASPECT] = 1100.0 / 1536.0;
+        clean[GRAY_MEAN] = 245.0;
+        clean[SATURATION] = 2.0;
+        clean[LINE_HEIGHT_P10] = 0.008;
+        clean[LINE_HEIGHT_PX] = 22.0;
+        clean[SMALL_BLOBS] = 0.2;
+        clean[LOSS_1024] = 12.0;
+
+        // Tier 0: confident clean large-text page routes to 768 + Safe.
+        assert_eq!(
+            choose_adaptive(&clean, &[1.0, 1.5], 1536.0, Some(Mode::W4)),
+            (768, Some(BlankPatchPrune::Safe))
+        );
+        // Tier 1: confident clean page at 1024 gets Aggressive pruning.
+        assert_eq!(
+            choose_adaptive(&clean, &[-0.2, 1.0], 1536.0, Some(Mode::W4)),
+            (1024, Some(BlankPatchPrune::Aggressive))
+        );
+        // Tier 2: borderline 1024 clean prose lands on 1280 + Aggressive.
+        assert_eq!(
+            choose_adaptive(&clean, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
+            (1280, Some(BlankPatchPrune::Aggressive))
+        );
+        // Landscape colorful slide skips 1280 and stays at 1536 Dense.
+        let mut slide = clean;
+        slide[ASPECT] = 1.33;
+        slide[SATURATION] = 24.0;
+        assert_eq!(
+            choose_adaptive(&slide, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
+            (CAP, None)
+        );
+        // Dense light-background formula/tiny-blob page keeps Safe halo pruning (never Aggressive),
+        // while dark/low-contrast scans stay 100% Dense.
+        let mut math = clean;
+        math[SMALL_BLOBS] = 1.4;
+        math[LOSS_1024] = 52.0;
+        assert_eq!(
+            choose_adaptive(&math, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
+            (1280, Some(BlankPatchPrune::Safe))
+        );
+        assert_eq!(
+            choose_adaptive(&math, &[-2.0, -1.0], 1536.0, Some(Mode::W4)),
+            (CAP, Some(BlankPatchPrune::Safe))
+        );
+        let mut dark = math;
+        dark[GRAY_MEAN] = 150.0;
+        assert_eq!(
+            choose_adaptive(&dark, &[-2.0, -1.0], 1536.0, Some(Mode::W4)),
+            (CAP, None)
+        );
+        // Safety net triggers even at CAP when adaptive pruning was applied.
+        let pruned_cap = Route {
+            max_dimension: CAP,
+            score_768: -2.0,
+            score_1024: -1.0,
+            line_height_px: 14.0,
+            statistics_ms: 5.0,
+            prune_patches: Some(BlankPatchPrune::Safe),
+            safety_net: None,
+        };
+        assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::Repetition));
+        assert!(!needs_rerun(&pruned_cap, crate::runner::FinishReason::Eos));
     }
 
     #[test]

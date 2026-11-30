@@ -182,12 +182,17 @@ pub struct GenerationOptions {
     /// default; the CLI turns it on when `--max-new-tokens` is omitted.
     #[serde(default)]
     pub fit_budget: bool,
-    /// Choose each page's maximum dimension (768, 1024 or 1536) with the
-    /// resolution router (`--max-dimension auto`); a routed page that stops by
-    /// repetition or length is rerun at 1536. Changes the output, so off by
-    /// default.
+    /// Choose each page's maximum dimension with the resolution router
+    /// (`--max-dimension auto` or `--max-dimension adaptive`); a routed or
+    /// adaptively pruned page that stops by repetition or length is rerun at
+    /// 1536. Changes the output, so off by default.
     #[serde(default)]
     pub route: bool,
+    /// Resolution routing policy when `route` is true (`standard` = `{768, 1024, 1536}`,
+    /// `adaptive` = `{768, 1024, 1280, 1536}` + per-page blank-patch pruning and
+    /// crop-first scale awareness).
+    #[serde(default)]
+    pub route_policy: crate::router::RoutePolicy,
     /// Cut the blank margins of each page after the processor's first resize,
     /// keeping this many pixels around the content
     /// (`preprocess::prepare_first_cropped`; `--crop-margins`): text keeps its
@@ -211,6 +216,7 @@ impl Default for GenerationOptions {
             max_new_tokens: 8192,
             fit_budget: false,
             route: false,
+            route_policy: crate::router::RoutePolicy::Standard,
             crop_margins: None,
             prune_patches: None,
         }
@@ -259,6 +265,27 @@ impl GenerationOptions {
         Self {
             max_dimension,
             route: false,
+            ..self.clone()
+        }
+    }
+    /// These options specialized to a computed router decision (fixed maximum
+    /// dimension plus any per-page blank-patch pruning chosen by the router).
+    pub fn at_route(&self, route: &crate::router::Route) -> Self {
+        Self {
+            max_dimension: route.max_dimension,
+            route: false,
+            prune_patches: route.prune_patches.or(self.prune_patches),
+            ..self.clone()
+        }
+    }
+    /// Clean full-resolution dense options at `router::CAP` without routing or
+    /// interior patch pruning (used by adaptive safety-net reruns and escalation).
+    pub fn dense_cap(&self) -> Self {
+        Self {
+            max_dimension: crate::router::CAP,
+            route: false,
+            route_policy: crate::router::RoutePolicy::Standard,
+            prune_patches: None,
             ..self.clone()
         }
     }
@@ -320,19 +347,23 @@ impl std::fmt::Display for DecodeThreads {
     }
 }
 
-/// `--max-dimension`: a fixed resolution cap in pixels, or `auto` for the
-/// resolution router.
+/// `--max-dimension`: a fixed resolution cap in pixels, `auto` for the
+/// standard `{768, 1024, 1536}` resolution router, or `adaptive` for the
+/// 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaxDimension {
     Fixed(u32),
     Auto,
+    Adaptive,
 }
 impl MaxDimension {
-    /// Set `options.max_dimension` and `options.route` from this choice.
+    /// Set `options.max_dimension`, `options.route`, and `options.route_policy`
+    /// from this choice.
     pub fn apply(self, options: &mut GenerationOptions) {
-        (options.max_dimension, options.route) = match self {
-            Self::Fixed(pixels) => (pixels, false),
-            Self::Auto => (crate::router::CAP, true),
+        (options.max_dimension, options.route, options.route_policy) = match self {
+            Self::Fixed(pixels) => (pixels, false, crate::router::RoutePolicy::Standard),
+            Self::Auto => (crate::router::CAP, true, crate::router::RoutePolicy::Standard),
+            Self::Adaptive => (crate::router::CAP, true, crate::router::RoutePolicy::Adaptive),
         };
     }
 }
@@ -342,16 +373,20 @@ impl std::str::FromStr for MaxDimension {
         if value.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
+        if value.eq_ignore_ascii_case("adaptive") {
+            return Ok(Self::Adaptive);
+        }
         value
             .parse::<u32>()
             .map(Self::Fixed)
-            .map_err(|_| format!("expected `auto` or a size in pixels, got `{value}`"))
+            .map_err(|_| format!("expected `auto`, `adaptive` or a size in pixels, got `{value}`"))
     }
 }
 impl std::fmt::Display for MaxDimension {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Auto => f.write_str("auto"),
+            Self::Adaptive => f.write_str("adaptive"),
             Self::Fixed(pixels) => write!(f, "{pixels}"),
         }
     }

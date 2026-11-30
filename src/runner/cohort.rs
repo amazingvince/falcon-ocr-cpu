@@ -14,7 +14,9 @@ use super::{
 use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_first_cropped_pruned},
+    preprocess::{
+        Crop, PreparedImage, decode_file, first_resize_rgb, prepare_first_cropped_pruned, prepare_resized_rgb_pruned,
+    },
     router::Route,
     trace::{NoTrace, PrefixedTrace, Trace},
 };
@@ -282,15 +284,23 @@ impl Runner {
         first_at: &dyn Fn(u32) -> Result<RgbImage>,
         options: &GenerationOptions,
     ) -> Result<(PreparedImage, Option<Planned>)> {
-        let (first, route) = if options.route {
-            let (first, route, capped) = self.plan_route(first_at)?;
-            (first, Some((route, capped)))
+        let (first, route, pre_crop) = if options.route {
+            let (first, route, capped, pre_crop) = self.plan_route(first_at, options)?;
+            (first, Some((route, capped)), pre_crop)
         } else {
-            (first_at(options.max_dimension)?, None)
+            (first_at(options.max_dimension)?, None, None)
         };
-        let prepared = prepare_first_cropped_pruned(&first, options.crop_margins, options.prune_patches)?;
-        let max_dimension = route.as_ref().map_or(options.max_dimension, |(r, _)| r.max_dimension);
-        validate_prepared_bounds(&prepared, &options.at(max_dimension))?;
+        let page_options = route
+            .as_ref()
+            .map_or_else(|| options.clone(), |(r, _)| options.at_route(r));
+        let prepared = match pre_crop {
+            Some(crop) => PreparedImage {
+                crop: Some(crop),
+                ..prepare_resized_rgb_pruned(&first, page_options.prune_patches)?
+            },
+            None => prepare_first_cropped_pruned(&first, page_options.crop_margins, page_options.prune_patches)?,
+        };
+        validate_prepared_bounds(&prepared, &page_options)?;
         Ok((prepared, route))
     }
 
@@ -520,12 +530,11 @@ pub(super) struct PreparedPage {
     pub(super) route: Option<Planned>,
 }
 impl PreparedPage {
-    /// `options` at the maximum dimension this page runs at.
+    /// `options` specialized to the resolution and pruning tier this page runs at.
     pub(super) fn options(&self, options: &GenerationOptions) -> GenerationOptions {
-        options.at(self
-            .route
+        self.route
             .as_ref()
-            .map_or(options.max_dimension, |(route, _)| route.max_dimension))
+            .map_or_else(|| options.clone(), |(route, _)| options.at_route(route))
     }
 }
 struct BatchState {

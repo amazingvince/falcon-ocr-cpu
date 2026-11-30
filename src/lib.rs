@@ -54,7 +54,8 @@ pub use config::{
     ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning, WeightLayout,
 };
 pub use model::{Model, WeightsSource};
-pub use runner::{FinishReason, OcrResult, Pipeline, Runner, Timings};
+pub use router::RoutePolicy;
+pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Runner, Timings};
 pub use tune::TuneReport;
 
 /// Weight and KV-cache storage profiles and integer codecs.

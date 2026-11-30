@@ -85,6 +85,43 @@ pub struct Pipeline {
     pub prefill_threads: Option<usize>,
 }
 
+/// Configuration for [`Runner::recognize_files_adaptive`]: combines overlapped
+/// prefill/decode pipelining with 4-tier `{768, 1024, 1280, 1536}` resolution
+/// routing, crop-first margin trimming, per-page blank-patch pruning, and a
+/// dense 1536 safety-net retry on repetition or length stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptivePipeline {
+    /// Prefill/decode overlap configuration (`--prefill-threads`).
+    pub pipeline: Pipeline,
+    /// Blank margin padding kept around detected page content before routing
+    /// and downscaling (`Some(24)` by default; `None` disables margin cropping).
+    pub crop_margins: Option<u32>,
+}
+
+impl Default for AdaptivePipeline {
+    fn default() -> Self {
+        Self {
+            pipeline: Pipeline::default(),
+            crop_margins: Some(24),
+        }
+    }
+}
+
+impl AdaptivePipeline {
+    /// Apply this adaptive pipeline's routing and margin-crop settings onto
+    /// base [`GenerationOptions`]. An explicit `prune_patches` on `base` is
+    /// respected; otherwise the adaptive router selects per-page pruning.
+    pub fn apply(&self, base: &GenerationOptions) -> GenerationOptions {
+        GenerationOptions {
+            max_dimension: crate::router::CAP,
+            route: true,
+            route_policy: crate::router::RoutePolicy::Adaptive,
+            crop_margins: base.crop_margins.or(self.crop_margins),
+            ..base.clone()
+        }
+    }
+}
+
 /// The second pool of a run, decided once the decode team's size is
 /// settled: the pool, or `None` when there is none (pages then prefill
 /// between decodes).
@@ -111,6 +148,23 @@ struct Staged {
 }
 
 impl Runner {
+    /// Unified high-throughput adaptive OCR pipeline: routes every page to its
+    /// best `{768, 1024, 1280, 1536}` resolution and per-page blank-patch
+    /// pruning tier (`Safe`, `Aggressive`, or dense) using crop-first margin
+    /// trimming and optical density guards, overlaps prefetch/prefill with
+    /// batched speculative decoding, and automatically retries any repetition
+    /// or length stop at full dense `1536`.
+    pub fn recognize_files_adaptive<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        adaptive: &AdaptivePipeline,
+        on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let routed = adaptive.apply(options);
+        self.recognize_files_pipelined(paths, &routed, &adaptive.pipeline, on_page)
+    }
+
     /// [`Runner::recognize_files_streaming`] with the page pipeline: the next
     /// pages are read and prepared on a prefetch thread, and the next page's
     /// prefill overlaps the current page's decode on a second pool (see the

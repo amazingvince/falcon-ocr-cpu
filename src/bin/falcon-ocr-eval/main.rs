@@ -602,10 +602,7 @@ fn main() -> Result<()> {
                 max_new_tokens,
                 max_dimension,
                 min_dimension: 64,
-                fit_budget: false,
-                route: false,
-                crop_margins: None,
-                prune_patches: None,
+                ..GenerationOptions::default()
             };
             for image in &images {
                 let t = Instant::now();
@@ -672,10 +669,7 @@ fn main() -> Result<()> {
                     max_new_tokens: teacher.len(),
                     max_dimension,
                     min_dimension,
-                    fit_budget: false,
-                    route: false,
-                    crop_margins: None,
-                    prune_patches: None,
+                    ..GenerationOptions::default()
                 };
                 let mut agreement = Agreement {
                     dump: dump_topk.as_ref().map(|_| Vec::new()),

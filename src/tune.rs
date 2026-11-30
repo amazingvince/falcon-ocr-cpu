@@ -330,10 +330,13 @@ impl Tuner {
             .max_by_key(|(rows, per)| (per.iter().map(Vec::len).sum::<usize>(), usize::MAX - *rows));
         match shared {
             Some((_, per)) => per,
+            // When variable-row speculative steps never repeat one exact row
+            // count across every candidate, compare per-row step time so a
+            // candidate that verified fewer tree rows cannot win artificially.
             None => self
                 .samples
                 .iter()
-                .map(|s| s.iter().map(|(_, ms)| *ms).collect())
+                .map(|s| s.iter().map(|&(rows, ms)| ms / rows.max(1) as f64).collect())
                 .collect(),
         }
     }
@@ -588,5 +591,22 @@ mod tests {
         assert_eq!(pipeline_reserve(&[2], 2), None);
         assert_eq!(pipeline_reserve(&[2, 3], 3), Some(1));
         assert_eq!(Tuner::new(vec![1], 0).with_reserve(Some(0)).team_sizes(), [1]);
+    }
+
+    #[test]
+    fn variable_speculative_row_counts_normalize_per_row_when_no_exact_count_is_shared() {
+        // Candidate 0 (8 threads) only measures small tree batches (rows=5, 2.0 ms/row = 10 ms),
+        // while candidate 1 (16 threads) only measures large tree batches (rows=16, 1.0 ms/row = 16 ms).
+        // Without per-row normalization, raw ms (10 < 16) would pick the slower 8-thread team.
+        let mut tuner = Tuner::new(vec![8, 16], 0);
+        for _ in 0..WARMUP {
+            tuner.record(0, 20.0, 10);
+        }
+        while tuner.chosen().is_none() {
+            let idx = tuner.current();
+            let (rows, ms) = if idx == 0 { (5, 10.0) } else { (16, 16.0) };
+            tuner.record(idx, ms, rows);
+        }
+        assert_eq!(tuner.chosen(), Some(16));
     }
 }

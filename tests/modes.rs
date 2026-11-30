@@ -93,10 +93,7 @@ fn options(max_new_tokens: usize) -> GenerationOptions {
         max_new_tokens,
         min_dimension: 64,
         max_dimension: 1536,
-        fit_budget: false,
-        route: false,
-        crop_margins: None,
-        prune_patches: None,
+        ..GenerationOptions::default()
     }
 }
 
@@ -181,10 +178,7 @@ fn exact_mode_under_the_automatic_config_matches_the_gpu_smoke_tokens() {
                 max_dimension: metadata["max_dimension"].as_u64().unwrap() as u32,
                 min_dimension: metadata["min_dimension"].as_u64().unwrap() as u32,
                 max_new_tokens: metadata["max_new_tokens"].as_u64().unwrap() as usize,
-                fit_budget: false,
-                route: false,
-                crop_margins: None,
-                prune_patches: None,
+                ..GenerationOptions::default()
             },
         )
         .unwrap();
@@ -222,10 +216,7 @@ fn near_exact_and_fast_reproduce_the_recorded_journal_tokens() {
                     max_new_tokens: fixture.max_new_tokens,
                     min_dimension: fixture.min_dimension,
                     max_dimension: fixture.max_dimension,
-                    fit_budget: false,
-                    route: false,
-                    crop_margins: None,
-                    prune_patches: None,
+                    ..GenerationOptions::default()
                 },
             )
             .unwrap();

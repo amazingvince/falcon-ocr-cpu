@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use falcon_ocr::{
-    CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig, WeightLayout,
+    AdaptivePipeline, CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
+    WeightLayout,
     auto::{ModelRequest, WeightsPlan, load_model, model_files_dir, resolve_weights, with_default_draft_head},
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
@@ -133,11 +134,17 @@ enum Command {
         /// longer side at --max-dimension.
         #[arg(long, default_value_t = 64)]
         min_dimension: u32,
-        /// Resolution cap in pixels, or `auto`: the resolution router picks
-        /// 768, 1024 or 1536 per page (fast mode; changes the output) and
-        /// reruns a routed page at 1536 if it loops or hits the length limit.
+        /// Resolution cap in pixels, `auto` (standard 3-tier `{768, 1024, 1536}`
+        /// router), or `adaptive` (4-tier `{768, 1024, 1280, 1536}` resolution +
+        /// per-page blank-patch pruning router with crop-first scale awareness).
+        /// Routed pages rerun at dense 1536 on repetition or length stops.
         #[arg(long, default_value = "1536")]
         max_dimension: MaxDimension,
+        /// Adaptive throughput pipeline: enables `--max-dimension adaptive`,
+        /// `--crop-margins=24` (unless `--crop-margins` was given), and
+        /// `--pipeline` overlapped prefill/decode in one flag.
+        #[arg(long)]
+        adaptive: bool,
         /// Cut blank page margins after the first resize, keeping PAD pixels
         /// around the content: `--crop-margins` keeps 24, `--crop-margins=PAD`
         /// (with `=`) sets PAD. Fewer image tokens, text at the same size.
@@ -176,16 +183,16 @@ enum Command {
         /// decode (tokens unchanged).
         #[arg(long)]
         pipeline: bool,
-        /// Threads that prefill the next page with --pipeline, at most
+        /// Threads that prefill the next page with --pipeline or --adaptive, at most
         /// --threads [default: --threads minus the decode team, an automatic
         /// team then taking at most half of 3 or more --threads; when that
         /// leaves fewer than 2, pages prefill between decodes instead]. Given
         /// explicitly, it leaves an automatic team unlimited.
-        #[arg(long, requires = "pipeline")]
+        #[arg(long)]
         prefill_threads: Option<usize>,
-        /// Reread fast-mode pages that the repetition stop ended with the
-        /// near-exact model (loaded when first needed; the packed near-exact
-        /// file, else the checkpoint).
+        /// Reread fast-mode or w4-mode pages that the repetition stop ended
+        /// with the near-exact model (loaded when first needed; the packed
+        /// near-exact file, else the checkpoint).
         #[arg(long)]
         escalate: bool,
         /// Print a one-line progress update to stderr after each completed
@@ -365,11 +372,12 @@ impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`) and `--pipeline`; `None`
 /// for other commands.
-fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline>)> {
+fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline>, Option<AdaptivePipeline>)> {
     let Command::Run {
         max_new_tokens,
         min_dimension,
         max_dimension,
+        adaptive,
         crop_margins,
         prune_patches,
         pipeline,
@@ -389,10 +397,20 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         ..GenerationOptions::default()
     };
     max_dimension.apply(&mut options);
+    if *adaptive {
+        let adaptive_cfg = AdaptivePipeline {
+            pipeline: Pipeline {
+                prefill_threads: *prefill_threads,
+            },
+            crop_margins: crop_margins.or(Some(24)),
+        };
+        let options = adaptive_cfg.apply(&options);
+        return Some((options, Some(adaptive_cfg.pipeline), Some(adaptive_cfg)));
+    }
     let pipeline = pipeline.then_some(Pipeline {
         prefill_threads: *prefill_threads,
     });
-    Some((options, pipeline))
+    Some((options, pipeline, None))
 }
 
 /// A `run` command checked before the model loads: its options and inputs.
@@ -405,6 +423,7 @@ struct RunJob {
     resume: bool,
     keep_going: bool,
     pipeline: Option<Pipeline>,
+    adaptive: Option<AdaptivePipeline>,
     escalate: bool,
     progress: bool,
 }
@@ -415,7 +434,7 @@ impl RunJob {
     /// successful record) is a readable PNG or JPEG file. Nothing is written.
     fn new(command: &Command, config: &RunnerConfig) -> Result<Option<Self>> {
         let (
-            Some((options, pipeline)),
+            Some((options, pipeline, adaptive)),
             Command::Run {
                 images,
                 list,
@@ -439,6 +458,10 @@ impl RunJob {
             0 => falcon_ocr::cpu::logical_cpus(),
             threads => threads,
         };
+        ensure!(
+            prefill_threads.is_none() || pipeline.is_some(),
+            "--prefill-threads requires --pipeline or --adaptive"
+        );
         ensure!(
             prefill_threads.is_none_or(|prefill| (1..=threads).contains(&prefill)),
             "--prefill-threads must be 1..={threads}, the runner's threads"
@@ -527,6 +550,7 @@ impl RunJob {
             resume: *resume,
             keep_going: *keep_going,
             pipeline,
+            adaptive,
             escalate: *escalate,
             progress: *progress,
         }))
@@ -603,15 +627,16 @@ impl RunJob {
                 let Some(escalation) = escalation.as_mut().filter(|_| escalate::needs_escalation(&result)) else {
                     return result;
                 };
+                let mode_label = result.mode.map_or("primary", Mode::label);
                 note!(
-                    "page {page} ({}): the repetition stop ended it in fast mode after {} tokens; rereading it in near-exact mode",
+                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it in near-exact mode",
                     path.display(),
                     result.output_tokens
                 );
                 let result = escalation.escalate(path, options, result);
                 match &result.escalation_error {
                     Some(error) => note!(
-                        "warning: page {page} ({}): kept the fast-mode result: {error}",
+                        "warning: page {page} ({}): kept the {mode_label}-mode result: {error}",
                         path.display()
                     ),
                     None => print_tuning(&result),
@@ -667,9 +692,10 @@ impl RunJob {
                 ControlFlow::Continue,
             )
         };
-        match &self.pipeline {
-            Some(pipeline) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page)?,
-            None => runner.recognize_files_streaming(&paths, options, on_page)?,
+        match (&self.adaptive, &self.pipeline) {
+            (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page)?,
+            (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page)?,
+            (None, None) => runner.recognize_files_streaming(&paths, options, on_page)?,
         }
         summary.seconds = started.elapsed().as_secs_f64();
         summary.not_run = todo.len() - summary.done - summary.failed;
@@ -693,15 +719,15 @@ fn print_tuning(result: &OcrResult) {
 /// primary model (reads no tensors).
 fn escalation_weights(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     match plan.mode {
-        Some(Mode::Fast) => {}
+        Some(Mode::Fast | Mode::W4) => {}
         Some(mode) => bail!(
-            "--escalate rereads fast-mode pages in near-exact mode; this run is {} already",
+            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
             mode.label()
         ),
         // A research profile (`--kv-cache` other than the mode's own) is
         // compared with, not replaced by, the near-exact model.
         None => bail!(
-            "--escalate rereads fast-mode pages in near-exact mode; this run is the research profile {}",
+            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is the research profile {}",
             plan.profile.label()
         ),
     }
@@ -774,7 +800,7 @@ mod tests {
             "--prefill-threads",
             "1",
         ]);
-        let (options, pipeline) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
         assert_eq!(
             (options.max_new_tokens, options.fit_budget, options.min_dimension),
             (24, false, 32)
@@ -787,25 +813,50 @@ mod tests {
                 prefill_threads: Some(1)
             })
         );
+        assert_eq!(adaptive, None);
         let config = runner_config(&cli).unwrap();
         assert_eq!((config.batch_size, config.decode_threads), (3, DecodeThreads::Fixed(1)));
         // Defaults: the fitted budget, no crop, no pipeline, one page at a time.
         let cli = parse(&["run", "page.png", "--max-dimension", "1024"]);
-        let (options, pipeline) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
         assert_eq!((options.max_new_tokens, options.fit_budget), (8192, true));
         assert_eq!(
             (options.max_dimension, options.route, options.crop_margins),
             (1024, false, None)
         );
         assert_eq!(pipeline, None);
+        assert_eq!(adaptive, None);
         assert_eq!(runner_config(&cli).unwrap().batch_size, 1);
         // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
         // second pool from the decode team; --progress toggles per-page updates.
         let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
-        let (options, pipeline) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
         assert_eq!(options.crop_margins, Some(24));
         assert_eq!(pipeline, Some(Pipeline::default()));
+        assert_eq!(adaptive, None);
         assert!(matches!(cli.command, Command::Run { progress: true, .. }));
+        // --adaptive enables adaptive routing, crop-margins=24, and pipelined prefill.
+        let cli = parse(&["run", "page.png", "--adaptive", "--prefill-threads", "4"]);
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
+        assert_eq!(options.max_dimension, 1536);
+        assert!(options.route);
+        assert_eq!(options.route_policy, falcon_ocr::RoutePolicy::Adaptive);
+        assert_eq!(options.crop_margins, Some(24));
+        assert_eq!(
+            pipeline,
+            Some(Pipeline {
+                prefill_threads: Some(4)
+            })
+        );
+        assert_eq!(
+            adaptive,
+            Some(AdaptivePipeline {
+                pipeline: Pipeline {
+                    prefill_threads: Some(4)
+                },
+                crop_margins: Some(24),
+            })
+        );
         assert!(run_settings(&parse(&["doctor"]).command).is_none());
     }
 }

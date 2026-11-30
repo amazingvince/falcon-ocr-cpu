@@ -497,7 +497,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                         runner.config.weight_layout,
                         self.screen,
                     )?;
-                    team.record(started.elapsed().as_secs_f64() * 1000.0, pages.len());
+                    team.record(started.elapsed().as_secs_f64() * 1000.0, total_rows);
                     let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                     for (r, slot) in predicted[..total_rows].iter_mut().enumerate() {
                         *slot = select(&next, r, runner.model.config.vocab_size)?;
