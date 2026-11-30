@@ -87,7 +87,7 @@ class DraftHead(nn.Module):
 
     @staticmethod
     def _norm(x):
-        return F.rms_norm(x, (x.shape[-1],))
+        return F.rms_norm(x.float(), (x.shape[-1],), eps=torch.finfo(torch.float32).eps).to(x.dtype)
 
     @torch.no_grad()
     def factorize_head(self, rank: int):
@@ -157,7 +157,18 @@ class DraftHead(nn.Module):
         return h, self.head(self.norm(h))
 
 
-def unroll(model: DraftHead, text_feats, tokens, image_feats, start, width, steps):
+def q8_prefix_row(x):
+    """Per-head Q8 as stored by the Rust drafter, with straight-through gradients."""
+    with torch.no_grad():
+        row = x.float()
+        maximum = row.abs().amax(dim=-1, keepdim=True)
+        scaled = row * torch.where(maximum > 0, 127.0 / maximum, 0.0)
+        codes = (scaled.abs() + 0.5).floor().copysign(scaled).clamp(-127, 127)
+        quantized = (codes * (maximum / 127.0)).to(x.dtype)
+    return quantized + (x - x.detach())
+
+
+def unroll(model: DraftHead, text_feats, tokens, image_feats, start, width, steps, *, q8_prefix=False):
     """Training-time test over bases [start, start+width). text_feats (n, 3*DIM)
     for bases 0..n-1, tokens (n + steps,) with y_i at index i (padded with -1).
     Returns logits per step (width, V) and the target token ids per step."""
@@ -169,6 +180,9 @@ def unroll(model: DraftHead, text_feats, tokens, image_feats, start, width, step
     base_tokens = tokens[:end].clamp(min=0)
     pos = torch.arange(end, device=device)
     _, k1, v1, _ = model.step(base_hidden, base_tokens, pos, None, None, None, None)
+    if q8_prefix:
+        # Rust stores one scale per verified KV head. In-flight branch KV stays FP32.
+        k1, v1 = q8_prefix_row(k1), q8_prefix_row(v1)
     window = torch.arange(start, end, device=device)
     hidden = base_hidden[start:end]
     keys, values = [k1], [v1]
