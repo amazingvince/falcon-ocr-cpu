@@ -198,6 +198,10 @@ pub struct GenerationOptions {
     /// smallest size: a larger one never crops.
     #[serde(default)]
     pub crop_margins: Option<u32>,
+    /// Opt-in pruning of uniform blank-background interior 16x16 patches while
+    /// preserving each kept patch's exact 2D spatial RoPE coordinate (`--prune-patches`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_patches: Option<crate::preprocess::BlankPatchPrune>,
 }
 impl Default for GenerationOptions {
     fn default() -> Self {
@@ -208,6 +212,7 @@ impl Default for GenerationOptions {
             fit_budget: false,
             route: false,
             crop_margins: None,
+            prune_patches: None,
         }
     }
 }

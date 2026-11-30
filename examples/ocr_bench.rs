@@ -140,6 +140,7 @@ fn main() -> Result<()> {
         fit_budget: false,
         route: false,
         crop_margins: None,
+        prune_patches: None,
     };
     options.validate()?;
     let start = Instant::now();

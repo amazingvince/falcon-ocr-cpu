@@ -145,6 +145,11 @@ enum Command {
         /// its crop (docs/MODES.md).
         #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
         crop_margins: Option<u32>,
+        /// Prune uniform blank-background interior 16x16 patches while keeping
+        /// exact 2D spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
+        /// `aggressive` = no halo + stride-3 anchor). Off by default.
+        #[arg(long, value_enum)]
+        prune_patches: Option<PrunePatchesArg>,
         /// Print each page's text instead of its JSON record (with --output,
         /// the records still go to the file, and the run goes on if stdout
         /// closes).
@@ -342,6 +347,21 @@ fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
     })
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PrunePatchesArg {
+    Safe,
+    Aggressive,
+}
+
+impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
+    fn from(arg: PrunePatchesArg) -> Self {
+        match arg {
+            PrunePatchesArg::Safe => Self::Safe,
+            PrunePatchesArg::Aggressive => Self::Aggressive,
+        }
+    }
+}
+
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`) and `--pipeline`; `None`
 /// for other commands.
@@ -351,6 +371,7 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         min_dimension,
         max_dimension,
         crop_margins,
+        prune_patches,
         pipeline,
         prefill_threads,
         ..
@@ -364,6 +385,7 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         // Without an explicit cap, long pages get what the context leaves.
         fit_budget: max_new_tokens.is_none(),
         crop_margins: *crop_margins,
+        prune_patches: prune_patches.map(Into::into),
         ..GenerationOptions::default()
     };
     max_dimension.apply(&mut options);

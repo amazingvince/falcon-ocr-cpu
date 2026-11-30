@@ -11,11 +11,35 @@ mod resample;
 
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub use crop::{Crop, margin_crop, prepare_first_cropped};
+pub use crop::{Crop, margin_crop, prepare_first_cropped, prepare_first_cropped_pruned};
 pub(crate) use resample::{Filter, resize_gray};
 use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
+
+/// Opt-in pruning of uniform blank-background interior 16x16 patches while
+/// preserving every kept patch's exact original 2D spatial RoPE coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlankPatchPrune {
+    /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`),
+    /// an 8-connected 1-patch (16 px) safety halo around ink, and a stride-4 spatial anchor grid.
+    Safe,
+    /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`)
+    /// plus a stride-3 spatial anchor grid (no halo).
+    Aggressive,
+}
+
+impl BlankPatchPrune {
+    /// CLI flag value string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Aggressive => "aggressive",
+        }
+    }
+}
 
 /// Side length in pixels of a square image patch.
 pub const PATCH_SIZE: usize = 16;
@@ -324,6 +348,94 @@ fn jpeg_frame(bytes: &[u8]) -> Result<usize> {
 }
 
 fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
+    prepare_resized_rgb_pruned(first, None)
+}
+
+fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPatchPrune) -> Option<Vec<bool>> {
+    let gw = width / PATCH_SIZE;
+    let gh = height / PATCH_SIZE;
+    let n_patches = gw * gh;
+    if n_patches == 0 {
+        return None;
+    }
+    let mut histogram = [0u64; 256];
+    for pixel in raw.chunks_exact(3) {
+        histogram[luma(pixel) as usize] += 1;
+    }
+    let rank = (width as u64 * height as u64) * 9 / 10;
+    let mut below = 0u64;
+    let bg = histogram.iter().position(|&c| {
+        below += c;
+        below > rank
+    })? as u8;
+    if bg < 160 {
+        return None;
+    }
+    const DELTA: u8 = 24;
+    let dark_thresh = bg.saturating_sub(DELTA);
+    let mut ink = vec![false; n_patches];
+    for py in 0..gh {
+        for px in 0..gw {
+            let mut min_v = 255u8;
+            let mut max_v = 0u8;
+            for y in 0..PATCH_SIZE {
+                let row_start = ((py * PATCH_SIZE + y) * width + px * PATCH_SIZE) * 3;
+                for pixel in raw[row_start..row_start + PATCH_SIZE * 3].chunks_exact(3) {
+                    let v = luma(pixel);
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+            }
+            if min_v <= dark_thresh || max_v.saturating_sub(min_v) >= DELTA {
+                ink[py * gw + px] = true;
+            }
+        }
+    }
+    let (halo, stride) = match mode {
+        BlankPatchPrune::Safe => (1usize, 4usize),
+        BlankPatchPrune::Aggressive => (0usize, 3usize),
+    };
+    let mut keep = if halo == 0 {
+        ink
+    } else {
+        let mut out = ink.clone();
+        for py in 0..gh {
+            for px in 0..gw {
+                if !ink[py * gw + px] {
+                    continue;
+                }
+                let y0 = py.saturating_sub(halo);
+                let y1 = (py + halo + 1).min(gh);
+                let x0 = px.saturating_sub(halo);
+                let x1 = (px + halo + 1).min(gw);
+                for ny in y0..y1 {
+                    for nx in x0..x1 {
+                        out[ny * gw + nx] = true;
+                    }
+                }
+            }
+        }
+        out
+    };
+    if stride > 0 {
+        for py in (0..gh).step_by(stride) {
+            for px in (0..gw).step_by(stride) {
+                keep[py * gw + px] = true;
+            }
+        }
+    }
+    let kept = keep.iter().filter(|&&k| k).count();
+    if kept == n_patches || kept * 100 < n_patches * 15 {
+        return None;
+    }
+    Some(keep)
+}
+
+pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPatchPrune>) -> Result<PreparedImage> {
     let (first_width, first_height) = first.dimensions();
     let (final_width, final_height) = aligned_dimensions(first_width, first_height)?;
     let resized = resize_bicubic(first, final_width, final_height);
@@ -338,10 +450,26 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
         let scaled = (v as f64 * (1.0 / 255.0)) as f32;
         (scaled - 0.5_f32) / 0.5_f32
     });
-    let mut patches = Vec::with_capacity(width * height * 3);
     let raw = resized.as_raw();
-    for patch_y in 0..grid_height {
-        for patch_x in 0..grid_width {
+    let keep = prune.and_then(|mode| blank_patch_keep_mask(raw, width, height, mode));
+    let kept_count = keep
+        .as_ref()
+        .map_or(grid_width * grid_height, |m| m.iter().filter(|&&k| k).count());
+
+    let xlim = (grid_width as f32 / grid_height as f32).sqrt();
+    let ylim = (grid_height as f32 / grid_width as f32).sqrt();
+    let xpos = torch_linspace(-xlim, xlim, grid_width);
+    let ypos = torch_linspace(-ylim, ylim, grid_height);
+
+    let mut patches = Vec::with_capacity(kept_count * PATCH_VALUES);
+    let mut positions_hw = Vec::with_capacity(kept_count);
+    for (patch_y, &h) in ypos.iter().enumerate() {
+        for (patch_x, &w) in xpos.iter().enumerate() {
+            if let Some(mask) = &keep
+                && !mask[patch_y * grid_width + patch_x]
+            {
+                continue;
+            }
             for y in 0..PATCH_SIZE {
                 let start = ((patch_y * PATCH_SIZE + y) * width + patch_x * PATCH_SIZE) * 3;
                 patches.extend(
@@ -350,16 +478,6 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
                         .map(|&v| normalized[v as usize]),
                 );
             }
-        }
-    }
-
-    let xlim = (grid_width as f32 / grid_height as f32).sqrt();
-    let ylim = (grid_height as f32 / grid_width as f32).sqrt();
-    let xpos = torch_linspace(-xlim, xlim, grid_width);
-    let ypos = torch_linspace(-ylim, ylim, grid_height);
-    let mut positions_hw = Vec::with_capacity(grid_width * grid_height);
-    for &h in &ypos {
-        for &w in &xpos {
             positions_hw.push([h, w]);
         }
     }
@@ -743,5 +861,37 @@ mod tests {
         }
         assert_eq!(prepared.positions_hw[0], [-1.0, -1.0]);
         assert_eq!(prepared.positions_hw[15], [1.0, 1.0]);
+    }
+
+    #[test]
+    fn blank_patch_pruning_drops_white_patches_and_keeps_exact_coordinates() {
+        // 256x256 white page (16x16 patches) with a 2-line ink band in the upper half
+        let mut img = RgbImage::from_pixel(256, 256, image::Rgb([255, 255, 255]));
+        for y in 36..52 {
+            for x in 16..240 {
+                img.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        for y in 100..116 {
+            for x in 16..240 {
+                img.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        let full = prepare_resized_rgb_pruned(&img, None).unwrap();
+        let safe = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Safe)).unwrap();
+        let aggr = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Aggressive)).unwrap();
+        assert_eq!(full.positions_hw.len(), 256);
+        assert!(safe.positions_hw.len() < full.positions_hw.len());
+        assert!(aggr.positions_hw.len() < safe.positions_hw.len());
+        assert_eq!(safe.patches.len(), safe.positions_hw.len() * PATCH_VALUES);
+        assert_eq!(aggr.patches.len(), aggr.positions_hw.len() * PATCH_VALUES);
+        // Every kept coordinate must match the exact coordinate in `full`
+        for pos in &safe.positions_hw {
+            assert!(full.positions_hw.contains(pos), "coordinate drifted: {pos:?}");
+        }
+        // Dark background page must remain untouched
+        let dark = RgbImage::from_pixel(256, 256, image::Rgb([40, 40, 40]));
+        let dark_pruned = prepare_resized_rgb_pruned(&dark, Some(BlankPatchPrune::Safe)).unwrap();
+        assert_eq!(dark_pruned.positions_hw.len(), 256);
     }
 }

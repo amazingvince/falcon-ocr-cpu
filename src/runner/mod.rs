@@ -2,7 +2,7 @@
 use crate::{
     config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_first_cropped},
+    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_first_cropped_pruned},
     router::{self, Route, RoutedAttempt},
     tokenizer::OcrTokenizer,
     trace::{NoTrace, PrefixedTrace, Trace},
@@ -574,7 +574,7 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
-        let prepared = prepare_first_cropped(&first, options.crop_margins)?;
+        let prepared = prepare_first_cropped_pruned(&first, options.crop_margins, options.prune_patches)?;
         drop(first);
         validate_prepared_bounds(&prepared, options)?;
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
@@ -997,6 +997,7 @@ mod tests {
             fit_budget: false,
             route: false,
             crop_margins: None,
+            prune_patches: None,
         };
         options.validate().unwrap();
         let prepared = prepare_rgb(&RgbImage::new(33, 49), 16, 32).unwrap();

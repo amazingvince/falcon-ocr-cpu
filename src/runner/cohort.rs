@@ -14,7 +14,7 @@ use super::{
 use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_first_cropped},
+    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_first_cropped_pruned},
     router::Route,
     trace::{NoTrace, PrefixedTrace, Trace},
 };
@@ -288,7 +288,7 @@ impl Runner {
         } else {
             (first_at(options.max_dimension)?, None)
         };
-        let prepared = prepare_first_cropped(&first, options.crop_margins)?;
+        let prepared = prepare_first_cropped_pruned(&first, options.crop_margins, options.prune_patches)?;
         let max_dimension = route.as_ref().map_or(options.max_dimension, |(r, _)| r.max_dimension);
         validate_prepared_bounds(&prepared, &options.at(max_dimension))?;
         Ok((prepared, route))

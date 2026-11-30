@@ -96,6 +96,7 @@ fn options(max_new_tokens: usize) -> GenerationOptions {
         fit_budget: false,
         route: false,
         crop_margins: None,
+        prune_patches: None,
     }
 }
 
@@ -183,6 +184,7 @@ fn exact_mode_under_the_automatic_config_matches_the_gpu_smoke_tokens() {
                 fit_budget: false,
                 route: false,
                 crop_margins: None,
+        prune_patches: None,
             },
         )
         .unwrap();
@@ -223,6 +225,7 @@ fn near_exact_and_fast_reproduce_the_recorded_journal_tokens() {
                     fit_budget: false,
                     route: false,
                     crop_margins: None,
+        prune_patches: None,
                 },
             )
             .unwrap();

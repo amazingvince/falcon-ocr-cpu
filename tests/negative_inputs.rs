@@ -34,6 +34,7 @@ fn invalid_options() -> Vec<(&'static str, GenerationOptions, &'static str)> {
         fit_budget: false,
         route: false,
         crop_margins: None,
+        prune_patches: None,
     };
     vec![
         (
@@ -419,6 +420,7 @@ fn public_runner_errors_and_empty_collections_do_not_generate() {
         fit_budget: false,
         route: false,
         crop_margins: None,
+        prune_patches: None,
     };
     let no_images: &[RgbImage] = &[];
     let no_files: &[PathBuf] = &[];

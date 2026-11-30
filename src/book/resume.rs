@@ -12,12 +12,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{GenerationOptions, Mode};
+use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune};
 
 /// The generation options a record's page was asked to run with (its
 /// `options`) that change the output: the output cap and whether it is
-/// fitted to the context, the image size bounds, routing and the margin
-/// crop.
+/// fitted to the context, the image size bounds, routing, the margin
+/// crop and blank-patch pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Settings {
     pub max_new_tokens: usize,
@@ -26,6 +26,7 @@ pub struct Settings {
     pub max_dimension: u32,
     pub route: bool,
     pub crop_margins: Option<u32>,
+    pub prune_patches: Option<BlankPatchPrune>,
 }
 
 impl From<&GenerationOptions> for Settings {
@@ -37,6 +38,7 @@ impl From<&GenerationOptions> for Settings {
             max_dimension: options.max_dimension,
             route: options.route,
             crop_margins: options.crop_margins,
+            prune_patches: options.prune_patches,
         }
     }
 }
@@ -60,6 +62,9 @@ impl Settings {
         }
         if let Some(pad) = self.crop_margins {
             flags.push(format!("--crop-margins={pad}"));
+        }
+        if let Some(mode) = self.prune_patches {
+            flags.push(format!("--prune-patches {}", mode.as_str()));
         }
         flags
     }

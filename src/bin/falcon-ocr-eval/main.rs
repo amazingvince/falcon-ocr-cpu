@@ -605,6 +605,7 @@ fn main() -> Result<()> {
                 fit_budget: false,
                 route: false,
                 crop_margins: None,
+                prune_patches: None,
             };
             for image in &images {
                 let t = Instant::now();
@@ -674,6 +675,7 @@ fn main() -> Result<()> {
                     fit_budget: false,
                     route: false,
                     crop_margins: None,
+                prune_patches: None,
                 };
                 let mut agreement = Agreement {
                     dump: dump_topk.as_ref().map(|_| Vec::new()),
