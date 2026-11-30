@@ -437,9 +437,12 @@ mod tests {
             assert_eq!(threads(), 3);
             drop(g_a);
             drop(team_a);
+            assert_eq!(threads(), 3);
             drop(g_b);
         }
-        assert_ne!(threads(), 3);
+        assert_eq!(ACTIVE_SIZE.with(Cell::get), 0);
+        assert!(ACTIVE.with(|s| s.borrow().is_empty()));
+        assert_eq!(threads(), rayon::current_num_threads().max(1));
 
         // Even if a guard is forgotten and its Team is dropped, `for_each` falls
         // back cleanly through the live `Arc<Shared>` (`stop == true`) without UB.
