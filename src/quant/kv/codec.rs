@@ -1,4 +1,7 @@
-//! Scalar quantization of the split cache: BF16 scales, 8- and 16-bit codes.
+//! Scalar and SIMD block quantization of the split cache: BF16 scales,
+//! 4-, 8- and 16-bit codes.
+use anyhow::ensure;
+
 use super::rotation::{BLOCK, Block};
 
 /// Allocate zeroed KV tail storage, returning an error if allocation fails.
@@ -32,6 +35,20 @@ pub(super) fn q16_scale_of_max(max: f32) -> f32 {
         0.0
     } else {
         ((max as f64 / 32767.0) as f32).max(f32::from_bits(1))
+    }
+}
+
+/// The 4-bit step of `values`: their absmax over 7, at least the smallest
+/// subnormal unless every value is 0.
+fn q4_scale(values: &[f32]) -> f32 {
+    q4_scale_of_max(values.iter().fold(0.0_f32, |a, &b| a.max(b.abs())))
+}
+
+fn q4_scale_of_max(max: f32) -> f32 {
+    if max == 0.0 {
+        0.0
+    } else {
+        ((max as f64 / 7.0) as f32).max(f32::from_bits(1))
     }
 }
 
@@ -107,12 +124,85 @@ unsafe fn absmax32_avx2(values: *const f32) -> Option<f32> {
     }
 }
 
+/// Shared AVX-512F `f64` divide + clamp(`±limit`) + ties-to-even round of 32
+/// `f32` values into two 16-lane `i16` vectors (`[0..16]`, `[16..32]`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn div_clamp_round_i16_avx512(vp: *const f32, scale: f32, limit: f64) -> [std::arch::x86_64::__m256i; 2] {
+    use std::arch::x86_64::*;
+    unsafe {
+        let scale_v = _mm512_set1_pd(f64::from(scale));
+        let pos_lim = _mm512_set1_pd(limit);
+        let neg_lim = _mm512_set1_pd(-limit);
+        let quant8 = |off: usize| {
+            _mm512_cvtpd_epi32(_mm512_max_pd(
+                _mm512_min_pd(
+                    _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(off))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ))
+        };
+        let (i0, i1, i2, i3) = (quant8(0), quant8(8), quant8(16), quant8(24));
+        [
+            _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1)),
+            _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3)),
+        ]
+    }
+}
+
+/// Shared AVX2 `f64` divide + clamp(`±limit`) + ties-to-even round of 32 `f32`
+/// values into two 16-lane `i16` vectors (`[0..16]`, `[16..32]`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn div_clamp_round_i16_avx2(vp: *const f32, scale: f32, limit: f64) -> [std::arch::x86_64::__m256i; 2] {
+    use std::arch::x86_64::*;
+    unsafe {
+        let scale_v = _mm256_set1_pd(f64::from(scale));
+        let pos_lim = _mm256_set1_pd(limit);
+        let neg_lim = _mm256_set1_pd(-limit);
+        let quant4 = |off: usize| {
+            _mm256_cvtpd_epi32(_mm256_max_pd(
+                _mm256_min_pd(
+                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(off))), scale_v),
+                    pos_lim,
+                ),
+                neg_lim,
+            ))
+        };
+        let mut p16 = [_mm256_setzero_si256(); 2];
+        for (slot, pair) in p16.iter_mut().enumerate() {
+            let b = slot * 16;
+            let i01 = _mm256_set_m128i(quant4(b + 4), quant4(b));
+            let i23 = _mm256_set_m128i(quant4(b + 12), quant4(b + 8));
+            *pair = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
+        }
+        p16
+    }
+}
+
+/// Packs two 16-lane `i16` vectors of codes in `-7..=7` into 16 nibble-paired
+/// bytes (`byte i = (c[2i] & 0x0F) | (c[2i + 1] << 4)`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn pack_q4_nibbles_avx2(p01: std::arch::x86_64::__m256i, p23: std::arch::x86_64::__m256i, dst: &mut [u8; 16]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let packed_i8 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
+        let low = _mm256_and_si256(packed_i8, _mm256_set1_epi16(0x000F));
+        let high = _mm256_and_si256(_mm256_srli_epi16(packed_i8, 4), _mm256_set1_epi16(0x00F0));
+        let combined = _mm256_or_si256(low, high);
+        let bytes = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(combined, _mm256_setzero_si256()));
+        _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm256_castsi256_si128(bytes));
+    }
+}
+
 /// Quantize 32 finite `f32` values into 32 `i8` codes and a BF16 scale using
 /// AVX-512F `f64` division + round-to-nearest-even (`vcvtpd2dq`), bitwise
 /// identical to scalar [`q8_scale`] / [`q8_code`].
 ///
 /// # Safety
-/// Caller must enable `avx2,avx512f`; `values` and `dst` must hold 32 elements.
+/// The CPU must support `avx2` and `avx512f`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) unsafe fn quantize_q8_block_avx512(values: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
@@ -127,42 +217,12 @@ pub(super) unsafe fn quantize_q8_block_avx512(values: &[f32; 32], dst: &mut [i8;
             dst.fill(0);
             return Ok(stored);
         }
-        let scale_v = _mm512_set1_pd(f64::from(scale));
-        let pos_lim = _mm512_set1_pd(127.0);
-        let neg_lim = _mm512_set1_pd(-127.0);
-        let vp = values.as_ptr();
-        let i0 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(_mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp)), scale_v), pos_lim),
-            neg_lim,
-        ));
-        let i1 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(8))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i2 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(16))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i3 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(24))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
+        let [p01, p23] = div_clamp_round_i16_avx512(values.as_ptr(), scale, 127.0);
         let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
         _mm256_storeu_si256(dst.as_mut_ptr().cast(), packed);
         if !(127.0_f32 * scale).is_finite() {
             for &code in dst.iter() {
-                anyhow::ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+                ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
             }
         }
         Ok(stored)
@@ -174,7 +234,7 @@ pub(super) unsafe fn quantize_q8_block_avx512(values: &[f32; 32], dst: &mut [i8;
 /// identical to scalar [`q16_scale`] / [`q16_code`].
 ///
 /// # Safety
-/// Caller must enable `avx2,avx512f`; `values` and `dst` must hold 32 elements.
+/// The CPU must support `avx2` and `avx512f`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) unsafe fn quantize_q16_block_avx512(values: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
@@ -189,42 +249,12 @@ pub(super) unsafe fn quantize_q16_block_avx512(values: &[f32; 32], dst: &mut [i1
             dst.fill(0);
             return Ok(stored);
         }
-        let scale_v = _mm512_set1_pd(f64::from(scale));
-        let pos_lim = _mm512_set1_pd(32767.0);
-        let neg_lim = _mm512_set1_pd(-32767.0);
-        let vp = values.as_ptr();
-        let i0 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(_mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp)), scale_v), pos_lim),
-            neg_lim,
-        ));
-        let i1 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(8))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i2 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(16))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i3 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(24))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
+        let [p01, p23] = div_clamp_round_i16_avx512(values.as_ptr(), scale, 32767.0);
         _mm256_storeu_si256(dst.as_mut_ptr().cast(), p01);
         _mm256_storeu_si256(dst.as_mut_ptr().add(16).cast(), p23);
         if !(32767.0_f32 * scale).is_finite() {
             for &code in dst.iter() {
-                anyhow::ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+                ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
             }
         }
         Ok(stored)
@@ -234,7 +264,7 @@ pub(super) unsafe fn quantize_q16_block_avx512(values: &[f32; 32], dst: &mut [i1
 /// AVX2 [`quantize_q8_block_avx512`], bitwise identical to scalar.
 ///
 /// # Safety
-/// Caller must enable `avx2`; `values` and `dst` must hold 32 elements.
+/// The CPU must support `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) unsafe fn quantize_q8_block_avx2(values: &[f32; 32], dst: &mut [i8; 32]) -> anyhow::Result<u16> {
@@ -249,50 +279,12 @@ pub(super) unsafe fn quantize_q8_block_avx2(values: &[f32; 32], dst: &mut [i8; 3
             dst.fill(0);
             return Ok(stored);
         }
-        let scale_v = _mm256_set1_pd(f64::from(scale));
-        let pos_lim = _mm256_set1_pd(127.0);
-        let neg_lim = _mm256_set1_pd(-127.0);
-        let vp = values.as_ptr();
-        let mut p16 = [_mm256_setzero_si256(); 2];
-        for (slot, pair) in p16.iter_mut().enumerate() {
-            let base = slot * 16;
-            let q0 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q1 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 4))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q2 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 8))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q3 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 12))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let i01 = _mm256_set_m128i(q1, q0);
-            let i23 = _mm256_set_m128i(q3, q2);
-            *pair = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
-        }
-        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p16[0], p16[1]));
+        let [p01, p23] = div_clamp_round_i16_avx2(values.as_ptr(), scale, 127.0);
+        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
         _mm256_storeu_si256(dst.as_mut_ptr().cast(), packed);
         if !(127.0_f32 * scale).is_finite() {
             for &code in dst.iter() {
-                anyhow::ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+                ensure!((code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
             }
         }
         Ok(stored)
@@ -302,7 +294,7 @@ pub(super) unsafe fn quantize_q8_block_avx2(values: &[f32; 32], dst: &mut [i8; 3
 /// AVX2 [`quantize_q16_block_avx512`], bitwise identical to scalar.
 ///
 /// # Safety
-/// Caller must enable `avx2`; `values` and `dst` must hold 32 elements.
+/// The CPU must support `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(super) unsafe fn quantize_q16_block_avx2(values: &[f32; 32], dst: &mut [i16; 32]) -> anyhow::Result<u16> {
@@ -317,51 +309,58 @@ pub(super) unsafe fn quantize_q16_block_avx2(values: &[f32; 32], dst: &mut [i16;
             dst.fill(0);
             return Ok(stored);
         }
-        let scale_v = _mm256_set1_pd(f64::from(scale));
-        let pos_lim = _mm256_set1_pd(32767.0);
-        let neg_lim = _mm256_set1_pd(-32767.0);
-        let vp = values.as_ptr();
-        for slot in 0..2 {
-            let base = slot * 16;
-            let q0 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q1 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 4))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q2 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 8))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q3 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 12))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let i01 = _mm256_set_m128i(q1, q0);
-            let i23 = _mm256_set_m128i(q3, q2);
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
-            _mm256_storeu_si256(dst.as_mut_ptr().add(base).cast(), packed);
-        }
+        let [p01, p23] = div_clamp_round_i16_avx2(values.as_ptr(), scale, 32767.0);
+        _mm256_storeu_si256(dst.as_mut_ptr().cast(), p01);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(16).cast(), p23);
         if !(32767.0_f32 * scale).is_finite() {
             for &code in dst.iter() {
-                anyhow::ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+                ensure!((code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
             }
         }
         Ok(stored)
+    }
+}
+
+/// AVX-512F [`q4_block`]: quantizes 32 finite floats into 16 packed nibble
+/// bytes and returns the BF16 scale, bitwise identical to scalar [`q4_block`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `avx512f`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q4_block_avx512(values: &[f32; 32], dst: &mut [u8; 16]) -> Option<u16> {
+    unsafe {
+        let max = absmax32_avx512(values.as_ptr())?;
+        let stored = bf16_up(q4_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Some(stored);
+        }
+        let [p01, p23] = div_clamp_round_i16_avx512(values.as_ptr(), scale, 7.0);
+        pack_q4_nibbles_avx2(p01, p23, dst);
+        Some(stored)
+    }
+}
+
+/// AVX2 [`quantize_q4_block_avx512`], bitwise identical to scalar [`q4_block`].
+///
+/// # Safety
+/// The CPU must support `avx2`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) unsafe fn quantize_q4_block_avx2(values: &[f32; 32], dst: &mut [u8; 16]) -> Option<u16> {
+    unsafe {
+        let max = absmax32_avx2(values.as_ptr())?;
+        let stored = bf16_up(q4_scale_of_max(max));
+        let scale = bf16_f32(stored);
+        if scale == 0.0 {
+            dst.fill(0);
+            return Some(stored);
+        }
+        let [p01, p23] = div_clamp_round_i16_avx2(values.as_ptr(), scale, 7.0);
+        pack_q4_nibbles_avx2(p01, p23, dst);
+        Some(stored)
     }
 }
 
@@ -385,11 +384,7 @@ pub(super) fn bf16_f32(bits: u16) -> f32 {
 
 /// `x` clamped to `±limit` (an integer below 2^51) and rounded to nearest
 /// even: `x.round_ties_even().clamp(-limit, limit)` (NaN stays NaN), without
-/// the libm call `round_ties_even` costs on baseline x86-64. Adding 1.5 *
-/// 2^52 leaves one integer step per ulp, so the addition rounds to an
-/// integer, ties to even (the default rounding mode), and the subtraction
-/// is exact. Clamping first is the same: a value past the limit rounds to
-/// at least the limit.
+/// the libm call `round_ties_even` costs on baseline x86-64.
 #[inline(always)]
 pub(super) fn round_clamped(x: f64, limit: f64) -> f64 {
     const SHIFT: f64 = 6_755_399_441_055_744.0;
@@ -413,144 +408,6 @@ pub(super) fn q8_code(value: f32, scale: f32) -> i8 {
         0
     } else {
         round_clamped(value as f64 / scale as f64, 127.0) as i8
-    }
-}
-
-/// The 4-bit step of `values`: their absmax over 7, at least the smallest
-/// subnormal unless every value is 0.
-fn q4_scale(values: &[f32]) -> f32 {
-    q4_scale_of_max(values.iter().fold(0.0_f32, |a, &b| a.max(b.abs())))
-}
-
-fn q4_scale_of_max(max: f32) -> f32 {
-    if max == 0.0 {
-        0.0
-    } else {
-        ((max as f64 / 7.0) as f32).max(f32::from_bits(1))
-    }
-}
-
-/// AVX-512F [`q4_block`]: quantizes 32 finite floats into 16 packed nibble
-/// bytes and returns the BF16 scale, bitwise identical to scalar [`q4_block`].
-/// Returns `None` if any value is non-finite (callers handle NaN scales).
-///
-/// # Safety
-/// Caller must enable `avx2,avx512f`.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(super) unsafe fn quantize_q4_block_avx512(values: &[f32; 32], dst: &mut [u8; 16]) -> Option<u16> {
-    use std::arch::x86_64::*;
-    unsafe {
-        let max = absmax32_avx512(values.as_ptr())?;
-        let stored = bf16_up(q4_scale_of_max(max));
-        let scale = bf16_f32(stored);
-        if scale == 0.0 {
-            dst.fill(0);
-            return Some(stored);
-        }
-        let scale_v = _mm512_set1_pd(f64::from(scale));
-        let pos_lim = _mm512_set1_pd(7.0);
-        let neg_lim = _mm512_set1_pd(-7.0);
-        let vp = values.as_ptr();
-        let i0 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(_mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp)), scale_v), pos_lim),
-            neg_lim,
-        ));
-        let i1 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(8))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i2 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(16))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let i3 = _mm512_cvtpd_epi32(_mm512_max_pd(
-            _mm512_min_pd(
-                _mm512_div_pd(_mm512_cvtps_pd(_mm256_loadu_ps(vp.add(24))), scale_v),
-                pos_lim,
-            ),
-            neg_lim,
-        ));
-        let p01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i0, i1));
-        let p23 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i2, i3));
-        let packed_i8 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p01, p23));
-        let low = _mm256_and_si256(packed_i8, _mm256_set1_epi16(0x000F));
-        let high = _mm256_and_si256(_mm256_srli_epi16(packed_i8, 4), _mm256_set1_epi16(0x00F0));
-        let combined = _mm256_or_si256(low, high);
-        let bytes = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(combined, _mm256_setzero_si256()));
-        _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm256_castsi256_si128(bytes));
-        Some(stored)
-    }
-}
-
-/// AVX2 [`quantize_q4_block_avx512`], bitwise identical to scalar [`q4_block`].
-///
-/// # Safety
-/// Caller must enable `avx2`.
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-pub(super) unsafe fn quantize_q4_block_avx2(values: &[f32; 32], dst: &mut [u8; 16]) -> Option<u16> {
-    use std::arch::x86_64::*;
-    unsafe {
-        let max = absmax32_avx2(values.as_ptr())?;
-        let stored = bf16_up(q4_scale_of_max(max));
-        let scale = bf16_f32(stored);
-        if scale == 0.0 {
-            dst.fill(0);
-            return Some(stored);
-        }
-        let scale_v = _mm256_set1_pd(f64::from(scale));
-        let pos_lim = _mm256_set1_pd(7.0);
-        let neg_lim = _mm256_set1_pd(-7.0);
-        let vp = values.as_ptr();
-        let mut p16 = [_mm256_setzero_si256(); 2];
-        for (slot, pair) in p16.iter_mut().enumerate() {
-            let base = slot * 16;
-            let q0 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q1 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 4))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q2 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 8))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let q3 = _mm256_cvtpd_epi32(_mm256_max_pd(
-                _mm256_min_pd(
-                    _mm256_div_pd(_mm256_cvtps_pd(_mm_loadu_ps(vp.add(base + 12))), scale_v),
-                    pos_lim,
-                ),
-                neg_lim,
-            ));
-            let i01 = _mm256_set_m128i(q1, q0);
-            let i23 = _mm256_set_m128i(q3, q2);
-            *pair = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(i01, i23));
-        }
-        let packed_i8 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(p16[0], p16[1]));
-        let low = _mm256_and_si256(packed_i8, _mm256_set1_epi16(0x000F));
-        let high = _mm256_and_si256(_mm256_srli_epi16(packed_i8, 4), _mm256_set1_epi16(0x00F0));
-        let combined = _mm256_or_si256(low, high);
-        let bytes = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(combined, _mm256_setzero_si256()));
-        _mm_storeu_si128(dst.as_mut_ptr().cast(), _mm256_castsi256_si128(bytes));
-        Some(stored)
     }
 }
 
@@ -596,6 +453,205 @@ pub(super) fn each_block(values: &mut [f32], kinds: &[Block], f: impl Fn(&mut [f
     debug_assert!(rest.is_empty() && blocks.len().is_multiple_of(kinds.len()));
     for (block, &kind) in blocks.iter_mut().zip(kinds.iter().cycle()) {
         f(block, kind);
+    }
+}
+
+/// Shared 32-float block quantizer abstraction unifying prefix `seal` and tail
+/// `push_unique` across `Q8`, `Q16`, and `Q4` formats and across `Avx512`,
+/// `Avx2`, and `Scalar` ISAs.
+pub(super) trait BlockCodec: Copy + Sync {
+    /// Stored integer or packed-nibble code element.
+    type Code: Copy + Send + Sync + bytemuck::Zeroable;
+    /// Code elements stored per 32-float block (`32` for Q8/Q16, `16` for Q4).
+    const CODE_STRIDE: usize;
+
+    /// Quantize a 32-float prefix block with scalar arithmetic, failing on overflow.
+    fn seal_block_scalar(values: &[f32; 32], dst: &mut [Self::Code]) -> anyhow::Result<u16>;
+    /// Quantize a 32-float generated-tail block with scalar arithmetic (propagating NaN).
+    fn tail_block_scalar(values: &[f32; 32], dst: &mut [Self::Code]) -> u16;
+
+    /// AVX2 prefix block quantizer, bitwise identical to [`Self::seal_block_scalar`].
+    ///
+    /// # Safety
+    /// The CPU must support `avx2` and `dst.len() == Self::CODE_STRIDE`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn seal_block_avx2(values: &[f32; 32], dst: &mut [Self::Code]) -> anyhow::Result<u16>;
+    /// AVX-512F prefix block quantizer, bitwise identical to [`Self::seal_block_scalar`].
+    ///
+    /// # Safety
+    /// The CPU must support `avx2` and `avx512f`, and `dst.len() == Self::CODE_STRIDE`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn seal_block_avx512(values: &[f32; 32], dst: &mut [Self::Code]) -> anyhow::Result<u16>;
+
+    /// AVX2 tail block quantizer falling back to [`Self::tail_block_scalar`] on non-finite blocks.
+    ///
+    /// # Safety
+    /// The CPU must support `avx2` and `dst.len() == Self::CODE_STRIDE`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tail_block_avx2(values: &[f32; 32], dst: &mut [Self::Code]) -> u16 {
+        unsafe { Self::seal_block_avx2(values, dst).unwrap_or_else(|_| Self::tail_block_scalar(values, dst)) }
+    }
+
+    /// AVX-512F tail block quantizer falling back to [`Self::tail_block_scalar`] on non-finite blocks.
+    ///
+    /// # Safety
+    /// The CPU must support `avx2` and `avx512f`, and `dst.len() == Self::CODE_STRIDE`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tail_block_avx512(values: &[f32; 32], dst: &mut [Self::Code]) -> u16 {
+        unsafe { Self::seal_block_avx512(values, dst).unwrap_or_else(|_| Self::tail_block_scalar(values, dst)) }
+    }
+}
+
+/// Symmetric 8-bit (`[-127, 127]`) block codec with BF16 scale.
+#[derive(Clone, Copy)]
+pub(super) struct Q8Codec;
+
+impl BlockCodec for Q8Codec {
+    type Code = i8;
+    const CODE_STRIDE: usize = 32;
+
+    #[inline(always)]
+    fn seal_block_scalar(values: &[f32; 32], dst: &mut [i8]) -> anyhow::Result<u16> {
+        let stored = bf16_up(q8_scale(values));
+        let scale = bf16_f32(stored);
+        for (code, &value) in dst.iter_mut().zip(values) {
+            *code = q8_code(value, scale);
+            ensure!((*code as f32 * scale).is_finite(), "Q8 KV conversion overflow");
+        }
+        Ok(stored)
+    }
+
+    #[inline(always)]
+    fn tail_block_scalar(values: &[f32; 32], dst: &mut [i8]) -> u16 {
+        let stored = bf16_up(if values.iter().all(|x| x.is_finite()) {
+            q8_scale(values)
+        } else {
+            f32::NAN
+        });
+        let scale = bf16_f32(stored);
+        for (code, &value) in dst.iter_mut().zip(values) {
+            *code = q8_code(value, scale);
+        }
+        stored
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx2(values: &[f32; 32], dst: &mut [i8]) -> anyhow::Result<u16> {
+        let dst: &mut [i8; 32] = dst.try_into().expect("Q8 block slice len");
+        unsafe { quantize_q8_block_avx2(values, dst) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx512(values: &[f32; 32], dst: &mut [i8]) -> anyhow::Result<u16> {
+        let dst: &mut [i8; 32] = dst.try_into().expect("Q8 block slice len");
+        unsafe { quantize_q8_block_avx512(values, dst) }
+    }
+}
+
+/// Symmetric 16-bit (`[-32767, 32767]`) block codec with BF16 scale.
+#[derive(Clone, Copy)]
+pub(super) struct Q16Codec;
+
+impl BlockCodec for Q16Codec {
+    type Code = i16;
+    const CODE_STRIDE: usize = 32;
+
+    #[inline(always)]
+    fn seal_block_scalar(values: &[f32; 32], dst: &mut [i16]) -> anyhow::Result<u16> {
+        let stored = bf16_up(q16_scale(values));
+        let scale = bf16_f32(stored);
+        for (code, &value) in dst.iter_mut().zip(values) {
+            *code = q16_code(value, scale);
+            ensure!((*code as f32 * scale).is_finite(), "Q16 KV conversion overflow");
+        }
+        Ok(stored)
+    }
+
+    #[inline(always)]
+    fn tail_block_scalar(values: &[f32; 32], dst: &mut [i16]) -> u16 {
+        let stored = bf16_up(if values.iter().all(|x| x.is_finite()) {
+            q16_scale(values)
+        } else {
+            f32::NAN
+        });
+        let scale = bf16_f32(stored);
+        for (code, &value) in dst.iter_mut().zip(values) {
+            *code = q16_code(value, scale);
+        }
+        stored
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx2(values: &[f32; 32], dst: &mut [i16]) -> anyhow::Result<u16> {
+        let dst: &mut [i16; 32] = dst.try_into().expect("Q16 block slice len");
+        unsafe { quantize_q16_block_avx2(values, dst) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx512(values: &[f32; 32], dst: &mut [i16]) -> anyhow::Result<u16> {
+        let dst: &mut [i16; 32] = dst.try_into().expect("Q16 block slice len");
+        unsafe { quantize_q16_block_avx512(values, dst) }
+    }
+}
+
+/// Symmetric 4-bit (`[-7, 7]`, two nibbles per byte) block codec with BF16 scale.
+#[derive(Clone, Copy)]
+pub(super) struct Q4Codec;
+
+impl BlockCodec for Q4Codec {
+    type Code = u8;
+    const CODE_STRIDE: usize = 16;
+
+    #[inline(always)]
+    fn seal_block_scalar(values: &[f32; 32], dst: &mut [u8]) -> anyhow::Result<u16> {
+        let stored = q4_block(values, dst);
+        ensure!((7.0 * bf16_f32(stored)).is_finite(), "Q4 KV conversion overflow");
+        Ok(stored)
+    }
+
+    #[inline(always)]
+    fn tail_block_scalar(values: &[f32; 32], dst: &mut [u8]) -> u16 {
+        q4_block(values, dst)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx2(values: &[f32; 32], dst: &mut [u8]) -> anyhow::Result<u16> {
+        let dst: &mut [u8; 16] = dst.try_into().expect("Q4 block slice len");
+        let stored = unsafe { quantize_q4_block_avx2(values, dst) }
+            .ok_or_else(|| anyhow::anyhow!("rotated KV group overflows"))?;
+        ensure!((7.0 * bf16_f32(stored)).is_finite(), "Q4 KV conversion overflow");
+        Ok(stored)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn seal_block_avx512(values: &[f32; 32], dst: &mut [u8]) -> anyhow::Result<u16> {
+        let dst: &mut [u8; 16] = dst.try_into().expect("Q4 block slice len");
+        let stored = unsafe { quantize_q4_block_avx512(values, dst) }
+            .ok_or_else(|| anyhow::anyhow!("rotated KV group overflows"))?;
+        ensure!((7.0 * bf16_f32(stored)).is_finite(), "Q4 KV conversion overflow");
+        Ok(stored)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tail_block_avx2(values: &[f32; 32], dst: &mut [u8]) -> u16 {
+        let dst_arr: &mut [u8; 16] = dst.try_into().expect("Q4 block slice len");
+        unsafe { quantize_q4_block_avx2(values, dst_arr) }.unwrap_or_else(|| q4_block(values, dst_arr))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn tail_block_avx512(values: &[f32; 32], dst: &mut [u8]) -> u16 {
+        let dst_arr: &mut [u8; 16] = dst.try_into().expect("Q4 block slice len");
+        unsafe { quantize_q4_block_avx512(values, dst_arr) }.unwrap_or_else(|| q4_block(values, dst_arr))
     }
 }
 

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-11-11.
+Status: current as of 2026-11-30.
 
 ## Model contract
 
@@ -47,6 +47,8 @@ image file -> decode, resize, patches, tokens and positions   (preprocess/)
    from the page at 1536 before the resize                   (router/))
   (--crop-margins: the first resize is cut to its content box
    before the second resize                              (preprocess/crop.rs))
+  (--prune-patches: uniform blank 16x16 patches are dropped
+   after the second resize, keeping 2D coordinates            (preprocess/))
   -> image projection and full bidirectional prefill
      with the mode's weights and kernels                        (model/)
      each layer's prefix KV is sealed into the mode's storage
@@ -181,7 +183,7 @@ again (a file with damaged lines and no record is refused).
 A record that ran with different settings is kept and skipped with a
 warning naming the difference: the mode or precision, the GPTQ overlay or
 round-to-nearest weights, `--max-dimension`, `--min-dimension`,
-`--max-new-tokens` or crop padding, `--stop-repetition` (with the stop on,
+`--max-new-tokens`, crop padding or `--prune-patches`, `--stop-repetition` (with the stop on,
 a record whose plan lacks `repetition_counting` warns as "repetition stop
 without counting loops"), `--exp`,
 the prefill attention (BF16 or the FP32 tiles, each with the online or the
@@ -251,14 +253,14 @@ explain the repetition-only policy and its measured effect.
 | `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: the opt-in margin crop); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): image statistics, embedded trees, resolution choice and safety net |
 | `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
-| `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit codes, FP32 scales, optional FP32 exception columns, panel prefill; `linear/dot.rs` its single- and multi-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the research Q8R and Q4R ones; `kv/codec.rs` its scalar codes and scales, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |
-| `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler and the FP32 and INT16 micro-kernels); `exp.rs` |
-| `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations |
-| `runner/` | `Runner` (prefill, decode), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching: the scheduler, the page feed, the rows), `pipeline.rs` (the page pipeline), `escalate.rs` (fast-mode loops reread in near-exact mode), `generate.rs` (`Generation`: the one stop ladder; results), `speculate.rs` (draft verification) |
+| `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit group-64 and asymmetric 4-bit group-32 codes, FP32 or BF16 scales, optional FP32 exception columns, panel prefill; `linear/dot.rs` its bitwise ISA-matched single- and multi-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the rotated Q8R and Q4R ones; `kv/codec.rs` its `BlockCodec` codes and scales, `kv/seal.rs` its vector/portable sealing and tail append, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |
+| `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `panel::Isa` `OnceLock` dispatch across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
+| `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_u4x32` and `dot_u4g32_rows`) |
+| `runner/` | `Runner` (prefill, decode), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching with joint speculative tree verification: the scheduler, the page feed, the rows), `pipeline.rs` (the page pipeline), `escalate.rs` (fast-mode loops reread in near-exact mode), `generate.rs` (`Generation`: the one stop ladder; results), `speculate.rs` (draft verification) |
 | `book/` | Long runs of `falcon-ocr run`: the input list, the input check before the model loads, the per-page JSON record, the output file `--resume` continues (`resume.rs`), the summary |
 | `team.rs`, `tune.rs`, `cpu.rs` | The decode spin team; the automatic team-size tuner and its report; host topology, performance cores, the bandwidth probe, and `return_large_frees_to_os`, which both binaries call first in `main` so that glibc returns large frees to the OS ([measurements](PERFORMANCE.md#peak-memory)) |
 | `head_screen.rs`, `draft.rs`, `repetition.rs` | The exact INT8 vocabulary screen; n-gram drafts, the adaptive draft policy and document history; the repetition stop |
-| `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`): INT8 projections on the decode kernels, its own INT8 key/value cache of verified positions, confidence-gated draft chains, an optional low-rank vocabulary head |
+| `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`, `draft_head/attend.rs`, `draft_head/tree.rs`): 3- or N-layer feature fusion (`v1`/`v2`), INT8 group-64 projections for unpacked FP32 heads and `W4G32-Asym` for prepacked W4 heads, its own FP32 or INT8 key/value cache of verified positions, EAGLE-2 best-first speculative trees (`draft_trees_global_batch` with cross-page budget rollover in batches), an optional low-rank vocabulary head |
 | `trace.rs`, `packed_kernels.rs`, `buf.rs` | Tensor traces and callbacks; the opt-in phase-packed batch-decode weights; mapped or owned buffers |
 
 ## Kernels: one source per operation, instantiated per ISA
@@ -336,16 +338,17 @@ goes to 8-bit bodies only, under `auto` on AVX512-BF16 CPUs with
 rows keep the online softmax, and so does every plan with BF16 attention,
 including its calls that fall back to the FP32 tiles.
 
-`prefill_plan` gives the INT16 projections only to an 8-bit body whose
+`prefill_plan` gives the INT16 projections to an 8-bit or 4-bit body whose
 every matrix the panels hold (`QuantLinear::fits_i16_panels`: 8-bit codes
-in groups of 64, with or without exception columns, whole 32-row panels and
-whole input groups), and keeps the FP32 panels otherwise. `Model::i16_misfit`
-asks that of a loaded body; the plan `doctor` builds from file headers
-(`ModelFacts::from_plan`) uses the same code-width, group-size and dimension
-predicate with the configuration and overlay metadata. A partial overlay
-that leaves FP32 body matrices does not claim a uniform quantized body.
-`QuantLinear::prefill` asserts that every matrix under the INT16 projections
-fits them.
+in groups of 64 or asymmetric 4-bit codes in groups of 32, with or without
+exception columns, whole 32-row panels and whole input groups), and keeps the
+FP32 panels (`panel-avx512`, `panel-avx2`, `panel-neon`) otherwise.
+`Model::i16_misfit` asks that of a loaded body; the plan `doctor` builds from
+file headers (`ModelFacts::from_plan`) uses the same code-width, group-size
+and dimension predicate with the configuration and overlay or packed metadata.
+A partial overlay that leaves FP32 body matrices does not claim a uniform
+quantized body. `QuantLinear::prefill` asserts that every matrix under the
+INT16 projections fits them.
 [MODES.md](MODES.md#exception-columns-experimental) describes how the panels
 take exception columns.
 
@@ -364,7 +367,7 @@ Records are FP32 (`split-f32`, bitwise the compact kernel), 16-bit codes
 with a BF16 absmax scale per 32 values (`q16`), or 8-bit codes (`q8`);
 generated positions go into 128-element tail records in the same format as
 they are appended. The experiment knob `--tune kv-layers=0,3` gives the
-listed layers of a `q16` cache `q8` records, tail included, under `q16`'s exp
+listed layers of a `q16` or `q4r` cache `q8` records, tail included
 ([MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental)).
 
 The research formats `q8r` and `q4r` (`falcon-ocr --kv-cache`,
@@ -382,9 +385,9 @@ each head's output, `o = 2^-5 D H o'`, so both formats share `q8`'s kernels.
 `q8r` streams 170 bytes per record. Its 32-point transforms run four times
 per head, row and layer (two query halves and two output halves), four per
 group for each appended position and five per record when sealing the
-prefix. `q4r` takes 90 bytes per record and unpacks through the 8-bit loads;
-there is no vector nibble unpack. The kernels are bitwise tested on every
-instruction set.
+prefix. `q4r` takes 90 bytes per record and unpacks sign-extended nibbles directly in
+vector registers (`load_i4` / `QCode`). The kernels are bitwise tested on
+every instruction set.
 
 With one position chunk (`--tune split-chunks=1`), output is bitwise the
 compact kernel over the dequantized rotated records and rotated query,

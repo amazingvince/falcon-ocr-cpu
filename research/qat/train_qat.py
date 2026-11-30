@@ -469,9 +469,10 @@ def is_looping(y: list[int]) -> bool:
 
 
 def load_stage3_records(
-    outputs_dir: pathlib.Path,
-    manifest_path: pathlib.Path,
+    outputs_dir: pathlib.Path | None,
+    manifest_path: pathlib.Path | None,
     index_path: pathlib.Path | None = None,
+    decontam_path: pathlib.Path | None = None,
 ) -> list[dict]:
     if index_path is not None and index_path.exists():
         records = []
@@ -480,10 +481,11 @@ def load_stage3_records(
                 if line.strip():
                     records.append(json.loads(line))
         return records
+    if outputs_dir is None or manifest_path is None:
+        raise ValueError("provide --index (existing JSONL) or both --outputs and --manifest")
     excluded = set()
-    decontam = pathlib.Path("/mnt/d/falcon-draft/decontam-13gram.json")
-    if decontam.exists():
-        excluded = set(json.loads(decontam.read_text()))
+    if decontam_path is not None and decontam_path.exists():
+        excluded = set(json.loads(decontam_path.read_text()))
     pages = {json.loads(l)["id"]: json.loads(l) for l in manifest_path.read_text().splitlines() if l.strip()}
     records = []
     for f in sorted(outputs_dir.glob("*.json")):
@@ -783,9 +785,10 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
     p.add_argument("--init-from", type=pathlib.Path, default=None, help="Optional safetensors to initialize student")
-    p.add_argument("--outputs", type=pathlib.Path, default=pathlib.Path("/mnt/d/falcon-draft/outputs/stage3"))
-    p.add_argument("--manifest", type=pathlib.Path, default=pathlib.Path("/mnt/d/falcon-draft/pages/stage3/manifest.jsonl"))
-    p.add_argument("--index", type=pathlib.Path, default=pathlib.Path("/mnt/e/falcon-ocr-qat/stage3_index.jsonl"))
+    p.add_argument("--outputs", type=pathlib.Path, default=None, help="Directory of stage3 per-page JSON outputs")
+    p.add_argument("--manifest", type=pathlib.Path, default=None, help="Stage3 manifest.jsonl")
+    p.add_argument("--index", type=pathlib.Path, default=None, help="Pre-built JSONL training index")
+    p.add_argument("--decontam", type=pathlib.Path, default=None, help="Optional JSON list of excluded page IDs")
     p.add_argument("--run", type=pathlib.Path, required=True)
     p.add_argument("--kv-qat", choices=["none", "q4r", "q8"], default="q4r")
     p.add_argument("--weight-qat", choices=["none", "w4g32_asym", "w4g64", "w8g64"], default="none")
@@ -879,7 +882,7 @@ def main():
 
     # Load Stage 3 pages + deterministic 1536px validation split
     t0 = time.time()
-    records = load_stage3_records(args.outputs, args.manifest, args.index)
+    records = load_stage3_records(args.outputs, args.manifest, args.index, args.decontam)
     rng = random.Random(args.seed)
     rng.shuffle(records)
     val_records = records[: args.val_pages]

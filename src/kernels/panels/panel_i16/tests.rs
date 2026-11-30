@@ -239,7 +239,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
         let mut got = vec![f32::NAN; m * n];
         gemm::<NR>(isa, &a, m, k, &panels, n, Some(&row_scale), Epilogue::Store(&mut got));
         let mut fp32 = vec![f32::NAN; m * n];
-        if panel_gemm::available(Simd::Auto) {
+        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             panel_gemm::pack_panels(
                 n,
@@ -252,6 +252,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
                 &mut dense,
             );
             panel_gemm::gemm(
+                fp32_isa,
                 &a,
                 m,
                 k,
@@ -351,6 +352,98 @@ fn non_finite_rows_are_nan_and_zero_rows_are_zero() {
     let row_scale = [1.0, 2.0, 1024.0, 1e6];
     agree::<16>(tiny, 4, k, &codes, &scales, n, &row_scale);
     agree::<32>(tiny, 4, k, &codes, &scales, n, &row_scale);
+}
+
+#[test]
+fn pack_u4g32_agrees_bitwise_across_isas_and_bounds_error() {
+    let (m, k, n) = (19, 128, 64);
+    let a = activations(m, k);
+    let row_scale: Vec<f32> = (0..m).map(|r| 0.5 + (r % 5) as f32 * 0.25).collect();
+    let w: Vec<f32> = (0..n * k).map(|i| noise(i, 77) * 3.0).collect();
+    let q = crate::quant::linear::QuantLinear::quantize_w4g32_asym(&w, n, k).unwrap();
+    let (raw_packed, raw_sz) = q.raw_parts();
+    let sz: Vec<u32> = raw_sz
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+
+    let mut panels32 = Panels::default();
+    pack_u4g32::<32>(n, k, raw_packed, &sz, &mut panels32);
+    let mut panels16 = Panels::default();
+    pack_u4g32::<16>(n, k, raw_packed, &sz, &mut panels16);
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let oracle32 = outputs::<32>(Isa::Scalar, &a, m, k, &panels32, n, &row_scale, &pool);
+    let oracle16 = outputs::<16>(Isa::Scalar, &a, m, k, &panels16, n, &row_scale, &pool);
+    for (epilogue, (x, y)) in oracle32.iter().zip(&oracle16).enumerate() {
+        assert_eq!(
+            x.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            y.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "u4g32 16 vs 32 epilogue {epilogue}"
+        );
+    }
+    for isa in isas() {
+        let got32 = outputs::<32>(isa, &a, m, k, &panels32, n, &row_scale, &pool);
+        let got16 = outputs::<16>(isa, &a, m, k, &panels16, n, &row_scale, &pool);
+        for (epilogue, ((g32, g16), want)) in got32.iter().zip(&got16).zip(&oracle32).enumerate() {
+            let wb: Vec<u32> = want.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                g32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                wb,
+                "{isa:?} 32 ep{epilogue}"
+            );
+            assert_eq!(
+                g16.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                wb,
+                "{isa:?} 16 ep{epilogue}"
+            );
+        }
+    }
+
+    // Check numerical closeness to exact dequantized FP64 products (repacked 8-bit
+    // per-64-group introduces <= 0.5/127 weight step + <= 0.5/32767 activation step).
+    let mut deq = vec![0.0_f32; n * k];
+    for c in 0..n {
+        q.dequantize_row(c, &mut deq[c * k..(c + 1) * k]);
+    }
+    for r in 0..m {
+        let rs = row_scale[r] as f64;
+        for c in 0..n {
+            let mut exact = 0.0_f64;
+            let mut bound = 0.0_f64;
+            for g in 0..(k / GROUP) {
+                let x_slice = &a[r * k + g * GROUP..r * k + (g + 1) * GROUP];
+                let w_slice = &deq[c * k + g * GROUP..c * k + (g + 1) * GROUP];
+                let x_absmax = x_slice.iter().fold(0.0_f64, |mx, v| mx.max(v.abs() as f64));
+                let w_absmax = w_slice.iter().fold(0.0_f64, |mx, v| mx.max(v.abs() as f64));
+                let mut x_l1 = 0.0_f64;
+                for (&xv, &wv) in x_slice.iter().zip(w_slice) {
+                    exact += xv as f64 * rs * wv as f64;
+                    x_l1 += (xv as f64 * rs).abs();
+                }
+                // Weight 8-bit repack step is `w_absmax / 127` (half-step error per element)
+                // plus activation INT16 step `x_absmax * rs / 32767`.
+                bound +=
+                    x_l1 * (0.52 * w_absmax / 127.0) + (GROUP as f64 * w_absmax) * (0.52 * x_absmax * rs / 32767.0);
+            }
+            let got = oracle32[0][r * n + c] as f64;
+            assert!(
+                (got - exact).abs() <= bound + 1e-4,
+                "u4g32 ({r},{c}): got {got} vs exact {exact} (bound {bound})"
+            );
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "nonfinite")]
+fn pack_u4g32_rejects_nonfinite_bf16_scale_or_zero() {
+    let (n, k) = (32, 64);
+    let packed = vec![0_u8; n * (k / 2)];
+    let mut sz = vec![0_u32; n * (k / 32)];
+    sz[3] = 0x7FC0; // BF16 NaN in scale bits
+    let mut panels = Panels::default();
+    pack_u4g32::<32>(n, k, &packed, &sz, &mut panels);
 }
 
 /// The quantizer's codes and step against an f64 rounding of `x / step`.
@@ -488,12 +581,21 @@ fn i16_prefill_throughput_probe() {
                 *d = codes[r * k + i] as f32 * scales[r * groups + i / GROUP];
             }
         };
-        if panel_gemm::available(Simd::Auto) {
+        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             let t = timed(reps, || panel_gemm::pack_panels(n, k, dequantize, &mut dense));
             println!("{name} f32 pack: {:.2} ms", t.0 * 1e3);
             let t = timed(reps, || {
-                panel_gemm::gemm(&a, m, k, &dense, n, None, panel_gemm::Epilogue::Store(&mut out))
+                panel_gemm::gemm(
+                    fp32_isa,
+                    &a,
+                    m,
+                    k,
+                    &dense,
+                    n,
+                    None,
+                    panel_gemm::Epilogue::Store(&mut out),
+                )
             });
             report("f32 panels", t);
         }
@@ -526,7 +628,7 @@ fn i16_prefill_throughput_probe() {
             macs / s / (mhz * 1e6),
         );
     };
-    if panel_gemm::available(Simd::Auto) {
+    if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
         let mut dense = Vec::new();
         panel_gemm::pack_panels(
             n,
@@ -539,7 +641,18 @@ fn i16_prefill_throughput_probe() {
             &mut dense,
         );
         let t = timed(reps, || {
-            single.install(|| panel_gemm::gemm(&a, m, k, &dense, n, None, panel_gemm::Epilogue::Store(&mut out)))
+            single.install(|| {
+                panel_gemm::gemm(
+                    fp32_isa,
+                    &a,
+                    m,
+                    k,
+                    &dense,
+                    n,
+                    None,
+                    panel_gemm::Epilogue::Store(&mut out),
+                )
+            })
         });
         report("f32 panels", t);
     }

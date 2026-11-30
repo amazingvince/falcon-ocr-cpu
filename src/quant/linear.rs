@@ -278,6 +278,7 @@ impl QuantLinear {
         let row_bytes = in_dim / 2;
         let mut packed = vec![0u8; out_dim * row_bytes];
         let mut sz = vec![0u32; out_dim * groups];
+        let mut overflow = std::sync::atomic::AtomicBool::new(false);
         packed
             .par_chunks_mut(row_bytes)
             .zip(sz.par_chunks_mut(groups))
@@ -295,6 +296,10 @@ impl QuantLinear {
                     let zero_bf16 = bf16_rne_bits(mn);
                     row_sz[g] = pack_bf16_sz(scale_bf16, zero_bf16);
                     let (scale, zero) = unpack_bf16_sz(row_sz[g]);
+                    if !scale.is_finite() || scale < 0.0 || !zero.is_finite() {
+                        overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
                     let dst = &mut row_p[g * 16..(g + 1) * 16];
                     for j in 0..16 {
                         let q0 = if scale > 0.0 {
@@ -311,6 +316,9 @@ impl QuantLinear {
                     }
                 }
             });
+        if *overflow.get_mut() {
+            return Err("nonfinite W4G32 BF16 scale or zero");
+        }
         Ok(Self {
             out_dim,
             in_dim,
@@ -371,6 +379,10 @@ impl QuantLinear {
     /// Row `row` of the reconstructed weights: `fl(code * scale)`, and the
     /// FP32 weight at every exception column.
     pub fn dequantize_row(&self, row: usize, output: &mut [f32]) {
+        self.dequantize_row_with_simd(row, output, crate::kernels::Simd::Auto);
+    }
+
+    pub(crate) fn dequantize_row_with_simd(&self, row: usize, output: &mut [f32], simd: crate::kernels::Simd) {
         assert!(row < self.out_dim);
         assert_eq!(output.len(), self.in_dim);
         let groups = self.in_dim.div_ceil(self.group_size);
@@ -378,17 +390,17 @@ impl QuantLinear {
             Codes::I8(codes) => {
                 let scales = &self.scales[row * groups..(row + 1) * groups];
                 let span = row * self.in_dim..(row + 1) * self.in_dim;
-                fill_row(&codes[span], scales, self.group_size, output);
+                fill_row(&codes[span], scales, self.group_size, output, simd);
             }
             Codes::I16(codes) => {
                 let scales = &self.scales[row * groups..(row + 1) * groups];
                 let span = row * self.in_dim..(row + 1) * self.in_dim;
-                fill_row(&codes[span], scales, self.group_size, output);
+                fill_row(&codes[span], scales, self.group_size, output, simd);
             }
             Codes::U4G32Asym { packed, sz } => {
                 let p_span = row * (self.in_dim / 2)..(row + 1) * (self.in_dim / 2);
                 let sz_span = row * groups..(row + 1) * groups;
-                fill_row_u4g32(&packed[p_span], &sz[sz_span], output);
+                fill_row_u4g32(&packed[p_span], &sz[sz_span], output, simd);
             }
         }
         if let Some(exceptions) = &self.exceptions {
@@ -724,17 +736,21 @@ impl QuantLinear {
         if rows == 0 {
             return Ok(());
         }
-        if rows > SMALL_M_MAX_ROWS && self.panel_gemm(simd) {
+        if rows > SMALL_M_MAX_ROWS
+            && self.panel_shaped()
+            && let Some(isa) = crate::kernels::panel_gemm::Isa::for_simd(simd)
+        {
             // Prefill: dequantize once into cache-resident panels (see
             // `kernels::panel_gemm`); rounding-level different from the path below.
             use crate::kernels::panel_gemm;
             panel_gemm::pack_panels(
                 self.out_dim,
                 self.in_dim,
-                |r, dst| self.dequantize_row(r, dst),
+                |r, dst| self.dequantize_row_with_simd(r, dst, simd),
                 &mut scratch.dense,
             );
             panel_gemm::gemm(
+                isa,
                 input,
                 rows,
                 self.in_dim,
@@ -751,7 +767,7 @@ impl QuantLinear {
                 .dense
                 .par_chunks_mut(self.in_dim)
                 .enumerate()
-                .for_each(|(row, dst)| self.dequantize_row(row, dst));
+                .for_each(|(row, dst)| self.dequantize_row_with_simd(row, dst, simd));
             crate::kernels::linear_with_simd(input, rows, self.in_dim, &scratch.dense, self.out_dim, output, simd);
             return Ok(());
         }
@@ -781,17 +797,21 @@ impl QuantLinear {
         let ffn = self.out_dim / 2;
         ensure!(rows.checked_mul(ffn) == Some(gated.len()), "W8 GLU shape");
         simd.validate().map_err(anyhow::Error::msg)?;
-        if rows > SMALL_M_MAX_ROWS && self.panel_gemm(simd) {
+        if rows > SMALL_M_MAX_ROWS
+            && self.panel_shaped()
+            && let Some(isa) = crate::kernels::panel_gemm::Isa::for_simd(simd)
+        {
             // Prefill: the gate runs in the GEMM epilogue, so the interleaved
             // intermediate is never stored.
             use crate::kernels::panel_gemm;
             panel_gemm::pack_panels(
                 self.out_dim,
                 self.in_dim,
-                |r, dst| self.dequantize_row(r, dst),
+                |r, dst| self.dequantize_row_with_simd(r, dst, simd),
                 &mut scratch.dense,
             );
             panel_gemm::gemm(
+                isa,
                 input,
                 rows,
                 self.in_dim,
@@ -930,15 +950,25 @@ impl QuantLinear {
                 return;
             }
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        let _ = kernel;
+        let (fp32_isa, fill_simd) = match kernel {
+            crate::kernels::PrefillProjection::PanelAvx512 => (panel_gemm::Isa::Avx512, crate::kernels::Simd::Auto),
+            crate::kernels::PrefillProjection::PanelAvx2 => {
+                #[cfg(target_arch = "aarch64")]
+                let (isa, s) = (panel_gemm::Isa::Neon, crate::kernels::Simd::Neon);
+                #[cfg(not(target_arch = "aarch64"))]
+                let (isa, s) = (panel_gemm::Isa::Avx2, crate::kernels::Simd::Avx2);
+                (isa, s)
+            }
+            other => panic!("unexpected FP32 panel kernel {other}"),
+        };
         panel_gemm::pack_panels(
             self.out_dim,
             self.in_dim,
-            |r, dst| self.dequantize_row(r, dst),
+            |r, dst| self.dequantize_row_with_simd(r, dst, fill_simd),
             &mut scratch.dense,
         );
         panel_gemm::gemm(
+            fp32_isa,
             input,
             rows,
             self.in_dim,
@@ -950,6 +980,7 @@ impl QuantLinear {
     }
 
     /// Whether large-M products use `kernels::panel_gemm` here.
+    #[cfg(test)]
     pub(crate) fn panel_gemm(&self, simd: crate::kernels::Simd) -> bool {
         crate::kernels::panel_gemm::available(simd) && self.panel_shaped()
     }

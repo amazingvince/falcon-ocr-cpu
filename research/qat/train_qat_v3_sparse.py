@@ -64,27 +64,34 @@ def dilate_mask_2d(mask: np.ndarray, halo: int) -> np.ndarray:
 
 def compute_keep_patch_mask_from_pv(pv: torch.Tensor, pm: torch.Tensor, mode: str) -> np.ndarray | None:
     """Bit-exact Python match to Rust `src/preprocess/mod.rs::blank_patch_keep_mask`."""
-    if mode not in ("safe", "aggr"):
+    if mode not in ("safe", "aggr", "aggressive"):
         return None
     pm_2d = pm[0, 0].bool().numpy()
     ys = np.flatnonzero(pm_2d.any(axis=1))
     xs = np.flatnonzero(pm_2d.any(axis=0))
+    if ys.size == 0 or xs.size == 0:
+        return None
     H_v = int(ys[-1] + 1)
     W_v = int(xs[-1] + 1)
     gh, gw = H_v // 16, W_v // 16
     if gh == 0 or gw == 0:
         return None
-    rgb = ((pv[0, 0, :H_v, :W_v].float().numpy() * 0.5 + 0.5) * 255.0).clip(0.0, 255.0)
+    # Round normalized [-1, 1] floats back to exact [0, 255] integers before BT.601 luma
+    # (`np.rint` prevents float32 round-trip values like 254.99998 from truncating to 254).
+    rgb = np.rint((pv[0, 0, :H_v, :W_v].float().numpy() * 0.5 + 0.5) * 255.0).clip(0.0, 255.0).astype(np.uint32)
     luma = (
-        (rgb[..., 0].astype(np.uint32) * 19595
-         + rgb[..., 1].astype(np.uint32) * 38470
-         + rgb[..., 2].astype(np.uint32) * 7471
+        (rgb[..., 0] * 19595
+         + rgb[..., 1] * 38470
+         + rgb[..., 2] * 7471
          + 0x8000) >> 16
     ).astype(np.int16)
-    bg = int(np.percentile(luma, 90))
+    # Exact 256-bin integer histogram cumulative rank matching Rust `blank_patch_keep_mask`.
+    hist = np.bincount(luma.ravel(), minlength=256)
+    rank = (H_v * W_v * 9) // 10
+    bg = int(np.flatnonzero(np.cumsum(hist) > rank)[0])
     if bg < 160:
         return None
-    patches = luma.reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    patches = luma[: gh * 16, : gw * 16].reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
     min_v = patches.min(axis=(2, 3))
     max_v = patches.max(axis=(2, 3))
     ink = (min_v <= bg - 24) | ((max_v - min_v) >= 24)
@@ -94,7 +101,7 @@ def compute_keep_patch_mask_from_pv(pv: torch.Tensor, pm: torch.Tensor, mode: st
         keep[::stride, ::stride] = True
     kept = int(keep.sum())
     n_tot = gh * gw
-    if kept == n_tot or kept * 100 < n_tot * 15:
+    if kept == 0 or kept == n_tot:
         return None
     return keep.reshape(-1)
 
@@ -126,16 +133,23 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
         km = compute_keep_patch_mask_from_pv(pv, pm, prune_mode)
         if km is not None:
             km_t = torch.from_numpy(km)
-            if km_t.numel() == valid_patches.shape[0]:
-                valid_patches = valid_patches[km_t].contiguous()
-                tok_1d = prompt_tokens[0]
-                is_img = (tok_1d == config.img_id)
-                keep_tok = torch.ones_like(is_img)
-                img_idx = torch.nonzero(is_img, as_tuple=False).squeeze(-1)
-                keep_tok[img_idx] = km_t
-                prompt_tokens = prompt_tokens[:, keep_tok].contiguous()
-                pos_t = pos_t[:, keep_tok].contiguous()
-                pos_hw = pos_hw[:, keep_tok].contiguous()
+            if km_t.numel() != valid_patches.shape[0]:
+                raise ValueError(
+                    f"keep_mask length ({km_t.numel()}) != valid_patches count ({valid_patches.shape[0]})"
+                )
+            valid_patches = valid_patches[km_t].contiguous()
+            tok_1d = prompt_tokens[0]
+            is_img = (tok_1d == config.img_id)
+            if int(is_img.sum().item()) != km_t.numel():
+                raise ValueError(
+                    f"prompt img_id count ({int(is_img.sum().item())}) != keep_mask length ({km_t.numel()})"
+                )
+            keep_tok = torch.ones_like(is_img)
+            img_idx = torch.nonzero(is_img, as_tuple=False).squeeze(-1)
+            keep_tok[img_idx] = km_t
+            prompt_tokens = prompt_tokens[:, keep_tok].contiguous()
+            pos_t = pos_t[:, keep_tok].contiguous()
+            pos_hw = pos_hw[:, keep_tok].contiguous()
 
     prompt_len = prompt_tokens.shape[1]
     extra_len = len(extra_ids)
@@ -208,11 +222,15 @@ def mode_seeking_chunked_loss(
 ) -> tuple[torch.Tensor, float, int, int]:
     """Chunked 65,536-vocab mode-seeking distillation loss:
       loss = fkl_w * KL(p_T || p_S) + rkl_w * KL(p_S || p_T) + hard_ce_w * CE(s_logits, argmax_T)
-    Using frozen FP32 target head logits for student (`teacher.model.output.weight`) to stay exact
-    to Rust FP32 LM head! Returns (total_loss_tensor, fkl_sum_float, flip_count, n_tokens).
+    Using the frozen FP32 target LM head (`teacher.fp32_output_weight`, falling back to
+    `student.model.output.weight` in FP32) to stay exact to Rust's FP32 LM head!
+    Returns (total_loss_tensor, fkl_sum_float, flip_count, n_tokens).
     """
     n = s_hidden.shape[0]
-    w_out = teacher.model.output.weight  # frozen, shared with student
+    w_out = getattr(teacher, "fp32_output_weight", None)
+    if w_out is None:
+        w_out = student.model.output.weight
+    w_out = w_out.float()
     total_loss = None
     fkl_sum = 0.0
     flips = 0
@@ -221,11 +239,11 @@ def mode_seeking_chunked_loss(
         sh = s_hidden[s:e]
         th = t_hidden[s:e]
         with torch.no_grad():
-            t_lg = F.linear(th.to(w_out.dtype), w_out).float()
+            t_lg = F.linear(th.float(), w_out)
             t_logp = F.log_softmax(t_lg, dim=-1)
             t_p = t_logp.exp()
             t_arg = t_lg.argmax(dim=-1)
-        s_lg = F.linear(sh.to(w_out.dtype), w_out).float()
+        s_lg = F.linear(sh.float(), w_out)
         s_logp = F.log_softmax(s_lg, dim=-1)
         s_p = s_logp.exp()
 
@@ -388,6 +406,7 @@ def main():
     p.add_argument("--index", type=pathlib.Path, required=True)
     p.add_argument("--run", type=pathlib.Path, required=True)
     p.add_argument("--w8-layers", type=str, default="5,6,7,8")
+    p.add_argument("--kv-q8-layers", type=str, default=None, help="Q8 KV layers (default: warm-start policy, otherwise none)")
     p.add_argument("--max-steps", type=int, default=3000)
     p.add_argument("--accum", type=int, default=8)
     p.add_argument("--lr", type=float, default=2e-6)
@@ -428,8 +447,9 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir.resolve()), local_files_only=True, trust_remote_code=True)
     rot_mats = tq.build_kv_rotation_matrices(device)
 
-    # Full unquantized stock BF16 teacher
+    # Full unquantized stock BF16 teacher, retaining exact FP32 LM head weights for distillation
     source = load_file(str(args.model_dir / "model.safetensors"))
+    fp32_output_weight = source["output.weight"].to(device=device, dtype=torch.float32)
     t_model = mod.FalconOCRForCausalLM(config)
     t_model.load_state_dict(source, strict=True, assign=True)
     for _, param in t_model.named_parameters():
@@ -440,8 +460,14 @@ def main():
     t_model._ensure_device_buffers()
     t_model.eval()
     teacher = v2.QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
+    teacher.fp32_output_weight = fp32_output_weight
 
     # FP32 master-weight student warm-started from V2
+    from safetensors import safe_open
+    with safe_open(str(args.init_from), framework="pt") as ckpt:
+        init_meta = ckpt.metadata() or {}
+    kv_q8_str = args.kv_q8_layers if args.kv_q8_layers is not None else init_meta.get("kv_q8_layers", "")
+    kv_q8_layers = {int(x) for x in kv_q8_str.split(",") if x.strip()}
     s_src = load_file(str(args.init_from))
     s_model = mod.FalconOCRForCausalLM(config)
     s_model.load_state_dict(s_src, strict=True, assign=True)
@@ -459,7 +485,7 @@ def main():
             param.requires_grad_(False)
         else:
             trainable.append(param)
-    student = v2.QATFalconV2(s_model, mod, w8_layers, set(), rot_mats, lsq=None, is_teacher=False).train()
+    student = v2.QATFalconV2(s_model, mod, w8_layers, kv_q8_layers, rot_mats, lsq=None, is_teacher=False).train()
     print(f"[v3-sparse] trainable body params: {sum(p.numel() for p in trainable):,}", flush=True)
 
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)

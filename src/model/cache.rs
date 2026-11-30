@@ -66,10 +66,11 @@ pub(crate) struct FeatureCapture {
     data: Vec<f32>,
 }
 impl FeatureCapture {
-    /// Size the capture for a forward of `rows` rows.
-    pub(super) fn begin(&mut self, rows: usize, dim: usize) {
+    /// Size the capture for a forward of `rows` rows (`last_only` keeps only
+    /// the final row, as prefill needs).
+    pub(super) fn begin(&mut self, rows: usize, dim: usize, last_only: bool) {
         self.dim = dim;
-        self.rows = if rows > crate::head_screen::MAX_ROWS { 1 } else { rows };
+        self.rows = if last_only { 1 } else { rows };
         self.data.resize(self.rows * self.layers.len() * dim, 0.0);
     }
     /// Copy layer `layer`'s output rows `h` (all `rows` of the forward).
@@ -239,6 +240,7 @@ fn append_unique_heads(output: &mut Vec<f32>, expanded: &[f32], c: &ModelConfig)
 }
 /// Seal one complete layer prefix and pass its FP32 buffers to the next
 /// compact layer. Returns the layer's allocated bytes before and after.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seal_layer(
     layers: &mut [LayerCache],
     i: usize,
@@ -248,6 +250,7 @@ pub(super) fn seal_layer(
     mode: crate::quant::Kv,
     exp: ExpMode,
     tuning: &Tuning,
+    simd: kernels::Simd,
 ) -> Result<(usize, usize)> {
     if mode == crate::quant::Kv::Compact {
         return Ok((0, 0));
@@ -272,7 +275,7 @@ pub(super) fn seal_layer(
         .checked_shr(i as u32)
         .is_some_and(|mask| mask & 1 != 0);
     let format = if q8 { crate::quant::Kv::Q8 } else { mode };
-    let packed = crate::quant::kv::SplitPrefix::from_compact(
+    let packed = crate::quant::kv::SplitPrefix::from_compact_with_simd(
         prefix_k,
         v,
         *prefix_len,
@@ -280,6 +283,7 @@ pub(super) fn seal_layer(
         c,
         format,
         tuning.split_chunks,
+        simd,
     )?
     .with_fast_exp(crate::quant::kv::default_fast_exp(
         mode,
@@ -376,27 +380,31 @@ impl Session {
             })
             .sum()
     }
-    /// Release all layer caches and return their previously allocated bytes.
+    /// Release all layer caches and feature captures, returning previously allocated KV bytes.
     pub(crate) fn retire_cache(&mut self) -> usize {
         let bytes = self.cache_bytes();
         self.layers = Vec::new();
+        self.features = None;
         self.capacity = 0;
         bytes
     }
-    /// Replace prefill scratch with one-row buffers, retaining head scratch.
-    pub(crate) fn prepare_small_decode(&mut self, c: &ModelConfig) {
+    /// Replace prefill scratch with `rows`-row decode buffers, retaining head scratch.
+    pub(crate) fn prepare_small_decode(&mut self, c: &ModelConfig, rows: usize) {
+        let rows = rows.max(1);
         let head = std::mem::take(&mut self.workspace.head);
         let selected = std::mem::take(&mut self.workspace.selected);
+        let head_rows = std::mem::take(&mut self.workspace.head_rows);
         self.workspace = Workspace::default();
         self.workspace.head = head;
         self.workspace.selected = selected;
-        self.workspace.resize(1, c);
-        self.workspace.rope.resize(c.query_dim() / 2, [1.0, 0.0]);
-        self.workspace.logits.resize(c.vocab_size, 0.0);
+        self.workspace.head_rows = head_rows;
+        self.workspace.resize(rows, c);
+        self.workspace.rope.resize(rows * c.query_dim() / 2, [1.0, 0.0]);
+        self.workspace.logits.resize(rows * c.vocab_size, 0.0);
     }
-    /// Reserve screened-head scratch so warm decode steps never allocate.
-    pub(crate) fn reserve_screened_head(&mut self, model: &Model) {
-        self.workspace.reserve_screened_head(model, 1);
+    /// Reserve screened-head scratch for up to `rows` rows so warm decode steps never allocate.
+    pub(crate) fn reserve_screened_head(&mut self, model: &Model, rows: usize) {
+        self.workspace.reserve_screened_head(model, rows.max(1));
     }
     /// Sequential batch prefills share one scratch allocation. The preceding
     /// request has already consumed its logits; only its KV cache is retained.
@@ -474,12 +482,12 @@ impl Session {
         })
     }
     /// Capture the outputs of `layers` on every forward (for a draft head).
-    pub(crate) fn capture_features(&mut self, layers: &[usize]) {
+    pub(crate) fn capture_features(&mut self, layers: &[usize], dim: usize) {
         self.features = Some(FeatureCapture {
             layers: layers.to_vec(),
-            dim: 0,
+            dim,
             rows: 0,
-            data: Vec::new(),
+            data: Vec::with_capacity(crate::head_screen::MAX_ROWS * layers.len() * dim),
         });
     }
     /// Captured layer outputs, if feature capture has been enabled.

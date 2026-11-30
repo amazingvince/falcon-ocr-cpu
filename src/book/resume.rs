@@ -92,7 +92,7 @@ pub struct Kernels {
     /// panels that older records name, `fp32` for every other kernel.
     pub projection: String,
     pub decode_exp: Option<bool>,
-    /// Layers sealed at Q8 in an otherwise Q16 cache (`kv-layers`).
+    /// Layers sealed at Q8 in a Q16 or Q4Rot cache (`kv-layers`).
     pub kv_q8_layers: u64,
     /// Effective chunks of the split-cache scan, including the mode's
     /// default; `None` for a compact cache or an unrecorded cache kind.
@@ -218,7 +218,7 @@ pub struct Run {
     /// name them, including an escalated record written before they were
     /// recorded, whose weights then match any run.
     pub precision: Option<String>,
-    /// The digest of the GPTQ overlay the weights came from
+    /// The digest of the GPTQ or QAT overlay the weights came from
     /// (`plan.overlay_sha256`): `None` for round-to-nearest 8-bit weights
     /// and for the 16-bit and FP32 profiles.
     pub overlay: Option<String>,

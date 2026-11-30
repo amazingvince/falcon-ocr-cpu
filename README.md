@@ -64,8 +64,12 @@ Exact mode matched FP32's tokens on every page measured. Its default
 kernels can change the last bits of logits; `RunnerConfig::reference()` is
 the configuration used for CPU tensor traces. Fast-mode tokens can differ
 with the CPU's BF16 support, and x86 and aarch64 can differ in every mode.
-See [Modes](docs/MODES.md) for storage, numerical choices and measured
-fidelity.
+An experimental `--mode w4` tier runs QAT-retrained mixed 4/8-bit weights
+with a 4-bit rotated KV cache; its text differs from the three production
+modes above and no registered held-out gate qualifies it. See
+[Modes](docs/MODES.md) and
+[Experimental 4-bit QAT mode](docs/MODES.md#experimental-4-bit-qat-mode) for
+storage, numerical choices and side-by-side comparisons.
 
 ## What `auto` decides
 
@@ -79,8 +83,10 @@ decode team to the smallest within 2% of the fastest.
 By default it drafts up to four tokens per step and verifies each against
 the model's greedy choice. The downloaded
 `falcon-ocr-v1.5-draft-head.safetensors` is used automatically when it sits
-next to the model files; without it the runner uses n-gram drafts. Threads,
-drafting and the screened head do not change tokens.
+next to the model files (`--mode w4` prefers
+`falcon-ocr-v1.5-draft-head-w4.safetensors` when present); without it the
+runner uses n-gram drafts. Threads, drafting and the screened head do not
+change tokens.
 
 The repetition stop ends cycles of at most 128 tokens after at least
 `max(256, 4 × cycle)` repeated tokens, and counting loops, whose cycles
@@ -113,7 +119,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 |---|---|
 | `--model DIR` | Checkpoint and/or packed files (default `artifacts/model`) |
 | `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest first |
-| `--mode exact\|near-exact\|fast` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one |
+| `--mode exact\|near-exact\|fast\|w4` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one; `w4` is experimental QAT-retrained (`--w4-artifact F`, different text, no held-out gate) |
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N` | Prefill pool (default: all logical CPUs) |
 | `--decode-threads auto\|pool\|N` | Decode team (default auto) |
@@ -127,6 +133,8 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192 --text` | Image size bounds, output cap, text only |
 | `run --max-dimension auto` | The resolution router picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing); changes the output) |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([docs/MODES.md](docs/MODES.md#margin-cropping)) |
+| `run --prune-patches safe\|aggressive` | Experimental: drop uniform blank 16×16 patches while keeping 2D coordinates; changes model input and output ([docs/MODES.md](docs/MODES.md#blank-patch-pruning-experimental)) |
+| `run --progress` | Print live page throughput and elapsed time to stderr during multi-page runs |
 | `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
 | `run --escalate` | Fast mode: reread a page that got stuck in a loop with the near-exact model |
@@ -234,8 +242,9 @@ Experimental overlays with FP32 exception columns are described in
 
 ## Fidelity and validation
 
-- `tools/check.sh` (or `.ps1`): format, clippy with warnings denied, the
-  library's bitwise kernel oracles; `--smoke` adds the exact-mode trace hash.
+- `tools/check.sh` (or `.ps1`): format, clippy with warnings denied, all
+  non-ignored unit and integration tests (`--tests`), and markdown link
+  validation; `--smoke` adds the exact-mode trace hash.
 - `cargo test --release --locked --test modes --test gpu_parity -- --ignored`
   with `artifacts/`: exact mode reproduces the GPU smoke tokens under the
   automatic configuration. The journal token checks require the recorded

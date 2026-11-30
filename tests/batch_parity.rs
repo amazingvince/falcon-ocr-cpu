@@ -391,5 +391,57 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                 assert_same_pages(&format!("{mode}, pipelined, batch {size}"), &actual, expected);
             }
         }
+        // Regression test for 7 -> 8 -> 7 active-page transitions with speculative
+        // draft acceptance + `DraftHead` feature capture under `--batch-size 8`
+        // (both inline streaming and `--pipeline`).
+        let mut cross_pages: Vec<PathBuf> = (0..7).map(|_| pages[1].clone()).collect();
+        cross_pages.extend([
+            pages[0].clone(),
+            pages[2].clone(),
+            pages[0].clone(),
+            pages[3].clone(),
+            pages[0].clone(),
+        ]);
+        let cross_opts = GenerationOptions {
+            max_dimension: 256,
+            max_new_tokens: 32,
+            ..Default::default()
+        };
+        let sequential = Runner::new(model.clone(), packed, config(1)).unwrap();
+        let cross_expected: Vec<OcrResult> = cross_pages
+            .iter()
+            .map(|p| sequential.recognize_file(p, &cross_opts).unwrap())
+            .collect();
+        drop(sequential);
+        let batch8 = Runner::new(
+            model.clone(),
+            packed,
+            RunnerConfig {
+                threads: 8,
+                decode_threads: DecodeThreads::Fixed(4),
+                ..config(8)
+            },
+        )
+        .unwrap();
+        let actual_stream = collect(|on_page| {
+            batch8
+                .recognize_files_streaming(&cross_pages, &cross_opts, on_page)
+                .unwrap()
+        });
+        assert_same_pages(
+            &format!("{mode}, streaming, batch 8 (7->8->7)"),
+            &actual_stream,
+            &cross_expected,
+        );
+        let actual_pipe = collect(|on_page| {
+            batch8
+                .recognize_files_pipelined(&cross_pages, &cross_opts, &Pipeline::default(), on_page)
+                .unwrap()
+        });
+        assert_same_pages(
+            &format!("{mode}, pipelined, batch 8 (7->8->7)"),
+            &actual_pipe,
+            &cross_expected,
+        );
     }
 }

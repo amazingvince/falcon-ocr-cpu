@@ -197,23 +197,49 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
         }
     }
 
-    // Reconstructed weights match `weight(idx)` bit-for-bit.
-    let mut restored = vec![0.0f32; in_dim];
-    for row in 0..out_dim {
-        q.dequantize_row(row, &mut restored);
-        for (col, &w) in restored.iter().enumerate() {
-            assert_eq!(w.to_bits(), q.weight(row * in_dim + col).to_bits());
+    // Reconstructed weights match `weight(idx)` bit-for-bit on every SIMD backend.
+    let mut dense = vec![0.0f32; out_dim * in_dim];
+    for backend in [
+        crate::kernels::Simd::Scalar,
+        crate::kernels::Simd::Avx2,
+        crate::kernels::Simd::Neon,
+        crate::kernels::Simd::Auto,
+    ]
+    .into_iter()
+    .filter(|s| s.validate().is_ok())
+    {
+        let mut restored = vec![0.0f32; in_dim];
+        for row in 0..out_dim {
+            q.dequantize_row_with_simd(row, &mut restored, backend);
+            for (col, &w) in restored.iter().enumerate() {
+                assert_eq!(
+                    w.to_bits(),
+                    q.weight(row * in_dim + col).to_bits(),
+                    "dequantize_row_with_simd({backend:?}) row={row} col={col}"
+                );
+            }
+            dense[row * in_dim..(row + 1) * in_dim].copy_from_slice(&restored);
         }
     }
 
-    // Check 1..=8 rows on Auto (AVX-512F), Avx2, and Scalar against linear_f32.
+    // Check 1..=8 rows bitwise across Auto (AVX-512F), Avx2, Neon, Scalar,
+    // Portable, and `kernels::linear_with_simd` on the dequantized matrix.
     let mut scratch = Scratch::default();
     for rows in [1usize, 2, 3, 4, 5, 7, 8] {
         let x: Vec<f32> = (0..rows * in_dim)
             .map(|i| (((i * 41 + 7) % 199) as f32 - 99.0) / 53.0)
             .collect();
-        let mut expected = vec![0.0f32; rows * out_dim];
-        q.linear_f32(&x, rows, &mut expected).unwrap();
+        let mut portable = vec![0.0f32; rows * out_dim];
+        for r in 0..rows {
+            let xr = &x[r * in_dim..(r + 1) * in_dim];
+            for c in 0..out_dim {
+                portable[r * out_dim + c] =
+                    unsafe { crate::simd::dot::<crate::simd::Portable>(xr, &dense[c * in_dim..(c + 1) * in_dim]) };
+            }
+        }
+        let mut y_auto = vec![0.0f32; rows * out_dim];
+        q.linear(&x, rows, &mut y_auto, &mut scratch, crate::kernels::Simd::Auto)
+            .unwrap();
         let mut y_auto_1 = vec![0.0f32; rows * out_dim];
         for r in 0..rows {
             q.linear(
@@ -225,21 +251,41 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
             )
             .unwrap();
         }
-        let mut y_auto = vec![0.0f32; rows * out_dim];
-        q.linear(&x, rows, &mut y_auto, &mut scratch, crate::kernels::Simd::Auto)
-            .unwrap();
         // Multi-row decode is bitwise identical to single-row decode.
         for (a, b) in y_auto.iter().zip(&y_auto_1) {
             assert_eq!(a.to_bits(), b.to_bits(), "rows={rows} multi vs single mismatch");
         }
-        for simd in [crate::kernels::Simd::Auto, crate::kernels::Simd::Scalar] {
+        for simd in [
+            crate::kernels::Simd::Scalar,
+            crate::kernels::Simd::Avx2,
+            crate::kernels::Simd::Neon,
+            crate::kernels::Simd::Auto,
+        ]
+        .into_iter()
+        .filter(|s| s.validate().is_ok())
+        {
             let mut y = vec![0.0f32; rows * out_dim];
             q.linear(&x, rows, &mut y, &mut scratch, simd).unwrap();
-            for (a, b) in y.iter().zip(&expected) {
-                assert!((a - b).abs() < 1e-4, "simd={simd:?} rows={rows}: {a} vs {b}");
+            let mut fp32_ref = vec![0.0f32; rows * out_dim];
+            crate::kernels::linear_with_simd(&x, rows, in_dim, &dense, out_dim, &mut fp32_ref, simd);
+            for (idx, (&a, &b)) in y.iter().zip(&fp32_ref).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "simd={simd:?} rows={rows} idx={idx}: {a} vs fp32_ref {b}"
+                );
+            }
+            if simd.resolved() != crate::kernels::Simd::Scalar {
+                for (idx, (&a, &p)) in y.iter().zip(&portable).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        p.to_bits(),
+                        "simd={simd:?} rows={rows} idx={idx}: {a} vs Portable {p}"
+                    );
+                }
             }
         }
-        // Fused GLU path works and matches reference.
+        // Fused GLU path works and matches reference bitwise.
         let mut g_auto = vec![0.0f32; rows * (out_dim / 2)];
         assert!(
             q.linear_glu(&x, rows, &mut g_auto, &mut scratch, crate::kernels::Simd::Auto)
@@ -265,40 +311,47 @@ fn wide_16row_decode_matches_single_row_for_u4g32_and_i8() {
     let q8 = QuantLinear::quantize_bits(&w, out_dim, in_dim, 64, 8).unwrap();
     let mut scratch = Scratch::default();
     for (label, q) in [("u4g32", &q4), ("i8g64", &q8)] {
-        for rows in [9, 10, 12, 15, 16, 20] {
-            let x: Vec<f32> = (0..rows * in_dim)
-                .map(|i| (((i * 257 % 997) as f32) - 498.0) / 512.0)
-                .collect();
-            let mut single = vec![0.0f32; rows * out_dim];
-            for r in 0..rows {
-                q.linear(
-                    &x[r * in_dim..(r + 1) * in_dim],
-                    1,
-                    &mut single[r * out_dim..(r + 1) * out_dim],
-                    &mut scratch,
-                    crate::kernels::Simd::Auto,
-                )
-                .unwrap();
-            }
-            let mut wide = vec![0.0f32; rows * out_dim];
-            q.linear(&x, rows, &mut wide, &mut scratch, crate::kernels::Simd::Auto)
-                .unwrap();
-            for (idx, (&a, &b)) in wide.iter().zip(&single).enumerate() {
-                assert!(
-                    (a - b).abs() < 1e-4,
-                    "{label} rows={rows} idx={idx}: wide={a} vs single={b}"
-                );
-            }
-            let mut g_wide = vec![0.0f32; rows * (out_dim / 2)];
-            assert!(
-                q.linear_glu(&x, rows, &mut g_wide, &mut scratch, crate::kernels::Simd::Auto)
-                    .unwrap()
-            );
-            for r in 0..rows {
-                for i in 0..out_dim / 2 {
-                    let want =
-                        crate::kernels::squared_relu_glu(wide[r * out_dim + 2 * i], wide[r * out_dim + 2 * i + 1]);
-                    assert_eq!(g_wide[r * (out_dim / 2) + i].to_bits(), want.to_bits());
+        for backend in [
+            crate::kernels::Simd::Scalar,
+            crate::kernels::Simd::Avx2,
+            crate::kernels::Simd::Neon,
+            crate::kernels::Simd::Auto,
+        ]
+        .into_iter()
+        .filter(|s| s.validate().is_ok())
+        {
+            for rows in [9, 10, 12, 15, 16, 20, 32] {
+                let x: Vec<f32> = (0..rows * in_dim)
+                    .map(|i| (((i * 257 % 997) as f32) - 498.0) / 512.0)
+                    .collect();
+                let mut single = vec![0.0f32; rows * out_dim];
+                for r in 0..rows {
+                    q.linear(
+                        &x[r * in_dim..(r + 1) * in_dim],
+                        1,
+                        &mut single[r * out_dim..(r + 1) * out_dim],
+                        &mut scratch,
+                        backend,
+                    )
+                    .unwrap();
+                }
+                let mut wide = vec![0.0f32; rows * out_dim];
+                q.linear(&x, rows, &mut wide, &mut scratch, backend).unwrap();
+                for (idx, (&a, &b)) in wide.iter().zip(&single).enumerate() {
+                    assert_eq!(
+                        a.to_bits(),
+                        b.to_bits(),
+                        "{label} {backend:?} rows={rows} idx={idx}: wide={a} vs single={b}"
+                    );
+                }
+                let mut g_wide = vec![0.0f32; rows * (out_dim / 2)];
+                assert!(q.linear_glu(&x, rows, &mut g_wide, &mut scratch, backend).unwrap());
+                for r in 0..rows {
+                    for i in 0..out_dim / 2 {
+                        let want =
+                            crate::kernels::squared_relu_glu(wide[r * out_dim + 2 * i], wide[r * out_dim + 2 * i + 1]);
+                        assert_eq!(g_wide[r * (out_dim / 2) + i].to_bits(), want.to_bits());
+                    }
                 }
             }
         }

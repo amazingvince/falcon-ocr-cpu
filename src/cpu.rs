@@ -140,7 +140,11 @@ fn detect_performance() -> Option<usize> {
             for cpu in 0..logical_cpus() * 2 {
                 let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
                 match std::fs::read_to_string(path) {
-                    Ok(text) => capacities.push((cpu, text.trim().parse::<u64>().ok()?)),
+                    Ok(text) => {
+                        if let Ok(cap) = text.trim().parse::<u64>() {
+                            capacities.push((cpu, cap));
+                        }
+                    }
                     Err(_) if cpu >= logical_cpus() => break,
                     Err(_) => continue,
                 }

@@ -128,4 +128,86 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             );
         }
     }
+
+    // Speculative single-page and batched speculative tree decode (`DraftHead`)
+    // must perform zero per-step heap allocations across additional decode steps.
+    let packed = std::path::Path::new("artifacts/packed");
+    if packed.join("falcon-ocr-v1.5-int16-g64.safetensors").is_file() {
+        let q_model =
+            Arc::new(Model::load_packed(packed.join("falcon-ocr-v1.5-int16-g64.safetensors"), false).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("p0.png");
+        let p1 = dir.path().join("p1.png");
+        image.save(&p0).unwrap();
+        image.save(&p1).unwrap();
+        // Use 1 prefill thread + 1 decode thread for batched streaming so Rayon's
+        // work-stealing prefill does not introduce random cross-thread `for_each_init`
+        // buffer splits while testing deterministic `Rows::step()` allocations.
+        let make_spec_runner = |draft_confidence: f32, threads: usize| {
+            let cfg = falcon_ocr::auto::with_default_draft_head(
+                RunnerConfig {
+                    threads,
+                    batch_size: 2,
+                    decode_threads: falcon_ocr::DecodeThreads::Fixed(threads.min(2)),
+                    draft_confidence,
+                    document_drafts: false,
+                    ..RunnerConfig::default()
+                },
+                packed,
+                false,
+            );
+            Runner::new(q_model.clone(), packed, cfg).unwrap()
+        };
+        let spec_runner = make_spec_runner(0.35, 4);
+        let short_opts = GenerationOptions {
+            max_dimension: 256,
+            max_new_tokens: 6,
+            ..Default::default()
+        };
+        // Warm up runner/thread-local pools.
+        spec_runner.recognize(&image, &options).unwrap();
+
+        let _ = spec_runner
+            .recognize_with_trace(&image, &short_opts, &mut Probe)
+            .unwrap();
+        ACTIVE.store(false, Ordering::SeqCst);
+        let calls_short_single = CALLS.load(Ordering::SeqCst);
+
+        let res_long = spec_runner.recognize_with_trace(&image, &options, &mut Probe).unwrap();
+        ACTIVE.store(false, Ordering::SeqCst);
+        let calls_long_single = CALLS.load(Ordering::SeqCst);
+        assert_eq!(res_long.output_tokens, 17);
+        assert_eq!(
+            calls_long_single, calls_short_single,
+            "single-page speculative decode allocated per step ({calls_short_single} vs {calls_long_single})"
+        );
+
+        // Compare two batched streaming runs that emit the exact same 17 EOS tokens
+        // (identical 1-thread prefill + post-decode tokenization) while taking different
+        // numbers of `Rows::step()` iterations (`draft_confidence = 0.99` takes ~17
+        // steps vs `draft_confidence = 0.25` taking ~5 tree-verify steps).
+        let fast_batch_runner = make_spec_runner(0.25, 1);
+        let strict_batch_runner = make_spec_runner(0.99, 1);
+        fast_batch_runner
+            .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        strict_batch_runner
+            .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        let measure_batch_streaming = |runner: &Runner| {
+            CALLS.store(0, Ordering::SeqCst);
+            BYTES.store(0, Ordering::SeqCst);
+            ACTIVE.store(true, Ordering::SeqCst);
+            let r = runner.recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()));
+            ACTIVE.store(false, Ordering::SeqCst);
+            r.unwrap();
+            CALLS.load(Ordering::SeqCst)
+        };
+        let calls_few_steps = measure_batch_streaming(&fast_batch_runner);
+        let calls_many_steps = measure_batch_streaming(&strict_batch_runner);
+        assert_eq!(
+            calls_many_steps, calls_few_steps,
+            "batched speculative decode allocated per step ({calls_few_steps} vs {calls_many_steps})"
+        );
+    }
 }

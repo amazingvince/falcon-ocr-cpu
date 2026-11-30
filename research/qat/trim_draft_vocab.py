@@ -24,7 +24,7 @@ def main():
         raise ValueError("training index contains no token IDs")
     with safe_open(str(args.head), framework="np") as source:
         tensors = {k: source.get_tensor(k) for k in source.keys()}
-        meta = source.metadata()
+        meta = dict(source.metadata() or {})
     # Acceptance belongs to a particular head and verifier. Trimming changes
     # the softmax denominator as well as the tokens the head can propose.
     meta.pop("mean_accept", None)

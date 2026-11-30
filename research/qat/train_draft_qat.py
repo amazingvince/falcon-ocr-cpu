@@ -307,7 +307,7 @@ def main():
     p.add_argument("--overlay", type=pathlib.Path, default=None, help="Bit-exact V1/V2 mixed W4/W8 overlay safetensors")
     p.add_argument("--init-draft", type=pathlib.Path, default=None)
     p.add_argument("--init-safetensors", type=pathlib.Path, default=None, help="Optional warm-start from exported draft-head.safetensors")
-    p.add_argument("--index", type=pathlib.Path, default=pathlib.Path("/mnt/e/falcon-ocr-qat/stage3_index.jsonl"))
+    p.add_argument("--index", type=pathlib.Path, required=True, help="JSONL training index")
     p.add_argument("--run", type=pathlib.Path, required=True)
     p.add_argument("--weight-qat", choices=["none", "w4g32_asym", "w4g64"], default="w4g32_asym")
     p.add_argument("--max-pages", type=int, default=4000)
@@ -430,8 +430,9 @@ def main():
             if not torch.equal(pt_vocab.long(), state["vocab_ids"].long()):
                 raise ValueError("draft vocabulary order differs between the two warm starts")
     else:
-        init = args.init_draft or pathlib.Path("/mnt/d/falcon-draft/runs/s3-16k-cont/draft.pt")
-        state = torch.load(init, map_location="cpu", weights_only=False)["state"]
+        if args.init_draft is None:
+            raise ValueError("pass --init-safetensors or --init-draft to initialize the draft head")
+        state = torch.load(args.init_draft, map_location="cpu", weights_only=False)["state"]
 
     draft = restore_head(state, s_model.tok_embeddings.weight.detach(), s_model.output.weight.detach(),
                          s_model.norm.weight.detach())

@@ -151,6 +151,7 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
                     }
                     let mut absmax = 0.0f32;
                     for &v in &w {
+                        assert!(v.is_finite(), "nonfinite W4G32 weight in INT16 panel pack");
                         absmax = absmax.max(v.abs());
                     }
                     let scale64 = if absmax == 0.0 {

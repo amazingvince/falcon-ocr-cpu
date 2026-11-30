@@ -62,10 +62,16 @@ impl QatOverlayFacts {
             matches!(meta["format"].as_str(), Some(W4G32_ASYM_FORMAT | W4G32_ASYM_V2_FORMAT)),
             "unrecognized W4 overlay format"
         );
+        if let Some(group_size) = meta.get("group_size").and_then(|v| v.as_str()) {
+            ensure!(group_size == "32", "W4 metadata group_size must be 32");
+        }
+        if let Some(packing) = meta.get("packing").and_then(|v| v.as_str()) {
+            ensure!(packing == "split16", "W4 metadata packing must be split16");
+        }
         let mut mask = 0u32;
         if let Some(list) = meta.get("kv_q8_layers") {
             let list = list.as_str().context("kv_q8_layers must be a comma-separated string")?;
-            for id in list.split(',').filter(|_| !list.is_empty()) {
+            for id in list.split(',').filter(|id| !id.trim().is_empty()) {
                 let i: usize = id.trim().parse().context("invalid kv_q8_layers")?;
                 ensure!(i < layers && i < u32::BITS as usize, "invalid Q8 KV layer {i}");
                 mask |= 1 << i;
@@ -85,119 +91,51 @@ impl QatOverlayFacts {
 impl Model {
     /// Loads and verifies the pinned v1.5 checkpoint before exposing tensor views.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref();
-        let config_bytes = std::fs::read(dir.join("config.json"))?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&config_bytes)) == CONFIG_SHA256,
-            "config.json SHA-256 mismatch"
-        );
-        let config: ModelConfig = serde_json::from_slice(&config_bytes)?;
-        config.validate()?;
-        let file = File::open(dir.join("model.safetensors"))
-            .context("open model.safetensors; run scripts/fetch_reference.py first")?;
-        // SAFETY: read-only mapping lives with Model; API documents that backing files
-        // must remain unchanged. Every typed tensor view is checked for alignment/size.
-        let map = unsafe { Mmap::map(&file)? };
-        let hash = format!("{:x}", Sha256::digest(&map));
-        ensure!(
-            hash == WEIGHTS_SHA256,
-            "checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}"
-        );
-        let tensors = SafeTensors::deserialize(&map)?;
-        let mut weights = HashMap::new();
-        for (name, tensor) in tensors.tensors() {
-            ensure!(
-                tensor.dtype() == Dtype::F32,
-                "{name}: expected F32, found {:?}",
-                tensor.dtype()
-            );
-            let _: &[f32] =
-                bytemuck::try_cast_slice(tensor.data()).map_err(|e| anyhow::anyhow!("unaligned tensor {name}: {e}"))?;
-            let start = tensor.data().as_ptr() as usize - map.as_ptr() as usize;
-            weights.insert(
-                name,
-                (
-                    tensor.shape().to_vec(),
-                    Weight {
-                        range: start..start + tensor.data().len(),
-                        quantized: None,
-                    },
-                ),
-            );
-        }
-        let mut take = |name: &str, shape: &[usize]| -> Result<Weight> {
-            let (actual, w) = weights.remove(name).with_context(|| format!("missing tensor {name}"))?;
-            ensure!(actual == shape, "{name}: shape {actual:?}, expected {shape:?}");
-            Ok(w)
-        };
-        let c = &config;
-        let embedding = take("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
-        let projector = take("img_projector.weight", &[c.dim, c.patch_dim()])?;
-        let norm = take("norm.weight", &[c.dim])?;
-        let output = take("output.weight", &[c.vocab_size, c.dim])?;
-        let golden = take("freqs_cis_golden", &[c.n_heads, c.head_dim / 4, 2])?;
-        let mut layers = Vec::new();
-        for i in 0..c.n_layers {
-            layers.push(Layer {
-                qkv: take(
-                    &format!("layers.{i}.attention.wqkv.weight"),
-                    &[c.query_dim() + 2 * c.kv_dim(), c.dim],
-                )?,
-                wo: take(&format!("layers.{i}.attention.wo.weight"), &[c.dim, c.query_dim()])?,
-                w13: take(&format!("layers.{i}.feed_forward.w13.weight"), &[2 * c.ffn_dim, c.dim])?,
-                w2: take(&format!("layers.{i}.feed_forward.w2.weight"), &[c.dim, c.ffn_dim])?,
-                sinks: take(&format!("layers.{i}.attention.sinks"), &[c.n_heads])?,
-            });
-        }
-        ensure!(
-            weights.is_empty(),
-            "unexpected checkpoint tensors: {:?}",
-            weights.keys().collect::<Vec<_>>()
-        );
-        let temporal = temporal_factors(&config);
-        Ok(Self {
-            config,
-            map: Store::Mapped(Arc::new(map)),
-            embedding,
-            projector,
-            norm,
-            output,
-            golden,
-            temporal,
-            layers,
-            packed: OnceLock::new(),
-            screened: OnceLock::new(),
-            profile: crate::quant::Profile::REFERENCE,
-            quantize_ms: 0.0,
-            qat_overlay: None,
-            overlay_sha256: None,
-            source: super::WeightsSource::Checkpoint {
-                dir: dir.to_path_buf(),
-                overlay: None,
-                rtn: false,
-            },
-            weights_sha256: hash,
-        })
+        Self::load_checkpoint(dir.as_ref(), true)
     }
 
     /// Loads an unverified local checkpoint (for QAT experiments): accepts both
     /// FP32 and BF16 `model.safetensors` without enforcing the pinned v1.5
-    /// SHA-256 digest. BF16 tensors are upcast losslessly to FP32 in owned RAM.
+    /// SHA-256 digests, while still enforcing all structural and tensor-set
+    /// contracts. BF16 tensors are upcast losslessly to FP32 in owned RAM.
     pub fn load_unverified(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref();
+        Self::load_checkpoint(dir.as_ref(), false)
+    }
+
+    fn load_checkpoint(dir: &Path, verified: bool) -> Result<Self> {
         let config_bytes = std::fs::read(dir.join("config.json"))?;
+        if verified {
+            ensure!(
+                format!("{:x}", Sha256::digest(&config_bytes)) == CONFIG_SHA256,
+                "config.json SHA-256 mismatch"
+            );
+        }
         let config: ModelConfig = serde_json::from_slice(&config_bytes)?;
         config.validate()?;
-        let file = File::open(dir.join("model.safetensors")).context("open model.safetensors")?;
-        // SAFETY: read-only mapping used while parsing safetensors below.
+        let file = File::open(dir.join("model.safetensors"))
+            .context("open model.safetensors; run scripts/fetch_reference.py first")?;
+        // SAFETY: read-only mapping lives with Model (when mapped); API documents
+        // that backing files must remain unchanged. Every typed tensor view is
+        // checked for alignment and size.
         let map = unsafe { Mmap::map(&file)? };
         let hash = format!("{:x}", Sha256::digest(&map));
+        if verified {
+            ensure!(
+                hash == WEIGHTS_SHA256,
+                "checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}"
+            );
+        }
         let tensors = SafeTensors::deserialize(&map)?;
-        let all_f32 = tensors.tensors().iter().all(|(_, t)| t.dtype() == Dtype::F32);
+        let all_f32 = verified || tensors.tensors().iter().all(|(_, t)| t.dtype() == Dtype::F32);
         let mut owned_words: Vec<u32> = Vec::new();
         let mut weights = HashMap::new();
         if all_f32 {
             for (name, tensor) in tensors.tensors() {
+                ensure!(
+                    tensor.dtype() == Dtype::F32,
+                    "{name}: expected F32, found {:?}",
+                    tensor.dtype()
+                );
                 let _: &[f32] = bytemuck::try_cast_slice(tensor.data())
                     .map_err(|e| anyhow::anyhow!("unaligned tensor {name}: {e}"))?;
                 let start = tensor.data().as_ptr() as usize - map.as_ptr() as usize;
@@ -217,11 +155,13 @@ impl Model {
                 let start_word = owned_words.len();
                 match tensor.dtype() {
                     Dtype::F32 => {
+                        ensure!(tensor.data().len().is_multiple_of(4), "{name}: truncated F32 tensor");
                         for chunk in tensor.data().chunks_exact(4) {
                             owned_words.push(u32::from_le_bytes(chunk.try_into().unwrap()));
                         }
                     }
                     Dtype::BF16 => {
+                        ensure!(tensor.data().len().is_multiple_of(2), "{name}: truncated BF16 tensor");
                         for chunk in tensor.data().chunks_exact(2) {
                             let bits = u16::from_le_bytes(chunk.try_into().unwrap());
                             owned_words.push((bits as u32) << 16);
@@ -266,6 +206,11 @@ impl Model {
                 sinks: take(&format!("layers.{i}.attention.sinks"), &[c.n_heads])?,
             });
         }
+        ensure!(
+            weights.is_empty(),
+            "unexpected checkpoint tensors: {:?}",
+            weights.keys().collect::<Vec<_>>()
+        );
         let store = if all_f32 {
             Store::Mapped(Arc::new(map))
         } else {
@@ -298,123 +243,16 @@ impl Model {
     }
 
     /// Loads a QAT or research checkpoint with arbitrary `profile` (including
-    /// `Weights::Int4` via a `falcon-ocr-w4g32-asym-v1` overlay or on-the-fly
-    /// W4G32-Asym quantization).
+    /// `Weights::Int4` via a `falcon-ocr-w4g32-asym-v1` / `-v2` overlay or
+    /// on-the-fly W4G32-Asym quantization), skipping only the pinned digest
+    /// comparisons when `allow_unverified` is true.
     pub fn load_qat_profile(
         dir: impl AsRef<Path>,
         profile: crate::quant::Profile,
         overlay: Option<&Path>,
         allow_unverified: bool,
     ) -> Result<Self> {
-        let dir = dir.as_ref();
-        let mut model = if allow_unverified {
-            Self::load_unverified(dir)?
-        } else {
-            Self::load(dir)?
-        };
-        model.profile = profile;
-        model.source = super::WeightsSource::Checkpoint {
-            dir: dir.to_path_buf(),
-            overlay: overlay.map(Path::to_path_buf),
-            rtn: overlay.is_none() && profile.quantizes_body() && profile.weight_bits() <= 8,
-        };
-        if !profile.quantizes_body() {
-            return Ok(model);
-        }
-        let started = Instant::now();
-        let bytes = overlay.map(std::fs::read).transpose()?;
-        let tensors = bytes.as_ref().map(|b| SafeTensors::deserialize(b)).transpose()?;
-        if let Some(b) = &bytes {
-            ensure!(b.len() >= 8, "short overlay artifact");
-            let len = usize::try_from(u64::from_le_bytes(b[..8].try_into()?))?;
-            let end = 8usize.checked_add(len).context("overlay header overflow")?;
-            ensure!(end <= b.len(), "overlay header out of bounds");
-            let header: serde_json::Value = serde_json::from_slice(&b[8..end])?;
-            let meta = header.get("__metadata__").context("overlay metadata missing")?;
-            if profile.weights == crate::quant::Weights::Int4 {
-                model.qat_overlay = Some(QatOverlayFacts::parse(
-                    header.as_object().context("invalid overlay header")?,
-                    model.config.n_layers,
-                )?);
-            } else {
-                ensure!(
-                    matches!(
-                        meta.get("format").and_then(|v| v.as_str()),
-                        Some(W8_FORMAT | W8_FORMAT_EXCEPTIONS)
-                    ),
-                    "invalid W8 overlay format"
-                );
-            }
-            model.overlay_sha256 = Some(format!("{:x}", Sha256::digest(b)));
-        }
-        if let Some(tensors) = &tensors
-            && profile.weights == crate::quant::Weights::Int4
-        {
-            model.apply_overlay_non_body(tensors)?;
-        }
-        let mut prepared = Vec::new();
-        let make =
-            |name: &str, w: &Weight, input: usize, output: usize| -> Result<Arc<crate::quant::linear::QuantLinear>> {
-                use crate::quant::linear::QuantLinear;
-                let q = match profile.weights {
-                    crate::quant::Weights::Int4 => {
-                        if let Some(tensors) = &tensors {
-                            overlay_w4g32_matrix(tensors, name, (output, input))?
-                        } else {
-                            QuantLinear::quantize_w4g32_asym(model.w(w), output, input).map_err(anyhow::Error::msg)?
-                        }
-                    }
-                    crate::quant::Weights::Int8 => {
-                        if let Some(tensors) = &tensors {
-                            overlay_matrix(tensors, name, (output, input), 64, false)?
-                                .context("missing W8 overlay tensor")?
-                        } else {
-                            QuantLinear::quantize_bits(model.w(w), output, input, 64, 8).map_err(anyhow::Error::msg)?
-                        }
-                    }
-                    crate::quant::Weights::Int16 => {
-                        QuantLinear::quantize_bits(model.w(w), output, input, 64, 16).map_err(anyhow::Error::msg)?
-                    }
-                    crate::quant::Weights::F32 => unreachable!(),
-                };
-                Ok(Arc::new(q))
-            };
-        let c = &model.config;
-        for (i, l) in model.layers.iter().enumerate() {
-            prepared.push(make(
-                &format!("layers.{i}.attention.wqkv.weight"),
-                &l.qkv,
-                c.dim,
-                c.query_dim() + 2 * c.kv_dim(),
-            )?);
-            prepared.push(make(
-                &format!("layers.{i}.attention.wo.weight"),
-                &l.wo,
-                c.query_dim(),
-                c.dim,
-            )?);
-            prepared.push(make(
-                &format!("layers.{i}.feed_forward.w13.weight"),
-                &l.w13,
-                c.dim,
-                2 * c.ffn_dim,
-            )?);
-            prepared.push(make(
-                &format!("layers.{i}.feed_forward.w2.weight"),
-                &l.w2,
-                c.ffn_dim,
-                c.dim,
-            )?);
-        }
-        let mut prepared = prepared.into_iter();
-        for l in &mut model.layers {
-            l.qkv.quantized = prepared.next();
-            l.wo.quantized = prepared.next();
-            l.w13.quantized = prepared.next();
-            l.w2.quantized = prepared.next();
-        }
-        model.quantize_ms = started.elapsed().as_secs_f64() * 1000.0;
-        Ok(model)
+        Self::load_profile_checked(dir, profile, overlay, &[], false, !allow_unverified)
     }
 
     /// Load a separately labelled experiment without changing the reference loader.
@@ -484,14 +322,17 @@ impl Model {
                     Dtype::F32 => {
                         ensure!(t.data().len() == dst.len() * 4, "{key}: byte length mismatch");
                         for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(4)) {
-                            *slot = u32::from_le_bytes(chunk.try_into().unwrap());
+                            let bits = u32::from_le_bytes(chunk.try_into().unwrap());
+                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
+                            *slot = bits;
                         }
                     }
                     Dtype::BF16 => {
                         ensure!(t.data().len() == dst.len() * 2, "{key}: byte length mismatch");
                         for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(2)) {
-                            let bits = u16::from_le_bytes(chunk.try_into().unwrap());
-                            *slot = (bits as u32) << 16;
+                            let bits = (u16::from_le_bytes(chunk.try_into().unwrap()) as u32) << 16;
+                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
+                            *slot = bits;
                         }
                     }
                     other => anyhow::bail!("{key}: expected F32 or BF16, found {other:?}"),
@@ -552,8 +393,19 @@ impl Model {
         keep_fp32: &[String],
         weights_bf16: bool,
     ) -> Result<Self> {
+        Self::load_profile_checked(dir, profile, artifact, keep_fp32, weights_bf16, true)
+    }
+
+    fn load_profile_checked(
+        dir: impl AsRef<Path>,
+        profile: crate::quant::Profile,
+        artifact: Option<&Path>,
+        keep_fp32: &[String],
+        weights_bf16: bool,
+        verified: bool,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
-        let mut model = Self::load(dir)?;
+        let mut model = Self::load_checkpoint(dir, verified)?;
         if weights_bf16 {
             model.round_weights_to_bf16();
         }
@@ -565,14 +417,14 @@ impl Model {
         model.source = super::WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
             overlay: artifact.map(Path::to_path_buf),
-            rtn: artifact.is_none() && profile.quantizes_body() && profile.weight_bits() == 8,
+            rtn: artifact.is_none() && profile.quantizes_body() && profile.weight_bits() <= 8,
         };
         if !profile.quantizes_body() {
             return Ok(model);
         }
         let started = Instant::now();
         ensure!(
-            artifact.is_none() || profile.weight_bits() == 8,
+            artifact.is_none() || profile.weight_bits() <= 8,
             "W8 artifacts apply only to 8-bit profiles; 16-bit weights are quantized at load"
         );
         let bytes = artifact.map(std::fs::read).transpose()?;
@@ -582,47 +434,66 @@ impl Model {
         let mut group_size = 64;
         let mut partial = false;
         if let Some(bytes) = &bytes {
-            ensure!(bytes.len() >= 8, "short W8 artifact");
+            ensure!(bytes.len() >= 8, "short overlay artifact");
             let len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
-            let end = 8usize.checked_add(len).context("W8 header overflow")?;
-            ensure!(end <= bytes.len(), "W8 header out of bounds");
+            let end = 8usize.checked_add(len).context("overlay header overflow")?;
+            ensure!(end <= bytes.len(), "overlay header out of bounds");
             let header: serde_json::Value = serde_json::from_slice(&bytes[8..end])?;
-            let meta = header.get("__metadata__").context("W8 metadata missing")?;
-            let check = |key: &str, expected: &str| -> Result<()> {
-                ensure!(
-                    meta.get(key).and_then(|v| v.as_str()) == Some(expected),
-                    "W8 metadata {key} mismatch"
-                );
-                Ok(())
-            };
+            let meta = header.get("__metadata__").context("overlay metadata missing")?;
             let format = meta.get("format").and_then(|v| v.as_str());
-            ensure!(
-                format == Some(W8_FORMAT) || format == Some(W8_FORMAT_EXCEPTIONS),
-                "W8 metadata format must be {W8_FORMAT} or {W8_FORMAT_EXCEPTIONS}"
-            );
-            check("source_sha256", WEIGHTS_SHA256)?;
-            check("model_revision", crate::config::MODEL_REVISION)?;
-            check("include_head", "false")?;
-            group_size = match meta.get("group_size").and_then(|v| v.as_str()) {
-                Some("32") => 32,
-                Some("64") => 64,
-                _ => anyhow::bail!("W8 metadata group_size must be 32 or 64"),
-            };
-            partial = meta.get("partial").and_then(|v| v.as_str()) == Some("true");
-            check("scale_dtype", "f32")?;
-            ensure!(
-                meta.get("rounding").and_then(|v| v.as_str()).is_some(),
-                "W8 metadata rounding missing"
-            );
-            check("activation_dtype", "f32")?;
+            if profile.weights == crate::quant::Weights::Int4 {
+                model.qat_overlay = Some(QatOverlayFacts::parse(
+                    header.as_object().context("invalid overlay header")?,
+                    model.config.n_layers,
+                )?);
+                if verified && let Some(src) = meta.get("source_sha256").and_then(|v| v.as_str()) {
+                    ensure!(src == WEIGHTS_SHA256, "W4 metadata source_sha256 mismatch");
+                }
+                let names = tensors.as_ref().unwrap().names();
+                check_w4_overlay_tensors(&names, model.config.n_layers, format == Some(W4G32_ASYM_V2_FORMAT))?;
+            } else {
+                let check = |key: &str, expected: &str| -> Result<()> {
+                    ensure!(
+                        meta.get(key).and_then(|v| v.as_str()) == Some(expected),
+                        "W8 metadata {key} mismatch"
+                    );
+                    Ok(())
+                };
+                ensure!(
+                    format == Some(W8_FORMAT) || format == Some(W8_FORMAT_EXCEPTIONS),
+                    "W8 metadata format must be {W8_FORMAT} or {W8_FORMAT_EXCEPTIONS}"
+                );
+                if verified {
+                    check("source_sha256", WEIGHTS_SHA256)?;
+                }
+                check("model_revision", crate::config::MODEL_REVISION)?;
+                check("include_head", "false")?;
+                group_size = match meta.get("group_size").and_then(|v| v.as_str()) {
+                    Some("32") => 32,
+                    Some("64") => 64,
+                    _ => anyhow::bail!("W8 metadata group_size must be 32 or 64"),
+                };
+                partial = meta.get("partial").and_then(|v| v.as_str()) == Some("true");
+                check("scale_dtype", "f32")?;
+                ensure!(
+                    meta.get("rounding").and_then(|v| v.as_str()).is_some(),
+                    "W8 metadata rounding missing"
+                );
+                check("activation_dtype", "f32")?;
+                let names = tensors.as_ref().unwrap().names();
+                check_overlay_tensors(
+                    &names,
+                    &body_matrix_names(model.config.n_layers),
+                    partial,
+                    format == Some(W8_FORMAT_EXCEPTIONS),
+                )?;
+            }
             model.overlay_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
-            let names = tensors.as_ref().unwrap().names();
-            check_overlay_tensors(
-                &names,
-                &body_matrix_names(model.config.n_layers),
-                partial,
-                format == Some(W8_FORMAT_EXCEPTIONS),
-            )?;
+        }
+        if let Some(tensors) = &tensors
+            && profile.weights == crate::quant::Weights::Int4
+        {
+            model.apply_overlay_non_body(tensors)?;
         }
         // Build separately before mutating Weight handles (and their source views).
         let mut prepared = Vec::new();
@@ -635,14 +506,25 @@ impl Model {
             if keep_fp32.iter().any(|pattern| glob_match(pattern, name)) {
                 return Ok(None);
             }
-            let q = if let Some(tensors) = &tensors {
-                let Some(q) = overlay_matrix(tensors, name, (output, input), group_size, partial)? else {
-                    return Ok(None);
-                };
-                q
-            } else {
-                QuantLinear::quantize_bits(model.w(w), output, input, 64, profile.weight_bits())
-                    .map_err(anyhow::Error::msg)?
+            let q = match profile.weights {
+                crate::quant::Weights::Int4 => {
+                    if let Some(tensors) = &tensors {
+                        overlay_w4g32_matrix(tensors, name, (output, input))?
+                    } else {
+                        QuantLinear::quantize_w4g32_asym(model.w(w), output, input).map_err(anyhow::Error::msg)?
+                    }
+                }
+                _ => {
+                    if let Some(tensors) = &tensors {
+                        let Some(q) = overlay_matrix(tensors, name, (output, input), group_size, partial)? else {
+                            return Ok(None);
+                        };
+                        q
+                    } else {
+                        QuantLinear::quantize_bits(model.w(w), output, input, 64, profile.weight_bits())
+                            .map_err(anyhow::Error::msg)?
+                    }
+                }
             };
             Ok(Some(Arc::new(q)))
         };
@@ -768,6 +650,46 @@ fn check_overlay_tensors(names: &[&str], matrices: &[String], partial: bool, exc
             "W8 exception columns of {matrix} need their values and the matrix codes"
         );
         ensure!(codes || partial, "W8 artifact lacks {matrix} and is not marked partial");
+    }
+    Ok(())
+}
+
+/// Checks that a W4 or mixed-precision V2 QAT overlay holds only complete body
+/// tensor sets (`qweight` + `scales` + `zeros`, or `w8_codes` + `w8_scales` when
+/// `allow_w8`) plus optional non-body tensors (`img_projector.weight`,
+/// `norm.weight`, `layers.{i}.attention.sinks`).
+fn check_w4_overlay_tensors(names: &[&str], layers: usize, allow_w8: bool) -> Result<()> {
+    const SUFFIXES: [&str; 5] = [".qweight", ".scales", ".zeros", ".w8_codes", ".w8_scales"];
+    let bases: Vec<String> = (0..layers)
+        .flat_map(|i| super::packed::BODY.map(|name| format!("layers.{i}.{name}")))
+        .collect();
+    let sinks: std::collections::HashSet<String> = (0..layers).map(|i| format!("layers.{i}.attention.sinks")).collect();
+    let mut present: HashMap<&str, [bool; 5]> = bases.iter().map(|b| (b.as_str(), [false; 5])).collect();
+    for &name in names {
+        if name == "img_projector.weight" || name == "norm.weight" || sinks.contains(name) {
+            continue;
+        }
+        let (base, slot) = SUFFIXES
+            .iter()
+            .enumerate()
+            .find_map(|(slot, suffix)| Some((name.strip_suffix(suffix)?, slot)))
+            .with_context(|| format!("W4 artifact has an unexpected tensor {name}"))?;
+        let found = present
+            .get_mut(base)
+            .with_context(|| format!("W4 artifact has an unexpected tensor {name}"))?;
+        ensure!(
+            slot < 3 || allow_w8,
+            "W4 mixed W8 tensor ({name}) needs the format {W4G32_ASYM_V2_FORMAT}"
+        );
+        found[slot] = true;
+    }
+    for (base, [qw, sc, zr, w8c, w8s]) in present {
+        let is_w4 = qw && sc && zr && !w8c && !w8s;
+        let is_w8 = allow_w8 && !qw && !sc && !zr && w8c && w8s;
+        ensure!(
+            is_w4 || is_w8,
+            "W4 artifact has an incomplete or conflicting tensor set for {base}"
+        );
     }
     Ok(())
 }

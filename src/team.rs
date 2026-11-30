@@ -15,7 +15,7 @@
 //! changes arithmetic: each task computes the same values either way.
 use rayon::prelude::*;
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, Thread};
@@ -53,20 +53,39 @@ pub(crate) struct Team {
     busy: Mutex<()>,
 }
 
+#[derive(Clone)]
+struct ActiveTeam {
+    id: u64,
+    shared: Arc<Shared>,
+    size: usize,
+}
+
+static NEXT_ENTER_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static ACTIVE: Cell<*const Team> = const { Cell::new(std::ptr::null()) };
+    /// Stack of entered teams on this thread; `Arc<Shared>` keeps `Shared`
+    /// heap-valid even if a caller forgets `Entered` or drops guards out of LIFO order.
+    static ACTIVE: RefCell<Vec<ActiveTeam>> = const { RefCell::new(Vec::new()) };
+    /// Cached participant count of the top of `ACTIVE` (`0` when empty) for fast checks.
+    static ACTIVE_SIZE: Cell<usize> = const { Cell::new(0) };
     /// Set while this thread executes a task; nested loops then run serially.
     static IN_TASK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Makes the team the current thread's executor until dropped.
 pub(crate) struct Entered<'a> {
-    previous: *const Team,
+    id: u64,
     _busy: MutexGuard<'a, ()>,
 }
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        ACTIVE.with(|active| active.set(self.previous));
+        ACTIVE.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|entry| entry.id == self.id) {
+                stack.remove(pos);
+            }
+            ACTIVE_SIZE.with(|sz| sz.set(stack.last().map_or(0, |top| top.size)));
+        });
     }
 }
 
@@ -112,16 +131,27 @@ impl Team {
     /// Returns `None` (keep using Rayon) if another thread holds the team.
     pub(crate) fn enter(&self) -> Option<Entered<'_>> {
         let busy = self.busy.try_lock().ok()?;
-        let previous = ACTIVE.with(|active| active.replace(self as *const Team));
-        Some(Entered { previous, _busy: busy })
+        let id = NEXT_ENTER_ID.fetch_add(1, Ordering::Relaxed);
+        ACTIVE.with(|stack| {
+            stack.borrow_mut().push(ActiveTeam {
+                id,
+                shared: Arc::clone(&self.shared),
+                size: self.size,
+            });
+        });
+        ACTIVE_SIZE.with(|sz| sz.set(self.size));
+        Some(Entered { id, _busy: busy })
     }
+}
 
-    fn run(&self, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
-        if self.workers.is_empty() || tasks <= 1 {
+impl Shared {
+    fn run(&self, size: usize, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
+        let worker_count = size.saturating_sub(1);
+        if worker_count == 0 || tasks <= 1 || self.stop.load(Ordering::Acquire) {
             run_tasks(tasks, task, None);
             return;
         }
-        let shared = &*self.shared;
+        let shared = self;
         // SAFETY: only the lifetime is erased; `run` does not return until
         // every worker has finished with `job` (pending == 0).
         let task_static: &'static (dyn Fn(usize) + Sync) =
@@ -133,7 +163,7 @@ impl Team {
         shared.job.store(&job as *const Job as *mut Job, Ordering::Relaxed);
         shared.next.store(0, Ordering::Relaxed);
         shared.panicked.store(false, Ordering::Relaxed);
-        shared.pending.store(self.workers.len(), Ordering::Relaxed);
+        shared.pending.store(worker_count, Ordering::Relaxed);
         // Declared after `job` so it drops before `job`: even if the caller's
         // `run_tasks` unwinds, every worker finishes reading `job` before the
         // stack frame leaves.
@@ -273,23 +303,26 @@ pub(crate) fn for_each(tasks: usize, task: impl Fn(usize) + Sync + Send) {
         (0..tasks).for_each(task);
         return;
     }
-    let team = ACTIVE.with(Cell::get);
-    if team.is_null() {
+    if ACTIVE_SIZE.with(Cell::get) == 0 {
         (0..tasks).into_par_iter().for_each(task);
-    } else {
-        // SAFETY: `Entered` keeps the team alive and active on this thread.
-        unsafe { &*team }.run(tasks, &task);
+        return;
+    }
+    let active = ACTIVE.with(|stack| stack.borrow().last().cloned());
+    match active {
+        Some(active) if !active.shared.stop.load(Ordering::Acquire) => {
+            active.shared.run(active.size, tasks, &task);
+        }
+        _ => (0..tasks).into_par_iter().for_each(task),
     }
 }
 
 /// Participants available to [`for_each`] on this thread.
 pub(crate) fn threads() -> usize {
-    let team = ACTIVE.with(Cell::get);
-    if team.is_null() {
+    let size = ACTIVE_SIZE.with(Cell::get);
+    if size == 0 {
         rayon::current_num_threads().max(1)
     } else {
-        // SAFETY: as in `for_each`.
-        unsafe { &*team }.size()
+        size
     }
 }
 
@@ -392,5 +425,35 @@ mod tests {
         });
         assert_eq!(hits.load(Ordering::Relaxed), 16);
         assert!(!IN_TASK.with(Cell::get));
+    }
+
+    #[test]
+    fn out_of_order_drop_and_forgotten_guard_never_dangles() {
+        let team_a = Team::new(2).unwrap();
+        let g_a = team_a.enter().unwrap();
+        {
+            let team_b = Team::new(3).unwrap();
+            let g_b = team_b.enter().unwrap();
+            assert_eq!(threads(), 3);
+            drop(g_a);
+            drop(team_a);
+            drop(g_b);
+        }
+        assert_ne!(threads(), 3);
+
+        // Even if a guard is forgotten and its Team is dropped, `for_each` falls
+        // back cleanly through the live `Arc<Shared>` (`stop == true`) without UB.
+        {
+            let team_c = Team::new(2).unwrap();
+            let g_c = team_c.enter().unwrap();
+            std::mem::forget(g_c);
+        }
+        let hits = AtomicU32::new(0);
+        for_each(8, |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 8);
+        ACTIVE.with(|s| s.borrow_mut().clear());
+        ACTIVE_SIZE.with(|sz| sz.set(0));
     }
 }

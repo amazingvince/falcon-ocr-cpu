@@ -4,23 +4,23 @@ Complete record of every quantization, distillation, speculative-decoding, and C
 
 ---
 
-## 1. Current Best Shipped State (`feat/qat-w4-q4r`)
+## 1. Current Branch State (`feat/w4-qat-sparse-eagle3`)
 
-- **Model (V2 Mixed W4/W8 + Q4Rot):**
+- **Experimental `--mode w4` Target Model (Mixed W4/W8 + Q4Rot):**
   - Layers `5, 6, 7, 8` (visual-to-language bridge): `W8G64` symmetric int8.
   - Remaining 18 layers (`0–4, 9–21`): analytical `W4G32-Asym` uint4 `[0, 15]` with BF16 `(scale, zero)` in `split16` packing.
-  - KV cache: `Q4Rot` (32-dim FWHT rotation + symmetric int4) on all 22 layers.
-  - Standalone self-contained overlay (`114.50 MB`, embeds QAT-updated `img_projector`, `norm`, `sinks`): `E:\falcon-ocr-qat\v2-mixed-w4w8-1536\best_w4_mixed.safetensors`.
-- **Speculative Draft Head (V2 EAGLE-3):**
-  - Trained 14,000 full-1536px pages on bit-exact V2 overlay (`VAL@1536 mean_accept: 1.692 → 1.807`, `acc = [74.9%, 53.8%, 42.9%, 37.0%]`, `+23.6%` over V1).
-  - Those historical acceptance figures used the draft vocabulary as the verifier and evaluated the floating-point draft. The corrected validation uses the full verifier vocabulary, deployment draft weight grids and Q8 draft KV. It counts consecutive verified proposals only while the cached transcript provides the correct history.
-  - Artifact (`90.06 MB` FP32 on disk; quantized in Rust at load time to `W4G32-Asym`, `~16.9 MB` in RAM): `E:\falcon-ocr-qat\v2-stage3-draft-head\best-draft-head.safetensors`.
-- **Rust CPU Engine (`feat/qat-w4-q4r`):**
-  - `W4G32-Asym` AVX-512F / AVX2 / scalar kernels (`src/quant/linear/dot.rs`).
-  - Mixed `W4G32-Asym` + `W8G64` overlay loader (`falcon-ocr-w4g32-asym-v2`, `src/model/load.rs`).
+  - KV cache: `Q4Rot` (32-dim FWHT rotation + symmetric int4), honoring per-layer `kv_q8_layers` metadata when present in an overlay or packed W4 file (e.g., `0,21` in `step_6000_w4_mixed.safetensors`; all 22 layers `q4r` in V2).
+  - Loaded from standalone packed `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`falcon-ocr-kernel-w4-v1`) or via `--mode w4 --w4-artifact <overlay.safetensors>` on top of the FP32 checkpoint.
+  - **Qualification status:** Experimental QAT-retrained tier; its text differs from `exact`, `near-exact`, and `fast`, and no untouched pre-registered held-out gate qualifies it.
+- **Speculative Draft Heads (Mode-Aware Selection):**
+  - Stock modes (`exact`, `near-exact`, `fast`) continue to load the unpacked FP32 `falcon-ocr-v1.5-draft-head.safetensors` quantized at load to `INT8 G=64` (`src/draft_head.rs`), preserving stock drafter acceptance and memory tradeoffs.
+  - `--mode w4` prefers the prepacked W4 draft head `falcon-ocr-v1.5-draft-head-w4.safetensors` (`falcon-ocr-draft-head-w4g32-v1`/`-v2`, `~14.8 MB` on disk and in RAM) trained against the W4 QAT target.
+  - Earlier historical acceptance logs evaluated the floating-point draft against the draft shortlist; the corrected validation (`train_draft_qat.py`, `train_eagle_lab.py`) uses the full 65,536-token verifier vocabulary, deployment W4 grids, and Q8 draft KV, counting consecutive verified proposals only while the cached transcript provides exact history.
+- **Rust CPU Engine (`feat/w4-qat-sparse-eagle3`):**
+  - Bitwise-identical `W4G32-Asym` single- and multi-row decode dots across `Portable`, `Avx2`, `Neon`, and AVX-512F (`src/simd.rs`, `src/quant/linear/dot.rs`), plus `INT16` group-32 prefill panels (`src/kernels/panels/panel_i16.rs`).
+  - Mixed `W4G32-Asym` + `W8G64` overlay & standalone packed W4 loader (`src/model/load.rs`, `src/model/packed.rs`).
   - 16-lane AVX-512F `INT8 G=64` exact Cauchy-Schwarz `ScreenedHead` (`src/head_screen.rs`) + per-row batch fallback (`src/model/mod.rs`).
-  - `W4G32-Asym` quantized `DraftHead` (`src/draft_head.rs`) — `-43%` RAM, `+3.5%` on `b=4`, 100% lossless target tokens.
-  - CI status: `cargo doc` (`-D warnings`), `cargo clippy --all-targets -- -D warnings` (default + `--no-default-features`), `246/246` unit tests, `11/11` integration tests, release build all **passing**.
+  - Batched speculative EAGLE-2/3 best-first tree verification with cross-page budget rollover (`src/draft_head/tree.rs`, `src/runner/batch/rows.rs`) — 100% lossless target tokens.
 
 ---
 
@@ -66,7 +66,7 @@ The patched release CLI ran all 30 stress pages on a Ryzen 9 7950X with batch fo
 
 The equal-budget swap moved `attention.wo` and `feed_forward.w2` and kept the body payload at 118,849,536 bytes. It recovered 4.27 percentage points of corpus CER and processed 18.9% more pages/hour than Fast. Relative to V2 it improved nine pages, worsened 17 and tied four. One 7,695-character page supplied 6,118 saved edits, exceeding the net improvement of 3,604. Keep V2 as the default pending an independent page-level quality gain. These figures compare export policies on the existing weights. The effect of the corrected training mask on trained OCR quality requires a fresh QAT run.
 
-The fixed-thread screen also tested moving the input projections (43.83% corpus CER, 11 repetition stops) and adding W8 output projections at layers 18–21 (47.74%, 10 stops). The pipelined runs reproduced all the corresponding fixed-thread token IDs. [Benchmark harness](benchmark_matrix_mix.py) · [Detailed report and per-page results](../../artifacts/qat-matrix-b4-stress-20261129/report.md)
+The fixed-thread screen also tested moving the input projections (43.83% corpus CER, 11 repetition stops) and adding W8 output projections at layers 18–21 (47.74%, 10 stops). The pipelined runs reproduced all the corresponding fixed-thread token IDs. [Benchmark harness](benchmark_matrix_mix.py) · Local artifact: `artifacts/qat-matrix-b4-stress-20261129/report.md`
 
 #### CPU bottlenecks in the V2 target and drafter, 2026-11-29
 
@@ -76,7 +76,7 @@ On the diagnostic, image attention took 57–58% of measured transformer prefill
 
 Shrinking the draft output projection by frequency on the training index alone preserved all eight capped token sequences. With 2,048 rows, proposal preparation fell to 0.64 s, but the verifier checked 1,382 proposed nodes and matched 876. The original head checked 1,178 and matched 845. None of 2,048, 4,096 or 8,192 rows improved process throughput in this screen. Giving four-token n-gram matches priority also failed to improve wall time. A separate AVX-512 lookup for signed Q4 KV values reproduced the target tokens on all 30 stress and all 16 English pages. The stress run took 130.42 s versus 130.17 s for its control. The lookup remains a benchmark patch. [Frequency-ranked speculative decoding](https://aclanthology.org/2025.acl-long.198/) · [Draft export tool](trim_draft_vocab.py)
 
-The more portable lever was image context length. A fixed 1280-pixel cap removed 56,004 input tokens across the 30 stress pages and reduced the sum of transformer prefill times from 81.7 s to 50.8 s. The 1536-pixel margin crop kept the text scale and removed 17,724 input tokens. It saved 7,865 character edits on stress, including 6,599 on one long page. [Rust benchmark harness](benchmark_cpu_decode.py) · [Run records and comparisons](../../artifacts/qat-cpu-bottlenecks-20261129/report.md)
+The more portable lever was image context length. A fixed 1280-pixel cap removed 56,004 input tokens across the 30 stress pages and reduced the sum of transformer prefill times from 81.7 s to 50.8 s. The 1536-pixel margin crop kept the text scale and removed 17,724 input tokens. It saved 7,865 character edits on stress, including 6,599 on one long page. [Rust benchmark harness](benchmark_cpu_decode.py) · Local artifact: `artifacts/qat-cpu-bottlenecks-20261129/report.md`
 
 | Fixed input policy | Stress pages/h | Stress CER | English-16 pages/h | English-16 CER |
 |---|---:|---:|---:|---:|
@@ -340,23 +340,34 @@ All drafters were trained and evaluated on `step_6000_w4_mixed.safetensors` with
   - Live `b=4` CPU head-to-head on `stress30 safe` confirmed **100% bit-exact lossless parity** across all 4 drafters (`D0_old`, `C1_v1`, `CHAMP_4feat_s2800`, `CHAMP_4feat_s3125`); `CHAMP_4feat` had the highest `match/ps` (`0.698`), while `C1_v1` (`14.8 MB`) was slightly faster at `b=4` (`90.36 s` vs `91.10 s`, since `4-layer fc` adds `+244 ms` over 30 pages while `b=4, MAX_ROWS=8` caps depth).
   - Live speculative sweep (`stress30 safe`): `b=4, --draft-confidence 0.45, --speculate 6` won cleanly (`88.37 s / 1,222.1 p/h` with phases; `83.14 s / 1,298.9 p/h` on `aggr` without phases), beating `b=3` (`94.3–95.2 s`) and `conf 0.30–0.40`.
 
-### 8.4 Final Idle-CPU Held-Out Gold Benchmarks (Ryzen 9 7950X, `b=4`, `1280 + 24px crop`, `--draft-confidence 0.45 --speculate 6`)
+### 8.4 Idle-CPU Post-Selection Benchmarks & Comparison Against Stock Modes (Ryzen 9 7950X, `b=4`)
 
-| Suite | Model + Drafter + Mode | Wall Time | Throughput | Corpus CER | Mean Page CER | Median CER | Loops | `match/ps` (`acc`) |
+> **Qualification & provenance note:** Both `english-gate-118` (`english-gate-v1`) and `v3_stress_30` were evaluated repeatedly across ~15 iterative QAT, drafter, resolution, and patch-pruning checkpoints during development (`V1`, `V2`, matrix-mix swaps, `1280` cap, `step_500`, `step_12500`, `Full-6000`). The numbers below are therefore **post-selection development benchmarks**, not a single-shot pre-registered held-out gate. `--mode w4` and `--prune-patches` remain experimental and unqualified.
+
+| Suite | Mode / Checkpoint / Input Policy | Wall Time | Throughput | Corpus CER | Mean Page CER | Median CER | Loops | `match/ps` (`acc`) |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| `english-gate-118` | `V2` + `D0_old` `dense` (prior baseline) | `367.11 s` | `1,157.1 p/h` | `14.86%` | `19.00%` | `6.80%` | `1` | — |
-| `english-gate-118` | `V2` + `D0_old` `aggr` (zero-shot) | `292.67 s` | `1,451.5 p/h` | `25.75%` | — | — | `7` | — |
-| `english-gate-118` | **`Full-6000` + `C1_v1` `dense`** | `369.22 s` | `1,150.5 p/h` | **`14.38%`** (`-0.48`) | **`17.65%`** (`-1.35`) | `6.99%` | `4` | `0.838` (`85.0%`) |
-| `english-gate-118` | **`Full-6000` + `C1_v1` `safe`** | `329.67 s` | `1,288.6 p/h` (`+11.4%`) | `15.06%` | `19.02%` | `7.16%` | `4` | `0.836` (`85.6%`) |
-| `english-gate-118` | **`Full-6000` + `C1_v1` `aggr` (`-42%` patches)** | **`283.33 s`** (`284.18 s` clean) | **`1,499.3 p/h`** (**`+29.6%`!**) | **`14.39%`** (**`-0.47` vs V2 dense!**) | **`18.61%`** (`-0.39`) | `7.90%` | `3` | `0.834` (`85.6%`) |
-| `v3_stress_30` | `V2` + `D0_old` `dense` (pre-rollover) | `101.01 s` | `1,069.2 p/h` | `39.36%` | `30.94%` | `18.45%` | `8` | `0.578` |
-| `v3_stress_30` | `V2` + `D0_old` `dense` (new rollover, no phases) | **`96.58 s`** | **`1,118.3 p/h`** (`+4.6%`) | `39.36%` | `30.94%` | `18.45%` | `8` | `0.750` (`84.7%`) |
-| `v3_stress_30` | `Full-6000` + `C1_v1` `dense` (with phases) | `103.66 s` | `1,041.8 p/h` | `44.73%` | **`29.79%`** | `21.55%` | `6` | `0.692` (`83.0%`) |
-| `v3_stress_30` | `Full-6000` + `C1_v1` `safe` (with phases) | `88.37–91.14 s` | `1,185–1,222 p/h` | `45.74%` | `34.19%` | `19.20%` | `6` | `0.700` (`83.5%`) |
-| `v3_stress_30` | **`Full-6000` + `C1_v1` `aggr` (no phases)** | **`83.14 s`** | **`1,298.9 p/h`** (`+21.5%`) | `43.71%` (`-5.22` vs zero-shot) | `37.41%` | `18.58%` | `7` | `0.770` (`83.6%`) |
+| `english-gate-118` | Stock `near-exact` (`1536px`, `b=4`, §2.1) | `1,154.0 s` | `368.1 p/h` | `13.56%` (fig-masked) | — | — | `0` | — |
+| `english-gate-118` | Stock `fast` (`1536px`, `b=4`, §2.1) | `689.0 s` | `616.6 p/h` | `13.45%` (fig-masked) | — | — | `0` | — |
+| `english-gate-118` | W4 `V2` + `D0_old` (`1536px`, uncropped, §2.2) | `635.6 s` | `668.3 p/h` | `14.18%` | — | — | `1` | `0.680` |
+| `english-gate-118` | W4 `V2` + `D0_old` `dense` (`1280+crop`) | `367.11 s` | `1,157.1 p/h` | `14.86%` | `19.00%` | `6.80%` | `1` | — |
+| `english-gate-118` | W4 `V2` + `D0_old` `aggr` (`1280+crop`, zero-shot) | `292.67 s` | `1,451.5 p/h` | `25.75%` | — | — | `7` | — |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `dense` (`1280+crop`) | `369.22 s` | `1,150.5 p/h` | `14.38%` | `17.65%` | `6.99%` | `4` | `0.838` (`85.0%`) |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `safe` (`1280+crop`) | `329.67 s` | `1,288.6 p/h` | `15.06%` | `19.02%` | `7.16%` | `4` | `0.836` (`85.6%`) |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `aggr` (`1280+crop`, `-42%` patches) | `283.33 s` (`284.18 s` clean) | `1,499.3 p/h` | `14.39%` | `18.61%` | `7.90%` | `3` | `0.834` (`85.6%`) |
+| `v3_stress_30` | Stock `near-exact` (`1536px`, `b=4`, §2.2) | `310.4 s` | `348.0 p/h` | — | — | — | `5` | — |
+| `v3_stress_30` | Stock `fast` W8 GPTQ (`1536px`, `b=4`, §2.2) | `167.7 s` | `644.1 p/h` | **`36.53%`** | **`28.64%`** | — | **`5`** | — |
+| `v3_stress_30` | W4 `V2` + `D0_old` (`1536px`, uncropped, §2.2) | `128.9 s` | `838.1 p/h` | `46.95%` | `35.42%` | — | `9` | — |
+| `v3_stress_30` | W4 `V2` + `D0_old` `dense` (`1280+crop`, rollover) | `96.58 s` | `1,118.3 p/h` | `39.36%` | `30.94%` | `18.45%` | `8` | `0.750` (`84.7%`) |
+| `v3_stress_30` | W4 `Full-6000` + `C1_v1` `dense` (`1280+crop`) | `103.66 s` | `1,041.8 p/h` | `44.73%` | `29.79%` | `21.55%` | `6` | `0.692` (`83.0%`) |
+| `v3_stress_30` | W4 `Full-6000` + `C1_v1` `safe` (`1280+crop`) | `88.37–91.14 s` | `1,185–1,222 p/h` | `45.74%` | `34.19%` | `19.20%` | `6` | `0.700` (`83.5%`) |
+| `v3_stress_30` | W4 `Full-6000` + `C1_v1` `aggr` (`1280+crop`) | `83.14 s` | `1,298.9 p/h` | `43.71%` | `37.41%` | `18.58%` | `7` | `0.770` (`83.6%`) |
 
-- **Key Artifacts on `E:\falcon-ocr-qat\`:**
-  - Target champion: `E:\falcon-ocr-qat\v3-sparse-full-1ep\step_6000_w4_mixed.safetensors`
-  - Fastest live `b=4` drafter (`3-layer`, `14.8 MB` W4): `E:\falcon-ocr-qat\eagle-lab-combos\C1_v1_gentle\best-draft-head-w4.safetensors`
-  - Highest-accuracy `4-layer (2,11,19,21)` drafter (`15.1 MB` W4): `E:\falcon-ocr-qat\eagle-champion-4feat-25k\best-draft-head-w4.safetensors` & `last-draft-head-w4.safetensors`
-  - Final benchmark records: `E:\falcon-ocr-qat\final-eval-v3sparse-eagle\summary.json`
+- **Interpretation & statistical uncertainty:**
+  1. **Against stock `fast`:** On multi-domain `v3_stress_30` (which includes Chinese handwriting, dense tables, and degraded scans), stock `fast` (`36.53%` corpus CER, `5` repetition stops at `1536px`) retains substantially lower CER and fewer loops than every 4-bit configuration (`39.36%` for `V2` `1280+crop` with `8` stops; `43.71%–45.74%` for `Full-6000` with `6–7` stops; `46.95%` for `V2` at `1536px`). On English print (`english-gate-118`), stock `fast` has `0` repetition stops against `1` (`V2`) to `3–4` (`Full-6000`), while W4 trades higher CER/loop risk for `1.9×–2.4×` higher throughput when paired with `1280+crop` and blank-patch pruning.
+  2. **`Full-6000` vs `V2`:** Sparse multi-view QAT (`Full-6000`) fixes `V2`'s zero-shot collapse under `--prune-patches aggressive` (`25.75% -> 14.39%` corpus CER, `7 -> 3` stops on `english-gate-118`). However, on unpruned `dense` `1280+crop`, the `-0.48` pt corpus CER shift (`14.86% -> 14.38%`) sits well inside the paired page-bootstrap 95% CI (`-3.98` to `+2.36` pt), median page CER rises slightly (`6.80% -> 6.99%`), repetition stops rise (`1 -> 4`), and `v3_stress_30` corpus CER regresses (`39.36% -> 44.73%`).
+  3. **`safe` vs `aggressive` pruning:** `Full-6000` `safe` (`15.06%`, `4` stops) vs `aggressive` (`14.39%`, `3` stops) is within single-page loop variance rather than a monotonic accuracy ordering: `aggressive` drops ~42% of patches with zero halo (`stride=3`), whereas `safe` drops ~25% of patches with a 1-patch halo (`stride=4`) to protect thin punctuation and subscripts.
+
+- **Key Local Research Artifacts (`E:\falcon-ocr-qat\`):**
+  - Target checkpoints: `E:\falcon-ocr-qat\v2-mixed-w4w8-1536\best_w4_mixed.safetensors` (`V2`), `E:\falcon-ocr-qat\v3-sparse-full-1ep\step_6000_w4_mixed.safetensors` (`Full-6000`)
+  - Prepacked W4 drafters: `E:\falcon-ocr-qat\eagle-lab-combos\C1_v1_gentle\best-draft-head-w4.safetensors` (`3-layer`, `14.8 MB`), `E:\falcon-ocr-qat\eagle-champion-4feat-25k\best-draft-head-w4.safetensors` (`4-layer`, `15.1 MB`)
+  - Benchmark summary JSON: `E:\falcon-ocr-qat\final-eval-v3sparse-eagle\summary.json`

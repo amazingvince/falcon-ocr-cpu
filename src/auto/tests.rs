@@ -23,13 +23,14 @@ fn fabricate_packed(path: &Path, profile: &str) {
 
 #[test]
 fn mode_labels_profiles_and_packed_names_round_trip() {
-    for mode in [Mode::Exact, Mode::NearExact, Mode::Fast] {
+    for mode in [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4] {
         assert_eq!(Mode::of_profile(mode.profile(true)), Some(mode));
         assert_eq!(Mode::of_profile(mode.profile(false)), Some(mode));
         assert_eq!(serde_json::to_value(mode).unwrap(), serde_json::json!(mode.label()));
     }
     assert_eq!(Mode::Exact.profile(true), Profile::SPLIT_F32);
     assert_eq!(Mode::Exact.profile(false), Profile::REFERENCE);
+    assert_eq!(Mode::W4.profile(false), Profile::new(Weights::Int4, Kv::Q4Rot));
     assert_eq!(Mode::of_profile(Profile::W8_BODY), None);
     assert_eq!(Mode::Exact.packed_file_name(), Some("falcon-ocr-v1.5-fp32.safetensors"));
     assert_eq!(
@@ -39,6 +40,10 @@ fn mode_labels_profiles_and_packed_names_round_trip() {
     assert_eq!(
         Mode::Fast.packed_file_name(),
         Some("falcon-ocr-v1.5-int8-gptq-g64.safetensors")
+    );
+    assert_eq!(
+        Mode::W4.packed_file_name(),
+        Some("falcon-ocr-v1.5-int4-qat-g32.safetensors")
     );
 }
 
@@ -85,9 +90,24 @@ fn the_published_draft_head_drafts_unless_a_drafter_was_chosen() {
     let config = with_default_draft_head(base.clone(), dir.path(), false);
     assert_eq!((config.drafter, config.draft_head), (base.drafter, None));
     std::fs::write(dir.path().join(DRAFT_HEAD_FILE), b"stub").unwrap();
+    std::fs::write(dir.path().join(DRAFT_HEAD_W4_FILE), b"stub-w4").unwrap();
     let config = with_default_draft_head(base.clone(), dir.path(), false);
     assert_eq!(config.drafter, Drafter::Head);
     assert_eq!(config.draft_head, Some(dir.path().join(DRAFT_HEAD_FILE)));
+    for mode in [None, Some(Mode::Exact), Some(Mode::NearExact), Some(Mode::Fast)] {
+        let chosen = with_default_draft_head_for_mode(base.clone(), dir.path(), mode, false);
+        assert_eq!(
+            chosen.draft_head,
+            Some(dir.path().join(DRAFT_HEAD_FILE)),
+            "stock mode {mode:?} must prefer DRAFT_HEAD_FILE"
+        );
+    }
+    let w4_chosen = with_default_draft_head_for_mode(base.clone(), dir.path(), Some(Mode::W4), false);
+    assert_eq!(
+        w4_chosen.draft_head,
+        Some(dir.path().join(DRAFT_HEAD_W4_FILE)),
+        "Mode::W4 must prefer DRAFT_HEAD_W4_FILE"
+    );
     // An explicit --drafter/--draft-head, or no speculation, keeps the choice.
     assert_eq!(with_default_draft_head(base.clone(), dir.path(), true).draft_head, None);
     let off = RunnerConfig {
@@ -807,5 +827,115 @@ fn escalation_prefill_matches_a_near_exact_runner_across_tuning_choices() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        include_str!("../../tests/fixtures/model-config.json"),
+    )
+    .unwrap();
+    let overlay = dir.join("qat.safetensors");
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
+    safetensors::serialize_to_file(
+        vec![("layers.0.attention.wo.qweight", view)],
+        Some(std::collections::HashMap::from([
+            ("format".to_owned(), "falcon-ocr-w4g32-asym-v1".to_owned()),
+            ("group_size".to_owned(), "32".to_owned()),
+            ("kv_q8_layers".to_owned(), "0,21".to_owned()),
+        ])),
+        &overlay,
+    )
+    .unwrap();
+
+    // 1. `--mode w4 --w4-artifact <overlay>` resolves cleanly to `Some(Mode::W4)`.
+    let plan = resolve_weights(&ModelRequest {
+        model_dir: dir,
+        mode: Some(Mode::W4),
+        w4_artifact: Some(&overlay),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(plan.mode, Some(Mode::W4));
+    assert_eq!(plan.profile, Profile::new(Weights::Int4, Kv::Q4Rot));
+
+    // 2. `--mode w4 --allow-rtn` is rejected instead of falling back to 4-bit RTN.
+    let err = resolve_weights(&ModelRequest {
+        model_dir: dir,
+        mode: Some(Mode::W4),
+        allow_rtn: true,
+        ..Default::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("--allow-rtn applies to --mode fast"), "{err}");
+
+    let err_no_qat = resolve_weights(&ModelRequest {
+        model_dir: dir,
+        mode: Some(Mode::W4),
+        ..Default::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err_no_qat.contains("w4 mode needs QAT weights"), "{err_no_qat}");
+
+    // 3. `doctor` on a `PACKED_FORMAT_W4` file reads group_size=32, kv_q8_layers,
+    //    body bytes, and `w4_artifact_sha256` without loading tensors (`!i16_misfit`).
+    let packed_w4 = dir.join(Mode::W4.packed_file_name().unwrap());
+    let qw = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
+    let sz = safetensors::tensor::TensorView::new(safetensors::Dtype::U32, vec![24], &[0; 96]).unwrap();
+    let w8 = safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![64], &[0; 64]).unwrap();
+    safetensors::serialize_to_file(
+        vec![
+            ("layers.0.attention.wo.__qweight", qw),
+            ("layers.0.attention.wo.__sz", sz),
+            ("layers.5.attention.wo.__codes", w8),
+        ],
+        Some(std::collections::HashMap::from([
+            ("format".to_owned(), crate::model::PACKED_FORMAT_W4.to_owned()),
+            ("profile".to_owned(), "w4-body-kv-q4r".to_owned()),
+            ("weight_bits".to_owned(), "4".to_owned()),
+            ("group_size".to_owned(), "32".to_owned()),
+            ("kv_q8_layers".to_owned(), "0,21".to_owned()),
+            ("w4_artifact_sha256".to_owned(), "deadbeefcafe".to_owned()),
+            (
+                "config".to_owned(),
+                include_str!("../../tests/fixtures/model-config.json").to_owned(),
+            ),
+        ])),
+        &packed_w4,
+    )
+    .unwrap();
+
+    let report = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            mode: Some(Mode::W4),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(report.error, None);
+    let resolved = report.plan.unwrap();
+    assert_eq!(resolved.mode, Some(Mode::W4));
+    assert_eq!(resolved.overlay_sha256.as_deref(), Some("deadbeefcafe"));
+    assert_eq!(resolved.bytes.weights_per_token, 384 + 96 + 64);
+    assert_eq!(resolved.tuning.kv_q8_layers, (1 << 0) | (1 << 21));
+    assert!(resolved.to_string().contains("(q8 layers 0,21)"), "{resolved}");
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") {
+        let proj = resolved.prefill.projection.to_string();
+        assert!(
+            proj == "panel-i16-vnni" || proj == "panel-i16-avx2",
+            "packed W4 header must select INT16 panels without --load, got {proj}"
+        );
     }
 }

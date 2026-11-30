@@ -81,6 +81,7 @@ pub(super) struct Page {
     pub(super) height: usize,
     /// The margin crop the input was cut to, if any.
     pub(super) crop: Option<crate::preprocess::Crop>,
+    pub(super) pruned_patches: Option<usize>,
     pub(super) input_tokens: usize,
     pub(super) teacher_forced: bool,
     pub(super) budget_clamped: bool,
@@ -158,6 +159,7 @@ impl Runner {
             budget_clamped: page.budget_clamped,
             route: None,
             crop: page.crop,
+            pruned_patches: page.pruned_patches,
             escalated_from: None,
             escalation_error: None,
             timings: page.timings,

@@ -187,7 +187,12 @@ impl Model {
         );
         metadata.insert("screen_kappa".to_owned(), format!("{:08x}", kappa.to_bits()));
         if let Some(sha) = &self.overlay_sha256 {
-            metadata.insert("w8_artifact_sha256".to_owned(), sha.clone());
+            let key = if format == PackedFormat::MixedW4 {
+                "w4_artifact_sha256"
+            } else {
+                "w8_artifact_sha256"
+            };
+            metadata.insert(key.to_owned(), sha.clone());
         }
         metadata.insert(
             "tensors_sha256".to_owned(),
@@ -219,6 +224,13 @@ impl Model {
     /// use every tensor in place: no conversion, and no hash of the whole
     /// file unless `verify` (a digest of every tensor against the header).
     pub fn load_packed(path: impl AsRef<Path>, verify: bool) -> Result<Self> {
+        Self::load_packed_checked(path, verify, true)
+    }
+
+    /// [`Model::load_packed`] with optional `check_source_digest = false` so
+    /// `--allow-unverified-weights` skips only the pinned `WEIGHTS_SHA256`
+    /// comparison while preserving every structural and metadata check.
+    pub(crate) fn load_packed_checked(path: impl AsRef<Path>, verify: bool, check_source_digest: bool) -> Result<Self> {
         let started = Instant::now();
         let file = File::open(path.as_ref()).with_context(|| format!("open {}", path.as_ref().display()))?;
         // SAFETY: read-only mapping shared by every tensor view; the file must
@@ -233,10 +245,13 @@ impl Model {
                 .with_context(|| format!("packed metadata {key} missing"))
         };
         let format = packed_format(meta).context("not a kernel-ready file")?;
-        ensure!(
-            get("source_sha256")? == WEIGHTS_SHA256,
-            "packed file comes from another checkpoint"
-        );
+        let source_sha256 = get("source_sha256")?;
+        if check_source_digest {
+            ensure!(
+                source_sha256 == WEIGHTS_SHA256,
+                "packed file comes from another checkpoint"
+            );
+        }
         ensure!(
             get("model_revision")? == crate::config::MODEL_REVISION,
             "packed file comes from another revision"
@@ -369,11 +384,11 @@ impl Model {
             profile,
             quantize_ms: started.elapsed().as_secs_f64() * 1000.0,
             qat_overlay,
-            overlay_sha256: meta.get("w8_artifact_sha256").cloned(),
+            overlay_sha256: overlay_digest(meta),
             source: super::WeightsSource::Packed {
                 path: path.as_ref().to_path_buf(),
             },
-            weights_sha256: WEIGHTS_SHA256.to_owned(),
+            weights_sha256: source_sha256.to_owned(),
         })
     }
 }
@@ -568,15 +583,80 @@ fn map_matrix(
         .with_context(|| format!("packed exception columns of {prefix}"))
 }
 
-/// The model config, overlay digest and exception-column bytes a
-/// kernel-ready file's header records (the tensors are not read).
-pub(crate) fn packed_facts(path: &Path) -> Result<(ModelConfig, Option<String>, usize)> {
+/// Header metadata extracted from a kernel-ready SafeTensors file without
+/// mapping or reading its tensor payload.
+pub(crate) struct PackedHeaderFacts {
+    ///Validated model configuration embedded in the header.
+    pub config: ModelConfig,
+    /// Optional SHA-256 digest of the source W4 or W8 overlay.
+    pub overlay_sha256: Option<String>,
+    /// Total byte size of FP32 exception-column tensors, if any.
+    pub exception_bytes: usize,
+    /// Whether body weight quantization uses 32-element groups (`w4`).
+    pub groups_of_32: bool,
+    /// Mixed W4/W8 body byte totals and per-layer KV precision policy for `w4` files.
+    pub qat_overlay: Option<super::QatOverlayFacts>,
+}
+
+fn overlay_digest(meta: &HashMap<String, String>) -> Option<String> {
+    meta.get("w4_artifact_sha256")
+        .or_else(|| meta.get("w8_artifact_sha256"))
+        .cloned()
+}
+
+/// The model config, overlay digest, exception-column bytes and W4/mixed-QAT
+/// header facts a kernel-ready file's header records (the tensors are not read).
+pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     let header = safetensors_header(path).with_context(|| format!("read {}", path.display()))?;
     let meta = metadata(&header)?;
     let config: ModelConfig = serde_json::from_str(meta.get("config").context("packed metadata config missing")?)?;
     config.validate()?;
     let exception_bytes = tensor_bytes_with_suffix(&header, &EXCEPTION_SUFFIXES);
-    Ok((config, meta.get("w8_artifact_sha256").cloned(), exception_bytes))
+    let groups_of_32 = meta.get("group_size").map(String::as_str) == Some("32");
+    let qat_overlay = if packed_format(&meta) == Some(PackedFormat::MixedW4) {
+        let mut kv_q8_layers = 0u32;
+        if let Some(list) = meta.get("kv_q8_layers") {
+            for id in list.split(',').filter(|s| !s.trim().is_empty()) {
+                let i: usize = id.trim().parse().context("invalid packed kv_q8_layers")?;
+                ensure!(
+                    i < config.n_layers && i < u32::BITS as usize,
+                    "invalid packed Q8 KV layer {i}"
+                );
+                kv_q8_layers |= 1 << i;
+            }
+        }
+        let body_bytes = header
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("layers.")
+                    && [".__qweight", ".__sz", ".__codes", ".__scales"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            })
+            .filter_map(|(_, info)| {
+                let offsets = info.get("data_offsets")?.as_array()?;
+                let (start, end) = (offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?);
+                usize::try_from(end.checked_sub(start)?).ok()
+            })
+            .fold(0, usize::saturating_add);
+        let has_w8 = header
+            .keys()
+            .any(|name| name.starts_with("layers.") && name.ends_with(".__codes"));
+        Some(super::QatOverlayFacts {
+            kv_q8_layers,
+            body_bytes,
+            has_w8,
+        })
+    } else {
+        None
+    };
+    Ok(PackedHeaderFacts {
+        config,
+        overlay_sha256: overlay_digest(&meta),
+        exception_bytes,
+        groups_of_32,
+        qat_overlay,
+    })
 }
 
 /// The header JSON of a safetensors file (the 8-byte length prefix and the
@@ -737,8 +817,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         safetensors::serialize_to_file(views, Some(metadata), &path).unwrap();
-        let (_, overlay, exception_bytes) = packed_facts(&path).unwrap();
-        assert_eq!((overlay, exception_bytes), (None, exceptions.exception_bytes()));
+        let facts = packed_facts(&path).unwrap();
+        assert_eq!(
+            (facts.overlay_sha256, facts.exception_bytes),
+            (None, exceptions.exception_bytes())
+        );
         let file = File::open(&path).unwrap();
         // SAFETY: the temporary file is not modified while it is mapped.
         let map = Arc::new(unsafe { Mmap::map(&file).unwrap() });
@@ -959,7 +1042,7 @@ mod tests {
             assert_eq!(parsed.is_ok(), profile.weights == Weights::F32, "{profile}");
             if let Ok(parsed) = parsed {
                 assert_eq!(parsed, profile);
-                assert_eq!(packed_facts(&path).unwrap().2, 0);
+                assert_eq!(packed_facts(&path).unwrap().exception_bytes, 0);
             }
         }
         let meta = HashMap::from([

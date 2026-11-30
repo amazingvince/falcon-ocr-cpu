@@ -15,14 +15,18 @@
 //! chunk to its smallest fitted budget; here every page keeps its own, as it
 //! would alone.
 //!
-//! Rows decode without drafts. A page that starts with no other page
-//! decoding or left to start (a single input, or the last page once the
-//! others are done) runs as a single page does, drafts included, unless its
-//! prefill has already run on the second pool (`--pipeline`): it then
-//! decodes as a row on its own. Finished rows feed the document history in
-//! the order they finish, so such a page drafts from every earlier page, as
-//! in a sequential run, though the history may hold them in another order
-//! (drafts never change tokens).
+//! When `DraftHead` is active and fewer than `MAX_ROWS` (8) pages are in
+//! flight, active rows propose best-first speculative trees (`draft_trees_global_batch`)
+//! up to the remaining `MAX_ROWS - pages` row budget and verify them in one
+//! joint `forward_batch_trees` pass (falling back to 1-token joint steps when
+//! all `MAX_ROWS` slots are occupied or when n-gram drafting is selected).
+//! A page that starts with no other page decoding or left to start (a single
+//! input, or the last page once the others are done) runs as a single page
+//! does, unless its prefill has already run on the second pool (`--pipeline`),
+//! in which case it decodes as a single active row with full speculative budget.
+//! Finished rows feed the document history in the order they finish, so later
+//! single-page n-gram runs draft from every earlier page (drafts never change
+//! tokens).
 //!
 //! Without the pipeline, a page is read and prefilled on the runner's pool
 //! when a row frees, which pauses the other rows for that prefill. With it,

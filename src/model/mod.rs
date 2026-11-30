@@ -32,7 +32,7 @@ pub(crate) use cache::{BatchWorkspace, Session};
 pub use load::{MemoryReport, QatOverlayFacts};
 pub(crate) use load::{overlay_facts, packed_w4_matrix};
 pub(crate) use packed::packed_facts;
-pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32};
+pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32, PACKED_FORMAT_W4};
 
 /// Where a model's weights came from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -391,7 +391,7 @@ impl Model {
             && let Some(head) = self.screened.get()
         {
             let dot = kernels::dot_kernel(simd.resolved());
-            match head.select(norm, self.w(&self.output), dot, &mut work.head) {
+            match head.select(norm, self.w(&self.output), simd, dot, &mut work.head) {
                 Screened::Token { token, candidates } => {
                     trace.head_screen(candidates, false);
                     if work.selected.is_empty() {
@@ -565,7 +565,7 @@ impl Model {
         let work = &mut session.workspace;
         work.resize(rows, c);
         if let Some(capture) = session.features.as_mut() {
-            capture.begin(rows, c.dim);
+            capture.begin(rows, c.dim, offset == 0 && rows > 1);
         }
         if trace.enabled() {
             trace.tensor(&format!("{phase}.embedding"), &[rows, c.dim], h)?;
@@ -689,6 +689,7 @@ impl Model {
                     self.profile.kv,
                     exp,
                     &tuning,
+                    simd,
                 )?;
                 before = before.max(after + bytes.0);
                 after += bytes.1;
@@ -793,7 +794,15 @@ impl Model {
             }
             let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
             let dot = kernels::dot_kernel(simd.resolved());
-            head.select_rows(norm, rows, self.w(&self.output), dot, &mut work.head_rows, &mut results);
+            head.select_rows(
+                norm,
+                rows,
+                self.w(&self.output),
+                simd,
+                dot,
+                &mut work.head_rows,
+                &mut results,
+            );
             if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
                 if work.selected.len() < rows {
                     work.selected.resize(rows, 0);
@@ -886,7 +895,7 @@ impl Model {
         let qdim = c.query_dim();
         for &index in active {
             if let Some(capture) = sessions[index].features.as_mut() {
-                capture.begin(1, c.dim);
+                capture.begin(1, c.dim, false);
             }
         }
         clock.mark(0);
@@ -1004,6 +1013,7 @@ impl Model {
                     &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
                     chunk,
                     fp32,
+                    simd,
                     dot,
                     &mut work.head_rows,
                     &mut results,
@@ -1107,7 +1117,7 @@ impl Model {
                 ensure!(pos < c.max_seq_len, "RoPE position exceeds context");
             }
             if let Some(capture) = session.features.as_mut() {
-                capture.begin(n, c.dim);
+                capture.begin(n, c.dim, false);
             }
             off += n;
         }
@@ -1198,6 +1208,7 @@ impl Model {
                 &work.normalized[..total_rows * c.dim],
                 total_rows,
                 fp32,
+                simd,
                 dot,
                 &mut work.head_rows,
                 &mut results,

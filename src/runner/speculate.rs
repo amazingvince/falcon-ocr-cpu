@@ -24,7 +24,7 @@ impl Runner {
     ) -> Result<()> {
         let c = &self.model.config;
         let mut ngram = crate::draft::NgramDrafter::new(min_match);
-        let mut history = self.document_history();
+        let history = self.document_history();
         let mut draft = Vec::with_capacity(max_draft);
         let mut tree = crate::draft_head::DraftTree::default();
         let mut inputs = Vec::with_capacity(max_draft + 1);
@@ -42,7 +42,7 @@ impl Runner {
             kv: self.config.tuning.draft_kv,
             path_gate: self.config.tuning.draft_path_gate,
         };
-        let mut head_state = head.map(|_| crate::draft_head::DraftState::new(options));
+        let mut head_state = head.map(|h| h.new_state(options, d.generation.max_new_tokens));
         // Tokens whose features the latest forward left for the head: the
         // accepted drafts of a verify step, then the next token (row
         // `fed_rows[r]`'s output is `fed[r]`).
@@ -163,7 +163,7 @@ impl Runner {
                 let drafted = tree.drafted();
                 let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-                d.team.record_verify(target_ms);
+                d.team.record_verify(target_ms, rows);
                 stats.2 += 1;
                 stats.3 += step_ms;
                 stats.4 += drafted;
@@ -207,7 +207,7 @@ impl Runner {
             d.session.truncate(kept + 1 + accepted)?;
             let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-            d.team.record_verify(target_ms);
+            d.team.record_verify(target_ms, rows);
             stats.2 += 1;
             stats.3 += step_ms;
             stats.4 += draft.len();
@@ -222,9 +222,6 @@ impl Runner {
                 }
             }
             d.next_token = predicted[accepted];
-        }
-        if let Some(history) = history.as_mut() {
-            history.push_page(&d.generation.tokens);
         }
         if self.config.tuning.phases {
             let (singles, single_ms, verifies, verify_ms, drafted, accepted) = stats;

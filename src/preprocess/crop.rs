@@ -29,7 +29,7 @@ pub fn prepare_first_cropped(first: &RgbImage, crop_margins: Option<u32>) -> Res
     prepare_first_cropped_pruned(first, crop_margins, None)
 }
 
-/// [`prepare_first_cropped`] with optional interior blank-patch pruning
+/// [`prepare_first_cropped`] with optional blank-patch pruning
 /// ([`BlankPatchPrune`]), preserving exact original 2D spatial RoPE positions.
 pub fn prepare_first_cropped_pruned(
     first: &RgbImage,

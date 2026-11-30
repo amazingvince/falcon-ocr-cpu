@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-11-11. Host, unless a section says otherwise:
+Status: current as of 2026-11-30. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -26,7 +26,9 @@ Prefill is compute-bound (about 6.1 TFLOP per full page).
 
 (Floors add the 6,544-position cache: 740, 380 and 196 MB.) Decode runs at
 about 90% of the bandwidth floor in every mode; the remaining decode lever is
-fewer bytes, and the 4-bit formats cost too much fidelity for this model.
+fewer bytes, and round-to-nearest 4-bit formats cost too much fidelity for
+this model (an experimental QAT-retrained mixed 4/8-bit tier is documented in
+[MODES.md](MODES.md#experimental-4-bit-qat-mode)).
 
 Where a fast-mode page went with its earlier prefill kernels (prefill
 2.9 s, decode 8.5 ms/token): prefill attention 1.3 s (BF16 tiles, online

@@ -441,17 +441,19 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
             outputs.push(logits);
             let mut scratch = crate::head_screen::HeadScratch::default();
             scratch.reserve(&screened);
-            let chosen = match screened.select(last, &head, dot_kernel(Simd::Auto.resolved()), &mut scratch) {
+            let chosen = match screened.select(last, &head, Simd::Auto, dot_kernel(Simd::Auto.resolved()), &mut scratch)
+            {
                 crate::head_screen::Screened::Token { token, candidates } => [token as f32, candidates as f32],
                 crate::head_screen::Screened::Fallback { candidates } => [-1.0, candidates as f32],
             };
             outputs.push(chosen.to_vec());
-            if panel_gemm::available(Simd::Auto) {
+            if let Some(isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
                 let mut panels = Vec::new();
                 let row = |r: usize, dst: &mut [f32]| dst.copy_from_slice(&weights[r * dim..(r + 1) * dim]);
                 panel_gemm::pack_panels(out, dim, row, &mut panels);
                 let mut panel = vec![f32::NAN; rows * out];
                 panel_gemm::gemm(
+                    isa,
                     &input,
                     rows,
                     dim,
@@ -706,7 +708,12 @@ fn fp32_static_softmax_is_near_exact_default_and_never_exact() {
 fn i16_misfit_keeps_fp32_projection_panels() {
     use crate::config::{PrefillBf16, PrefillProjections, PrefillSoftmax, Tuning};
     for simd in implementations() {
-        for bits in [None, Some(8), Some(16)] {
+        let fp32_panel = if wide_attention(simd) {
+            PrefillProjection::PanelAvx512
+        } else {
+            PrefillProjection::PanelAvx2
+        };
+        for bits in [None, Some(4), Some(8), Some(16)] {
             for setting in [PrefillBf16::Off, PrefillBf16::Attention] {
                 for projections in [PrefillProjections::Fp32, PrefillProjections::I16] {
                     let tuning = Tuning {
@@ -732,26 +739,24 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                     );
                     assert_eq!(static_softmax.projection, plain.projection, "{case}");
                     let expected = match plain.attention {
-                        PrefillAttention::Bf16 if prefill_bf16_rows_available() => PrefillAttention::Bf16Static,
+                        PrefillAttention::Bf16 if bf16_static_available() => PrefillAttention::Bf16Static,
                         other => other,
                     };
                     assert_eq!(static_softmax.attention, expected, "{case}");
                     assert_eq!(misfit.attention, plain.attention, "{case}");
                     let expected = match plain.projection {
-                        PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2 => {
-                            PrefillProjection::PanelAvx2
-                        }
+                        PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2 => fp32_panel,
                         other => other,
                     };
                     assert_eq!(misfit.projection, expected, "{case}");
-                    // INT16 projections only for 8-bit bodies that ask for
+                    // INT16 projections only for 4- or 8-bit bodies that ask for
                     // them; attention never depends on the knob.
                     let i16 = matches!(
                         plain.projection,
                         PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2
                     );
                     assert!(
-                        !i16 || (projections == PrefillProjections::I16 && bits == Some(8)),
+                        !i16 || (projections == PrefillProjections::I16 && matches!(bits, Some(4 | 8))),
                         "{case}"
                     );
                     let fp32 = Tuning {
@@ -760,7 +765,10 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                     };
                     assert_eq!(prefill_plan(bits, false, simd, &fp32).attention, plain.attention);
                     #[cfg(target_arch = "x86_64")]
-                    if projections == PrefillProjections::I16 && bits == Some(8) && panel_gemm::available(simd) {
+                    if projections == PrefillProjections::I16
+                        && matches!(bits, Some(4 | 8))
+                        && panel_gemm::available(simd)
+                    {
                         let vnni = simd == Simd::Auto && panel_i16::Isa::Vnni.available();
                         let expected = if vnni {
                             PrefillProjection::PanelI16Vnni
@@ -772,14 +780,14 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                 }
             }
             // The defaults (INT16 projections, static softmax) change only
-            // 8-bit bodies: FP32 and 16-bit ones plan as with the FP32
+            // 4- and 8-bit bodies: FP32 and 16-bit ones plan as with the FP32
             // projections and the online softmax.
             let reference = Tuning {
                 prefill_projections: PrefillProjections::Fp32,
                 prefill_softmax: PrefillSoftmax::Online,
                 ..Tuning::default()
             };
-            for misfit in [false, true].into_iter().filter(|_| bits != Some(8)) {
+            for misfit in [false, true].into_iter().filter(|_| !matches!(bits, Some(4 | 8))) {
                 assert_eq!(
                     prefill_plan(bits, misfit, simd, &Tuning::default()),
                     prefill_plan(bits, misfit, simd, &reference),

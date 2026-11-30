@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     config::{CacheLayout, ExpMode, ModelConfig, PrefillSoftmax, Tuning},
-    kernels::{self, Bf16Kv, Geometry, PrefillOptions, PrefillProjection as Projection, Simd, test_values as values},
+    kernels::{self, Bf16Kv, Geometry, PrefillOptions, Simd, test_values as values},
     quant::{Kv, linear::QuantLinear},
 };
 
@@ -97,6 +97,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
     // BF16 attention copies where the CPU has AVX512-BF16, and the INT16
     // panels where the plan has them.
     let bf16 = kernels::prefill_bf16_rows_available();
+    let fp32_panel = kernels::prefill_plan(Some(16), false, Simd::Auto, &Tuning::default()).projection;
     let i16 = kernels::prefill_plan(Some(8), false, Simd::Auto, &Tuning::default()).projection;
     let bodies = [(8, layer(&c, 8)), (16, layer(&c, 16))];
     let session = || {
@@ -119,14 +120,15 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
         pool.install(|| {
             let mut out = Vec::new();
             for (bits_per_code, layer) in &bodies {
-                let code_only = (i16 != Projection::PanelAvx2).then_some(i16);
-                for kernel in std::iter::once(Projection::PanelAvx2).chain(code_only) {
-                    if kernel != Projection::PanelAvx2 && *bits_per_code != 8 {
+                let code_only = (i16 != fp32_panel).then_some(i16);
+                for kernel in std::iter::once(fp32_panel).chain(code_only) {
+                    if kernel != fp32_panel && *bits_per_code != 8 {
                         continue;
                     }
-                    let body = match kernel {
-                        Projection::PanelAvx2 => format!("W{bits_per_code}"),
-                        _ => format!("W{bits_per_code} {kernel}"),
+                    let body = if kernel == fp32_panel {
+                        format!("W{bits_per_code}")
+                    } else {
+                        format!("W{bits_per_code} {kernel}")
                     };
                     let mut push = |stage: &str, value: Vec<u32>| out.push((format!("{body}: {stage}"), value));
                     let mut work = Workspace::default();
@@ -243,6 +245,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
                             mode,
                             ExpMode::Fast,
                             &sealed.tuning,
+                            Simd::Auto,
                         )
                         .unwrap();
                         let LayerCache::Split(split) = &sealed.layers[0] else {
@@ -276,7 +279,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
     // The BF16 and INT16 stages ran where the CPU has them: their outputs
     // are not the FP32 ones.
     let output = |stage: &str| &single.iter().find(|(name, _)| name == stage).expect(stage).1;
-    if i16 != Projection::PanelAvx2 {
+    if i16 != fp32_panel {
         assert_ne!(
             output("W8: QKV projection"),
             output(&format!("W8 {i16}: QKV projection"))
@@ -331,7 +334,18 @@ fn kv_layers_seal_the_chosen_layers_at_q8() {
             kv_q8_layers: mask,
             ..Tuning::default()
         };
-        super::cache::seal_layer(&mut layers, layer, rows, rows + 8, &c, mode, ExpMode::Fast, &tuning).unwrap();
+        super::cache::seal_layer(
+            &mut layers,
+            layer,
+            rows,
+            rows + 8,
+            &c,
+            mode,
+            ExpMode::Fast,
+            &tuning,
+            Simd::Auto,
+        )
+        .unwrap();
         let LayerCache::Split(split) = &layers[layer] else {
             unreachable!("sealed");
         };
@@ -477,6 +491,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 mode,
                 ExpMode::Fast,
                 &tuning,
+                Simd::Auto,
             )
             .unwrap();
         }
