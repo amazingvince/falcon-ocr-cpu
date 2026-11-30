@@ -223,6 +223,8 @@ impl HostInfo {
 /// Which weights a run loads: the source, and the mode and profile it yields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightsPlan {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_weights: bool,
     pub source: WeightsSource,
     /// `None` for a research profile (`ModelRequest::profile`, or a
     /// `ModelRequest::kv_cache` other than the mode's).
@@ -233,6 +235,10 @@ pub struct WeightsPlan {
 /// What the caller asked for; everything else is looked up.
 #[derive(Clone, Debug)]
 pub struct ModelRequest<'a> {
+    /// W4 or mixed W4/W8 QAT overlay on the checkpoint.
+    pub w4_artifact: Option<&'a Path>,
+    /// Permit a local research checkpoint with a different digest.
+    pub allow_unverified_weights: bool,
     /// Directory holding the checkpoint (`model.safetensors`, `config.json`,
     /// tokenizer files) and, optionally, the published packed files.
     pub model_dir: &'a Path,
@@ -272,6 +278,8 @@ impl Default for ModelRequest<'_> {
     fn default() -> Self {
         Self {
             model_dir: Path::new("artifacts/model"),
+            w4_artifact: None,
+            allow_unverified_weights: false,
             model_file: None,
             mode: None,
             w8_artifact: None,
@@ -310,7 +318,20 @@ pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
 /// research profile names.
 fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let dir = request.model_dir;
+    if let Some(path) = request.w4_artifact {
+        ensure!(request.model_file.is_none() && request.w8_artifact.is_none(), "choose one weight artifact");
+        ensure!(request.mode.is_none() && request.profile.is_none(), "the W4 artifact selects its own weight profile");
+        require_checkpoint(dir, None)?;
+        ensure!(path.is_file(), "W4 overlay missing: {}", path.display());
+        return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
+            source: WeightsSource::Checkpoint { dir: dir.into(), overlay: Some(path.into()), rtn: false },
+            mode: None,
+            profile: Profile::new(Weights::Int4, Kv::Q4Rot),
+        });
+    }
     if let Some(path) = request.model_file {
+        ensure!(!request.allow_unverified_weights, "--allow-unverified-weights requires a checkpoint");
         let profile = Model::packed_profile(path)?;
         if let Some(requested) = request.profile {
             ensure!(
@@ -341,6 +362,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             "--w8-artifact applies to the checkpoint loader, not to a kernel-ready model file"
         );
         return Ok(WeightsPlan {
+            allow_unverified_weights: false,
             source: WeightsSource::Packed {
                 path: path.to_path_buf(),
             },
@@ -373,6 +395,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             None
         };
         return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
             source: WeightsSource::Checkpoint {
                 dir: dir.to_path_buf(),
                 rtn: eight_bit && overlay.is_none(),
@@ -389,6 +412,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     );
     if let Some(name) = mode.packed_file_name()
         && !request.from_checkpoint
+        && !request.allow_unverified_weights
         && request.w8_artifact.is_none()
     {
         let packed = dir.join(name);
@@ -401,6 +425,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 profile.label(),
             );
             return Ok(WeightsPlan {
+                allow_unverified_weights: false,
                 source: WeightsSource::Packed { path: packed },
                 mode: Some(mode),
                 profile: if mode == Mode::Exact && !request.allow_research {
@@ -429,9 +454,9 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         overlay = request
             .w8_artifact
             .map(Path::to_path_buf)
-            .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()));
+            .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| !request.allow_unverified_weights && p.is_file()));
         ensure!(
-            overlay.is_some() || request.allow_rtn,
+            overlay.is_some() || request.allow_rtn || request.allow_unverified_weights,
             "fast mode needs the GPTQ overlay {} (round-to-nearest quantization triples the changed tokens): \
              download falcon-ocr-v1.5-int8-gptq-g64.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into the model \
              directory, build the overlay with tools/make_gptq_overlay.sh, or pass --allow-rtn",
@@ -439,6 +464,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         );
     }
     Ok(WeightsPlan {
+        allow_unverified_weights: request.allow_unverified_weights,
         source: WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
             rtn: mode == Mode::Fast && overlay.is_none(),
@@ -494,7 +520,9 @@ pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
             Ok(model.with_kv_cache(plan.profile.kv))
         }
         WeightsSource::Checkpoint { dir, overlay, .. } => {
-            if plan.profile == Profile::REFERENCE {
+            if plan.allow_unverified_weights || plan.profile.weights == Weights::Int4 {
+                Model::load_qat_profile(dir, plan.profile, overlay.as_deref(), plan.allow_unverified_weights)
+            } else if plan.profile == Profile::REFERENCE {
                 Model::load(dir)
             } else {
                 Model::load_profile(dir, plan.profile, overlay.as_deref())
@@ -527,6 +555,8 @@ pub struct ModelFacts {
     pub config: ModelConfig,
     /// `Model::body_bits`: the profile's width for a plan with a uniform body.
     pub body_bits: Option<u32>,
+    #[serde(default)]
+    pub qat_overlay: Option<crate::model::QatOverlayFacts>,
     pub overlay_sha256: Option<String>,
     /// `Model::exception_bytes`: the body's exception columns, read per
     /// token on top of the codes (zero without any).
@@ -550,6 +580,7 @@ impl ModelFacts {
     }
 
     fn from_plan_with_overlay_error(plan: &WeightsPlan) -> Result<(Self, Option<anyhow::Error>)> {
+        let mut qat_overlay = None;
         let (config, overlay_sha256, overlay_facts) = match &plan.source {
             WeightsSource::Packed { path } => {
                 let (config, overlay_sha256, exception_bytes) = crate::model::packed_facts(path)?;
@@ -562,7 +593,14 @@ impl ModelFacts {
                 config.validate()?;
                 let facts = overlay
                     .as_deref()
-                    .map(|path| crate::model::overlay_facts(path, config.n_layers))
+                    .map(|path| {
+                        if plan.profile.weights == Weights::Int4 {
+                            qat_overlay = Some(crate::model::QatOverlayFacts::read(path, config.n_layers)?);
+                            Ok((0, true, false))
+                        } else {
+                            crate::model::overlay_facts(path, config.n_layers)
+                        }
+                    })
                     .transpose();
                 (config, None, facts)
             }
@@ -571,7 +609,9 @@ impl ModelFacts {
             Ok(facts) => (facts.unwrap_or_default(), None),
             Err(error) => ((0, false, false), Some(error)),
         };
-        let body_bits = (plan.profile.quantizes_body() && !mixed_body).then(|| plan.profile.weight_bits());
+        let body_bits = (plan.profile.quantizes_body() && !mixed_body).then(|| {
+            if qat_overlay.is_some_and(|facts| facts.has_w8) { 8 } else { plan.profile.weight_bits() }
+        });
         let group_size = if groups_of_32 { 32 } else { 64 };
         let dimensions = [
             (config.query_dim() + 2 * config.kv_dim(), config.dim),
@@ -588,6 +628,7 @@ impl ModelFacts {
             profile: plan.profile,
             config,
             body_bits,
+            qat_overlay,
             overlay_sha256,
             exception_bytes,
             i16_misfit,
@@ -604,6 +645,7 @@ impl Model {
             profile: self.profile(),
             config: self.config().clone(),
             body_bits: self.body_bits(),
+            qat_overlay: self.qat_overlay,
             overlay_sha256: self.overlay_sha256().map(str::to_owned),
             exception_bytes: self.exception_bytes(),
             i16_misfit: self.i16_misfit(),
@@ -741,6 +783,12 @@ impl Resolved {
             kv_cache: kv_cache_label(profile).to_owned(),
             bytes: {
                 let mut budget = byte_budget(&facts.config, profile, config.head);
+                if let Some(overlay) = facts.qat_overlay {
+                    budget.weights_per_token = overlay.body_bytes;
+                }
+                if profile.kv == Kv::Q4Rot {
+                    budget.kv_per_position += facts.config.n_kv_heads * 80 * config.tuning.kv_q8_layers.count_ones() as usize;
+                }
                 if profile.kv == Kv::Q16 {
                     // A Q8 layer stores 96 fewer key and 64 fewer value bytes
                     // per position and KV group.

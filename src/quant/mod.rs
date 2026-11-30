@@ -24,6 +24,9 @@ pub enum Weights {
     /// 8-bit codes with one FP32 scale per 64 inputs: the GPTQ overlay, or
     /// round-to-nearest at load.
     Int8,
+    /// 4-bit asymmetric unsigned codes (`0..=15`) with BF16 `(scale, zero)` per
+    /// 32 inputs (split-half packing): QAT overlay or round-to-nearest at load.
+    Int4,
 }
 
 /// KV cache storage once a page's prefix is sealed. The names are the values
@@ -91,8 +94,20 @@ impl Profile {
     pub const W8_BODY_KV_Q8R: Self = Self::new(Weights::Int8, Kv::Q8Rot);
     /// Fast mode's weights with the rotated 4-bit cache (research).
     pub const W8_BODY_KV_Q4R: Self = Self::new(Weights::Int8, Kv::Q4Rot);
+    /// 4-bit asymmetric group-32 body weights with the compact cache (research).
+    pub const W4_BODY: Self = Self::new(Weights::Int4, Kv::Compact);
+    /// 4-bit asymmetric group-32 body weights with split FP32 cache (research).
+    pub const W4_BODY_SPLIT_F32: Self = Self::new(Weights::Int4, Kv::F32Split);
+    /// 4-bit asymmetric group-32 body weights with 16-bit cache (research).
+    pub const W4_BODY_KV_Q16: Self = Self::new(Weights::Int4, Kv::Q16);
+    /// 4-bit asymmetric group-32 body weights with 8-bit cache (research).
+    pub const W4_BODY_KV_Q8: Self = Self::new(Weights::Int4, Kv::Q8);
+    /// 4-bit asymmetric group-32 body weights with rotated 8-bit cache (research).
+    pub const W4_BODY_KV_Q8R: Self = Self::new(Weights::Int4, Kv::Q8Rot);
+    /// 4-bit asymmetric group-32 body weights with rotated 4-bit cache (research).
+    pub const W4_BODY_KV_Q4R: Self = Self::new(Weights::Int4, Kv::Q4Rot);
     /// Every combination.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 24] = [
         Self::REFERENCE,
         Self::SPLIT_F32,
         Self::KV_Q16,
@@ -111,6 +126,12 @@ impl Profile {
         Self::W8_BODY_KV_Q8,
         Self::W8_BODY_KV_Q8R,
         Self::W8_BODY_KV_Q4R,
+        Self::W4_BODY,
+        Self::W4_BODY_SPLIT_F32,
+        Self::W4_BODY_KV_Q16,
+        Self::W4_BODY_KV_Q8,
+        Self::W4_BODY_KV_Q8R,
+        Self::W4_BODY_KV_Q4R,
     ];
 
     /// Combines a body weight format with a KV cache format.
@@ -139,6 +160,12 @@ impl Profile {
             (Weights::Int8, Kv::Q8) => "w8-body-kv-q8",
             (Weights::Int8, Kv::Q8Rot) => "w8-body-kv-q8r",
             (Weights::Int8, Kv::Q4Rot) => "w8-body-kv-q4r",
+            (Weights::Int4, Kv::Compact) => "w4-body",
+            (Weights::Int4, Kv::F32Split) => "w4-body-split-f32",
+            (Weights::Int4, Kv::Q16) => "w4-body-kv-q16",
+            (Weights::Int4, Kv::Q8) => "w4-body-kv-q8",
+            (Weights::Int4, Kv::Q8Rot) => "w4-body-kv-q8r",
+            (Weights::Int4, Kv::Q4Rot) => "w4-body-kv-q4r",
         }
     }
     /// The profile a label names.
@@ -149,12 +176,13 @@ impl Profile {
     pub fn quantizes_body(self) -> bool {
         self.weights != Weights::F32
     }
-    /// Bits per body weight: 32, 16 or 8.
+    /// Bits per body weight: 32, 16, 8 or 4.
     pub fn weight_bits(self) -> u32 {
         match self.weights {
             Weights::F32 => 32,
             Weights::Int16 => 16,
             Weights::Int8 => 8,
+            Weights::Int4 => 4,
         }
     }
     /// FP32 weights with an FP32 cache: exact mode's storage profiles.
@@ -244,7 +272,7 @@ mod tests {
         let mut labels: Vec<_> = Profile::ALL.iter().map(|p| p.label()).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), 18);
+        assert_eq!(labels.len(), 24);
     }
 
     #[test]
@@ -275,9 +303,11 @@ mod tests {
         assert!(Profile::KV_Q8R.memory_hygiene() && Profile::W8_BODY_KV_Q4R.memory_hygiene());
         assert_eq!(
             Profile::ALL.map(Profile::weight_bits),
-            [32, 32, 32, 32, 32, 32, 16, 16, 16, 16, 16, 16, 8, 8, 8, 8, 8, 8]
+            [
+                32, 32, 32, 32, 32, 32, 16, 16, 16, 16, 16, 16, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 4, 4
+            ]
         );
-        assert_eq!(Profile::ALL.iter().filter(|p| p.quantizes_body()).count(), 12);
+        assert_eq!(Profile::ALL.iter().filter(|p| p.quantizes_body()).count(), 18);
         assert_eq!(Profile::default(), Profile::REFERENCE);
     }
 }

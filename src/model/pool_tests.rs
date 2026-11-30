@@ -340,6 +340,9 @@ fn kv_layers_seal_the_chosen_layers_at_q8() {
     let (q8, _) = seal(0, 1, Kv::Q8);
     let (q16, _) = seal(0, 0, Kv::Q16);
     assert_ne!(q8, q16);
+    assert_eq!(seal(0b10, 1, Kv::Q4Rot).0, q8);
+    assert_eq!(seal(0b10, 0, Kv::Q4Rot), seal(0, 0, Kv::Q4Rot));
+    assert_ne!(seal(0, 0, Kv::Q4Rot).0, q8);
     assert_eq!(seal(0b10, 1, Kv::Q16), (q8, false));
     assert_eq!(seal(0b10, 0, Kv::Q16), (q16, false));
     // A whole Q8 cache under `ExpMode::Fast` takes the polynomial exp.
@@ -393,6 +396,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         screened: Default::default(),
         profile: Profile::W8_BODY_KV_Q8,
         quantize_ms: 0.0,
+        qat_overlay: None,
         overlay_sha256: None,
         source: WeightsSource::Checkpoint {
             dir: "unused".into(),

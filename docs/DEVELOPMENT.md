@@ -384,6 +384,10 @@ The page needs the restored corpus. Choose a new `OUT` for another run;
 phase split, with a `seal` phase, and on Linux memory samples, `memory
 <label>: rss=<MB> hwm=<MB> anon=<MB> file=<MB>`, at load, preprocess,
 embed, layers 5, 10, 15 and 20, forward, sealed, released and decode;
+`run --batch-size 4` with phase timing also reports the verifier phases by
+packed row count. The `batch drafts` line counts all proposed tree nodes
+and the matching children along the verified paths, excluding the bonus token.
+Its elapsed time covers draft updates, proposals and packing.
 `--tune prefill-profile=1` prints prefill-attention stage cycles. Use
 explicit profiles or `--model-file` and runner flags to measure the
 configuration you intend.

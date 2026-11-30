@@ -219,8 +219,11 @@ pub fn prefill_plan(
     // (`attention_prefill_bf16`). INT16 panels take codes in groups of 64
     // and separate FP32 exceptions; groups of 32 keep FP32 projection
     // panels (`QuantLinear::prefill` asserts as much).
-    let bf16_attention = panel && body_bits == Some(8) && simd == Simd::Auto && bf16_available();
-    let i16 = panel && body_bits == Some(8) && !i16_misfit && tuning.prefill_projections == PrefillProjections::I16;
+    let bf16_attention = panel && matches!(body_bits, Some(4 | 8)) && simd == Simd::Auto && bf16_available();
+    let i16 = panel
+        && matches!(body_bits, Some(4 | 8))
+        && !i16_misfit
+        && tuning.prefill_projections == PrefillProjections::I16;
     let projection = if !panel {
         PrefillProjection::GemmF32
     } else if i16 && let Some(isa) = i16_projection(simd) {

@@ -298,6 +298,7 @@ impl Model {
             screened,
             profile,
             quantize_ms: started.elapsed().as_secs_f64() * 1000.0,
+            qat_overlay: None,
             overlay_sha256: meta.get("w8_artifact_sha256").cloned(),
             source: super::WeightsSource::Packed {
                 path: path.as_ref().to_path_buf(),

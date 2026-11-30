@@ -822,6 +822,7 @@ fn a_resume_with_other_runner_choices_warns() {
         profile: crate::quant::Profile::W8_BODY_KV_Q8,
         config: serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap(),
         body_bits: Some(8),
+        qat_overlay: None,
         overlay_sha256: None,
         exception_bytes: 0,
         i16_misfit: false,

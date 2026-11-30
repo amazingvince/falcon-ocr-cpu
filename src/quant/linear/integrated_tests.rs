@@ -277,7 +277,7 @@ fn exception_large_m_and_prefill_use_the_exact_weights() {
                 exact[r * k + column as usize] = values[r * columns.len() + i];
             }
         }
-        for rows in [9, 17, 40] {
+        for rows in [33, 40] {
             let x: Vec<_> = (0..rows * k).map(|i| ((i * 31 % 151) as f32 - 75.0) / 97.0).collect();
             // The dense fallback is the FP32 product of the reconstructed matrix.
             let mut dense = vec![f32::NAN; rows * n];

@@ -17,17 +17,47 @@ mod integrated_tests;
 #[cfg(test)]
 mod tests;
 
-use dot::{Dot, DotRows, OutputCell, OutputPtr, balanced_tasks, fill_row, output_ptr, select_dot, select_dot_rows};
+use dot::{
+    Dot, DotRows, OutputCell, OutputPtr, balanced_tasks, fill_row, fill_row_u4g32, output_ptr, pack_bf16_sz,
+    select_dot, select_dot_rows, select_dot_rows_u4g32, select_dot_u4g32, unpack_bf16_sz,
+};
 
 /// Rows of one INT16 prefill panel (`kernels::panel_i16::NR`, which exists
 /// on x86 only).
 const I16_PANEL_ROWS: usize = 32;
+/// Largest row count handled by the streaming quantized decode kernels
+/// (`small_m` / `linear_glu`, chunked in L1-hot 8-row slices) before switching
+/// to dense FP32 panel packing. Covers speculative continuous batching
+/// (e.g. `batch_size = 4` x `5..8` tree tokens = `20..32` rows) without
+/// dequantizing and repacking the entire body on every decode step.
+const SMALL_M_MAX_ROWS: usize = 32;
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(crate::kernels::panel_i16::NR == I16_PANEL_ROWS);
 
 /// Whether a matrix's code width, groups and dimensions fill INT16 panels.
 pub(crate) fn fits_i16_panels(bits: u32, group_size: usize, out_dim: usize, in_dim: usize) -> bool {
-    bits == 8 && group_size == 64 && out_dim.is_multiple_of(I16_PANEL_ROWS) && in_dim.is_multiple_of(64)
+    ((bits == 8 && group_size == 64) || (bits == 4 && group_size == 32))
+        && out_dim.is_multiple_of(I16_PANEL_ROWS)
+        && in_dim.is_multiple_of(64)
+}
+
+/// Rounds a finite FP32 value to BF16 (round-to-nearest-even) and returns its
+/// 16-bit payload.
+#[inline(always)]
+fn bf16_rne_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF + lsb);
+    (rounded >> 16) as u16
+}
+
+/// Smallest representable BF16 `>= x` for finite non-negative `x`, returned as
+/// its 16-bit payload (matching `research/qat/train_qat.py::bf16_up`).
+#[inline(always)]
+fn bf16_up_bits(x: f32) -> u16 {
+    let b = bf16_rne_bits(x);
+    let bf = f32::from_bits((b as u32) << 16);
+    if bf < x { b + 1 } else { b }
 }
 
 /// Row-major weight codes of one matrix (owned, or mapped from a
@@ -36,6 +66,13 @@ pub(crate) fn fits_i16_panels(bits: u32, group_size: usize, out_dim: usize, in_d
 enum Codes {
     I8(crate::buf::Buf<i8>),
     I16(crate::buf::Buf<i16>),
+    /// Packed 4-bit asymmetric group-32 unsigned codes (`0..=15`) in split-half
+    /// layout (`byte j = q[j] | (q[j+16] << 4)`) paired with interleaved BF16
+    /// `(scale_low16, zero_high16)` words (`in_dim / 32` per row).
+    U4G32Asym {
+        packed: crate::buf::Buf<u8>,
+        sz: crate::buf::Buf<u32>,
+    },
 }
 
 /// Exception columns: input columns whose weights are stored unquantized in
@@ -225,22 +262,86 @@ impl QuantLinear {
         })
     }
 
+    /// 4-bit asymmetric group-32 round-to-nearest quantization matching
+    /// `research/qat/train_qat.py::fake_quant_w4g32_asym` bit-for-bit.
+    pub fn quantize_w4g32_asym(weights: &[f32], out_dim: usize, in_dim: usize) -> Result<Self, &'static str> {
+        if out_dim == 0 || in_dim == 0 || !in_dim.is_multiple_of(32) {
+            return Err("nonzero shape with in_dim multiple of 32 required for W4G32");
+        }
+        if out_dim.checked_mul(in_dim) != Some(weights.len()) {
+            return Err("weight shape overflow or mismatch");
+        }
+        if weights.iter().any(|x| !x.is_finite()) {
+            return Err("nonfinite weight");
+        }
+        let groups = in_dim / 32;
+        let row_bytes = in_dim / 2;
+        let mut packed = vec![0u8; out_dim * row_bytes];
+        let mut sz = vec![0u32; out_dim * groups];
+        packed
+            .par_chunks_mut(row_bytes)
+            .zip(sz.par_chunks_mut(groups))
+            .zip(weights.par_chunks(in_dim))
+            .for_each(|((row_p, row_sz), row_w)| {
+                for g in 0..groups {
+                    let vals = &row_w[g * 32..(g + 1) * 32];
+                    let mut mn = f32::INFINITY;
+                    let mut mx = f32::NEG_INFINITY;
+                    for &v in vals {
+                        mn = mn.min(v);
+                        mx = mx.max(v);
+                    }
+                    let scale_bf16 = bf16_up_bits((mx - mn) * (1.0 / 15.0));
+                    let zero_bf16 = bf16_rne_bits(mn);
+                    row_sz[g] = pack_bf16_sz(scale_bf16, zero_bf16);
+                    let (scale, zero) = unpack_bf16_sz(row_sz[g]);
+                    let dst = &mut row_p[g * 16..(g + 1) * 16];
+                    for j in 0..16 {
+                        let q0 = if scale > 0.0 {
+                            ((vals[j] - zero) / scale).round_ties_even().clamp(0.0, 15.0) as u8
+                        } else {
+                            0
+                        };
+                        let q1 = if scale > 0.0 {
+                            ((vals[16 + j] - zero) / scale).round_ties_even().clamp(0.0, 15.0) as u8
+                        } else {
+                            0
+                        };
+                        dst[j] = q0 | (q1 << 4);
+                    }
+                }
+            });
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_size: 32,
+            codes: Codes::U4G32Asym {
+                packed: crate::buf::Buf::Owned(packed),
+                sz: crate::buf::Buf::Owned(sz),
+            },
+            scales: crate::buf::Buf::Owned(Vec::new()),
+            exceptions: None,
+        })
+    }
+
     /// Matrix dimensions as `(output rows, input columns)`.
     pub fn dimensions(&self) -> (usize, usize) {
         (self.out_dim, self.in_dim)
     }
-    /// The 8-bit codes (panics for a 16-bit matrix).
+    /// The 8-bit codes (panics for a 16-bit or 4-bit matrix).
     pub fn codes(&self) -> &[i8] {
         match &self.codes {
             Codes::I8(codes) => codes,
             Codes::I16(_) => panic!("16-bit codes"),
+            Codes::U4G32Asym { .. } => panic!("4-bit codes"),
         }
     }
-    /// Bits per code: 8 or 16.
+    /// Bits per code: 4, 8 or 16.
     pub fn bits(&self) -> u32 {
         match self.codes {
             Codes::I8(_) => 8,
             Codes::I16(_) => 16,
+            Codes::U4G32Asym { .. } => 4,
         }
     }
     /// Per-group scales in row-major order, including a partial final group.
@@ -262,6 +363,7 @@ impl QuantLinear {
         let codes = match &self.codes {
             Codes::I8(codes) => codes.len(),
             Codes::I16(codes) => 2 * codes.len(),
+            Codes::U4G32Asym { packed, sz } => packed.len() + sz.len() * size_of::<u32>(),
         };
         codes + self.scales.len() * size_of::<f32>() + self.exception_bytes()
     }
@@ -272,11 +374,22 @@ impl QuantLinear {
         assert!(row < self.out_dim);
         assert_eq!(output.len(), self.in_dim);
         let groups = self.in_dim.div_ceil(self.group_size);
-        let scales = &self.scales[row * groups..(row + 1) * groups];
-        let span = row * self.in_dim..(row + 1) * self.in_dim;
         match &self.codes {
-            Codes::I8(codes) => fill_row(&codes[span], scales, self.group_size, output),
-            Codes::I16(codes) => fill_row(&codes[span], scales, self.group_size, output),
+            Codes::I8(codes) => {
+                let scales = &self.scales[row * groups..(row + 1) * groups];
+                let span = row * self.in_dim..(row + 1) * self.in_dim;
+                fill_row(&codes[span], scales, self.group_size, output);
+            }
+            Codes::I16(codes) => {
+                let scales = &self.scales[row * groups..(row + 1) * groups];
+                let span = row * self.in_dim..(row + 1) * self.in_dim;
+                fill_row(&codes[span], scales, self.group_size, output);
+            }
+            Codes::U4G32Asym { packed, sz } => {
+                let p_span = row * (self.in_dim / 2)..(row + 1) * (self.in_dim / 2);
+                let sz_span = row * groups..(row + 1) * groups;
+                fill_row_u4g32(&packed[p_span], &sz[sz_span], output);
+            }
         }
         if let Some(exceptions) = &self.exceptions {
             for (&column, &value) in exceptions.columns.iter().zip(exceptions.row(row)) {
@@ -297,11 +410,18 @@ impl QuantLinear {
         {
             return exceptions.row(row)[i];
         }
-        let code = match &self.codes {
-            Codes::I8(codes) => codes[index] as f32,
-            Codes::I16(codes) => codes[index] as f32,
-        };
-        code * self.scales[row * groups + column / self.group_size]
+        match &self.codes {
+            Codes::I8(codes) => codes[index] as f32 * self.scales[row * groups + column / self.group_size],
+            Codes::I16(codes) => codes[index] as f32 * self.scales[row * groups + column / self.group_size],
+            Codes::U4G32Asym { packed, sz } => {
+                let g = column / 32;
+                let within = column % 32;
+                let byte = packed[row * (self.in_dim / 2) + g * 16 + (within & 15)];
+                let q = if within < 16 { byte & 0x0F } else { byte >> 4 };
+                let (scale, zero) = unpack_bf16_sz(sz[row * groups + g]);
+                (q as f32).mul_add(scale, zero)
+            }
+        }
     }
 
     /// Scalar reference: ascending-K FMA over the reconstructed weights
@@ -382,6 +502,44 @@ impl QuantLinear {
         })
     }
 
+    /// Import a 4-bit asymmetric group-32 matrix from packed split-half nibble
+    /// bytes (`[out_dim, in_dim / 2]`) and interleaved BF16 `(scale, zero)`
+    /// words (`[out_dim, in_dim / 32]`).
+    pub fn from_u4g32_asym_parts(
+        out_dim: usize,
+        in_dim: usize,
+        packed: Vec<u8>,
+        sz: Vec<u32>,
+    ) -> anyhow::Result<Self> {
+        ensure!(
+            out_dim > 0 && in_dim > 0 && in_dim.is_multiple_of(32),
+            "invalid W4G32 shape (in_dim must be a positive multiple of 32)"
+        );
+        ensure!(
+            out_dim.checked_mul(in_dim / 2) == Some(packed.len()),
+            "W4G32 packed shape mismatch"
+        );
+        ensure!(
+            out_dim.checked_mul(in_dim / 32) == Some(sz.len()),
+            "W4G32 scales/zeros shape mismatch"
+        );
+        for &word in &sz {
+            let (s, z) = unpack_bf16_sz(word);
+            ensure!(s.is_finite() && s >= 0.0 && z.is_finite(), "nonfinite W4G32 scale/zero");
+        }
+        Ok(Self {
+            out_dim,
+            in_dim,
+            group_size: 32,
+            codes: Codes::U4G32Asym {
+                packed: crate::buf::Buf::Owned(packed),
+                sz: crate::buf::Buf::Owned(sz),
+            },
+            scales: crate::buf::Buf::Owned(Vec::new()),
+            exceptions: None,
+        })
+    }
+
     /// Keep `columns` of this matrix unquantized: `values` holds their FP32
     /// weights row-major (`[out_dim][columns.len()]`). The columns must be
     /// sorted, unique, below `in_dim` and at least one, and the codes there
@@ -398,6 +556,7 @@ impl QuantLinear {
             let zero = match &self.codes {
                 Codes::I8(codes) => (0..self.out_dim).all(|r| codes[r * self.in_dim + column] == 0),
                 Codes::I16(codes) => (0..self.out_dim).all(|r| codes[r * self.in_dim + column] == 0),
+                Codes::U4G32Asym { .. } => anyhow::bail!("exception columns are not supported on W4G32 matrices"),
             };
             ensure!(zero, "nonzero code in exception column {column}");
         }
@@ -491,11 +650,11 @@ impl QuantLinear {
 
     /// Raw code bytes (i8 or little-endian i16) and scale bytes.
     pub(crate) fn raw_parts(&self) -> (&[u8], &[u8]) {
-        let codes = match &self.codes {
-            Codes::I8(c) => c.bytes(),
-            Codes::I16(c) => c.bytes(),
-        };
-        (codes, self.scales.bytes())
+        match &self.codes {
+            Codes::I8(c) => (c.bytes(), self.scales.bytes()),
+            Codes::I16(c) => (c.bytes(), self.scales.bytes()),
+            Codes::U4G32Asym { packed, sz } => (packed.bytes(), sz.bytes()),
+        }
     }
 
     /// Raw exception column (I32) and value (FP32) bytes, for writing
@@ -538,7 +697,7 @@ impl QuantLinear {
         if rows == 0 {
             return Ok(());
         }
-        if rows > 8 && self.panel_gemm(simd) {
+        if rows > SMALL_M_MAX_ROWS && self.panel_gemm(simd) {
             // Prefill: dequantize once into cache-resident panels (see
             // `kernels::panel_gemm`); rounding-level different from the path below.
             use crate::kernels::panel_gemm;
@@ -559,7 +718,7 @@ impl QuantLinear {
             );
             return Ok(());
         }
-        if rows > 8 {
+        if rows > SMALL_M_MAX_ROWS {
             scratch.dense.resize(self.out_dim * self.in_dim, 0.0);
             scratch
                 .dense
@@ -595,7 +754,7 @@ impl QuantLinear {
         let ffn = self.out_dim / 2;
         ensure!(rows.checked_mul(ffn) == Some(gated.len()), "W8 GLU shape");
         simd.validate().map_err(anyhow::Error::msg)?;
-        if rows > 8 && self.panel_gemm(simd) {
+        if rows > SMALL_M_MAX_ROWS && self.panel_gemm(simd) {
             // Prefill: the gate runs in the GEMM epilogue, so the interleaved
             // intermediate is never stored.
             use crate::kernels::panel_gemm;
@@ -616,7 +775,7 @@ impl QuantLinear {
             );
             return Ok(true);
         }
-        if rows == 0 || rows > 8 {
+        if rows == 0 || rows > SMALL_M_MAX_ROWS {
             return Ok(false);
         }
         let out = OutputPtr(gated.as_mut_ptr());
@@ -634,20 +793,30 @@ impl QuantLinear {
             let (mut gates, mut ups) = ([0.0_f32; 8], [0.0_f32; 8]);
             for i in b * block..((b + 1) * block).min(ffn) {
                 let (gate_row, up_row) = (2 * i, 2 * i + 1);
-                if self.rows_dot(dot_rows, input, rows, gate_row, &mut gates) {
-                    self.rows_dot(dot_rows, input, rows, up_row, &mut ups);
-                    for row in 0..rows {
-                        // SAFETY: (row, i) lies inside `rows * ffn`; disjoint tasks.
-                        unsafe { *out.add(row * ffn + i) = crate::kernels::squared_relu_glu(gates[row], ups[row]) };
+                let mut row0 = 0;
+                while row0 < rows {
+                    let chunk = (rows - row0).min(8);
+                    let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
+                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates) {
+                        self.rows_dot(dot_rows, x_chunk, chunk, up_row, &mut ups);
+                        for r in 0..chunk {
+                            // SAFETY: (row0 + r, i) lies inside `rows * ffn`; disjoint tasks.
+                            unsafe {
+                                *out.add((row0 + r) * ffn + i) = crate::kernels::squared_relu_glu(gates[r], ups[r]);
+                            }
+                        }
+                    } else {
+                        for r in 0..chunk {
+                            let x = &x_chunk[r * in_dim..(r + 1) * in_dim];
+                            let gate = self.row_dot(dot, x, gate_row);
+                            let up = self.row_dot(dot, x, up_row);
+                            // SAFETY: (row0 + r, i) lies inside `rows * ffn`; disjoint tasks.
+                            unsafe {
+                                *out.add((row0 + r) * ffn + i) = crate::kernels::squared_relu_glu(gate, up);
+                            }
+                        }
                     }
-                    continue;
-                }
-                for row in 0..rows {
-                    let x = &input[row * in_dim..(row + 1) * in_dim];
-                    let gate = self.row_dot(dot, x, gate_row);
-                    let up = self.row_dot(dot, x, up_row);
-                    // SAFETY: (row, i) lies inside `rows * ffn`; disjoint tasks.
-                    unsafe { *out.add(row * ffn + i) = crate::kernels::squared_relu_glu(gate, up) };
+                    row0 += chunk;
                 }
             }
         });
@@ -690,12 +859,29 @@ impl QuantLinear {
                     self.bits(),
                     self.group_size,
                 );
-                let Codes::I8(codes) = &self.codes else {
-                    unreachable!("fits_i16_panels checked the code width")
-                };
-                // Exact INT32 group sums of INT16 activations and 8-bit
-                // codes; only the activations round (see `panel_i16`).
-                panel_i16::pack::<{ panel_i16::NR }>(self.out_dim, self.in_dim, codes, &self.scales, &mut scratch.i16);
+                match &self.codes {
+                    Codes::I8(codes) => {
+                        // Exact INT32 group sums of INT16 activations and 8-bit
+                        // codes; only the activations round (see `panel_i16`).
+                        panel_i16::pack::<{ panel_i16::NR }>(
+                            self.out_dim,
+                            self.in_dim,
+                            codes,
+                            &self.scales,
+                            &mut scratch.i16,
+                        );
+                    }
+                    Codes::U4G32Asym { packed, sz } => {
+                        panel_i16::pack_u4g32::<{ panel_i16::NR }>(
+                            self.out_dim,
+                            self.in_dim,
+                            packed,
+                            sz,
+                            &mut scratch.i16,
+                        );
+                    }
+                    Codes::I16(_) => unreachable!("fits_i16_panels checked the code width"),
+                }
                 if let Some(exceptions) = &self.exceptions {
                     panel_i16::pack_exceptions::<{ panel_i16::NR }>(
                         self.out_dim,
@@ -757,6 +943,7 @@ impl QuantLinear {
         match self.codes {
             Codes::I8(_) => Dot::I8(select_dot::<i8>(self.group_size, simd)),
             Codes::I16(_) => Dot::I16(select_dot::<i16>(self.group_size, simd)),
+            Codes::U4G32Asym { .. } => Dot::U4G32(select_dot_u4g32(simd)),
         }
     }
 
@@ -766,6 +953,7 @@ impl QuantLinear {
         match self.codes {
             Codes::I8(_) => select_dot_rows::<i8>(self.group_size, simd).map_or(DotRows::None, DotRows::I8),
             Codes::I16(_) => select_dot_rows::<i16>(self.group_size, simd).map_or(DotRows::None, DotRows::I16),
+            Codes::U4G32Asym { .. } => select_dot_rows_u4g32(simd).map_or(DotRows::None, DotRows::U4G32),
         }
     }
 
@@ -774,11 +962,22 @@ impl QuantLinear {
     #[inline(always)]
     fn rows_dot(&self, dot: DotRows, input: &[f32], rows: usize, channel: usize, out: &mut [f32; 8]) -> bool {
         let (in_dim, groups) = (self.in_dim, self.in_dim.div_ceil(self.group_size));
-        let scales = &self.scales[channel * groups..(channel + 1) * groups];
-        let span = channel * in_dim..(channel + 1) * in_dim;
         match (dot, &self.codes) {
-            (DotRows::I8(f), Codes::I8(codes)) => f(input, in_dim, rows, &codes[span], scales, out),
-            (DotRows::I16(f), Codes::I16(codes)) => f(input, in_dim, rows, &codes[span], scales, out),
+            (DotRows::I8(f), Codes::I8(codes)) => {
+                let scales = &self.scales[channel * groups..(channel + 1) * groups];
+                let span = channel * in_dim..(channel + 1) * in_dim;
+                f(input, in_dim, rows, &codes[span], scales, out);
+            }
+            (DotRows::I16(f), Codes::I16(codes)) => {
+                let scales = &self.scales[channel * groups..(channel + 1) * groups];
+                let span = channel * in_dim..(channel + 1) * in_dim;
+                f(input, in_dim, rows, &codes[span], scales, out);
+            }
+            (DotRows::U4G32(f), Codes::U4G32Asym { packed, sz }) => {
+                let p_span = channel * (in_dim / 2)..(channel + 1) * (in_dim / 2);
+                let sz_span = channel * groups..(channel + 1) * groups;
+                f(input, in_dim, rows, &packed[p_span], &sz[sz_span], out);
+            }
             (DotRows::None, _) => return false,
             _ => unreachable!("dot kernel selected for another code type"),
         }
@@ -795,11 +994,22 @@ impl QuantLinear {
     #[inline(always)]
     fn row_dot(&self, dot: Dot, x: &[f32], channel: usize) -> f32 {
         let (in_dim, groups) = (self.in_dim, self.in_dim.div_ceil(self.group_size));
-        let scales = &self.scales[channel * groups..(channel + 1) * groups];
-        let span = channel * in_dim..(channel + 1) * in_dim;
         let value = match (dot, &self.codes) {
-            (Dot::I8(f), Codes::I8(codes)) => f(x, &codes[span], scales),
-            (Dot::I16(f), Codes::I16(codes)) => f(x, &codes[span], scales),
+            (Dot::I8(f), Codes::I8(codes)) => {
+                let scales = &self.scales[channel * groups..(channel + 1) * groups];
+                let span = channel * in_dim..(channel + 1) * in_dim;
+                f(x, &codes[span], scales)
+            }
+            (Dot::I16(f), Codes::I16(codes)) => {
+                let scales = &self.scales[channel * groups..(channel + 1) * groups];
+                let span = channel * in_dim..(channel + 1) * in_dim;
+                f(x, &codes[span], scales)
+            }
+            (Dot::U4G32(f), Codes::U4G32Asym { packed, sz }) => {
+                let p_span = channel * (in_dim / 2)..(channel + 1) * (in_dim / 2);
+                let sz_span = channel * groups..(channel + 1) * groups;
+                f(x, &packed[p_span], &sz[sz_span])
+            }
             _ => unreachable!("dot kernel selected for another code type"),
         };
         match &self.exceptions {
@@ -829,18 +1039,24 @@ impl QuantLinear {
         crate::team::for_each(out_dim.div_ceil(block), |b| {
             let mut values = [0.0_f32; 8];
             for channel in b * block..((b + 1) * block).min(out_dim) {
-                if self.rows_dot(dot_rows, input, rows, channel, &mut values) {
-                    for (row, &value) in values[..rows].iter().enumerate() {
-                        write(channel, row, value);
+                let mut row0 = 0;
+                while row0 < rows {
+                    let chunk = (rows - row0).min(8);
+                    let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
+                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, channel, &mut values) {
+                        for (r, &value) in values[..chunk].iter().enumerate() {
+                            write(channel, row0 + r, value);
+                        }
+                    } else {
+                        for r in 0..chunk {
+                            write(
+                                channel,
+                                row0 + r,
+                                self.row_dot(dot, &x_chunk[r * in_dim..(r + 1) * in_dim], channel),
+                            );
+                        }
                     }
-                    continue;
-                }
-                for row in 0..rows {
-                    write(
-                        channel,
-                        row,
-                        self.row_dot(dot, &input[row * in_dim..(row + 1) * in_dim], channel),
-                    );
+                    row0 += chunk;
                 }
             }
         });

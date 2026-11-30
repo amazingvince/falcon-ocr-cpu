@@ -73,6 +73,15 @@ struct Cli {
     /// name the profile that ran.
     #[arg(long, value_enum, global = true, hide = true)]
     kv_cache: Option<Kv>,
+    /// Research: W4G32 asymmetric overlay (`falcon-ocr-w4g32-asym-v1`) produced
+    /// by `research/qat/train_qat.py`; selects 4-bit body weights (defaulting
+    /// KV cache to `q4r` unless `--kv-cache` is passed).
+    #[arg(long, global = true, hide = true)]
+    w4_artifact: Option<PathBuf>,
+    /// Research: load a local unverified (e.g. QAT) `model.safetensors` from
+    /// `--model` without enforcing the pinned v1.5 SHA-256 digest.
+    #[arg(long, global = true, hide = true)]
+    allow_unverified_weights: bool,
     #[command(flatten)]
     runner: RunnerArgs,
     #[command(subcommand)]
@@ -224,6 +233,8 @@ fn main() -> Result<()> {
         model_file: cli.model_file.as_deref(),
         mode,
         w8_artifact: cli.w8_artifact.as_deref(),
+        w4_artifact: cli.w4_artifact.as_deref(),
+        allow_unverified_weights: cli.allow_unverified_weights,
         allow_rtn: cli.allow_rtn,
         split_exact,
         from_checkpoint: matches!(cli.command, Command::Pack { .. }),

@@ -23,7 +23,10 @@ const TOLERANCE: f64 = 0.02;
 /// the physical cores, plus the midpoint towards the logical CPU count on SMT
 /// machines. Every size is at most `limit` (the prefill pool size).
 pub(crate) fn candidate_sizes(physical: usize, logical: usize, limit: usize) -> Vec<usize> {
-    let physical = physical.max(1);
+    // Fractions of an explicit worker budget remain useful when the host has
+    // many more cores than the caller can use. Clamping only the final sizes
+    // would collapse every candidate to the same team.
+    let physical = physical.clamp(1, limit.max(1));
     let mut sizes = vec![(physical / 2).max(1), (physical * 3 / 4).max(1), physical];
     if logical > physical {
         sizes.push((physical + logical) / 2);
@@ -218,10 +221,9 @@ impl Tuner {
     /// the reserve ([`Tuner::with_reserve`]) becomes the smallest candidate if
     /// it is within `max`, and else the smallest candidate stays. Tuning still
     /// measures every candidate, and the tolerance still compares with the
-    /// fastest of them; a choice above `max` becomes the largest candidate
-    /// within it, also when it was already made (its report is then handed
-    /// out again), except that a choice made before the reserve came in is
-    /// dropped, and tuning goes on until the reserve is measured too.
+    /// fastest of them. When no allowed team meets that tolerance, the fastest
+    /// measured allowed team wins. A revised choice gets a new report. When a
+    /// reserve is added, tuning continues until it has samples as well.
     pub(crate) fn limit(&mut self, max: usize) -> Option<usize> {
         if max >= self.max {
             return None;
@@ -258,11 +260,17 @@ impl Tuner {
     /// Choose from the measured candidates within the limit and build the
     /// report.
     fn choose(&mut self) {
-        let index = self.pick().min(self.allowed());
+        let medians: Vec<f64> = self.comparable().iter().map(|s| median(s)).collect();
+        let best = medians.iter().copied().fold(f64::INFINITY, f64::min);
+        let allowed = &medians[..=self.allowed()];
+        let index = allowed
+            .iter()
+            .position(|&ms| ms <= best * (1.0 + TOLERANCE))
+            .unwrap_or_else(|| allowed.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0);
         self.chosen = Some(index);
         self.report = Some(TuneReport {
             candidates: self.sizes.clone(),
-            median_ms: self.comparable().iter().map(|s| median(s)).collect(),
+            median_ms: medians,
             verify_median_ms: self
                 .verify_samples
                 .iter()
@@ -329,15 +337,6 @@ impl Tuner {
                 .collect(),
         }
     }
-
-    fn pick(&self) -> usize {
-        let medians: Vec<f64> = self.comparable().iter().map(|s| median(s)).collect();
-        let best = medians.iter().copied().fold(f64::INFINITY, f64::min);
-        medians
-            .iter()
-            .position(|&m| m <= best * (1.0 + TOLERANCE))
-            .unwrap_or(self.start)
-    }
 }
 
 /// Median after total-order sorting, or NaN for an empty slice.
@@ -361,7 +360,8 @@ mod tests {
     fn candidates_cover_half_to_smt_midpoint() {
         assert_eq!(candidate_sizes(16, 32, 32), vec![8, 12, 16, 24]);
         assert_eq!(candidate_sizes(8, 8, 8), vec![4, 6, 8]);
-        assert_eq!(candidate_sizes(16, 32, 12), vec![8, 12]);
+        assert_eq!(candidate_sizes(16, 32, 12), vec![6, 9, 12]);
+        assert_eq!(candidate_sizes(96, 192, 8), vec![4, 6, 8]);
         assert_eq!(candidate_sizes(1, 1, 1), vec![1]);
     }
 
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(auto_candidates(&host(16, 32), 32, false), (vec![8, 12, 16, 24], 2));
         assert_eq!(auto_candidates(&host(16, 32), 32, true), (vec![12, 16, 24], 1));
         assert_eq!(auto_candidates(&host(8, 8), 8, false), (vec![4, 6, 8], 2));
-        assert_eq!(auto_candidates(&host(16, 32), 12, true), (vec![12], 0));
+        assert_eq!(auto_candidates(&host(16, 32), 12, true), (vec![9, 12], 1));
         assert_eq!(auto_candidates(&host(1, 1), 1, true), (vec![1], 0));
         // Hybrid 6P+8E: the performance cores are a candidate of their own.
         let hybrid = crate::auto::HostInfo {
@@ -522,7 +522,7 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_after_the_choice_takes_the_largest_candidate_within_it() {
+    fn a_limit_after_the_choice_takes_the_fastest_allowed_candidate() {
         let mut tuner = Tuner::new(vec![6, 8, 12], 1);
         tune(&mut tuner, |size| match size {
             6 => 9.4,
@@ -537,6 +537,18 @@ mod tests {
         // Below every candidate, without a reserve, the smallest stays.
         assert_eq!(tuner.limit(4), Some(6));
         assert_eq!(tuner.chosen(), Some(6));
+    }
+
+    #[test]
+    fn a_slower_larger_team_is_not_selected_just_because_it_fits() {
+        let mut tuner = Tuner::new(vec![4, 6, 8], 2);
+        tune(&mut tuner, |size| match size {
+            4 => 3.0,
+            6 => 4.0,
+            _ => 2.0,
+        });
+        assert_eq!(tuner.limit(6), Some(6));
+        assert_eq!(tuner.chosen(), Some(4));
     }
 
     #[test]

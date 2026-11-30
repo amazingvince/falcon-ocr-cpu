@@ -101,7 +101,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         checkpoint: FileStatus::of(dir.join("model.safetensors")),
         overlay: FileStatus::of(
             request
-                .w8_artifact
+                .w4_artifact.or(request.w8_artifact)
                 .map_or_else(|| dir.join(DEFAULT_OVERLAY), Path::to_path_buf),
         ),
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
@@ -114,8 +114,10 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
             files.tokenizer = FileStatus::of(tokenizer_dir.join("tokenizer.json"));
             let (facts, overlay_error) = ModelFacts::from_plan_with_overlay_error(&weights)?;
+            let mut config = config.clone();
+            config.tuning.apply_qat_overlay(facts.qat_overlay)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
-            plan = Some(Resolved::new(&host, config, &facts, &tokenizer_dir));
+            plan = Some(Resolved::new(&host, &config, &facts, &tokenizer_dir));
             if load {
                 let started = Instant::now();
                 let model = load_model(&weights, false)?;
@@ -126,9 +128,9 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                     load_ms: started.elapsed().as_secs_f64() * 1000.0,
                     screened_head_bytes: model.screened_head_bytes(),
                 });
-                plan = Some(Resolved::new(&host, config, &model.facts(), &tokenizer_dir));
+                plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
             }
-            overlay_error.map(|e| format!("W8 overlay header: {e:#}"))
+            overlay_error.map(|e| format!("{} overlay header: {e:#}", if request.w4_artifact.is_some() { "W4" } else { "W8" }))
         }
     };
     let probe = probe.then(|| {

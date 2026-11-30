@@ -105,6 +105,7 @@ pub fn near_exact_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         model_dir: request.model_dir,
         model_file: beside.as_deref(),
         mode: Some(Mode::NearExact),
+        allow_unverified_weights: request.allow_unverified_weights,
         ..ModelRequest::default()
     })
 }

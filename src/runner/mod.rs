@@ -291,9 +291,10 @@ impl Runner {
     fn new_inner(
         model: Arc<Model>,
         model_dir: &Path,
-        config: RunnerConfig,
+        mut config: RunnerConfig,
         shared_draft_head: Option<Arc<crate::draft_head::DraftHead>>,
     ) -> Result<Self> {
+        config.tuning.apply_qat_overlay(model.qat_overlay)?;
         config.validate()?;
         config
             .tuning

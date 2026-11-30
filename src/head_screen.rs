@@ -6,7 +6,7 @@
 //! where `L_v` is the FP32 logit that *any* summation order of the reference
 //! dot product produces. With `tau = max_u (q_u - B_u)`, every row whose
 //! reference logit can reach the maximum satisfies `q_v + B_v >= tau`. Those
-//! candidate rows are recomputed with the reference dot kernel, so the chosen
+//! candidate rows are recomputed with the reference dot kernel if several remain, so the chosen
 //! token, including torch's first-index tie break, equals the argmax over the
 //! complete FP32 logits. Anything outside the proof's assumptions (nonfinite
 //! or huge activations, too many candidates, no AVX2/FMA) returns `None` and
@@ -69,7 +69,7 @@ impl HeadScratch {
 /// Outcome of one screened selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Screened {
-    /// Exact argmax over the full FP32 logits, and the number of rows recomputed.
+    /// Exact argmax over the full FP32 logits, and the number of certified candidates.
     Token { token: u32, candidates: usize },
     /// Outside the proof's assumptions; evaluate the full FP32 head instead.
     Fallback { candidates: usize },
@@ -239,6 +239,10 @@ impl ScreenedHead {
                 }
                 scratch.candidates.push(row as u32);
             }
+        }
+        // Every possible maximizer survives the bound, including tied rows.
+        if let &[token] = scratch.candidates.as_slice() {
+            return Screened::Token { token, candidates: 1 };
         }
         let mut best: Option<(u32, f32)> = None;
         for &row in &scratch.candidates {
@@ -602,6 +606,81 @@ unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
     lower_max
 }
 
+/// 16-lane AVX-512F one-pass screen for `R` in `1..=8`: decodes each 16-code
+/// chunk once and feeds all `R` rows in lockstep using `R <= 8` ZMM
+/// accumulators (zero spills). Per row, the FMA sequence is identical for all
+/// `R`, so `select_rows` matches single-row `select` bit for bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn screen_block_avx512_n<const R: usize>(
+    inputs: &[&[f32]],
+    norms: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    kappa: f32,
+    upper: &mut [&mut [f32]],
+) -> [f32; MAX_ROWS] {
+    use std::arch::x86_64::*;
+    let dim = inputs[0].len();
+    let groups = dim / GROUP;
+    let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
+    let x_ptrs: [*const f32; R] = std::array::from_fn(|r| inputs[r].as_ptr());
+    unsafe {
+        for i in 0..upper[0].len() {
+            let c_ptr = codes.as_ptr().add(i * dim);
+            let row_scales = &scales[i * groups..(i + 1) * groups];
+            let mut acc = [_mm512_setzero_ps(); R];
+            let mut totals = [0.0_f32; R];
+            for (g, &scale) in row_scales.iter().enumerate() {
+                let sv = _mm512_set1_ps(scale);
+                let base = g * GROUP;
+                for sub in 0..4usize {
+                    let off = base + sub * 16;
+                    let raw = _mm_loadu_si128(c_ptr.add(off) as *const __m128i);
+                    let w = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw)), sv);
+                    for (r, slot) in acc.iter_mut().enumerate() {
+                        *slot = _mm512_fmadd_ps(_mm512_loadu_ps(x_ptrs[r].add(off)), w, *slot);
+                    }
+                }
+                for (r, tot) in totals.iter_mut().enumerate() {
+                    *tot = scale.mul_add(norms[r][g], *tot);
+                }
+            }
+            for r in 0..R {
+                let q = _mm512_reduce_add_ps(acc[r]);
+                let bound = kappa.mul_add(totals[r], ETA);
+                upper[r][i] = q + bound;
+                lower_max[r] = lower_max[r].max(q - bound);
+            }
+        }
+    }
+    lower_max
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn screen_block_rows_avx512(
+    inputs: &[&[f32]],
+    norms: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    kappa: f32,
+    upper: &mut [&mut [f32]],
+) -> [f32; MAX_ROWS] {
+    unsafe {
+        match inputs.len() {
+            1 => screen_block_avx512_n::<1>(inputs, norms, codes, scales, kappa, upper),
+            2 => screen_block_avx512_n::<2>(inputs, norms, codes, scales, kappa, upper),
+            3 => screen_block_avx512_n::<3>(inputs, norms, codes, scales, kappa, upper),
+            4 => screen_block_avx512_n::<4>(inputs, norms, codes, scales, kappa, upper),
+            5 => screen_block_avx512_n::<5>(inputs, norms, codes, scales, kappa, upper),
+            6 => screen_block_avx512_n::<6>(inputs, norms, codes, scales, kappa, upper),
+            7 => screen_block_avx512_n::<7>(inputs, norms, codes, scales, kappa, upper),
+            _ => screen_block_avx512_n::<8>(inputs, norms, codes, scales, kappa, upper),
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn screen_block_rows_avx2(
@@ -616,19 +695,6 @@ unsafe fn screen_block_rows_avx2(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
-unsafe fn screen_block_rows_avx512vl(
-    inputs: &[&[f32]],
-    norms: &[&[f32]],
-    codes: &[i8],
-    scales: &[f32],
-    kappa: f32,
-    upper: &mut [&mut [f32]],
-) -> [f32; MAX_ROWS] {
-    unsafe { screen_block_rows::<crate::simd::Avx2, 8>(inputs, norms, codes, scales, kappa, upper) }
-}
-
-#[cfg(target_arch = "x86_64")]
 unsafe fn screen_block_rows_native(
     inputs: &[&[f32]],
     norms: &[&[f32]],
@@ -637,8 +703,8 @@ unsafe fn screen_block_rows_native(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl") {
-        unsafe { screen_block_rows_avx512vl(inputs, norms, codes, scales, kappa, upper) }
+    if std::is_x86_feature_detected!("avx512f") {
+        unsafe { screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper) }
     } else {
         unsafe { screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper) }
     }
@@ -668,7 +734,7 @@ unsafe fn screen_block_rows_native(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn screen_block_native(
+unsafe fn screen_block_avx2(
     x: &[f32],
     codes: &[i8],
     scales: &[f32],
@@ -677,6 +743,23 @@ unsafe fn screen_block_native(
     upper: &mut [f32],
 ) -> f32 {
     unsafe { screen_block::<crate::simd::Avx2>(x, codes, scales, norms, kappa, upper) }
+}
+
+#[cfg(target_arch = "x86_64")]
+unsafe fn screen_block_native(
+    x: &[f32],
+    codes: &[i8],
+    scales: &[f32],
+    norms: &[f32],
+    kappa: f32,
+    upper: &mut [f32],
+) -> f32 {
+    if std::is_x86_feature_detected!("avx512f") {
+        let mut up = [upper];
+        unsafe { screen_block_avx512_n::<1>(&[x], &[norms], codes, scales, kappa, &mut up)[0] }
+    } else {
+        unsafe { screen_block_avx2(x, codes, scales, norms, kappa, upper) }
+    }
 }
 #[cfg(target_arch = "aarch64")]
 unsafe fn screen_block_native(
@@ -741,6 +824,28 @@ mod tests {
             }
         }
         result
+    }
+
+    #[test]
+    fn unique_certified_candidate_needs_no_reference_dot() {
+        let head = ScreenedHead::build(&[0.0; 128], 2, 64).unwrap();
+        let mut scratch = HeadScratch::default();
+        scratch.reserve(&head);
+        scratch.upper.copy_from_slice(&[0.5, 2.0]);
+        scratch.lower_max[0] = 1.0;
+        let outcome = head.finish(
+            &[0.0; 64],
+            &[0.0; 128],
+            |_, _| panic!("unnecessary reference dot"),
+            &mut scratch,
+        );
+        assert_eq!(
+            outcome,
+            Screened::Token {
+                token: 1,
+                candidates: 1
+            }
+        );
     }
 
     #[test]

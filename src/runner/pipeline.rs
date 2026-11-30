@@ -26,8 +26,9 @@
 //! thread of the runner between them. An automatic decode team then takes at
 //! most half of the runner's threads (on three or more; below that the
 //! default pool would have fewer than two): the tuner still measures every
-//! candidate, with no prefill beside it, and a choice above half becomes the
-//! largest candidate within it; when every candidate is larger (with
+//! candidate, with no prefill beside it. If no allowed candidate is within
+//! tolerance of the fastest, it chooses the fastest allowed team. When every
+//! candidate is larger (with
 //! speculation there is no half-core candidate, so an 8-thread run on 8 cores
 //! has only 6 and 8), half is a candidate of its own, held in reserve until
 //! then. An explicit [`Pipeline::prefill_threads`] leaves the team unlimited.

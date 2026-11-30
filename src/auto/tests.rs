@@ -43,6 +43,32 @@ fn mode_labels_profiles_and_packed_names_round_trip() {
 }
 
 #[test]
+fn doctor_reads_projection_bytes_and_kv_policy_from_a_qat_overlay() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::write(dir.join("model.safetensors"), b"stub").unwrap();
+    std::fs::write(dir.join("config.json"), include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    let path = dir.join("mixed.safetensors");
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![64], &[0; 64]).unwrap();
+    let meta = std::collections::HashMap::from([
+        ("format".into(), "falcon-ocr-w4g32-asym-v2".into()),
+        ("kv_q8_layers".into(), "2,11".into()),
+    ]);
+    safetensors::serialize_to_file(vec![("layers.2.attention.wo.w8_codes", view)], Some(meta), &path).unwrap();
+    let request = ModelRequest { model_dir: dir, w4_artifact: Some(&path), ..Default::default() };
+    let mut config = RunnerConfig::default();
+    let report = doctor(&request, &config, false, false).unwrap();
+    assert_eq!(report.error, None);
+    let plan = report.plan.unwrap();
+    assert_eq!(plan.profile, Profile::new(Weights::Int4, Kv::Q4Rot));
+    assert_eq!(plan.bytes.weights_per_token, 64);
+    assert_eq!(plan.bytes.kv_per_position, 8 * (20 * 90 + 2 * 170));
+    assert_eq!(plan.tuning.kv_q8_layers, (1 << 2) | (1 << 11));
+    config.tuning.kv_q8_layers = 1;
+    assert!(doctor(&request, &config, false, false).is_err());
+}
+
+#[test]
 fn the_published_draft_head_drafts_unless_a_drafter_was_chosen() {
     let dir = tempfile::tempdir().unwrap();
     let base = RunnerConfig::default();
@@ -535,6 +561,7 @@ fn plans_count_exception_columns_from_headers() {
     let overlay = root.join("exceptions.safetensors");
     write(&overlay, "layers.3.feed_forward.w2.weight.__w8_", Default::default());
     let checkpoint = WeightsPlan {
+        allow_unverified_weights: false,
         source: WeightsSource::Checkpoint {
             dir: root.to_path_buf(),
             overlay: Some(overlay),

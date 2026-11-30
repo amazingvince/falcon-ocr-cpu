@@ -5,12 +5,20 @@ type DotQ<C> = fn(&[f32], &[C], &[f32]) -> f32;
 /// `out[r] = dot(x[r * stride..], codes, scales)` for `rows <= 8`, bitwise
 /// the single-row [`DotQ`] per row, decoding the weights once.
 type DotRowsQ<C> = fn(&[f32], usize, usize, &[C], &[f32], &mut [f32; 8]);
+/// Single-row dot product for 4-bit asymmetric group-32 packed weights
+/// (`packed`: `in_dim / 2` bytes, `sz`: `in_dim / 32` interleaved BF16
+/// `(scale_low16, zero_high16)` words).
+type DotU4G32 = fn(&[f32], &[u8], &[u32]) -> f32;
+/// Multi-row dot product (`rows <= 8`) for 4-bit asymmetric group-32 weights,
+/// decoding each 32-weight block once across all rows.
+type DotRowsU4G32 = fn(&[f32], usize, usize, &[u8], &[u32], &mut [f32; 8]);
 
 /// A multi-row dot kernel, where the backend has one.
 #[derive(Clone, Copy)]
 pub(super) enum DotRows {
     I8(DotRowsQ<i8>),
     I16(DotRowsQ<i16>),
+    U4G32(DotRowsU4G32),
     None,
 }
 
@@ -19,6 +27,7 @@ pub(super) enum DotRows {
 pub(super) enum Dot {
     I8(DotQ<i8>),
     I16(DotQ<i16>),
+    U4G32(DotU4G32),
 }
 
 /// `output[k] = fl(codes[k] * scales[k / group])`, bitwise identical to scalar
@@ -317,4 +326,282 @@ unsafe fn dot_q_avx2<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn dot_q_avx512<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], scales: &[f32]) -> f32 {
     unsafe { crate::simd::dot_q_rows_avx512::<C, G, 1>(x, 0, codes, scales)[0] }
+}
+
+// ---------------------------------------------------------------------------
+// 4-bit asymmetric group-32 (split-half packing: byte j = q[j] | q[j+16]<<4)
+// ---------------------------------------------------------------------------
+
+/// Unpacks `(scale, zero)` FP32 pair from an interleaved BF16 `u32` word
+/// (`low 16 bits = scale_bf16`, `high 16 bits = zero_bf16`).
+#[inline(always)]
+pub(super) fn unpack_bf16_sz(word: u32) -> (f32, f32) {
+    (
+        f32::from_bits((word & 0xFFFF) << 16),
+        f32::from_bits(word & 0xFFFF_0000),
+    )
+}
+
+/// Packs `(scale_bf16, zero_bf16)` into one `u32` word.
+#[inline(always)]
+pub(super) fn pack_bf16_sz(scale_bf16: u16, zero_bf16: u16) -> u32 {
+    (scale_bf16 as u32) | ((zero_bf16 as u32) << 16)
+}
+
+/// Reconstructs one row of 4-bit asymmetric group-32 weights:
+/// `output[g * 32 + j] = fl(q_lo * scale + zero)` and
+/// `output[g * 32 + 16 + j] = fl(q_hi * scale + zero)`.
+pub(super) fn fill_row_u4g32(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    debug_assert_eq!(packed.len() * 2, output.len());
+    debug_assert_eq!(sz.len() * 32, output.len());
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX-512F + FMA detected above; slice lengths checked above.
+        unsafe { fill_row_u4g32_avx512(packed, sz, output) };
+        return;
+    }
+    for (g, (&word, bytes)) in sz.iter().zip(packed.chunks_exact(16)).enumerate() {
+        let (scale, zero) = unpack_bf16_sz(word);
+        let dst = &mut output[g * 32..(g + 1) * 32];
+        for j in 0..16 {
+            let b = bytes[j];
+            dst[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
+            dst[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn fill_row_u4g32_avx512(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let p_ptr = packed.as_ptr();
+        let o_ptr = output.as_mut_ptr();
+        for (g, &word) in sz.iter().enumerate() {
+            let (scale, zero) = unpack_bf16_sz(word);
+            let sv = _mm512_set1_ps(scale);
+            let zv = _mm512_set1_ps(zero);
+            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
+            let lo = _mm_and_si128(raw, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+            let w_lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo)), sv, zv);
+            let w_hi = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi)), sv, zv);
+            _mm512_storeu_ps(o_ptr.add(g * 32), w_lo);
+            _mm512_storeu_ps(o_ptr.add(g * 32 + 16), w_hi);
+        }
+    }
+}
+
+/// Selects the single-row dot kernel for 4-bit asymmetric group-32 weights.
+pub(super) fn select_dot_u4g32(simd: crate::kernels::Simd) -> DotU4G32 {
+    let selected = simd.resolved();
+    #[cfg(target_arch = "x86_64")]
+    if selected != crate::kernels::Simd::Scalar
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX2/FMA/AVX512F detected above.
+            return |x, p, sz| unsafe { dot_u4g32_avx512(x, p, sz) };
+        }
+        // SAFETY: AVX2/FMA detected above.
+        return |x, p, sz| unsafe { dot_u4g32_avx2(x, p, sz) };
+    }
+    let _ = selected;
+    dot_u4g32_scalar
+}
+
+/// Selects the multi-row dot kernel for 4-bit asymmetric group-32 weights.
+pub(super) fn select_dot_rows_u4g32(simd: crate::kernels::Simd) -> Option<DotRowsU4G32> {
+    let selected = simd.resolved();
+    #[cfg(target_arch = "x86_64")]
+    if selected != crate::kernels::Simd::Scalar
+        && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+    {
+        if simd == crate::kernels::Simd::Auto && std::is_x86_feature_detected!("avx512f") {
+            // SAFETY: AVX2/FMA/AVX512F detected above.
+            return Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx512(x, st, n, p, sz, o) });
+        }
+        // SAFETY: AVX2/FMA detected above.
+        return Some(|x, st, n, p, sz, o| unsafe { dot_rows_u4g32_avx2(x, st, n, p, sz, o) });
+    }
+    let _ = selected;
+    None
+}
+
+fn dot_u4g32_scalar(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (g, (&word, bytes)) in sz.iter().zip(packed.chunks_exact(16)).enumerate() {
+        let (scale, zero) = unpack_bf16_sz(word);
+        let xg = &x[g * 32..(g + 1) * 32];
+        for j in 0..16 {
+            let b = bytes[j];
+            sum = xg[j].mul_add(((b & 0x0F) as f32).mul_add(scale, zero), sum);
+            sum = xg[16 + j].mul_add(((b >> 4) as f32).mul_add(scale, zero), sum);
+        }
+    }
+    sum
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_u4g32_rows_avx512_const<const R: usize>(
+    x: &[f32],
+    stride: usize,
+    packed: &[u8],
+    sz: &[u32],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(packed.len(), sz.len() * 16);
+    unsafe {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut acc_lo = [_mm512_setzero_ps(); R];
+        let mut acc_hi = [_mm512_setzero_ps(); R];
+        let p_ptr = packed.as_ptr();
+        let x_ptr = x.as_ptr();
+        for (g, &word) in sz.iter().enumerate() {
+            let (scale, zero) = unpack_bf16_sz(word);
+            let sv = _mm512_set1_ps(scale);
+            let zv = _mm512_set1_ps(zero);
+            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
+            let lo = _mm_and_si128(raw, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+            let w_lo = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo)), sv, zv);
+            let w_hi = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi)), sv, zv);
+            let base = g * 32;
+            for r in 0..R {
+                let row_ptr = x_ptr.add(r * stride + base);
+                acc_lo[r] = _mm512_fmadd_ps(_mm512_loadu_ps(row_ptr), w_lo, acc_lo[r]);
+                acc_hi[r] = _mm512_fmadd_ps(_mm512_loadu_ps(row_ptr.add(16)), w_hi, acc_hi[r]);
+            }
+        }
+        let mut out = [0.0f32; R];
+        for r in 0..R {
+            out[r] = _mm512_reduce_add_ps(_mm512_add_ps(acc_lo[r], acc_hi[r]));
+        }
+        out
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    unsafe { dot_u4g32_rows_avx512_const::<1>(x, 0, packed, sz)[0] }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn dot_rows_u4g32_avx512(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    packed: &[u8],
+    sz: &[u32],
+    out: &mut [f32; 8],
+) {
+    debug_assert!((1..=8).contains(&rows));
+    unsafe {
+        match rows {
+            1 => out[0] = dot_u4g32_rows_avx512_const::<1>(x, stride, packed, sz)[0],
+            2 => out[..2].copy_from_slice(&dot_u4g32_rows_avx512_const::<2>(x, stride, packed, sz)),
+            3 => out[..3].copy_from_slice(&dot_u4g32_rows_avx512_const::<3>(x, stride, packed, sz)),
+            4 => out[..4].copy_from_slice(&dot_u4g32_rows_avx512_const::<4>(x, stride, packed, sz)),
+            5 => out[..5].copy_from_slice(&dot_u4g32_rows_avx512_const::<5>(x, stride, packed, sz)),
+            6 => out[..6].copy_from_slice(&dot_u4g32_rows_avx512_const::<6>(x, stride, packed, sz)),
+            7 => out[..7].copy_from_slice(&dot_u4g32_rows_avx512_const::<7>(x, stride, packed, sz)),
+            _ => out.copy_from_slice(&dot_u4g32_rows_avx512_const::<8>(x, stride, packed, sz)),
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_u4g32_rows_avx2_const<const R: usize>(
+    x: &[f32],
+    stride: usize,
+    packed: &[u8],
+    sz: &[u32],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let mut acc0 = [_mm256_setzero_ps(); R];
+        let mut acc1 = [_mm256_setzero_ps(); R];
+        let p_ptr = packed.as_ptr();
+        let x_ptr = x.as_ptr();
+        for (g, &word) in sz.iter().enumerate() {
+            let (scale, zero) = unpack_bf16_sz(word);
+            let sv = _mm256_set1_ps(scale);
+            let zv = _mm256_set1_ps(zero);
+            let raw = _mm_loadu_si128(p_ptr.add(g * 16) as *const __m128i);
+            let lo = _mm_and_si128(raw, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask_0f);
+            let w0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), sv, zv);
+            let w1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo))), sv, zv);
+            let w2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), sv, zv);
+            let w3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi))), sv, zv);
+            let base = g * 32;
+            for r in 0..R {
+                let rp = x_ptr.add(r * stride + base);
+                acc0[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp), w0, acc0[r]);
+                acc1[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(8)), w1, acc1[r]);
+                acc0[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(16)), w2, acc0[r]);
+                acc1[r] = _mm256_fmadd_ps(_mm256_loadu_ps(rp.add(24)), w3, acc1[r]);
+            }
+        }
+        let mut out = [0.0f32; R];
+        for r in 0..R {
+            let s = _mm256_add_ps(acc0[r], acc1[r]);
+            let hi = _mm256_extractf128_ps::<1>(s);
+            let lo = _mm256_castps256_ps128(s);
+            let v = _mm_add_ps(lo, hi);
+            let shuf = _mm_movehdup_ps(v);
+            let sums = _mm_add_ps(v, shuf);
+            let shuf2 = _mm_movehl_ps(shuf, sums);
+            out[r] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+        }
+        out
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    unsafe { dot_u4g32_rows_avx2_const::<1>(x, 0, packed, sz)[0] }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_rows_u4g32_avx2(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    packed: &[u8],
+    sz: &[u32],
+    out: &mut [f32; 8],
+) {
+    debug_assert!((1..=8).contains(&rows));
+    let mut r = 0;
+    unsafe {
+        while r < rows {
+            let xr = &x[r * stride..];
+            match rows - r {
+                1 => {
+                    out[r] = dot_u4g32_rows_avx2_const::<1>(xr, stride, packed, sz)[0];
+                    r += 1;
+                }
+                2 => {
+                    out[r..r + 2].copy_from_slice(&dot_u4g32_rows_avx2_const::<2>(xr, stride, packed, sz));
+                    r += 2;
+                }
+                _ => {
+                    out[r..r + 3].copy_from_slice(&dot_u4g32_rows_avx2_const::<3>(xr, stride, packed, sz));
+                    r += 3;
+                }
+            }
+        }
+    }
 }

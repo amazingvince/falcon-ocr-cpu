@@ -29,8 +29,8 @@ mod rope;
 
 use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
-pub use load::MemoryReport;
 pub(crate) use load::overlay_facts;
+pub use load::{MemoryReport, QatOverlayFacts};
 pub(crate) use packed::packed_facts;
 pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32};
 
@@ -126,6 +126,7 @@ pub struct Model {
     profile: crate::quant::Profile,
     quantize_ms: f64,
     overlay_sha256: Option<String>,
+    pub(crate) qat_overlay: Option<QatOverlayFacts>,
     source: WeightsSource,
     pub(crate) weights_sha256: String,
 }
@@ -550,8 +551,12 @@ impl Model {
             "RoPE position exceeds context"
         );
         let qdim = c.query_dim();
-        let (offset, simd, exp, tuning) = (session.len, session.simd, session.exp, session.tuning);
+        let (offset, simd, exp, mut tuning) = (session.len, session.simd, session.exp, session.tuning);
         let seal = session.seal && offset == 0;
+        if seal {
+            tuning.apply_qat_overlay(self.qat_overlay)?;
+            tuning.check_kv_layers(self.profile.kv, c.n_layers)?;
+        }
         ensure!(
             !seal || session.layers[0].compact_prefix_len() == Some(rows),
             "a sealing session must forward its whole prefix first"
@@ -866,6 +871,7 @@ impl Model {
         let h = &mut batch.hidden;
         let work = &mut batch.work;
         work.resize(rows, c);
+        let mut clock = PhaseClock::new(rows, sessions[active[0]].tuning.phases);
         rotary_factors(
             c,
             &batch.positions,
@@ -883,8 +889,7 @@ impl Model {
                 capture.begin(1, c.dim);
             }
         }
-        // Batch steps report no phases.
-        let mut clock = PhaseClock::new(rows, false);
+        clock.mark(0);
         for (i, layer) in self.layers.iter().enumerate() {
             let step = LayerStep {
                 index: i,
@@ -893,7 +898,9 @@ impl Model {
                 capture: false,
             };
             self.project_qkv(layer, h, rows, work, &step, trace)?;
+            clock.mark(1);
             split_norm_rope(c, rows, work, false);
+            clock.mark(2);
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.q"), &[rows, c.n_heads, c.head_dim], &work.q)?;
                 trace.tensor(&format!("{phase}.layer.{i}.k"), &[rows, c.n_heads, c.head_dim], &work.k)?;
@@ -905,6 +912,7 @@ impl Model {
                 let range = row * qdim..(row + 1) * qdim;
                 session.layers[i].append(&work.k[range.clone()], &work.v[range], offset, c);
             }
+            clock.mark(3);
             let all_split = rows > 1
                 && rows <= crate::head_screen::MAX_ROWS
                 && active.iter().all(|&index| {
@@ -958,6 +966,7 @@ impl Model {
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.attention"), &[rows, qdim], &work.attn)?;
             }
+            clock.mark(4);
             self.attention_out_ffn(layer, h, rows, work, &step, trace, &mut clock)?;
             for (row, &index) in active.iter().enumerate() {
                 if let Some(capture) = sessions[index].features.as_mut() {
@@ -1108,6 +1117,7 @@ impl Model {
         let h = &mut batch.hidden;
         let work = &mut batch.work;
         work.resize(total_rows, c);
+        let mut clock = PhaseClock::new(total_rows, sessions[active[0]].tuning.phases);
         rotary_factors(
             c,
             positions,
@@ -1117,7 +1127,7 @@ impl Model {
             &mut work.rope,
         );
         let qdim = c.query_dim();
-        let mut clock = PhaseClock::new(total_rows, false);
+        clock.mark(0);
         let mut no_trace = crate::trace::NoTrace;
         for (i, layer) in self.layers.iter().enumerate() {
             let step = LayerStep {
@@ -1127,7 +1137,9 @@ impl Model {
                 capture: false,
             };
             self.project_qkv(layer, h, total_rows, work, &step, &mut no_trace)?;
+            clock.mark(1);
             split_norm_rope(c, total_rows, work, false);
+            clock.mark(2);
             for (p, &index) in active.iter().enumerate() {
                 let n = row_counts[p];
                 let start = row_off[p] * qdim;
@@ -1136,6 +1148,7 @@ impl Model {
                 let offset = session.len;
                 session.layers[i].append(&work.k[start..end], &work.v[start..end], offset, c);
             }
+            clock.mark(3);
             let first_cache = match &sessions[active[0]].layers[i] {
                 LayerCache::Split(cache) => cache,
                 _ => unreachable!(),
@@ -1156,6 +1169,7 @@ impl Model {
                 &mut work.attn[..total_rows * qdim],
                 simd,
             );
+            clock.mark(4);
             self.attention_out_ffn(layer, h, total_rows, work, &step, &mut no_trace, &mut clock)?;
             for (p, &index) in active.iter().enumerate() {
                 if let Some(capture) = sessions[index].features.as_mut() {
@@ -1178,24 +1192,61 @@ impl Model {
                     .resize_with(crate::head_screen::MAX_ROWS, Default::default);
             }
             let dot = kernels::dot_kernel(simd.resolved());
+            let fp32 = self.w(&self.output);
             let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
             head.select_rows(
                 &work.normalized[..total_rows * c.dim],
                 total_rows,
-                self.w(&self.output),
+                fp32,
                 dot,
                 &mut work.head_rows,
                 &mut results,
             );
-            if results[..total_rows]
-                .iter()
-                .all(|r| matches!(r, Screened::Token { .. }))
-            {
-                for (slot, result) in work.selected.iter_mut().zip(&results[..total_rows]) {
-                    if let Screened::Token { token, .. } = result {
-                        *slot = *token;
+            // If only a subset of rows fell back (e.g., 1 ambiguous row out of 8),
+            // evaluate full FP32 logits only for those fallback rows instead of
+            // discarding the other screened tokens.
+            let mut all_ok = true;
+            for (r, &result) in results[..total_rows].iter().enumerate() {
+                match result {
+                    Screened::Token { token, .. } => work.selected[r] = token,
+                    Screened::Fallback { .. } => {
+                        let x_row = &work.normalized[r * c.dim..(r + 1) * c.dim];
+                        if !x_row.iter().all(|v| v.is_finite()) {
+                            all_ok = false;
+                            break;
+                        }
+                        work.logits.resize(c.vocab_size, 0.);
+                        self.linear(
+                            x_row,
+                            1,
+                            c.dim,
+                            &self.output,
+                            None,
+                            c.vocab_size,
+                            &mut work.logits[..c.vocab_size],
+                            &mut work.quant_scratch,
+                            simd,
+                        )?;
+                        let mut best = (0usize, f32::NEG_INFINITY);
+                        let mut finite = true;
+                        for (idx, &v) in work.logits[..c.vocab_size].iter().enumerate() {
+                            if !v.is_finite() {
+                                finite = false;
+                                break;
+                            }
+                            if v > best.1 {
+                                best = (idx, v);
+                            }
+                        }
+                        if !finite {
+                            all_ok = false;
+                            break;
+                        }
+                        work.selected[r] = best.0 as u32;
                     }
                 }
+            }
+            if all_ok {
                 return Ok(Next::Tokens(&work.selected[..total_rows]));
             }
         }

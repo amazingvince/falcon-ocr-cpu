@@ -264,7 +264,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
             ])
             .output()
             .unwrap();
-        assert_cli_error(output, "kv-layers needs a Q16 cache and layers below 22");
+        assert_cli_error(output, "kv-layers needs a Q16 or Q4Rot cache and layers below 22");
     }
 }
 

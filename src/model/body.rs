@@ -6,8 +6,9 @@ use crate::quant::linear::QuantLinear;
 
 impl Model {
     /// Bit width of the quantized body when every body matrix of every layer
-    /// is quantized to one width with panel-shaped output dims (the prefill
-    /// GEMM's precondition); `None` for an FP32 or mixed body.
+    /// is quantized to one width (or a mixed 4/8-bit QAT body whose matrices
+    /// all fit the INT16 prefill panels) with panel-shaped output dims; `None`
+    /// for an FP32 or partially-FP32 body.
     pub fn body_bits(&self) -> Option<u32> {
         let mut bits = None;
         for layer in &self.layers {
@@ -16,6 +17,7 @@ impl Model {
                 match bits {
                     None => bits = Some(q.bits()),
                     Some(b) if b == q.bits() => {}
+                    Some(b) if matches!((b, q.bits()), (4, 8) | (8, 4)) => bits = Some(8),
                     Some(_) => return None,
                 }
             }

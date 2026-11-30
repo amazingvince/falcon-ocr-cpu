@@ -312,8 +312,9 @@ rows.
 #### Automatic decode team
 
 The automatic team is limited to half the runner's threads beside a
-pipeline on three or more threads. A choice above that becomes the largest
-candidate within the limit; smaller choices stand. The limit preserves
+pipeline on three or more threads. It picks the smallest allowed team
+within 2% of the fastest measurement. If all allowed teams fall outside
+that tolerance, it picks the fastest allowed team. The limit preserves
 prefill capacity when the tuner's similar timings would otherwise leave too
 few threads. [ARCHITECTURE.md](ARCHITECTURE.md#execution-order) describes
 the pool and reserve behavior.
