@@ -216,6 +216,24 @@ macOS: `brew install cmake`. `cargo build --no-default-features` drops
 libjpeg-turbo (JPEG then decodes through the `image` crate, not
 Pillow-exact).
 
+### Optional Rust build cache
+
+Install the prebuilt Kache client and engine for the host that runs Cargo.
+The pair works with the repository's pinned Rust 1.94 toolchain.
+[Kache installation guide](https://ninja.kunobi.com/docs/kache/getting-started/installation).
+
+Run these commands from the repository root.
+
+```sh
+cargo --config .cargo/kache.toml build --release --locked
+kache stats --full --last-build
+```
+
+To enable the same settings for ordinary Cargo commands and the platform
+build helpers in one checkout, copy `.cargo/kache.toml` to
+`.cargo/config.toml`. If that file already exists, merge the settings.
+The config also enables caching eligible Windows executables and their PDBs.
+
 ## The checkpoint and the GPTQ overlay
 
 Packing and rebuilding the GPTQ overlay need the original FP32 checkpoint:
