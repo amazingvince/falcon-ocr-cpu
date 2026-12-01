@@ -5,9 +5,9 @@
 //! single-page path. Also the page preparation that every multi-page run
 //! shares (`Runner::prepare_path`).
 use super::{
-    DecodeTeam, OcrResult, Runner, Timings, argmax,
+    DecodeTeam, OcrResult, Runner, Timings, argmax, argmax_and_margin,
     generate::{Generation, Page},
-    require_uncropped, select,
+    require_uncropped, select_with_margin,
     stream::Emitter,
     validate_prepared_bounds,
 };
@@ -75,10 +75,10 @@ impl Runner {
             let outputs = self
                 .pool
                 .install(|| self.run_batch_chunk(inputs, options, &early_routed, started, trace, &requests))?;
-            for ((output, route), request) in outputs.into_iter().zip(routes).zip(requests) {
+            for (((output, margin64), route), request) in outputs.into_iter().zip(routes).zip(requests) {
                 let prefix = format!("request.{request}");
                 let mut scoped = PrefixedTrace::new(trace, &prefix);
-                results.push(self.finish_batch_page(output, route, options, &mut scoped)?);
+                results.push(self.finish_batch_page(output, margin64, route, options, &mut scoped)?);
             }
         }
         Ok(results)
@@ -222,10 +222,10 @@ impl Runner {
             .install(|| self.run_batch_chunk(inputs, options, &early_routed, started, trace, &requests));
         match outputs {
             Ok(outputs) => {
-                for (output, (index, route)) in outputs.into_iter().zip(pages) {
+                for ((output, margin64), (index, route)) in outputs.into_iter().zip(pages) {
                     let prefix = format!("request.{index}");
                     let mut scoped = PrefixedTrace::new(trace, &prefix);
-                    let result = self.finish_batch_page(output, route, options, &mut scoped);
+                    let result = self.finish_batch_page(output, margin64, route, options, &mut scoped);
                     if emit.finish(index, result).is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
@@ -264,7 +264,7 @@ impl Runner {
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let mut result = self.run_prepared_scoped_early(
+        let (mut result, margin64) = self.run_prepared_scoped_early(
             prepared,
             tokens,
             &page_options,
@@ -276,7 +276,7 @@ impl Runner {
         result.timings.image_decode_ms = image_decode_ms;
         result.timings.total_ms += image_decode_ms;
         result.timings.time_to_first_token_ms += image_decode_ms;
-        self.finish_batch_page(result, page.route, options, trace)
+        self.finish_batch_page(result, margin64, page.route, options, trace)
     }
 
     /// Read, decode and prepare the page at `path` at its maximum dimension
@@ -330,6 +330,7 @@ impl Runner {
     pub(super) fn finish_batch_page(
         &self,
         output: OcrResult,
+        margin64: Option<f32>,
         route: Option<Planned>,
         options: &GenerationOptions,
         trace: &mut dyn Trace,
@@ -337,6 +338,7 @@ impl Runner {
         let result = match route {
             None => output,
             Some((mut route, capped)) => {
+                route.margin64 = margin64;
                 let mut result = self.safety_net(output, &mut route, capped, options, trace)?;
                 result.route = Some(route);
                 result
@@ -359,7 +361,7 @@ impl Runner {
         chunk_started: Instant,
         trace: &mut dyn Trace,
         requests: &[usize],
-    ) -> Result<Vec<OcrResult>> {
+    ) -> Result<Vec<(OcrResult, Option<f32>)>> {
         debug_assert_eq!(requests.len(), inputs.len());
         debug_assert_eq!(early_routed.len(), inputs.len());
         if trace.enabled() {
@@ -421,12 +423,18 @@ impl Runner {
                 .model
                 .forward(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase)?;
             let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
-            let token = argmax(logits)?;
+            let (token, first_margin) = if early && self.repetition_stop {
+                let (tok, m) = argmax_and_margin(logits)?;
+                (tok, Some(m))
+            } else {
+                (argmax(logits)?, None)
+            };
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.;
             let first_token_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
             let mut generation = Generation::new(budget, self.repetition_stop);
             generation.set_early_routed_stop(early && self.repetition_stop);
-            let finished = generation.push(token, &stops);
+            generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+            let finished = generation.push_with_margin(token, first_margin, &stops);
             states.push(BatchState {
                 width: input.prepared.width,
                 height: input.prepared.height,
@@ -465,6 +473,7 @@ impl Runner {
             }
         }
         let mut tokens = Vec::with_capacity(count);
+        let mut probe_rows = Vec::with_capacity(count);
         let mut batch = BatchWorkspace::new(active.len(), c);
         let screen = self.head == HeadMode::Screened;
         if screen {
@@ -476,9 +485,15 @@ impl Runner {
         trace.decode_start();
         while !active.is_empty() {
             tokens.clear();
+            probe_rows.clear();
+            let mut any_probe = false;
             for &index in &active {
                 tokens.push(states[index].generation.last());
+                let probe = states[index].generation.probes_margin64();
+                probe_rows.push(probe);
+                any_probe |= probe;
             }
+            let probe_slice = if any_probe { probe_rows.as_slice() } else { &[] };
             let phase = if trace.enabled() {
                 format!("batch.{}.decode.{step}", requests[0])
             } else {
@@ -499,14 +514,16 @@ impl Runner {
                 trace,
                 &phase,
                 screen,
+                probe_slice,
             )?;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
             team.record(step_ms, active.len());
             trace.decode_step(active.len(), step_ms, sessions.iter().map(Session::cache_bytes).sum());
             for (row, &index) in active.iter().enumerate() {
-                let token = select(&next, row, c.vocab_size)?;
+                let need_margin = probe_rows[row];
+                let (token, margin) = select_with_margin(&next, row, c.vocab_size, need_margin)?;
                 let state = &mut states[index];
-                state.finished = state.generation.push(token, &stops);
+                state.finished = state.generation.push_with_margin(token, margin, &stops);
                 if state.finished {
                     state.timings.decode_ms = decode_started.elapsed().as_secs_f64() * 1000.;
                     state.timings.total_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
@@ -524,7 +541,8 @@ impl Runner {
         states
             .into_iter()
             .map(|state| {
-                self.finish_result(Page {
+                let margin64 = state.generation.mean_margin64();
+                let result = self.finish_result(Page {
                     tokens: state.generation.tokens,
                     reason: state.generation.reason,
                     width: state.width,
@@ -535,7 +553,8 @@ impl Runner {
                     teacher_forced: false,
                     budget_clamped,
                     timings: state.timings,
-                })
+                })?;
+                Ok((result, margin64))
             })
             .collect()
     }

@@ -38,6 +38,7 @@ fn weight(matrix: Option<QuantLinear>) -> Weight {
     Weight {
         range: 0..0,
         quantized: matrix.map(Arc::new),
+        bf16: false,
     }
 }
 
@@ -387,6 +388,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         Weight {
             range: start..4 * stored.len(),
             quantized: None,
+            bf16: false,
         }
     };
     let golden = store(values(c.n_heads * c.head_dim / 2, 3));

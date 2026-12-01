@@ -218,7 +218,7 @@ fn projection_flag(projection: &str) -> Option<String> {
 }
 
 /// How a page ran, as far as `--resume` compares records with a run.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Default)]
 pub struct Run {
     pub mode: Option<String>,
     /// The weights the page ran with: for an escalated record, the fast
@@ -254,9 +254,42 @@ pub struct Run {
     /// otherwise. `None` for a record written before they were recorded,
     /// which matches any run's.
     pub attempt_prefill: Option<(String, String)>,
+    /// Final mode that completed an escalated record (outer `record["mode"]`,
+    /// e.g. `"fast"` or `"near-exact"`), set only when `escalated` is true;
+    /// ignored in [`std::fmt::Display`] and excluded from `Eq`/`Ord` grouping.
+    pub final_mode: Option<String>,
 }
 
+/// Comparison key tuple for [`Run`], excluding `final_mode`.
+type RunKey<'a> = (
+    &'a Option<String>,
+    &'a Option<String>,
+    &'a Option<String>,
+    bool,
+    &'a Option<Settings>,
+    &'a Option<Kernels>,
+    bool,
+    bool,
+    &'a Option<(String, String)>,
+);
+
 impl Run {
+    /// Comparison key for [`PartialEq`] and [`Ord`], excluding `final_mode`
+    /// so same-rung records and default-constructed test keys group cleanly.
+    fn key(&self) -> RunKey<'_> {
+        (
+            &self.mode,
+            &self.precision,
+            &self.overlay,
+            self.routed,
+            &self.settings,
+            &self.kernels,
+            self.escalated,
+            self.escalate,
+            &self.attempt_prefill,
+        )
+    }
+
     /// Whether a record that ran as `self` could have come from `run`.
     fn matches(&self, run: &Run) -> bool {
         self.mode == run.mode
@@ -283,23 +316,50 @@ impl Run {
                     let rerun =
                         std::mem::replace(&mut expected.escalation_attention, kernels.escalation_attention.clone());
                     if self.escalated {
-                        // Escalation shares the run's configuration, but its
-                        // 16-bit body cannot use fast/w4 mode's BF16 attention
-                        // (online or static softmax) or INT16 projections, nor
-                        // does a W4 QAT overlay's `kv_q8_layers` apply to the
-                        // near-exact W16 cache: it runs the FP32 tiles with a
-                        // 16-bit body's FP32 softmax.
-                        if let Some(rerun) = rerun {
-                            expected.attention = rerun;
-                        }
-                        expected.projection = "fp32".to_owned();
-                        if run.mode.as_deref() == Some("w4") {
+                        if self.final_mode.as_deref() == Some("fast") && run.mode.as_deref() == Some("w4") {
+                            // Rung 1 (Fast) of the W4 ladder shares W4's BF16
+                            // attention and INT16 projections, while W4 QAT's
+                            // `kv_q8_layers` does not apply to Fast's Q8 cache.
                             expected.kv_q8_layers = kernels.kv_q8_layers;
+                        } else {
+                            // Escalation shares the run's configuration, but its
+                            // 16-bit body cannot use fast/w4 mode's BF16 attention
+                            // (online or static softmax) or INT16 projections, nor
+                            // does a W4 QAT overlay's `kv_q8_layers` apply to the
+                            // near-exact W16 cache: it runs the FP32 tiles with a
+                            // 16-bit body's FP32 softmax.
+                            if let Some(rerun) = rerun {
+                                expected.attention = rerun;
+                            }
+                            expected.projection = "fp32".to_owned();
+                            if run.mode.as_deref() == Some("w4") {
+                                expected.kv_q8_layers = kernels.kv_q8_layers;
+                            }
                         }
                     }
                 }
                 Some(kernels) == expected.as_ref()
             })
+    }
+}
+
+impl PartialEq for Run {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Run {}
+
+impl PartialOrd for Run {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Run {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
     }
 }
 
@@ -414,6 +474,8 @@ impl Existing {
             || plan.and_then(|plan| plan.get("overlay_sha256")),
             |attempt| attempt.get("overlay_sha256"),
         );
+        let escalated = attempt.is_some();
+        let final_mode = escalated.then(|| text(record.get("mode"))).flatten();
         let run = Run {
             mode: mode.map(str::to_owned),
             precision: text(original("precision")),
@@ -421,11 +483,12 @@ impl Existing {
             routed: record.get("route").is_some_and(|route| !route.is_null()),
             settings,
             kernels: plan.and_then(Kernels::from_plan),
-            escalated: attempt.is_some(),
+            escalated,
             escalate: false,
             attempt_prefill: attempt
                 .and_then(|attempt| attempt.get("prefill"))
                 .and_then(prefill_kinds),
+            final_mode,
         };
         *self.runs.entry(run).or_default() += 1;
         true
@@ -604,6 +667,7 @@ pub fn this_run(
         escalated: false,
         escalate,
         attempt_prefill: None,
+        final_mode: None,
     }
 }
 
@@ -663,3 +727,122 @@ pub fn resume_warning(existing: &Existing, this: &Run) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ladder_tests {
+    use super::*;
+
+    /// Wrap a JSON record string with serialized `options` so `scan_output` parses `Settings`.
+    fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
+        let mut obj = record.as_object().unwrap().clone();
+        obj.insert("options".to_owned(), serde_json::to_value(options).unwrap());
+        format!("{}\n", Value::Object(obj))
+    }
+
+    #[test]
+    fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
+        let adaptive = GenerationOptions {
+            fit_budget: true,
+            route: true,
+            route_policy: RoutePolicy::Adaptive,
+            crop_margins: Some(24),
+            ..GenerationOptions::default()
+        };
+        let w4_plan = serde_json::json!({
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "kv_cache": "q4r",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+            "overlay_sha256": "w4qat00112233",
+            "tuning": {"kv_q8_layers": 3}
+        });
+        let fast_plan = serde_json::json!({
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "kv_cache": "q8",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+            "overlay_sha256": "fastgptq9988",
+            "tuning": {"kv_q8_layers": 0}
+        });
+        let near_plan = serde_json::json!({
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "kv_cache": "q16",
+            "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+            "tuning": {"kv_q8_layers": 0}
+        });
+
+        let rec_w4_eos = serde_json::json!({
+            "path": "p1.png", "text": "ok", "mode": "w4", "precision": "w4-body-kv-q4r",
+            "finish_reason": "eos",
+            "route": {"max_dimension": 768, "score_768": 0.9, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+            "plan": w4_plan
+        });
+        let rec_w4_to_fast = serde_json::json!({
+            "path": "p2.png", "text": "ok", "mode": "fast", "precision": "w8-body-kv-q8",
+            "finish_reason": "eos",
+            "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+            "plan": fast_plan,
+            "escalated_from": {
+                "mode": "w4", "finish_reason": "repetition", "output_tokens": 120, "total_ms": 50.0,
+                "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+                "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+            }
+        });
+        let rec_w4_to_near = serde_json::json!({
+            "path": "p3.png", "text": "ok", "mode": "near-exact", "precision": "w16-body-kv-q16",
+            "finish_reason": "eos",
+            "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+            "plan": near_plan,
+            "escalated_from": {
+                "mode": "w4", "finish_reason": "repetition", "output_tokens": 140, "total_ms": 60.0,
+                "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+                "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+            }
+        });
+
+        let text = [
+            line_with_options(&rec_w4_eos, &adaptive),
+            line_with_options(&rec_w4_to_fast, &adaptive),
+            line_with_options(&rec_w4_to_near, &adaptive),
+        ]
+        .concat();
+        let existing = scan_output(&text);
+        assert_eq!(existing.done.len(), 3);
+        assert_eq!((existing.unescalated, existing.unescalated_w4), (0, 0));
+        assert_eq!(escalation_warning(&existing), None);
+
+        let w4_this = this_run(
+            Some(Mode::W4),
+            "w4-body-kv-q4r",
+            Some("w4qat00112233"),
+            &adaptive,
+            Kernels::from_plan(&w4_plan),
+            true,
+        );
+        assert_eq!(resume_warning(&existing, &w4_this), None);
+
+        // Display ignores `final_mode`, and disabling `--escalate` warns only on escalated pages.
+        let no_escalate = Run {
+            escalate: false,
+            ..w4_this.clone()
+        };
+        let warning = resume_warning(&existing, &no_escalate).expect("disabling --escalate must warn");
+        assert!(warning.contains("escalated from w4"), "{warning}");
+        assert!(!warning.contains(" in w4 ("), "{warning}");
+
+        // Changing W4 overlay warns on all 3 records.
+        let other_overlay = this_run(
+            Some(Mode::W4),
+            "w4-body-kv-q4r",
+            Some("different0000"),
+            &adaptive,
+            Kernels::from_plan(&w4_plan),
+            true,
+        );
+        let warning = resume_warning(&existing, &other_overlay).expect("changed W4 overlay must warn");
+        assert!(
+            warning.contains("1 in w4 (") && warning.contains("escalated from w4"),
+            "{warning}"
+        );
+    }
+}

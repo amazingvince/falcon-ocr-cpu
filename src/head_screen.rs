@@ -33,7 +33,7 @@ const BLOCK: usize = 512;
 /// Absolute slack covering subnormal rounding in the screen.
 const ETA: f32 = 7.888_609e-31; // 2^-100
 /// Inputs per [`ScreenedHead::select_rows`] call.
-pub(crate) const MAX_ROWS: usize = 8;
+pub(crate) const MAX_ROWS: usize = 12;
 
 /// Quantized vocabulary head and bounds used to screen exact argmax candidates.
 pub(crate) struct ScreenedHead {
@@ -46,6 +46,25 @@ pub(crate) struct ScreenedHead {
     kappa: f32,
 }
 
+/// Authoritative vocabulary head weights evaluated on surviving screen candidates.
+#[derive(Clone, Copy)]
+pub(crate) enum HeadWeights<'a> {
+    /// Row-major FP32 weights (`[vocab][dim]`).
+    F32(&'a [f32]),
+    /// Row-major BF16 weights stored as raw 16-bit words (`[vocab][dim]`).
+    Bf16(&'a [u16]),
+}
+
+impl HeadWeights<'_> {
+    /// Number of scalar weight elements (`vocab * dim`).
+    fn len(&self) -> usize {
+        match self {
+            Self::F32(w) => w.len(),
+            Self::Bf16(w) => w.len(),
+        }
+    }
+}
+
 /// Per-session scratch, allocated before decode so warm steps never allocate.
 #[derive(Default)]
 pub(crate) struct HeadScratch {
@@ -53,6 +72,7 @@ pub(crate) struct HeadScratch {
     lower_max: Vec<f32>,
     candidates: Vec<u32>,
     norms: Vec<f32>,
+    row_buf: Vec<f32>,
 }
 
 impl HeadScratch {
@@ -67,12 +87,24 @@ impl HeadScratch {
 }
 
 /// Outcome of one screened selection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Screened {
-    /// Exact argmax over the full FP32 logits, and the number of certified candidates.
-    Token { token: u32, candidates: usize },
+    /// Exact argmax over the full FP32 logits, the number of certified candidates,
+    /// and optional top-1 minus top-2 logit margin when probed.
+    Token {
+        /// Winning vocabulary token ID.
+        token: u32,
+        /// Number of surviving screen candidates.
+        candidates: usize,
+        /// Exact `L_top1 - L_top2` margin (or conservative lower bound if >64 rows
+        /// exceed `tau2`), `None` when margin probing was not requested.
+        margin: Option<f32>,
+    },
     /// Outside the proof's assumptions; evaluate the full FP32 head instead.
-    Fallback { candidates: usize },
+    Fallback {
+        /// Number of candidates seen before falling back.
+        candidates: usize,
+    },
 }
 
 fn gamma(n: usize) -> f64 {
@@ -153,6 +185,48 @@ impl ScreenedHead {
             .zip(weights.par_chunks(dim))
             .map(|((codes, scales), row)| quantize_row(row, codes, scales))
             .try_reduce(|| 0.0_f32, |a, b| Ok(a.max(b)))?;
+        Self::finish_build(vocab, dim, groups, codes, scales, weight_abs_max)
+    }
+
+    /// Quantize and verify BF16 `weights` (`[vocab][dim]`, row-major raw `u16` bits).
+    pub(crate) fn build_bf16(weights: &[u16], vocab: usize, dim: usize) -> Result<Self> {
+        ensure!(
+            vocab > 0 && dim > 0 && dim.is_multiple_of(GROUP),
+            "screened head needs a nonempty head with 64-channel groups"
+        );
+        ensure!(
+            vocab.checked_mul(dim) == Some(weights.len()) && vocab <= u32::MAX as usize,
+            "screened head shape"
+        );
+        let groups = dim / GROUP;
+        let mut codes = vec![0_i8; weights.len()];
+        let mut scales = vec![0.0_f32; vocab * groups];
+        let weight_abs_max = codes
+            .par_chunks_mut(dim)
+            .zip(scales.par_chunks_mut(groups))
+            .zip(weights.par_chunks(dim))
+            .map_init(
+                || vec![0.0_f32; dim],
+                |row_buf, ((codes, scales), row16)| {
+                    for (dst, &u) in row_buf.iter_mut().zip(row16) {
+                        *dst = f32::from_bits((u as u32) << 16);
+                    }
+                    quantize_row(row_buf, codes, scales)
+                },
+            )
+            .try_reduce(|| 0.0_f32, |a, b| Ok(a.max(b)))?;
+        Self::finish_build(vocab, dim, groups, codes, scales, weight_abs_max)
+    }
+
+    /// Verify finite bounds and assemble the [`ScreenedHead`] from quantized codes and scales.
+    fn finish_build(
+        vocab: usize,
+        dim: usize,
+        groups: usize,
+        codes: Vec<i8>,
+        scales: Vec<f32>,
+        weight_abs_max: f32,
+    ) -> Result<Self> {
         ensure!(weight_abs_max.is_finite(), "screened head weights must be finite");
         let kappa = expected_kappa(dim);
         ensure!(kappa < 0.53, "screened head bound is unexpectedly loose");
@@ -220,20 +294,45 @@ impl ScreenedHead {
         self.codes.len() + self.scales.len() * size_of::<f32>()
     }
 
-    /// Select the FP32 argmax for one normalized hidden row `x`.
+    /// Select the argmax for one normalized hidden row `x`.
     ///
-    /// `fp32` is the authoritative `[vocab][dim]` head and `dot` the exact
+    /// `weights` is the authoritative `[vocab][dim]` head and `dot` the exact
     /// reference kernel used for full-head logits (`kernels::dot_kernel`).
     pub(crate) fn select(
         &self,
         x: &[f32],
-        fp32: &[f32],
+        weights: HeadWeights<'_>,
         simd: crate::kernels::Simd,
         dot: Dot,
         scratch: &mut HeadScratch,
     ) -> Screened {
+        self.select_inner(x, weights, simd, dot, scratch, false)
+    }
+
+    /// [`ScreenedHead::select`] with exact Cauchy-Schwarz `L_top1 - L_top2` margin probing.
+    pub(crate) fn select_probed(
+        &self,
+        x: &[f32],
+        weights: HeadWeights<'_>,
+        simd: crate::kernels::Simd,
+        dot: Dot,
+        scratch: &mut HeadScratch,
+    ) -> Screened {
+        self.select_inner(x, weights, simd, dot, scratch, true)
+    }
+
+    /// Inner single-row screen shared by [`ScreenedHead::select`] and [`ScreenedHead::select_probed`].
+    fn select_inner(
+        &self,
+        x: &[f32],
+        weights: HeadWeights<'_>,
+        simd: crate::kernels::Simd,
+        dot: Dot,
+        scratch: &mut HeadScratch,
+        probe_margin: bool,
+    ) -> Screened {
         assert_eq!(x.len(), self.dim, "screened head input width");
-        assert_eq!(fp32.len(), self.vocab * self.dim, "screened head FP32 shape");
+        assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
         let fallback = Screened::Fallback { candidates: 0 };
         if !self.prepare(x, scratch) {
             return fallback;
@@ -256,7 +355,7 @@ impl ScreenedHead {
             // SAFETY: one maximum slot per block.
             unsafe { lower_all.slice(block, 1)[0] = lower_max };
         });
-        self.finish(x, fp32, dot, scratch)
+        self.finish(x, weights, dot, scratch, probe_margin)
     }
 
     /// Input checks and per-group L1 norms (rounded up) into `scratch`;
@@ -285,8 +384,36 @@ impl ScreenedHead {
         true
     }
 
-    /// The exact token from the screened bounds in `scratch`.
-    fn finish(&self, x: &[f32], fp32: &[f32], dot: Dot, scratch: &mut HeadScratch) -> Screened {
+    /// Evaluate the authoritative dot product of one vocabulary `row`.
+    fn verify_dot(x: &[f32], weights: HeadWeights<'_>, row: u32, dim: usize, dot: Dot, row_buf: &mut Vec<f32>) -> f32 {
+        let start = row as usize * dim;
+        match weights {
+            HeadWeights::F32(w) => dot(x, &w[start..start + dim]),
+            HeadWeights::Bf16(w16) => {
+                if row_buf.len() != dim {
+                    row_buf.resize(dim, 0.0);
+                }
+                for (dst, &u) in row_buf[..dim].iter_mut().zip(&w16[start..start + dim]) {
+                    *dst = f32::from_bits((u as u32) << 16);
+                }
+                dot(x, &row_buf[..dim])
+            }
+        }
+    }
+
+    /// The exact token from the screened bounds in `scratch`, optionally computing
+    /// the exact Cauchy-Schwarz `L_top1 - L_top2` margin.
+    fn finish(
+        &self,
+        x: &[f32],
+        weights: HeadWeights<'_>,
+        dot: Dot,
+        scratch: &mut HeadScratch,
+        probe_margin: bool,
+    ) -> Screened {
+        /// Maximum non-candidate rows evaluated to certify exact `L_top2`.
+        const MARGIN_PROBE_LIMIT: usize = 64;
+
         let fallback = Screened::Fallback { candidates: 0 };
         let dim = self.dim;
         let tau = scratch.lower_max.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -305,40 +432,169 @@ impl ScreenedHead {
             }
         }
         // Every possible maximizer survives the bound, including tied rows.
-        if let &[token] = scratch.candidates.as_slice() {
-            return Screened::Token { token, candidates: 1 };
-        }
-        let mut best: Option<(u32, f32)> = None;
-        for &row in &scratch.candidates {
-            let start = row as usize * dim;
-            let logit = dot(x, &fp32[start..start + dim]);
-            if !logit.is_finite() {
+        let (best_token, best_val, mut second_cand_val) = if let &[token] = scratch.candidates.as_slice() {
+            if !probe_margin {
+                return Screened::Token {
+                    token,
+                    candidates: 1,
+                    margin: None,
+                };
+            }
+            let val = Self::verify_dot(x, weights, token, dim, dot, &mut scratch.row_buf);
+            if !val.is_finite() {
                 return fallback;
             }
-            // Ascending candidates plus strict `>` keep the first-index tie break.
-            if best.is_none_or(|(_, value)| logit > value) {
-                best = Some((row, logit));
+            (token, val, f32::NEG_INFINITY)
+        } else {
+            let mut best: Option<(u32, f32)> = None;
+            let mut second = f32::NEG_INFINITY;
+            for &row in &scratch.candidates {
+                let logit = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                if !logit.is_finite() {
+                    return fallback;
+                }
+                // Ascending candidates plus strict `>` keep the first-index tie break.
+                match best {
+                    None => best = Some((row, logit)),
+                    Some((_, best_val)) if logit > best_val => {
+                        second = best_val;
+                        best = Some((row, logit));
+                    }
+                    Some(_) => {
+                        second = second.max(logit);
+                    }
+                }
+            }
+            let Some((token, val)) = best else {
+                return fallback;
+            };
+            if !probe_margin {
+                return Screened::Token {
+                    token,
+                    candidates: scratch.candidates.len(),
+                    margin: None,
+                };
+            }
+            (token, val, second)
+        };
+
+        if self.vocab <= 1 {
+            return Screened::Token {
+                token: best_token,
+                candidates: scratch.candidates.len(),
+                margin: Some(0.0),
+            };
+        }
+
+        // Exact Cauchy-Schwarz margin probe: find u* = argmax_{v != best_token} upper[v],
+        // establish tau2 = max(second_cand_val, L_{u*}), and verify only rows with upper[v] > tau2.
+        let mut u_star: Option<(u32, f32)> = None;
+        for (v, &hi) in scratch.upper.iter().enumerate() {
+            let v_u32 = v as u32;
+            if v_u32 == best_token {
+                continue;
+            }
+            if u_star.is_none_or(|(_, u_hi)| hi > u_hi) {
+                u_star = Some((v_u32, hi));
             }
         }
-        match best {
-            Some((token, _)) => Screened::Token {
-                token,
-                candidates: scratch.candidates.len(),
-            },
-            None => fallback,
+        let u_row = u_star.expect("vocab > 1 has at least one non-best row").0;
+        let u_val = if scratch.candidates.binary_search(&u_row).is_ok() {
+            second_cand_val
+        } else {
+            let val = Self::verify_dot(x, weights, u_row, dim, dot, &mut scratch.row_buf);
+            if !val.is_finite() {
+                return fallback;
+            }
+            val
+        };
+        second_cand_val = second_cand_val.max(u_val);
+
+        let mut extra = [0_u32; MARGIN_PROBE_LIMIT];
+        let mut extra_len = 0_usize;
+        let mut max_excess_upper = f32::NEG_INFINITY;
+        let mut overflow = false;
+        for (v, &hi) in scratch.upper.iter().enumerate() {
+            if hi <= second_cand_val {
+                continue;
+            }
+            let v_u32 = v as u32;
+            if v_u32 == best_token || v_u32 == u_row || scratch.candidates.binary_search(&v_u32).is_ok() {
+                continue;
+            }
+            max_excess_upper = max_excess_upper.max(hi);
+            if extra_len < MARGIN_PROBE_LIMIT {
+                extra[extra_len] = v_u32;
+                extra_len += 1;
+            } else {
+                overflow = true;
+            }
+        }
+        let l_top2 = if overflow {
+            second_cand_val.max(max_excess_upper)
+        } else {
+            let mut l2 = second_cand_val;
+            for &row in &extra[..extra_len] {
+                let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                if !val.is_finite() {
+                    return fallback;
+                }
+                l2 = l2.max(val);
+            }
+            l2
+        };
+        Screened::Token {
+            token: best_token,
+            candidates: scratch.candidates.len(),
+            margin: Some((best_val - l_top2).max(0.0)),
         }
     }
 
     /// [`ScreenedHead::select`] for `rows` inputs (`xs` is `rows x dim`),
     /// reading each screen row once for all of them; `out[r]` is exactly what
-    /// `select` returns for input `r` (the token is the exact FP32 argmax,
+    /// `select` returns for input `r` (the token is the exact argmax,
     /// whatever the screen's evaluation order).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_rows(
         &self,
         xs: &[f32],
         rows: usize,
-        fp32: &[f32],
+        weights: HeadWeights<'_>,
+        simd: crate::kernels::Simd,
+        dot: Dot,
+        scratch: &mut [HeadScratch],
+        out: &mut [Screened],
+    ) {
+        self.select_rows_inner(xs, rows, 0, weights, simd, dot, scratch, out);
+    }
+
+    /// [`ScreenedHead::select_rows`] with per-row `probe_mask` (bit `r` probes
+    /// exact `L_top1 - L_top2` margin for row `r`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_rows_probed(
+        &self,
+        xs: &[f32],
+        rows: usize,
+        probe_mask: u16,
+        weights: HeadWeights<'_>,
+        simd: crate::kernels::Simd,
+        dot: Dot,
+        scratch: &mut [HeadScratch],
+        out: &mut [Screened],
+    ) {
+        self.select_rows_inner(xs, rows, probe_mask, weights, simd, dot, scratch, out);
+    }
+
+    /// Inner batched multi-row screen shared by [`ScreenedHead::select_rows`]
+    /// and [`ScreenedHead::select_rows_probed`].
+    #[allow(clippy::too_many_arguments)]
+    fn select_rows_inner(
+        &self,
+        xs: &[f32],
+        rows: usize,
+        probe_mask: u16,
+        weights: HeadWeights<'_>,
         simd: crate::kernels::Simd,
         dot: Dot,
         scratch: &mut [HeadScratch],
@@ -347,7 +603,7 @@ impl ScreenedHead {
         let dim = self.dim;
         assert!(rows <= MAX_ROWS && rows <= scratch.len() && rows <= out.len());
         assert_eq!(xs.len(), rows * dim, "screened head input shape");
-        assert_eq!(fp32.len(), self.vocab * dim, "screened head FP32 shape");
+        assert_eq!(weights.len(), self.vocab * dim, "screened head weights shape");
         let mut live = [0_usize; MAX_ROWS];
         let mut n = 0;
         for r in 0..rows {
@@ -406,7 +662,8 @@ impl ScreenedHead {
             });
         }
         for &r in &live[..n] {
-            out[r] = self.finish(&xs[r * dim..(r + 1) * dim], fp32, dot, &mut scratch[r]);
+            let probe = (probe_mask >> r) & 1 != 0;
+            out[r] = self.finish(&xs[r * dim..(r + 1) * dim], weights, dot, &mut scratch[r], probe);
         }
     }
 }
@@ -738,18 +995,83 @@ unsafe fn screen_block_rows_avx512(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    unsafe {
-        match inputs.len() {
-            1 => screen_block_avx512_n::<1>(inputs, norms, codes, scales, kappa, upper),
-            2 => screen_block_avx512_n::<2>(inputs, norms, codes, scales, kappa, upper),
-            3 => screen_block_avx512_n::<3>(inputs, norms, codes, scales, kappa, upper),
-            4 => screen_block_avx512_n::<4>(inputs, norms, codes, scales, kappa, upper),
-            5 => screen_block_avx512_n::<5>(inputs, norms, codes, scales, kappa, upper),
-            6 => screen_block_avx512_n::<6>(inputs, norms, codes, scales, kappa, upper),
-            7 => screen_block_avx512_n::<7>(inputs, norms, codes, scales, kappa, upper),
-            _ => screen_block_avx512_n::<8>(inputs, norms, codes, scales, kappa, upper),
-        }
+    let n = inputs.len();
+    let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
+    let mut r = 0;
+    while r < n {
+        let chunk = (n - r).min(8);
+        let chunk_lower = unsafe {
+            match chunk {
+                1 => screen_block_avx512_n::<1>(
+                    &inputs[r..r + 1],
+                    &norms[r..r + 1],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 1],
+                ),
+                2 => screen_block_avx512_n::<2>(
+                    &inputs[r..r + 2],
+                    &norms[r..r + 2],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 2],
+                ),
+                3 => screen_block_avx512_n::<3>(
+                    &inputs[r..r + 3],
+                    &norms[r..r + 3],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 3],
+                ),
+                4 => screen_block_avx512_n::<4>(
+                    &inputs[r..r + 4],
+                    &norms[r..r + 4],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 4],
+                ),
+                5 => screen_block_avx512_n::<5>(
+                    &inputs[r..r + 5],
+                    &norms[r..r + 5],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 5],
+                ),
+                6 => screen_block_avx512_n::<6>(
+                    &inputs[r..r + 6],
+                    &norms[r..r + 6],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 6],
+                ),
+                7 => screen_block_avx512_n::<7>(
+                    &inputs[r..r + 7],
+                    &norms[r..r + 7],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 7],
+                ),
+                _ => screen_block_avx512_n::<8>(
+                    &inputs[r..r + 8],
+                    &norms[r..r + 8],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 8],
+                ),
+            }
+        };
+        lower_max[r..r + chunk].copy_from_slice(&chunk_lower[..chunk]);
+        r += chunk;
     }
+    lower_max
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -876,15 +1198,17 @@ mod tests {
         scratch.lower_max[0] = 1.0;
         let outcome = head.finish(
             &[0.0; 64],
-            &[0.0; 128],
+            HeadWeights::F32(&[0.0; 128]),
             |_, _| panic!("unnecessary reference dot"),
             &mut scratch,
+            false,
         );
         assert_eq!(
             outcome,
             Screened::Token {
                 token: 1,
-                candidates: 1
+                candidates: 1,
+                margin: None,
             }
         );
     }
@@ -914,10 +1238,15 @@ mod tests {
                     }
                 }
                 let expected = full_argmax(&x, &head, dim, dot);
-                match screened.select(&x, &head, simd, dot, &mut scratch) {
-                    Screened::Token { token, candidates } => {
+                match screened.select(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
+                    Screened::Token {
+                        token,
+                        candidates,
+                        margin,
+                    } => {
                         assert_eq!(token, expected, "{simd:?} trial {trial}");
                         assert!(candidates >= 1);
+                        assert!(margin.is_none());
                     }
                     Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} trial {trial}"),
                 }
@@ -948,10 +1277,16 @@ mod tests {
                 }
                 let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
                 let mut joint = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-                screened.select_rows(&xs, rows, &head, simd, dot, &mut scratch, &mut joint);
+                screened.select_rows(&xs, rows, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
                 let mut single_scratch = HeadScratch::default();
                 for r in 0..rows {
-                    let single = screened.select(&xs[r * dim..(r + 1) * dim], &head, simd, dot, &mut single_scratch);
+                    let single = screened.select(
+                        &xs[r * dim..(r + 1) * dim],
+                        HeadWeights::F32(&head),
+                        simd,
+                        dot,
+                        &mut single_scratch,
+                    );
                     assert_eq!(joint[r], single, "{simd:?} rows {rows} row {r}");
                 }
             }
@@ -999,18 +1334,18 @@ mod tests {
         let mut x = vec![0.5_f32; dim];
         x[7] = f32::NAN;
         assert!(matches!(
-            screened.select(&x, &head, Simd::Scalar, dot, &mut scratch),
+            screened.select(&x, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
         // All-zero input ties every row; the candidate limit forces fallback.
         let zero = vec![0.0_f32; dim];
         assert!(matches!(
-            screened.select(&zero, &head, Simd::Scalar, dot, &mut scratch),
+            screened.select(&zero, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
         let huge = vec![f32::MAX / 4.0; dim];
         assert!(matches!(
-            screened.select(&huge, &head, Simd::Scalar, dot, &mut scratch),
+            screened.select(&huge, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
             Screened::Fallback { .. }
         ));
     }
@@ -1030,7 +1365,7 @@ mod tests {
             let dot = dot_kernel(simd);
             let expected = full_argmax(&x, &head, dim, dot);
             assert_eq!(expected, 1);
-            match screened.select(&x, &head, simd, dot, &mut scratch) {
+            match screened.select(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
                 Screened::Token { token, .. } => assert_eq!(token, 1, "{simd:?}"),
                 Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?}"),
             }
@@ -1042,5 +1377,224 @@ mod tests {
         let mut head = vec![0.25_f32; 4 * 64];
         head[70] = f32::INFINITY;
         assert!(ScreenedHead::build(&head, 4, 64).is_err());
+        let mut head_bf16 = vec![0x3E80_u16; 4 * 64];
+        head_bf16[70] = 0x7F80;
+        assert!(ScreenedHead::build_bf16(&head_bf16, 4, 64).is_err());
+    }
+
+    #[test]
+    fn bf16_screened_argmax_equals_full_bf16_argmax_including_ties() {
+        let (vocab, dim) = (3000, 768);
+        let mut rng = Lcg(43);
+        let mut head_bf16: Vec<u16> = (0..vocab * dim)
+            .map(|_| half::bf16::from_f32(rng.next() * 0.05).to_bits())
+            .collect();
+        for (dst, src) in [(2000, 17), (2500, 17), (40, 1999)] {
+            let row = head_bf16[src * dim..(src + 1) * dim].to_vec();
+            head_bf16[dst * dim..(dst + 1) * dim].copy_from_slice(&row);
+        }
+        let head_f32: Vec<f32> = head_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let screened_bf16 = ScreenedHead::build_bf16(&head_bf16, vocab, dim).unwrap();
+        let screened_f32 = ScreenedHead::build(&head_f32, vocab, dim).unwrap();
+        assert_eq!(screened_bf16.raw_parts(), screened_f32.raw_parts());
+
+        let mut scratch = HeadScratch::default();
+        for simd in backends() {
+            let dot = dot_kernel(simd);
+            for trial in 0..40 {
+                let mut x: Vec<f32> = (0..dim).map(|_| rng.next() * 3.0).collect();
+                if trial % 3 == 0 {
+                    let target = if trial % 2 == 0 { 17 } else { 1999 };
+                    for (xi, &w) in x.iter_mut().zip(&head_f32[target * dim..(target + 1) * dim]) {
+                        *xi = w * 40.0;
+                    }
+                }
+                let expected = full_argmax(&x, &head_f32, dim, dot);
+                match screened_bf16.select(&x, HeadWeights::Bf16(&head_bf16), simd, dot, &mut scratch) {
+                    Screened::Token {
+                        token,
+                        candidates,
+                        margin,
+                    } => {
+                        assert_eq!(token, expected, "{simd:?} trial {trial}");
+                        assert!(candidates >= 1);
+                        assert!(margin.is_none());
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} trial {trial}"),
+                }
+            }
+            let mut batch_scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
+            let xs: Vec<f32> = (0..3 * dim).map(|_| rng.next() * 2.0).collect();
+            let mut joint = [Screened::Fallback { candidates: 0 }; 3];
+            screened_bf16.select_rows(
+                &xs,
+                3,
+                HeadWeights::Bf16(&head_bf16),
+                simd,
+                dot,
+                &mut batch_scratch,
+                &mut joint,
+            );
+            for r in 0..3 {
+                let expected = full_argmax(&xs[r * dim..(r + 1) * dim], &head_f32, dim, dot);
+                assert_eq!(
+                    joint[r],
+                    screened_bf16.select(
+                        &xs[r * dim..(r + 1) * dim],
+                        HeadWeights::Bf16(&head_bf16),
+                        simd,
+                        dot,
+                        &mut scratch,
+                    )
+                );
+                if let Screened::Token { token, .. } = joint[r] {
+                    assert_eq!(token, expected);
+                }
+            }
+        }
+    }
+
+    fn full_top2_margin(x: &[f32], head: &[f32], dim: usize, dot: Dot) -> (u32, f32) {
+        let mut best_idx = 0_usize;
+        let mut best_val = dot(x, &head[..dim]);
+        let mut second_val = f32::NEG_INFINITY;
+        for row in 1..head.len() / dim {
+            let value = dot(x, &head[row * dim..(row + 1) * dim]);
+            if value > best_val {
+                second_val = best_val;
+                best_idx = row;
+                best_val = value;
+            } else if value > second_val {
+                second_val = value;
+            }
+        }
+        (best_idx as u32, (best_val - second_val).max(0.0))
+    }
+
+    #[test]
+    fn select_rows_twelve_matches_full_argmax_all_backends() {
+        let (vocab, dim) = (2048, 768);
+        let mut rng = Lcg(77);
+        let head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.05).collect();
+        let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
+        let mut xs: Vec<f32> = (0..MAX_ROWS * dim).map(|_| rng.next() * 3.0).collect();
+        for (r, target) in [17_usize, 513, 1999].iter().enumerate() {
+            for (xi, &w) in xs[r * dim..(r + 1) * dim]
+                .iter_mut()
+                .zip(&head[target * dim..(target + 1) * dim])
+            {
+                *xi = w * 40.0;
+            }
+        }
+        let mut isas = backends();
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("avx512f")
+        {
+            isas.push(Simd::Auto);
+        }
+        for simd in isas {
+            let dot = dot_kernel(simd.resolved());
+            let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
+            let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+            screened.select_rows(
+                &xs,
+                MAX_ROWS,
+                HeadWeights::F32(&head),
+                simd,
+                dot,
+                &mut scratch,
+                &mut out,
+            );
+            for (r, res) in out.iter().enumerate() {
+                let expected = full_argmax(&xs[r * dim..(r + 1) * dim], &head, dim, dot);
+                match *res {
+                    Screened::Token { token, margin, .. } => {
+                        assert_eq!(token, expected, "{simd:?} row {r}");
+                        assert!(margin.is_none());
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} row {r}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_probed_returns_exact_margin_f32_and_bf16() {
+        let (vocab, dim) = (1500, 768);
+        let mut rng = Lcg(101);
+        let head_bf16: Vec<u16> = (0..vocab * dim)
+            .map(|_| half::bf16::from_f32(rng.next() * 0.05).to_bits())
+            .collect();
+        let head_f32: Vec<f32> = head_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        let screened_f32 = ScreenedHead::build(&head_f32, vocab, dim).unwrap();
+        let screened_bf16 = ScreenedHead::build_bf16(&head_bf16, vocab, dim).unwrap();
+
+        let mut xs: Vec<f32> = (0..MAX_ROWS * dim).map(|_| rng.next() * 2.5).collect();
+        // Make row 0 strongly peak at token 19 (unique candidate), row 1 close between two tokens.
+        for (xi, &w) in xs[..dim].iter_mut().zip(&head_f32[19 * dim..20 * dim]) {
+            *xi = w * 60.0;
+        }
+        for (xi, (&w1, &w2)) in xs[dim..2 * dim]
+            .iter_mut()
+            .zip(head_f32[42 * dim..43 * dim].iter().zip(&head_f32[84 * dim..85 * dim]))
+        {
+            *xi = (w1 + w2 * 0.995) * 30.0;
+        }
+
+        let probe_mask: u16 = 0b1010_0101_0011;
+        for simd in backends() {
+            let dot = dot_kernel(simd);
+            let mut single_scratch = HeadScratch::default();
+            for r in 0..4 {
+                let x = &xs[r * dim..(r + 1) * dim];
+                let (exp_tok, exp_margin) = full_top2_margin(x, &head_f32, dim, dot);
+                match screened_f32.select_probed(x, HeadWeights::F32(&head_f32), simd, dot, &mut single_scratch) {
+                    Screened::Token { token, margin, .. } => {
+                        assert_eq!(token, exp_tok);
+                        let m = margin.expect("probed margin");
+                        assert_eq!(m.to_bits(), exp_margin.to_bits(), "F32 {simd:?} row {r}");
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected fallback F32 {simd:?} row {r}"),
+                }
+                match screened_bf16.select_probed(x, HeadWeights::Bf16(&head_bf16), simd, dot, &mut single_scratch) {
+                    Screened::Token { token, margin, .. } => {
+                        assert_eq!(token, exp_tok);
+                        let m = margin.expect("probed margin");
+                        assert_eq!(m.to_bits(), exp_margin.to_bits(), "BF16 {simd:?} row {r}");
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected fallback BF16 {simd:?} row {r}"),
+                }
+            }
+
+            let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
+            let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+            screened_f32.select_rows_probed(
+                &xs,
+                MAX_ROWS,
+                probe_mask,
+                HeadWeights::F32(&head_f32),
+                simd,
+                dot,
+                &mut batch_scratch,
+                &mut out,
+            );
+            for (r, res) in out.iter().enumerate() {
+                let x = &xs[r * dim..(r + 1) * dim];
+                let (exp_tok, exp_margin) = full_top2_margin(x, &head_f32, dim, dot);
+                match *res {
+                    Screened::Token { token, margin, .. } => {
+                        assert_eq!(token, exp_tok);
+                        if (probe_mask >> r) & 1 != 0 {
+                            assert_eq!(margin.unwrap().to_bits(), exp_margin.to_bits());
+                        } else {
+                            assert!(margin.is_none());
+                        }
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected batch fallback {simd:?} row {r}"),
+                }
+            }
+        }
     }
 }

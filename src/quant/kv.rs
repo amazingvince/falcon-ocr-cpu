@@ -71,7 +71,7 @@ const TILE: usize = 128;
 const MAX_GROUPS: usize = 8;
 const MAX_CHUNKS: usize = 4;
 /// Query rows of one verification step (the last token plus drafts).
-pub(crate) const MAX_ROWS: usize = 8;
+pub(crate) const MAX_ROWS: usize = crate::head_screen::MAX_ROWS;
 /// Rotation of the 32-element blocks of a prefix record, of a tail record
 /// (both `[T | S.. | V_lo | V_hi]`), of a key head and of a value or output
 /// head.
@@ -768,7 +768,7 @@ impl SplitPrefix {
         simd: Simd,
     ) {
         let width = self.heads * 64;
-        assert!((1..=MAX_ROWS).contains(&rows) && rows <= self.tail_len.max(1));
+        assert!((1..=crate::draft_head::MAX_TREE).contains(&rows) && rows <= self.tail_len.max(1));
         assert_eq!(masks.len(), rows);
         assert_eq!(q.len(), rows * width);
         assert_eq!(output.len(), q.len());
@@ -1325,7 +1325,7 @@ impl SplitPrefix {
             for p in 0..pages {
                 let cache = caches[p];
                 let n = row_counts[p];
-                assert!((1..=MAX_ROWS).contains(&n) && n <= cache.tail_len.max(1));
+                assert!((1..=crate::draft_head::MAX_TREE).contains(&n) && n <= cache.tail_len.max(1));
                 row_off[p] = off;
                 let last = cache.prefix_len + cache.tail_len;
                 let base = last - n;

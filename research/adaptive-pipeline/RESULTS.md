@@ -1,76 +1,95 @@
 # Adaptive Pipeline Results (`feat/adaptive-pipeline`)
 
-Date: 2026-11-30  
-Branch: `feat/adaptive-pipeline` (branched from `feat/w4-qat-sparse-eagle3`)  
-Hardware: AMD Ryzen 9 7950X (16c / 32t, AVX-512 + VNNI + BF16, 64 GiB RAM), RTX 5090 (QAT & router labeling only; all inference benchmarks run on idle CPU)
+Date: 2026-12-01  
+Branch: `feat/adaptive-pipeline` (stacked on merged PR #21 `feat/w4-qat-sparse-eagle3`)  
+Hardware: AMD Ryzen 9 7950X (16c / 32t, AVX-512 + VNNI + BF16, 64 GiB RAM), RTX 5090 ONLY (QAT, drafter & router labeling only; RTX 4090 strictly untouched; all inference benchmarks run on idle CPU)
 
-> [!WARNING]
-> **Experimental / Post-Selection Caveats:**
-> 1. **QAT Training Overlap in `trees_w4.json`:** `1,438 / 1,582` (`90.9%`) of the router-labeling pages drawn from `D:\falcon-draft\router` also appeared in `v25_english_index.jsonl` (used by QAT v2 / v3-sparse / v4-adaptive). That in-sample optimism explains why standalone `trees_w4.json` over-routed on unseen pages (`Numeric Err = 10.20%` on `english-gate-118`) until gated by `trees.json` and optical density guards. `train_w4_router.py` now takes `--exclude-jsonl` to enforce strict QAT-disjoint retraining.
-> 2. **W8 Calibration Proxy on `router-dev`:** `choose_w4_adaptive`'s heuristic thresholds were tuned on `router-dev` (389 OmniDocBench pages) using cached W8 `fast` multi-resolution sweeps (`20.16%` CER vs `20.89%` W8 `1536`, `26` regressions `>2 pt`), so `router-dev` is a calibration set rather than an unseen W4 evaluation.
-> 3. **Post-Selection Gates & Stress-Set Escalation Reliance:** `english-gate-118` and `v3_stress_30` were scored across multiple router iterations on `2026-11-30` (`post-selection`). On `v3_stress_30` **without `--escalate`**, `w4 v4 Ensemble --adaptive` regressed by `+6.96 pt` CER vs `w4 v3 --adaptive` (`46.18%` vs `39.22%`); its `36.94%` `--escalate` score relies on rereading `6/30` (`20%`) looping pages in `near-exact` W16 at `498.4 p/h`.
+> [!IMPORTANT]
+> **Evaluation Provenance & Honest Caveats (V4 vs V5):**
+> 1. **Pre-Registered Single-Shot Gate (`v5_holdout_150`):** Unlike `english-gate-118` and `v3_stress_30` (which were evaluated across multiple iterations during V2–V4 development), `v5_holdout_150` (`150` stratified human-GT pages from `artifacts/corpus/{v2,v3}`, SHA-256 `d2c72d39...`) was locked before any V5 training or threshold tuning and evaluated **strictly once** after freezing all weights, router trees, and thresholds.
+> 2. **Eliminated QAT/Router Leakage (`0%` Overlap in V5):** V4's `trees_w4.json` had `90.9%` (`1,438 / 1,582`) overlap with `v25_english_index.jsonl` and calibrated thresholds on W8 `router-dev`. V5 retrained `src/router/trees_w4.json` (`version: 4`, 30 `LAYOUT_FEATURES`) on `440` strictly QAT-disjoint pages (`3,080` genuine free-running Rust W4 v5 OCR runs across all 7 views) and tuned layout guards on `tune86` (`86` calibration pages). Because `440` free-running pages is `3.6×` smaller than V4's `1,582` teacher-forced set, V5's router routes fewer pages to `1536` on `english-gate-118` (`20` vs `30`), trading `+0.23 pt` raw CER (`14.15%` vs `13.92%`, `13.52%` vs `13.50%` normalized) for **`+64.5 p/h` higher throughput (`1,330.7 p/h`)**, lower Median Page CER (`7.66%` vs `7.72%`), lower Tables CER (`11.16%` vs `12.96%`), and lower Numeric Error (`5.72%` vs `5.87%`).
+> 3. **Two-Rung Escalation Tradeoff (`fast` W8 Rung 1 -> `near-exact` W16 Rung 2):** Rung 1 (`fast`) resolves `85.7%` (`6/7`) of escalations on `v5_holdout_150` without ever loading `near-exact` (`806 MB`). However, when a dense `14.5k`-char table (`9a3e3580dd0428be` on `english-gate-118`) finishes `eos` on `fast` with partial table truncation instead of looping, Rung 2 (`near-exact`) is not triggered (`14.49%` vs V4's `13.81%` direct-to-`near-exact`, while cutting Numeric Error from `4.18%` to `3.89%`).
+> 4. **Opt-In `routed-margin-floor`:** Exact 64-token Cauchy-Schwarz top-2 logit margin probing (`Route::margin64`) is computed at zero extra head passes on every adaptive routed attempt. On `tune86`, `--tune routed-margin-floor=3.0` sped throughput from `822.1 -> 830.5 p/h`, but without `--escalate` one degraded handwriting page looped on its `1536` W4 rerun (`35.43%` vs `35.21%` CER), so `routed-margin-floor` stays opt-in (`None` by default) while `margin64` telemetry ships on every routed attempt.
 
-## Summary of Capabilities Built
+---
+
+## Summary of V4 + V5 Capabilities Built
 
 1. **Unified Adaptive Pipeline API & One-Flag CLI**:
-   - `AdaptivePipeline` + `Runner::recognize_files_adaptive` (`src/runner/pipeline.rs`, re-exported from `src/lib.rs`).
-   - CLI: `falcon-ocr run --adaptive` automatically enables `--max-dimension adaptive`, `--crop-margins=24` (override with `--crop-margins=PAD` or `--no-crop-margins`), `--pipeline`, and host-aware `--batch-size auto`.
-2. **Host-Aware Resource Auto-Sizing (`--batch-size auto`)**:
-   - Cross-platform physical RAM detection (`cpu::total_memory_bytes`, `cpu::available_memory_bytes` in `src/cpu.rs` for Windows, Linux including cgroup v1/v2 container limits, and macOS `host_statistics64`).
-   - `auto::recommend_batch_size` (`src/auto/mod.rs`) picks `1..=4` when speculating (preserving draft slots inside the 8-row joint tree ceiling; up to `6` when `--speculate 0`) from physical/P-cores, SIMD width, model footprint, available RAM (preserving >= 20% / 512 MiB headroom plus `--escalate` reserve), and remaining input page count.
-   - Fixed batched speculative auto-tuner (`src/runner/batch/rows.rs`, `src/tune.rs`) to record verified `total_rows` and rank by `ms/row` when no exact row count is shared while keeping `TuneReport::median_ms` in `ms/step`.
-3. **W4 QAT v4 Multi-Resolution + Numeric/Table Polish (`research/qat/train_qat_v4_adaptive.py`)**:
-   - Warm-started from V3-Sparse `step_6000` for 2,500 steps (`20,000` page views, `accum=8`, `lr=1.2e-6`) across all 7 crop-first adaptive views (`1536`, `1536-safe`, `1280-safe`, `1280-aggr`, `1024-safe`, `1024-aggr`, `768-safe`) with `2.0x` numeric/table token weighting and `1.5x` numeric-page oversampling.
-   - Cut validation numeric/table flip rate across every tier (`mean_nf: 1.79% -> 1.60%`, `-10.6%` relative; `1536: 1.21% -> 1.03%`; `1280-safe: 1.43% -> 1.21%`; `768-safe: 2.63%` from `2.92%`).
-   - Packed model: `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`577 MB`, `load: 7 ms`).
-4. **W4-Native 6-Head GBDT + Free-Running Ensemble Router (`src/router/trees_w4.json`, `src/router/mod.rs`)**:
-   - Trained 6 binary GBDTs (`768_safe`, `1024_aggr`, `1024_safe`, `1280_aggr`, `1280_safe`, `1536_safe`, `379.5 KiB`, val AUCs `0.820–0.845` on `768`/`1024`) on 1,582 stratified pages from `D:\falcon-draft\router` using W4 v4 decode-flip (`<= 1.5%`) and numeric-flip (`<= 2.0%`) targets (`research/adaptive-pipeline/train_w4_router.py`).
-   - Ensembled with the free-running multi-resolution GBDTs (`src/router/trees.json`) + optical slide/density/clean-prose guards + crop-first margin trimming at `1536` (with `<16 px` short-side downscale tier promotion).
-   - Thresholds calibrated on `router-dev` (389 OmniDocBench pages, W8 `fast` multi-resolution sweeps: `20.16%` CER, `-0.73 pt` vs W8 `1536`, `26` regressions `>2 pt` vs `35` shipped `auto`).
-5. **Non-Blocking Safety-Net Re-Queue + Early Routed Loop Abort + `Mode::W4` Escalation**:
-   - Continuous batching (`src/runner/batch/schedule.rs`, `src/runner/batch/rows.rs`) re-queues safety-net reruns back into the active batch slot (`FinishOutcome::Rerun`) instead of stalling the remaining `b-1` slots at `b=1`.
-   - Adaptive routed attempts carrying a dense `1536` fallback use a uniform 128-token exact-cycle loop stop (`src/repetition.rs`) across single-page, pipelined, cohort, and batched execution before retrying uncropped/unpruned `1536`.
-   - `--escalate` supports `Mode::W4`, rereading remaining repetition stops at uncropped, unpruned `1536` dense in `near-exact`.
+   - `AdaptivePipeline` + `Runner::recognize_files_adaptive` ([src/runner/pipeline.rs](../../src/runner/pipeline.rs), re-exported from [src/lib.rs](../../src/lib.rs)).
+   - CLI: `falcon-ocr run --adaptive` automatically enables `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline`, and host-aware `--batch-size auto`.
+2. **Zero-Copy `BF16` Packed W4 Format (`577.4 MB -> 376.0 MB`, `-34.9%`)**:
+   - Added zero-copy `Dtype::BF16` support for `tok_embeddings.weight` and `output.weight` in `PackedFormat::MixedW4` across [src/head_screen.rs](../../src/head_screen.rs) (`HeadWeights::Bf16`, `ScreenedHead::build_bf16`), [src/model/packed.rs](../../src/model/packed.rs), [src/model/load.rs](../../src/model/load.rs), [src/draft_head.rs](../../src/draft_head.rs) (`EmbedRow`), and [src/auto/mod.rs](../../src/auto/mod.rs), while maintaining full backward compatibility with legacy FP32-head W4 files.
+3. **88-Matrix Sensitivity Verification & QAT v5 DAgger + Unlikelihood Polish**:
+   - [research/qat/sweep_matrix_sensitivity.py](../qat/sweep_matrix_sensitivity.py) swept all 88 transformer projections (`22 layers × 4 matrices`) with exact per-matrix `weight_modes[i]` quantization, proving **16 of the top 18 highest-efficiency W8 matrices in the entire network lie in `layers 5, 6, 7, 8`** (`v4_base` score `5.771` beat equal-budget swap `5.887` and `+6.1 MiB` `5.822`).
+   - [research/qat/train_qat_v5.py](../qat/train_qat_v5.py) trained from V4 Best on RTX 5090 with on-policy student-prefix scheduled sampling (`--dagger-prob 0.25 --dagger-mix 0.35`), multi-period cycle-unlikelihood loss (`--unlikelihood-w 0.15`), `2.5×` numeric/table token weighting, `2.0×` numeric + `1.8×` handwriting/degraded page oversampling, and `0.05×` `img_projector` adaptation. Step 1500 cut multi-tier validation numeric flip rate by another **`-10.7%` relative (`1.605% -> 1.433%`)** and beat V4 weights by **`-0.76 pt` GT CER (`-4.52 pt` on Tables)** on the untouched 150-page holdout.
+4. **30-Feature Layout/Table Free-Running W4 Router (`trees_w4.json` v4)**:
+   - Added 4 `<0.1 ms` structural projections (`col_gutter_valleys`, `h_rule_ratio`, `v_rule_ratio`, `row_cell_gaps`) bit-exact across [src/router/mod.rs](../../src/router/mod.rs) (`LAYOUT_FEATURES: [&str; 30]`) and [research/resolution-router/router_features.py](../resolution-router/router_features.py), keeping the base 26 `FEATURES` untouched.
+   - Trained [src/router/trees_w4.json](../../src/router/trees_w4.json) (`version: 4`, `325.8 KiB`) via [research/adaptive-pipeline/train_w4_router_v5.py](train_w4_router_v5.py) on `3,080` genuine free-running Rust W4 v5 decodes (`440 × 7` views, `0%` QAT overlap) with empirical percentile-calibrated table/multi-column density guards.
+5. **12-Row Speculative Batching, Exact `margin64` Probe & Two-Rung Escalation Ladder**:
+   - Decoupled cross-page `MAX_ROWS = 12` ([src/head_screen.rs](../../src/head_screen.rs), [src/quant/kv.rs](../../src/quant/kv.rs), [src/kernels/mod.rs](../../src/kernels/mod.rs)) from per-page `MAX_TREE = 8` ([src/draft_head.rs](../../src/draft_head.rs)), gating batch draft rows `9..=12` on `EXTRA_CHUNK_CONFIDENCE = 0.72` ([src/draft_head/tree.rs](../../src/draft_head/tree.rs)).
+   - Added exact Cauchy-Schwarz top-2 logit margin probing (`Route::margin64`, `FinishReason::LowConfidence`, `--tune routed-margin-floor=N`) over steps `1..=64` of adaptive routed attempts ([src/runner/generate.rs](../../src/runner/generate.rs)).
+   - Upgraded `--escalate` ([src/runner/escalate.rs](../../src/runner/escalate.rs), [src/book/resume.rs](../../src/book/resume.rs)) to a lazy two-rung ladder (`Mode::W4 -> Mode::Fast -> Mode::NearExact`), loading `near-exact` only if `fast` also loops.
+   - Trained multi-resolution EAGLE-3 drafters ([research/qat/train_eagle_v5.py](../qat/train_eagle_v5.py)) and benchmarked head-to-head on idle CPU (`100%` lossless token parity; `14.8 MB` 3-layer `C1_v1_gentle` remained fastest by `1.2 s` on `dev40`).
 
-## Post-Selection Benchmark Results (Idle CPU, `--adaptive` Auto-Sized `b=4`)
+---
 
-Raw JSONL artifacts live outside the repo under `E:\falcon-ocr-qat\adaptive-eval-v4-ensemble\`, `E:\falcon-ocr-qat\adaptive-eval-v4-final\`, `E:\falcon-ocr-qat\adaptive-eval-v2\`, and `E:\falcon-ocr-qat\adaptive-dev\`.
+## 1. Pre-Registered Single-Shot Held-Out Evaluation: `v5_holdout_150` (150 Untouched Pages)
 
-### 1. `english-gate-118` (Post-Selection — 118 pages)
+Manifest: `E:\falcon-ocr-qat\v5-hillclimb\splits\v5_holdout_150.txt` (`sha256: d2c72d3934d5b0da4eebe8e3604739abaf2db1a00f96dd929e36aac54c5b3092`), stratified across `Degraded`, `Formulas`, `Handwriting`, `Multi-Col`, `Ordinary`, `Tables`, and `Tiny Text` from `artifacts/corpus/{v2,v3}`. Zero runs were executed on this split prior to final frozen evaluation.
 
-| Configuration | GT CER | vs `near-exact` | Numeric Err | Loops | Slides | Formulas | Tiny Text | Mean In Tok | Wall Time | Throughput |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `near-exact` (`1536`) | `13.89%` | `0.00%` | `0.00%` | `0` | `7.54%` | `19.15%` | `23.25%` | `6,807` | `1,154.0 s` | `368.1 p/h` |
-| `fast` `b=4` (`1536`) | `13.91%` | `0.64%` | `0.40%` | `0` | `7.54%` | `19.11%` | `16.58%` | `6,807` | `659.5 s` | `644.1 p/h` |
-| `w4` v3 Dense (`1280`) | `14.89%` | `6.33%` | `7.29%` | `4` | `7.35%` | `19.16%` | `19.59%` | `3,798` | `369.0 s` | `1,151.2 p/h` |
-| `w4` v3 Safe (`1280`) | `15.50%` | `6.32%` | `6.60%` | `4` | `14.16%` | `19.50%` | `15.42%` | `2,906` | `329.5 s` | `1,289.2 p/h` |
-| `w4` v3 `--adaptive` (rule v2) | `15.20%` | `6.61%` | `6.27%` | `1` | `7.08%` | `19.54%` | `15.28%` | `2,968` | `350.8 s` | `1,210.9 p/h` |
-| `w4` v3 `--adaptive --escalate` | `14.33%` | `4.94%` | `4.58%` | `0` | `7.08%` | `19.54%` | `15.28%` | `2,968` | `399.4 s` | `1,063.6 p/h` |
-| `w4` v4 GBDT-only (ablation) | `15.15%` | `6.60%` | `10.20%` | `1` | `7.28%` | `19.57%` | `20.35%` | `2,391` | `290.5 s` | `1,462.3 p/h` |
-| **`w4` v4 Ensemble `--adaptive`** | **`13.92%`** | **`5.04%`** | **`5.87%`** | **`1`** | **`7.15%`** | **`18.62%`** | **`14.78%`** | `2,995` | `335.5 s` | **`1,266.2 p/h`** |
-| **`w4` v4 Ensemble `--adaptive --escalate`** | **`13.81%`** | **`4.29%`** | **`4.18%`** | **`0`** | **`7.15%`** | **`18.62%`** | **`14.78%`** | `2,995` | `376.5 s` | **`1,128.3 p/h`** |
+| Configuration | Model Size | GT CER | Norm CER | Median Page | GT Numeric Err | Loops | Tables | Multi-Col | Handwriting | Mean In Tok | Wall Time | Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `near-exact` (`1536` dense, `b=4`) | `806.4 MB` | `22.65%` | `21.83%` | `18.64%` | `47.31%` | `7` | `18.81%` | `16.70%` | `69.37%` | `6,478` | `1,523.7 s` | `354.4 p/h` |
+| `fast` (`1536` dense, `b=4`) | `637.8 MB` | `21.04%` | `20.05%` | `18.23%` | `32.86%` | `6` | `19.20%` | `16.80%` | `83.62%` | `6,478` | `908.4 s` | `594.4 p/h` |
+| `w4` V4 Weights (`--adaptive`) | `577.4 MB` | `21.43%` | `20.30%` | `19.80%` | `20.04%` | `9` | `23.03%` | `27.93%` | `84.79%` | `3,473` | `535.9 s` | **`1,007.6 p/h`** |
+| **`w4` V5 (`--adaptive`)** | **`376.0 MB`** | **`20.67%`** | **`20.03%`** | **`17.94%`** | `24.40%` | **`7`** | **`18.51%`** | **`26.46%`** | **`81.32%`** | `3,444` | `547.7 s` | **`986.0 p/h`** |
+| **`w4` V5 (`--adaptive --escalate`)** | **`376.0 MB`** | **`19.59%`** | **`18.91%`** | **`17.94%`** | **`18.87%`** | **`1`** | **`18.51%`** | **`24.98%`** | **`81.32%`** | `3,444` | `664.9 s` | **`812.2 p/h`** |
 
-Final ensemble mix on `english-gate-118`: `res={768: 2, 1024: 62, 1280: 24, 1536: 30}`, `prune={safe: 91, aggressive: 15, dense: 12}`, `safety_net=1`, `escalated=1`.
+- **Pure QAT v5 + BF16 Weight Gain (`V4 Weights -> V5` under identical V5 router):** **`-0.76 pt` GT CER** (`21.43% -> 20.67%`, saving `3,174` character edits), **`-1.86 pt` Median Page CER** (`19.80% -> 17.94%`), **`-4.52 pt` Tables CER** (`23.03% -> 18.51%`), **`-3.47 pt` Handwriting CER**, **`-1.47 pt` Multi-Col CER**, `9 -> 7` loops, and **`-34.9%` smaller packed file (`376.0 MB`)**.
+- **Two-Rung Escalation Efficiency (`w4` V5 `--adaptive --escalate`):** Beats `near-exact` by **`-3.06 pt` GT CER** (`19.59%` vs `22.65%`) and `fast` by **`-1.45 pt`** at **`812.2 p/h` (`2.29×` `near-exact`)**, cutting loops from `7 -> 1` (`0.67%`). Note that uncropped `1536` `near-exact` and `fast` suffer `length` runaway on 2 bordered degraded pages (`acb9530787d464d6`, `3ae00f1496cda3ff`), inflating their raw GT CER and GT numeric error (`47.31%` / `32.86%`). Out of `7` escalated pages in V5, **`6/7` (`85.7%`) resolved cleanly at Rung 1 (`fast` W8)** and only `1/150` (`0.67%`) required Rung 2 (`near-exact` W16).
+- Routing mix on `v5_holdout_150`: `res={768: 1, 1024: 64, 1280: 50, 1536: 35}`, `prune={safe: 120, dense: 22, aggressive: 8}`, `safety_net=14`, `escalated=7` (`6` `fast`, `1` `near-exact`).
 
-### 2. `v3_stress_30` (Post-Selection Extreme Stress Set — 30 pages)
+---
 
-| Configuration | GT CER | vs `near-exact` | Numeric Err | Loops | Formulas | Handwriting | Multi-Col | Wall Time | Throughput |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `near-exact` (`1536`) | `38.73%` | `0.00%` | `0.00%` | `5` | `8.99%` | `49.34%` | `28.28%` | — | `~348 p/h` |
-| `fast` `b=4` (`1536`) | `38.52%` | `3.97%` | `4.04%` | `5` | `10.81%` | `40.87%` | `28.01%` | — | `~600 p/h` |
-| `w4` v3 Dense (`1280`) | `46.51%` | `23.26%` | `18.04%` | `6` | `16.50%` | `44.67%` | `76.22%` | `136.5 s` | `791.2 p/h` |
-| `w4` v3 Safe (`1280`) | `47.40%` | `24.37%` | `21.50%` | `6` | `15.52%` | `60.35%` | `81.30%` | `125.9 s` | `857.8 p/h` |
-| `w4` v3 `--adaptive` (rule v2) | `39.22%` | `11.85%` | `8.99%` | `4` | `11.69%` | `50.17%` | `24.76%` | `126.3 s` | `855.1 p/h` |
-| `w4` v3 `--adaptive --escalate` | `38.62%` | `9.18%` | `4.31%` | `3` | `8.88%` | `50.17%` | `24.76%` | `188.9 s` | `571.7 p/h` |
-| **`w4` v4 Ensemble `--adaptive`** | `46.18%` | `23.23%` | `15.27%` | `6` | `16.00%` | `57.62%` | `73.55%` | `117.9 s` | **`916.0 p/h`** |
-| **`w4` v4 Ensemble `--adaptive --escalate`** | **`36.94%`** | **`8.81%`** | **`3.14%`** | **`3`** | **`8.91%`** | **`36.87%`** | **`15.73%`** | `216.7 s` | `498.4 p/h` |
+## 2. Historical & Post-Selection Suites (Idle CPU, `--adaptive` Auto-Sized `b=4`)
 
-Final ensemble mix on `v3_stress_30`: `res={1024: 10, 1280: 7, 1536: 13}`, `prune={safe: 25, dense: 4, aggressive: 1}`, `safety_net=7`, `escalated=6`.
+Raw JSONL artifacts and timing metadata live under `E:\falcon-ocr-qat\v5-hillclimb\final-eval\` (`summary.json`) alongside V4 references in `E:\falcon-ocr-qat\adaptive-eval-v4-ensemble\`.
 
-### 3. `dev40` (Stratified `router-dev-v1` Calibration Set — 40 pages)
+### 2.1 `english-gate-118` (118 pages)
 
-| Configuration | GT CER | Loops | Mean In Tok | Wall Time | Throughput |
-|---|---:|---:|---:|---:|---:|
-| `w4` v3 Dense `1536` (`--pipeline`) | `38.88%` | `2` | `6,698` | `181.0 s` | `795.6 p/h` |
-| `w4` v3 `--adaptive` (rule v2) | `38.83%` | `1` | `3,420` | `126.6 s` | `1,137.4 p/h` |
-| `w4` v4 GBDT `--adaptive` | **`36.22%`** | `2` | `3,248` | `127.1 s` | `1,133.0 p/h` |
+| Configuration | GT CER | Norm CER | Median Page | vs `near-exact` | Numeric Err | Loops | Slides | Tables | Tiny Text | Mean In Tok | Wall Time | Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `near-exact` (`1536`) | `13.89%` | — | — | `0.00%` | `0.00%` | `0` | `7.54%` | — | `23.25%` | `6,807` | `1,154.0 s` | `368.1 p/h` |
+| `fast` `b=4` (`1536`) | `13.91%` | — | — | `0.64%` | `0.40%` | `0` | `7.54%` | — | `16.58%` | `6,807` | `659.5 s` | `644.1 p/h` |
+| `w4` v3 Dense (`1280`) | `14.89%` | — | — | `6.33%` | `7.29%` | `4` | `7.35%` | — | `19.59%` | `3,798` | `369.0 s` | `1,151.2 p/h` |
+| `w4` v4 Ensemble `--adaptive` | **`13.92%`** | **`13.50%`** | `7.72%` | **`5.04%`** | `5.87%` | `1` | `7.15%` | `12.96%` | `14.78%` | `2,995` | `335.5 s` | `1,266.2 p/h` |
+| `w4` v4 Ensemble `--adaptive --escalate` | **`13.81%`** | **`13.40%`** | `7.72%` | **`4.29%`** | `4.18%` | `0` | `7.15%` | `12.62%` | `14.78%` | `2,995` | `376.5 s` | `1,128.3 p/h` |
+| **`w4` v5 `--adaptive` (QAT-disjoint router)** | `14.15%` | `13.52%` | **`7.66%`** | `5.77%` | **`5.72%`** | `1` | **`7.12%`** | **`11.16%`** | **`14.15%`** | **`2,967`** | **`319.2 s`** | **`1,330.7 p/h`** |
+| **`w4` v5 `--adaptive --escalate` (2-rung)** | `14.49%` | `13.86%` | **`7.66%`** | `4.80%` | **`3.89%`** | `0` | **`7.12%`** | `12.26%` | **`14.15%`** | **`2,967`** | **`366.7 s`** | **`1,158.6 p/h`** |
+
+V5 routing mix on `english-gate-118`: `res={768: 1, 1024: 64, 1280: 33, 1536: 20}`, `prune={safe: 97, dense: 17, aggressive: 4}`, `safety_net=1`, `escalated=1` (`1/1` resolved at Rung 1 `fast`, `near-exact` never loaded).
+
+### 2.2 `v3_stress_30` (Extreme Multi-Domain Stress Set — 30 pages)
+
+| Configuration | GT CER | Norm CER | Median Page | vs `near-exact` | Numeric Err | Loops | Formulas | Handwriting | Tables | Multi-Col | Wall Time | Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `near-exact` (`1536`) | `38.73%` | — | — | `0.00%` | `0.00%` | `5` | `8.99%` | `49.34%` | — | `28.28%` | `310.4 s` | `348.0 p/h` |
+| `fast` `b=4` (`1536`) | `38.52%` | — | — | `3.97%` | `4.04%` | `5` | `10.81%` | `40.87%` | — | `28.01%` | `180.2 s` | `599.4 p/h` |
+| `w4` v4 Ensemble `--adaptive` | `46.18%` | `44.46%` | `23.38%` | `23.23%` | `15.27%` | `6` | `16.00%` | `57.62%` | `22.73%` | `73.55%` | `117.9 s` | **`916.0 p/h`** |
+| `w4` v4 Ensemble `--adaptive --escalate` | **`36.94%`** | **`34.99%`** | `21.85%` | `8.81%` | `3.14%` | **`3`** | **`8.91%`** | **`36.87%`** | `22.73%` | **`15.73%`** | `216.7 s` | `498.4 p/h` |
+| **`w4` v5 `--adaptive`** | `47.96%` | `46.21%` | **`22.12%`** | `24.01%` | **`14.64%`** | `7` | `16.34%` | **`47.74%`** | `31.35%` | `76.71%` | `124.1 s` | `870.5 p/h` |
+| **`w4` v5 `--adaptive --escalate` (2-rung)** | `37.81%` | `35.85%` | **`21.29%`** | **`6.41%`** | **`2.61%`** | `4` | `9.20%` | `47.74%` | **`20.40%`** | `21.70%` | `230.5 s` | `468.5 p/h` |
+
+V5 routing mix on `v3_stress_30`: `res={1024: 10, 1280: 14, 1536: 6}`, `prune={safe: 27, dense: 2, aggressive: 1}`, `safety_net=8`, `escalated=7` (`3` resolved at Rung 1 `fast`, `4` escalated to Rung 2 `near-exact`). Both `w4` v4 and `w4` v5 `--adaptive --escalate` beat `near-exact` (`38.73%`) and `fast` (`38.52%`) in GT CER and Numeric Error (`2.61%` vs `4.04%`).
+
+### 2.3 Calibration Suites: `dev40` (40 pages) & `tune86` (86 pages)
+
+| Suite / Configuration | GT CER | Norm CER | Loops | Mean In Tok | Wall Time | Throughput |
+|---|---:|---:|---:|---:|---:|---:|
+| `dev40` — `w4` v3 Dense `1536` (`--pipeline`) | `38.88%` | — | `2` | `6,698` | `181.0 s` | `795.6 p/h` |
+| `dev40` — `w4` v4 GBDT `--adaptive` | `36.22%` | `35.79%` | `2` | `3,248` | `127.1 s` | `1,133.0 p/h` |
+| `dev40` — **`w4` v5 `--adaptive`** | `39.03%` | `38.45%` | `2` | `3,376` | **`123.9 s`** | **`1,162.7 p/h`** |
+| `dev40` — **`w4` v5 `--adaptive --escalate`** | **`30.90%`** | **`30.08%`** | **`0`** | `3,376` | `236.7 s` | `608.4 p/h` |
+| `tune86` — **`w4` v5 `--adaptive`** | `35.21%` | `34.66%` | `8` | `3,450` | `376.6 s` | `822.1 p/h` |
+| `tune86` — **`w4` v5 `--adaptive --escalate`** | **`27.16%`** | **`26.46%`** | **`3`** | `3,450` | `619.2 s` | `500.0 p/h` |

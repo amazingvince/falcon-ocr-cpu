@@ -172,8 +172,14 @@ fn draft_step_profile() {
         .map(|&(_, kv, window)| {
             let mut st = DraftState::new(options(kv, window));
             for _ in 0..1500 {
-                head.push_rows(&mut st, &[42], |_| &features, |_| &embedding, simd)
-                    .unwrap();
+                head.push_rows(
+                    &mut st,
+                    &[42],
+                    |_| &features,
+                    &|_, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding),
+                    simd,
+                )
+                .unwrap();
             }
             st
         })
@@ -226,13 +232,26 @@ fn draft_step_profile() {
         st.buf.qkv.resize(QKV, 0.1);
         time(&format!("attention {label}"), 300, &mut || attend(st, 1500, simd));
         time(&format!("draft step {label}"), 300, &mut || {
-            head.draft(st, 1, |_| &embedding, &mut drafted, simd).unwrap()
+            head.draft(
+                st,
+                1,
+                &|_, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding),
+                &mut drafted,
+                simd,
+            )
+            .unwrap()
         });
     }
     let mut st2 = DraftState::new(options(DraftKv::F32, 0));
     time("feed one position", 300, &mut || {
-        head.push_rows(&mut st2, &[42], |_| &features, |_| &embedding, simd)
-            .unwrap()
+        head.push_rows(
+            &mut st2,
+            &[42],
+            |_| &features,
+            &|_, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding),
+            simd,
+        )
+        .unwrap()
     });
 }
 
@@ -258,7 +277,8 @@ fn matches_the_pytorch_chain() {
     let bytes = std::fs::read("artifacts/model/model.safetensors").unwrap();
     let tensors = SafeTensors::deserialize(&bytes).unwrap();
     let embedding = tensor_f32(&tensors, "tok_embeddings.weight", &[65536, DIM]).unwrap();
-    let embed = |t: u32| &embedding[t as usize * DIM..(t as usize + 1) * DIM];
+    let embed =
+        |t: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding[t as usize * DIM..(t as usize + 1) * DIM]);
     let simd = Simd::Auto;
     let expected: Vec<(u32, f64)> = fixture["chain"]
         .as_array()
@@ -273,11 +293,11 @@ fn matches_the_pytorch_chain() {
     for kv in [DraftKv::F32, DraftKv::Q8] {
         let mut st = DraftState::new(options(kv, 0));
         let row = |i: usize| &features[i * 3 * DIM..(i + 1) * 3 * DIM];
-        head.push_rows(&mut st, &tokens[..4], row, embed, simd).unwrap();
-        head.push_rows(&mut st, &tokens[4..], |r| row(4 + r), embed, simd)
+        head.push_rows(&mut st, &tokens[..4], row, &embed, simd).unwrap();
+        head.push_rows(&mut st, &tokens[4..], |r| row(4 + r), &embed, simd)
             .unwrap();
         let mut out = Vec::new();
-        head.draft(&mut st, 4, embed, &mut out, simd).unwrap();
+        head.draft(&mut st, 4, &embed, &mut out, simd).unwrap();
         assert_eq!(out.len(), expected.len(), "chain length ({kv:?} keys and values)");
         for (j, (&drafted, &(token, margin))) in out.iter().zip(&expected).enumerate() {
             if drafted != token {
@@ -337,14 +357,15 @@ fn draft_head_validation_rejects_bad_vocab_and_layers() {
     let mut st = DraftState::new(options(DraftKv::F32, 0));
     let nan_features = vec![f32::NAN; 3 * DIM];
     let emb = vec![1.0_f32; DIM];
-    head.push_rows(&mut st, &[1], |_| &nan_features, |_| &emb, Simd::Scalar)
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
+    head.push_rows(&mut st, &[1], |_| &nan_features, &copy_emb, Simd::Scalar)
         .unwrap();
     let mut drafted = Vec::new();
-    head.draft(&mut st, 4, |_| &emb, &mut drafted, Simd::Scalar).unwrap();
+    head.draft(&mut st, 4, &copy_emb, &mut drafted, Simd::Scalar).unwrap();
     assert!(drafted.is_empty(), "NaN logits must not draft tokens");
 
     let mut tree = DraftTree::default();
-    head.draft_tree(&mut st, 7, 7, |_| &emb, &mut tree, Simd::Scalar)
+    head.draft_tree(&mut st, 7, 7, &copy_emb, &mut tree, Simd::Scalar)
         .unwrap();
     assert_eq!(tree.drafted(), 0, "NaN logits must not draft a tree");
 }
@@ -374,13 +395,15 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
     let mut st = DraftState::new(opt);
     let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
     let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
-    head.push_rows(&mut st, &[101], |_| &features, |_| &emb, Simd::Auto)
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
+    head.push_rows(&mut st, &[101], |_| &features, &copy_emb, Simd::Auto)
         .unwrap();
 
     let mut chain = Vec::new();
-    head.draft(&mut st, 4, |_| &emb, &mut chain, Simd::Auto).unwrap();
+    head.draft(&mut st, 4, &copy_emb, &mut chain, Simd::Auto).unwrap();
     let mut tree = DraftTree::default();
-    head.draft_tree(&mut st, 7, 4, |_| &emb, &mut tree, Simd::Auto).unwrap();
+    head.draft_tree(&mut st, 7, 4, &copy_emb, &mut tree, Simd::Auto)
+        .unwrap();
     assert_eq!(tree.len, 8, "confidence=0 should fill the full 8-node tree");
     assert_eq!(tree.tokens[1], chain[0], "highest-probability root child matches chain");
     assert_eq!(tree.mask[0], 1);
@@ -395,17 +418,19 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
 
     let features2: Vec<f32> = (0..3 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
     let emb2: Vec<f32> = (0..DIM).map(|i| ((i * 11 + 3) % 29) as f32 * 0.04 - 0.5).collect();
+    let copy_emb2 = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb2);
+    let copy_both = |t: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(if t == 101 { &emb } else { &emb2 });
     let mut s1 = DraftState::new(opt);
     let mut s2 = DraftState::new(opt);
-    head.push_rows(&mut s1, &[101], |_| &features, |_| &emb, Simd::Auto)
+    head.push_rows(&mut s1, &[101], |_| &features, &copy_emb, Simd::Auto)
         .unwrap();
-    head.push_rows(&mut s2, &[102], |_| &features2, |_| &emb2, Simd::Auto)
+    head.push_rows(&mut s2, &[102], |_| &features2, &copy_emb2, Simd::Auto)
         .unwrap();
     let mut t1_ref = DraftTree::default();
     let mut t2_ref = DraftTree::default();
-    head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+    head.draft_tree(&mut s1, 3, 3, &copy_emb, &mut t1_ref, Simd::Auto)
         .unwrap();
-    head.draft_tree(&mut s2, 3, 3, |_| &emb2, &mut t2_ref, Simd::Auto)
+    head.draft_tree(&mut s2, 3, 3, &copy_emb2, &mut t2_ref, Simd::Auto)
         .unwrap();
 
     let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
@@ -415,7 +440,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
         &mut b_states,
         &toks,
         |p, _| if p == 0 { &features } else { &features2 },
-        |t| if t == 101 { &emb } else { &emb2 },
+        &copy_both,
         &mut work,
         Simd::Auto,
     )
@@ -428,7 +453,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
         &[3, 3],
         &[3, 3],
         6,
-        |t| if t == 101 { &emb } else { &emb2 },
+        &copy_both,
         &mut b_trees,
         Simd::Auto,
     )
@@ -467,15 +492,16 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
     let f1: Vec<f32> = (0..4 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
     let f2: Vec<f32> = (0..4 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
     let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
     let mut s1 = DraftState::new(opt);
     let mut s2 = DraftState::new(opt);
-    head.push_rows(&mut s1, &[101], |_| &f1, |_| &emb, Simd::Auto).unwrap();
-    head.push_rows(&mut s2, &[102], |_| &f2, |_| &emb, Simd::Auto).unwrap();
+    head.push_rows(&mut s1, &[101], |_| &f1, &copy_emb, Simd::Auto).unwrap();
+    head.push_rows(&mut s2, &[102], |_| &f2, &copy_emb, Simd::Auto).unwrap();
     let mut t1_ref = DraftTree::default();
     let mut t2_ref = DraftTree::default();
-    head.draft_tree(&mut s1, 3, 3, |_| &emb, &mut t1_ref, Simd::Auto)
+    head.draft_tree(&mut s1, 3, 3, &copy_emb, &mut t1_ref, Simd::Auto)
         .unwrap();
-    head.draft_tree(&mut s2, 3, 3, |_| &emb, &mut t2_ref, Simd::Auto)
+    head.draft_tree(&mut s2, 3, 3, &copy_emb, &mut t2_ref, Simd::Auto)
         .unwrap();
 
     let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
@@ -485,7 +511,7 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
         &mut b_states,
         &toks,
         |p, _| if p == 0 { &f1 } else { &f2 },
-        |_| &emb,
+        &copy_emb,
         &mut work,
         Simd::Auto,
     )
@@ -498,7 +524,7 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
         &[3, 3],
         &[3, 3],
         6,
-        |_| &emb,
+        &copy_emb,
         &mut b_trees,
         Simd::Auto,
     )
@@ -558,7 +584,7 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
         let embs: Vec<Vec<f32>> = (0..24)
             .map(|v| (0..DIM).map(|i| ((i * (v + 7) + 3) % 37) as f32 * 0.03 - 0.5).collect())
             .collect();
-        let emb_of = |t: u32| &embs[(t - 200) as usize][..];
+        let emb_of = |t: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&embs[(t - 200) as usize]);
 
         for kv_mode in [DraftKv::F32, DraftKv::Q8] {
             for simd in [Simd::Scalar, Simd::Avx2, Simd::Neon, Simd::Auto]
@@ -572,7 +598,7 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
                         &mut singles[p],
                         &toks[p],
                         |r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
-                        emb_of,
+                        &emb_of,
                         simd,
                     )
                     .unwrap();
@@ -586,7 +612,7 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
                     &mut batched,
                     &tok_refs,
                     |p, r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
-                    emb_of,
+                    &emb_of,
                     &mut work,
                     simd,
                 )
@@ -863,6 +889,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
     let f1: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
     let f2: Vec<f32> = (0..3 * DIM).map(|i| ((i * 19 + 5) % 37) as f32 * 0.03 - 0.5).collect();
     let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
 
     let mut states = [DraftState::new(opt), DraftState::new(opt)];
     let mut work = BatchDraftScratch::default();
@@ -870,7 +897,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         &mut states,
         &[&[101], &[102]],
         |p, _| if p == 0 { &f1 } else { &f2 },
-        |_| &emb,
+        &copy_emb,
         &mut work,
         Simd::Auto,
     )
@@ -885,7 +912,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         &[3, 3],
         &[3, 3],
         1,
-        |_| &emb,
+        &copy_emb,
         &mut trees,
         Simd::Auto,
     )
@@ -904,7 +931,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         &[3, 3],
         &[3, 3],
         4,
-        |_| &emb,
+        &copy_emb,
         &mut trees,
         Simd::Auto,
     )
@@ -912,4 +939,95 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
     assert_eq!(trees[0].drafted(), 0);
     assert_eq!((states[0].skip, states[0].failures), (1, 1));
     assert!(trees[1].drafted() > 0);
+}
+
+#[test]
+fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
+    let q_const = |o: usize, i: usize, val: f32| {
+        let w = vec![val; o * i];
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head_low = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q_const(DIM, 3 * DIM, 0.0),
+        qkv: q_const(QKV, 2 * DIM, 0.0),
+        o: q_const(DIM, HEADS * HEAD_DIM, 0.0),
+        w13: q_const(2 * FFN, DIM, 0.0),
+        w2: q_const(DIM, FFN, 0.0),
+        head: Head::Dense(q_const(16, DIM, 0.0)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+    };
+    let mut opt = options(DraftKv::Q8, 8);
+    opt.confidence = 0.05;
+    let f_zero = vec![0.0_f32; 3 * DIM];
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.fill(0.0);
+
+    // 4 pages with uniform logits (p = 1/16 = 0.0625 >= 0.05, < 0.72):
+    // Phase A places 4 depth-1 roots (4 + 4 = 8 total rows), and the 0.72
+    // tail gate prevents expanding into rows 9..=12.
+    let mut states: Vec<DraftState> = (0..4).map(|_| DraftState::new(opt)).collect();
+    let mut work = BatchDraftScratch::default();
+    let tok_refs: [&[u32]; 4] = [&[100]; 4];
+    head_low
+        .push_rows_batch(&mut states, &tok_refs, |_, _| &f_zero, &copy_emb, &mut work, Simd::Auto)
+        .unwrap();
+    head_low.draft_roots_batch(&states, &mut work, Simd::Auto).unwrap();
+    let mut trees = [
+        DraftTree::default(),
+        DraftTree::default(),
+        DraftTree::default(),
+        DraftTree::default(),
+    ];
+    head_low
+        .draft_trees_global_batch(
+            &mut states,
+            &mut work,
+            &[7; 4],
+            &[7; 4],
+            8,
+            &copy_emb,
+            &mut trees,
+            Simd::Auto,
+        )
+        .unwrap();
+    let total_drafted_low: usize = trees.iter().map(DraftTree::drafted).sum();
+    assert_eq!(total_drafted_low, 4);
+
+    // Now build a peaked head (token 0 logit >> others -> prob > 0.99 >= 0.72):
+    // 4 pages with global_budget = 8 expand past 8 rows to fill all 12 rows.
+    let mut head_w = vec![0.0_f32; 16 * DIM];
+    head_w[..DIM].fill(0.5);
+    let mut head_high = head_low;
+    head_high.fc = q_const(DIM, 3 * DIM, 0.05);
+    head_high.head = Head::Dense(QuantLinear::quantize(&head_w, 16, DIM, GROUP).unwrap());
+    let f_pos = vec![1.0_f32; 3 * DIM];
+    let mut states_hi: Vec<DraftState> = (0..4).map(|_| DraftState::new(opt)).collect();
+    head_high
+        .push_rows_batch(
+            &mut states_hi,
+            &tok_refs,
+            |_, _| &f_pos,
+            &copy_emb,
+            &mut work,
+            Simd::Auto,
+        )
+        .unwrap();
+    head_high.draft_roots_batch(&states_hi, &mut work, Simd::Auto).unwrap();
+    head_high
+        .draft_trees_global_batch(
+            &mut states_hi,
+            &mut work,
+            &[7; 4],
+            &[7; 4],
+            8,
+            &copy_emb,
+            &mut trees,
+            Simd::Auto,
+        )
+        .unwrap();
+    let total_drafted_hi: usize = trees.iter().map(DraftTree::drafted).sum();
+    assert_eq!(total_drafted_hi, 8);
+    assert!(trees.iter().all(|t| t.len <= super::MAX_TREE));
 }

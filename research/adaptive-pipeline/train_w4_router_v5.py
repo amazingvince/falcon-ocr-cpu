@@ -1,0 +1,790 @@
+#!/usr/bin/env python3
+"""Train the W4-native 6-head 30-feature adaptive router (`src/router/trees_w4.json`)
+using free-running Rust `falcon-ocr --mode w4` sweeps.
+
+Reproduces `RoutePolicy::Adaptive` (`src/runner/mod.rs` + `src/router/mod.rs`)
+100% identically:
+  - Step A (Resumable feature cache): resizes each page in source mode at
+    `CAP = 1536` (`min_dimension=64, max_dimension=1536`), converts to RGB, and
+    extracts the exact 30 `LAYOUT_FEATURES` via `router_features.extract_layout`
+    on the uncropped capped page (matching `route_adaptive_with_crop` calling
+    `layout_statistics(page)` on `&capped`). Also precomputes `margin_box(pad=24)`
+    on `&capped` and caches cropped PNGs for crop-first tiers.
+  - Step B (Resumable free-running Rust tier sweep): executes `falcon-ocr.exe`
+    (`--mode w4 --batch-size auto run --pipeline`) across all 7 adaptive views:
+      * `1536_dense`: uncropped, `--max-dimension 1536`
+      * `1536_safe`:  24px crop-first at 1536 + `--prune-patches safe`
+      * `1280_safe`:  24px crop-first at 1536 -> 1280 + `--prune-patches safe`
+      * `1280_aggr`:  24px crop-first at 1536 -> 1280 + `--prune-patches aggressive`
+      * `1024_safe`:  24px crop-first at 1536 -> 1024 + `--prune-patches safe`
+      * `1024_aggr`:  24px crop-first at 1536 -> 1024 + `--prune-patches aggressive`
+      * `768_safe`:   24px crop-first at 1536 -> 768 + `--prune-patches safe`
+    applying `promote_tier_for_min_patch_side` and exact crop-first ordering.
+  - Step C (Labeling & 6-head GBDT fitting): labels each candidate tier `ok = 1`
+    iff it avoids repetition loops (unless `1536_dense` also looped), keeps CER
+    within `--cer-tol` (against `ground-truth.txt` when present alongside the
+    image, else against `1536_dense`), and keeps numeric-token Levenshtein error
+    vs `1536_dense` within `--num-tol` when `1536_dense` has >= 3 numeric tokens.
+    Fits 6 `HistGradientBoostingClassifier` models, reports 85/15 validation AUC,
+    asserts bit-exact `raw_score` parity against `clf._raw_predict`, and exports
+    version-4 `src/router/trees_w4.json`.
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import concurrent.futures
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
+
+CAP = 1536
+LAYOUT_FEATURES_EXPECTED = [
+    "width", "height", "aspect", "megapixels", "gray_mean", "gray_std", "ink", "dark", "saturation",
+    "edge", "row_coverage", "lines", "line_height", "line_height_p10", "line_gap", "line_height_px",
+    "col_gaps", "col_coverage", "ink_rows_std", "small_blobs",
+    "loss_1024", "loss_768", "lossy_ink_1024", "lossy_ink_768", "ink_edge_ratio", "laplacian",
+    "col_gutter_valleys", "h_rule_ratio", "v_rule_ratio", "row_cell_gaps",
+]
+
+# Ordered from cheapest (highest throughput) to most expensive:
+TIERS: tuple[tuple[str, int, bool, str], ...] = (
+    ("768_safe", 768, True, "safe"),
+    ("1024_aggr", 1024, True, "aggressive"),
+    ("1024_safe", 1024, True, "safe"),
+    ("1280_aggr", 1280, True, "aggressive"),
+    ("1280_safe", 1280, True, "safe"),
+    ("1536_safe", 1536, True, "safe"),
+)
+TIER_NAMES = [t[0] for t in TIERS]
+ALL_VIEWS: tuple[tuple[str, int, bool, str | None], ...] = (
+    ("1536_dense", 1536, False, None),
+    *TIERS,
+)
+
+NUM_PAT = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def to_cli_arg(p: str | pathlib.Path, is_windows_exe: bool) -> str:
+    """Format a path argument for `falcon-ocr` (converts `/mnt/<d>/...` to `<D>:\\...` when invoking `.exe` from WSL)."""
+    s = str(p)
+    if is_windows_exe and os.name != "nt" and len(s) > 6 and s.startswith("/mnt/") and s[5].isalpha() and s[6] == "/":
+        drive = s[5].upper()
+        return f"{drive}:\\" + s[7:].replace("/", "\\")
+    return s
+
+
+def resolve_host_path(raw: str | pathlib.Path, repo_root: pathlib.Path = ROOT) -> pathlib.Path:
+    """Resolve Windows, WSL (`/mnt/<drive>/...`), or repo-relative paths for the active OS."""
+    s = str(raw).strip()
+    if os.name == "nt":
+        if len(s) > 7 and s.startswith("/mnt/") and s[5].isalpha() and s[6] == "/":
+            drive = s[5].upper()
+            s = f"{drive}:\\" + s[7:].replace("/", "\\")
+    else:
+        if len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"):
+            drive = s[0].lower()
+            s = f"/mnt/{drive}/" + s[3:].replace("\\", "/")
+    p = pathlib.Path(s)
+    if not p.is_absolute():
+        p = repo_root / p
+    return p
+
+
+def _stable_cache_key(pid: str, path: pathlib.Path) -> str:
+    """Deterministic filesystem-safe cache key per page."""
+    digest = hashlib.sha1(f"{pid}\0{path}".encode("utf-8")).hexdigest()[:16]
+    stem = re.sub(r"[^A-Za-z0-9._-]+", "_", pid).strip("_")[:48]
+    return f"{stem}_{digest}" if stem else digest
+
+
+def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = ROOT) -> list[dict[str, Any]]:
+    """Load deduplicated page entries (`id`, `path`, `cache_key`) from `.txt`, `.json`, or `.jsonl`."""
+    pages: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    used_ids: set[str] = set()
+
+    def add_entry(raw_path: str, raw_id: str | None) -> None:
+        resolved = resolve_host_path(raw_path, repo_root)
+        norm_key = str(resolved).lower() if os.name == "nt" else str(resolved)
+        if norm_key in seen_paths:
+            return
+        seen_paths.add(norm_key)
+        if raw_id:
+            pid = str(raw_id)
+        elif resolved.name in {"canonical-rgb.png", "source.png", "source.jpg", "source.jpeg"}:
+            pid = resolved.parent.name
+        else:
+            pid = f"{resolved.parent.name}/{resolved.name}"
+        if pid in used_ids:
+            pid = f"{pid}#{hashlib.sha1(norm_key.encode('utf-8')).hexdigest()[:8]}"
+        used_ids.add(pid)
+        pages.append({
+            "id": pid,
+            "path": resolved,
+            "cache_key": _stable_cache_key(pid, resolved),
+        })
+
+    for lp in list_paths:
+        lp_resolved = resolve_host_path(lp, repo_root)
+        text = lp_resolved.read_text(encoding="utf-8-sig").strip()
+        if not text:
+            continue
+        suffix = lp_resolved.suffix.lower()
+        if suffix == ".json":
+            payload = json.loads(text)
+            rows = payload["pages"] if isinstance(payload, dict) and "pages" in payload else payload
+            for row in rows:
+                if isinstance(row, dict):
+                    p_val = row.get("path") or row.get("canonical_path") or row.get("source_path")
+                    if p_val:
+                        add_entry(str(p_val), row.get("id"))
+                elif isinstance(row, str) and row.strip():
+                    add_entry(row.strip(), None)
+        elif suffix == ".jsonl":
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                p_val = row.get("path") or row.get("canonical_path") or row.get("source_path")
+                if p_val:
+                    add_entry(str(p_val), row.get("id"))
+        else:
+            for line in text.splitlines():
+                raw = line.strip()
+                if not raw or raw.startswith("#"):
+                    continue
+                add_entry(raw, None)
+    return pages
+
+
+def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
+    """Match Rust `router::promote_tier_for_min_patch_side` exactly."""
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if long_side <= chosen or short_side == 0:
+        return chosen
+    for tier in (768, 1024, 1280, CAP):
+        if tier < chosen:
+            continue
+        if long_side <= tier:
+            return tier
+        scaled_short = max(1, int(round(short_side * (tier / float(long_side)))))
+        if scaled_short >= 16:
+            return tier
+    return CAP
+
+
+def _extract_one_page(task: tuple[str, str, str, str]) -> dict[str, Any]:
+    """Worker: compute 30 LAYOUT_FEATURES on capped (1536) RGB page + optional 24px margin crop."""
+    pid, img_path_str, cache_key, crop_dir_str = task
+    from PIL import Image
+    from research.qat.crop_views import margin_box
+    from router_features import capped_page, extract_layout
+
+    capped_rgb = capped_page(img_path_str)
+    feats = extract_layout(capped_rgb)
+    h, w = capped_rgb.shape[:2]
+    pil_capped = Image.fromarray(capped_rgb, mode="RGB")
+    box = margin_box(pil_capped, pad=24)
+    crop_path_str: str | None = None
+    crop_dims: list[int] | None = None
+    if box is not None:
+        crop_path = pathlib.Path(crop_dir_str) / f"{cache_key}.png"
+        crop_img = pil_capped.crop(box)
+        if not crop_path.exists():
+            tmp_path = crop_path.with_suffix(".tmp.png")
+            crop_img.save(tmp_path, format="PNG")
+            tmp_path.replace(crop_path)
+        crop_path_str = str(crop_path)
+        crop_dims = [crop_img.width, crop_img.height]
+    return {
+        "id": pid,
+        "path": img_path_str,
+        "cache_key": cache_key,
+        "capped_dims": [int(w), int(h)],
+        "crop_box": list(box) if box is not None else None,
+        "crop_dims": crop_dims,
+        "crop_path": crop_path_str,
+        "features": [float(v) for v in feats],
+    }
+
+
+def step_a_feature_cache(
+    pages: list[dict[str, Any]],
+    work_dir: pathlib.Path,
+    workers: int,
+) -> dict[str, dict[str, Any]]:
+    """Step A: resumable 30-feature extraction + 1536 margin-crop PNG cache."""
+    import numpy as np
+    from router_features import LAYOUT_FEATURES
+
+    assert list(LAYOUT_FEATURES) == LAYOUT_FEATURES_EXPECTED, (
+        f"router_features.LAYOUT_FEATURES mismatch: {LAYOUT_FEATURES}"
+    )
+
+    cache_jsonl = work_dir / "features_v5.jsonl"
+    crop_dir = work_dir / "cropped_cache"
+    crop_dir.mkdir(parents=True, exist_ok=True)
+
+    cached: dict[str, dict[str, Any]] = {}
+    if cache_jsonl.exists():
+        for line in cache_jsonl.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            feats = rec.get("features")
+            if isinstance(feats, list) and len(feats) == 30 and np.isfinite(feats).all():
+                if rec.get("crop_box") is not None:
+                    cp = rec.get("crop_path")
+                    if not cp or not pathlib.Path(cp).exists():
+                        continue
+                cached[rec["id"]] = rec
+
+    todo = [p for p in pages if p["id"] not in cached]
+    print(f"[step-a] total={len(pages)} cached={len(cached)} todo={len(todo)}", flush=True)
+
+    if todo:
+        tasks = [
+            (p["id"], str(p["path"]), p["cache_key"], str(crop_dir))
+            for p in todo
+        ]
+        t0 = time.time()
+        with cache_jsonl.open("a", encoding="utf-8") as fout:
+            if workers <= 1:
+                iterator = map(_extract_one_page, tasks)
+                for idx, rec in enumerate(iterator, 1):
+                    cached[rec["id"]] = rec
+                    fout.write(json.dumps(rec) + "\n")
+                    if idx % 50 == 0 or idx == len(tasks):
+                        fout.flush()
+                        rate = idx / max(time.time() - t0, 1e-6)
+                        print(f"[step-a] {idx}/{len(tasks)} ({rate:.1f} pages/s)", flush=True)
+            else:
+                with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                    for idx, rec in enumerate(pool.map(_extract_one_page, tasks, chunksize=8), 1):
+                        cached[rec["id"]] = rec
+                        fout.write(json.dumps(rec) + "\n")
+                        if idx % 50 == 0 or idx == len(tasks):
+                            fout.flush()
+                            rate = idx / max(time.time() - t0, 1e-6)
+                            print(f"[step-a] {idx}/{len(tasks)} ({rate:.1f} pages/s)", flush=True)
+    return cached
+
+
+def _load_tier_records(
+    tiers_dir: pathlib.Path,
+    view_name: str,
+    input_path_to_pid: dict[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Load all existing JSONL records for `view_name` (primary + subgroup files)."""
+    records_by_pid: dict[str, dict[str, Any]] = {}
+    candidates = sorted(
+        p for p in tiers_dir.glob(f"{view_name}*.jsonl")
+        if p.name == f"{view_name}.jsonl" or p.name.startswith(f"{view_name}.")
+    )
+    for jsonl_path in candidates:
+        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            raw_path = rec.get("path")
+            if not raw_path:
+                continue
+            key = raw_path.lower() if os.name == "nt" else raw_path
+            pid = input_path_to_pid.get(key)
+            if pid is None:
+                norm_key = str(resolve_host_path(raw_path)).lower() if os.name == "nt" else str(resolve_host_path(raw_path))
+                pid = input_path_to_pid.get(norm_key)
+            if pid is not None:
+                records_by_pid[pid] = rec
+    return records_by_pid
+
+
+def step_b_rust_sweep(
+    pages: list[dict[str, Any]],
+    feat_cache: dict[str, dict[str, Any]],
+    binary: pathlib.Path,
+    model_dir: pathlib.Path,
+    work_dir: pathlib.Path,
+    max_new_tokens: int,
+    batch_size: str,
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Step B: resumable free-running `falcon-ocr --mode w4` sweep across all 7 adaptive views."""
+    tiers_dir = work_dir / "tiers"
+    lists_dir = work_dir / "lists"
+    tiers_dir.mkdir(parents=True, exist_ok=True)
+    lists_dir.mkdir(parents=True, exist_ok=True)
+
+    # Map both original paths and cached crop paths back to page IDs.
+    input_path_to_pid: dict[str, str] = {}
+    for p in pages:
+        pid = p["id"]
+        orig_s = str(p["path"])
+        input_path_to_pid[orig_s.lower() if os.name == "nt" else orig_s] = pid
+        fc = feat_cache.get(pid)
+        if fc and fc.get("crop_path"):
+            cp_s = str(fc["crop_path"])
+            input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
+
+    all_records: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for view_name, dim, crop_first, prune_mode in ALL_VIEWS:
+        done_by_pid = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
+        todo_pages = [p for p in pages if p["id"] not in done_by_pid and p["id"] in feat_cache]
+        print(
+            f"[step-b] view={view_name:11s} total={len(pages)} done={len(done_by_pid)} todo={len(todo_pages)}",
+            flush=True,
+        )
+
+        if todo_pages:
+            if not binary.exists():
+                raise FileNotFoundError(f"falcon-ocr binary not found: {binary}")
+            if not model_dir.exists():
+                raise FileNotFoundError(f"model directory not found: {model_dir}")
+
+            # Group todo pages by exact effective Rust flags so every page matches
+            # `RoutePolicy::Adaptive` (`plan_route` + `recognize_first_with_crop`) bit-for-bit.
+            groups: dict[tuple[int, int, bool], list[str]] = defaultdict(list)
+            for p in todo_pages:
+                fc = feat_cache[p["id"]]
+                if not crop_first:
+                    groups[(dim, 64, False)].append(str(p["path"]))
+                    continue
+
+                crop_path = fc.get("crop_path")
+                if crop_path is not None:
+                    cw, ch = fc["crop_dims"]
+                    eff_dim = promote_tier_for_min_patch_side(dim, cw, ch)
+                    # `plan_route` skips `first_resize_rgb` when `max(cw, ch) <= eff_dim`;
+                    # passing `--min-dimension 16` prevents upscaling narrow cropped strips.
+                    min_dim = 16 if (max(cw, ch) <= eff_dim and min(cw, ch) < 64) else 64
+                    groups[(eff_dim, min_dim, False)].append(str(crop_path))
+                else:
+                    cap_w, cap_h = fc["capped_dims"]
+                    eff_dim = promote_tier_for_min_patch_side(dim, cap_w, cap_h)
+                    groups[(eff_dim, 64, True)].append(str(p["path"]))
+
+            # Primary subgroup writes directly to `<view_name>.jsonl`; auxiliary subgroups
+            # (uncropped fallback or promoted dimensions) write to `<view_name>.<tag>.jsonl`
+            # so `--resume` never sees mismatched flag warnings.
+            primary_key = (dim, 64, False) if crop_first else (dim, 64, False)
+            for (eff_dim, min_dim, use_crop_flag), group_paths in sorted(groups.items()):
+                if (eff_dim, min_dim, use_crop_flag) == primary_key:
+                    out_jsonl = tiers_dir / f"{view_name}.jsonl"
+                    list_file = lists_dir / f"{view_name}_todo.txt"
+                else:
+                    tag = f"d{eff_dim}_m{min_dim}_{'crop24' if use_crop_flag else 'precrop'}"
+                    out_jsonl = tiers_dir / f"{view_name}.{tag}.jsonl"
+                    list_file = lists_dir / f"{view_name}_{tag}_todo.txt"
+
+                win_exe = str(binary).lower().endswith(".exe")
+                cli_group_paths = [to_cli_arg(gp, win_exe) for gp in group_paths]
+                list_file.write_text("\n".join(cli_group_paths) + "\n", encoding="utf-8")
+                cmd = [
+                    str(binary),
+                    "--model", to_cli_arg(model_dir, win_exe),
+                    "--mode", "w4",
+                    "--batch-size", str(batch_size),
+                    "run",
+                    "--list", to_cli_arg(list_file, win_exe),
+                    "--pipeline",
+                    "--max-new-tokens", str(max_new_tokens),
+                    "--min-dimension", str(min_dim),
+                    "--max-dimension", str(eff_dim),
+                    "--output", to_cli_arg(out_jsonl, win_exe),
+                    "--resume",
+                    "--keep-going",
+                    "--progress",
+                ]
+                if use_crop_flag:
+                    cmd.append("--crop-margins=24")
+                if prune_mode is not None:
+                    cmd.extend(["--prune-patches", prune_mode])
+
+                print(f"[step-b] running {view_name} ({len(group_paths)} pages): {' '.join(cmd)}", flush=True)
+                proc = subprocess.run(cmd, check=False)
+                after = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
+                missing_after = [
+                    p["id"] for p in todo_pages
+                    if p["id"] not in after
+                    and (str(feat_cache[p["id"]].get("crop_path") or p["path"]) in set(group_paths))
+                ]
+                if proc.returncode != 0 and missing_after:
+                    raise RuntimeError(
+                        f"falcon-ocr exited with code {proc.returncode} on {view_name} "
+                        f"with {len(missing_after)} unrecorded pages"
+                    )
+                if proc.returncode != 0:
+                    print(
+                        f"[step-b] warning: falcon-ocr exited {proc.returncode} on {view_name} "
+                        f"(likely per-page --keep-going error); all pages recorded",
+                        flush=True,
+                    )
+
+            done_by_pid = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
+
+        all_records[view_name] = done_by_pid
+    return all_records
+
+
+def _levenshtein(a: str | list[str], b: str | list[str]) -> int:
+    """Compute exact Levenshtein edit distance (using `rapidfuzz` when available)."""
+    try:
+        from rapidfuzz.distance import Levenshtein
+        return int(Levenshtein.distance(a, b))
+    except ImportError:
+        if len(a) < len(b):
+            a, b = b, a
+        if not b:
+            return len(a)
+        prev = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            curr = [i]
+            for j, cb in enumerate(b, 1):
+                cost = 0 if ca == cb else 1
+                curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+            prev = curr
+        return prev[-1]
+
+
+def _norm_ws(text: str) -> str:
+    """NFC-normalize and collapse whitespace runs so indentation/newline formatting noise does not corrupt labels."""
+    import unicodedata
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
+def compute_tier_labels(
+    pages: list[dict[str, Any]],
+    feat_cache: dict[str, dict[str, Any]],
+    sweep_records: dict[str, dict[str, dict[str, Any]]],
+    cer_tol: float,
+    num_tol: float,
+) -> tuple[list[str], dict[str, dict[str, dict[str, Any]]]]:
+    """Step C (part 1): label every page and tier against `1536_dense` and optional `ground-truth.txt`."""
+    dense_recs = sweep_records.get("1536_dense", {})
+    valid_ids: list[str] = []
+    labels: dict[str, dict[str, dict[str, Any]]] = {}
+
+    for p in pages:
+        pid = p["id"]
+        if pid not in feat_cache:
+            continue
+        d_rec = dense_recs.get(pid)
+        if not d_rec or "error" in d_rec or "text" not in d_rec:
+            continue
+        if any(pid not in sweep_records.get(t, {}) for t in TIER_NAMES):
+            continue
+
+        dense_text = _norm_ws(str(d_rec["text"]))
+        if len(dense_text) < 10 and int(d_rec.get("output_tokens", 0)) < 5:
+            continue
+        dense_finish = str(d_rec.get("finish_reason", ""))
+        dense_nums = NUM_PAT.findall(dense_text)
+
+        gt_path = pathlib.Path(p["path"]).with_name("ground-truth.txt")
+        gt_text: str | None = None
+        dense_gt_cer: float | None = None
+        if gt_path.exists():
+            gt_raw = _norm_ws(gt_path.read_text(encoding="utf-8-sig"))
+            if gt_raw:
+                gt_text = gt_raw
+                dense_gt_cer = _levenshtein(dense_text, gt_text) / max(1, len(gt_text))
+
+        page_tiers: dict[str, dict[str, Any]] = {}
+        for tier_name in TIER_NAMES:
+            t_rec = sweep_records[tier_name][pid]
+            if "error" in t_rec or "text" not in t_rec:
+                page_tiers[tier_name] = {
+                    "ok": 0,
+                    "finish_reason": "error",
+                    "cer": 1.0,
+                    "num_err": 1.0,
+                }
+                continue
+
+            tier_text = _norm_ws(str(t_rec["text"]))
+            tier_finish = str(t_rec.get("finish_reason", ""))
+            stop_ok = (tier_finish != "repetition") or (dense_finish == "repetition")
+
+            if gt_text is not None and dense_gt_cer is not None:
+                tier_gt_cer = _levenshtein(tier_text, gt_text) / max(1, len(gt_text))
+                cer_metric = tier_gt_cer - dense_gt_cer
+                cer_ok = tier_gt_cer <= dense_gt_cer + cer_tol
+            else:
+                cer_vs_dense = _levenshtein(tier_text, dense_text) / max(1, len(dense_text))
+                cer_metric = cer_vs_dense
+                cer_ok = cer_vs_dense <= cer_tol
+
+            if len(dense_nums) >= 3:
+                tier_nums = NUM_PAT.findall(tier_text)
+                num_err = _levenshtein(tier_nums, dense_nums) / len(dense_nums)
+                num_ok = num_err <= num_tol
+            else:
+                num_err = 0.0
+                num_ok = True
+
+            ok = 1 if (stop_ok and cer_ok and num_ok) else 0
+            page_tiers[tier_name] = {
+                "ok": ok,
+                "stop_ok": stop_ok,
+                "cer_ok": cer_ok,
+                "num_ok": num_ok,
+                "has_gt": gt_text is not None,
+                "cer_metric": float(cer_metric),
+                "num_err": float(num_err),
+                "finish_reason": tier_finish,
+            }
+
+        valid_ids.append(pid)
+        labels[pid] = page_tiers
+
+    return valid_ids, labels
+
+
+def fit_and_export_models(
+    ids: list[str],
+    feat_cache: dict[str, dict[str, Any]],
+    labels: dict[str, dict[str, dict[str, Any]]],
+    export_path: pathlib.Path,
+    work_dir: pathlib.Path,
+    cer_tol: float,
+    num_tol: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Step C (part 2): fit 6 GBDTs on the 30 `LAYOUT_FEATURES`, verify raw_score parity, and export v4 JSON."""
+    import numpy as np
+    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.metrics import roc_auc_score
+    from router_features import LAYOUT_FEATURES
+    from train_trees import export, raw_score
+
+    if not ids:
+        raise RuntimeError("No labeled pages available to fit W4 v5 router models.")
+
+    labels_out = work_dir / "w4_v5_labels.jsonl"
+    with labels_out.open("w", encoding="utf-8") as fout:
+        for pid in ids:
+            fout.write(json.dumps({"id": pid, "tiers": labels[pid]}) + "\n")
+
+    X = np.asarray([feat_cache[pid]["features"] for pid in ids], dtype=np.float64)
+    assert X.shape == (len(ids), 30), f"Expected (N, 30), got {X.shape}"
+    assert np.isfinite(X).all(), "Non-finite values in LAYOUT_FEATURES matrix"
+
+    print(
+        f"[step-c] fitting 6 W4 v5 GBDTs on {len(ids)} pages x 30 LAYOUT_FEATURES "
+        f"(cer_tol={cer_tol}, num_tol={num_tol})",
+        flush=True,
+    )
+
+    n_val = max(1, int(0.15 * len(ids)))
+    perm = np.random.RandomState(seed).permutation(len(ids))
+    va_idx, tr_idx = perm[:n_val], perm[n_val:]
+    min_leaf = min(20, max(1, len(ids) // 10))
+
+    exported: dict[str, dict[str, Any]] = {}
+    for name in TIER_NAMES:
+        y = np.array([labels[pid][name]["ok"] for pid in ids], dtype=np.int32)
+        n_pos = int((y == 1).sum())
+        n_neg = int((y == 0).sum())
+
+        if n_pos == 0 or n_neg == 0:
+            # Degenerate constant target (e.g., 100% ok on 1536_safe or tiny synthetic fixture).
+            const_logit = 10.0 if n_pos == len(y) else -10.0
+            exp = {"baseline": const_logit, "trees": [[[0.0]]]}
+            exported[name] = exp
+            print(
+                f"  {name:10s}: ok={100 * y.mean():5.1f}%  val_AUC=  N/A  "
+                f"(constant class -> single-leaf baseline={const_logit:+.1f})",
+                flush=True,
+            )
+            continue
+
+        tr_y = y[tr_idx]
+        va_y = y[va_idx]
+        if len(set(tr_y.tolist())) > 1 and len(set(va_y.tolist())) > 1:
+            tr_min_class = min(int((tr_y == 0).sum()), int((tr_y == 1).sum()))
+            use_es_val = len(tr_idx) >= 100 and tr_min_class >= 10
+            clf_val = HistGradientBoostingClassifier(
+                max_iter=250,
+                learning_rate=0.05,
+                max_leaf_nodes=20,
+                min_samples_leaf=min(min_leaf, max(1, len(tr_idx) // 4)),
+                early_stopping=use_es_val,
+                random_state=seed,
+            ).fit(X[tr_idx], tr_y)
+            auc_str = f"{roc_auc_score(va_y, clf_val.predict_proba(X[va_idx])[:, 1]):.3f}"
+        else:
+            auc_str = "0.500"
+
+        min_class = min(n_pos, n_neg)
+        use_es = len(ids) >= 100 and min_class >= 10
+        clf = HistGradientBoostingClassifier(
+            max_iter=250,
+            learning_rate=0.05,
+            max_leaf_nodes=20,
+            min_samples_leaf=min_leaf,
+            early_stopping=use_es,
+            random_state=seed,
+        ).fit(X, y)
+        exp = export(clf)
+
+        for i in range(min(64, len(X))):
+            got = raw_score(exp, list(X[i]))
+            expected = float(clf._raw_predict(X[i : i + 1])[0, 0])
+            assert got == expected, f"raw_score parity mismatch on {name} row {i}: {got} != {expected}"
+
+        exported[name] = exp
+        print(
+            f"  {name:10s}: ok={100 * y.mean():5.1f}%  val_AUC={auc_str}  "
+            f"trees={clf.n_iter_:3d}  nodes={sum(len(t) for t in exp['trees']):4d}",
+            flush=True,
+        )
+
+    payload = {
+        "version": 4,
+        "cap": CAP,
+        "features": list(LAYOUT_FEATURES),
+        "tiers": TIER_NAMES,
+        "models": exported,
+    }
+    export_path.parent.mkdir(parents=True, exist_ok=True)
+    export_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    print(
+        f"[step-c] exported {export_path} ({export_path.stat().st_size / 1024:.1f} KiB)",
+        flush=True,
+    )
+    return payload
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Create CLI argument parser for the free-running W4 v5 30-feature router trainer."""
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument(
+        "--binary",
+        type=pathlib.Path,
+        default=ROOT / "target" / "release" / "falcon-ocr.exe",
+        help="Path to the compiled falcon-ocr binary",
+    )
+    ap.add_argument(
+        "--model-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(r"E:\falcon-ocr-qat\v5-hillclimb\packed"),
+        help="Directory holding the packed W4 model and tokenizer",
+    )
+    ap.add_argument(
+        "--pages-list",
+        type=pathlib.Path,
+        action="append",
+        required=True,
+        help="Repeatable .txt, .json, or .jsonl list of router training pages",
+    )
+    ap.add_argument(
+        "--work-dir",
+        type=pathlib.Path,
+        default=pathlib.Path(r"E:\falcon-ocr-qat\v5-hillclimb\router-v5"),
+        help="Resumable working directory for feature cache, cropped PNGs, and tier JSONLs",
+    )
+    ap.add_argument(
+        "--export",
+        type=pathlib.Path,
+        default=ROOT / "src" / "router" / "trees_w4.json",
+        help="Output path for the exported version-4 W4 router JSON",
+    )
+    ap.add_argument("--max-pages", type=int, default=0, help="Optional stratified cap on total pages (0 = all)")
+    ap.add_argument("--max-new-tokens", type=int, default=1536, help="Output token budget per tier sweep")
+    ap.add_argument("--cer-tol", type=float, default=0.015, help="Max allowed CER increase vs 1536_dense / GT")
+    ap.add_argument("--num-tol", type=float, default=0.015, help="Max allowed numeric-token Levenshtein error vs 1536_dense")
+    ap.add_argument("--batch-size", type=str, default="auto", help="Batch size passed to `falcon-ocr --batch-size`")
+    ap.add_argument("--workers", type=int, default=min(8, os.cpu_count() or 4), help="Parallel workers for Step A")
+    ap.add_argument("--seed", type=int, default=20261201, help="Random seed for validation split and GBDTs")
+    return ap
+
+
+def main() -> None:
+    """Run Steps A, B, and C end-to-end with full resumability."""
+    ap = build_arg_parser()
+    args = ap.parse_args()
+
+    work_dir = resolve_host_path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    binary = resolve_host_path(args.binary)
+    model_dir = resolve_host_path(args.model_dir)
+    export_path = resolve_host_path(args.export)
+
+    pages = load_pages_list(args.pages_list)
+    if not pages:
+        raise ValueError("No pages loaded from --pages-list")
+    if args.max_pages > 0 and len(pages) > args.max_pages:
+        import random
+        by_src: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for p in pages:
+            src = p["id"].split("/")[0] if "/" in p["id"] else "corpus"
+            by_src[src].append(p)
+        rng = random.Random(args.seed)
+        for grp in by_src.values():
+            rng.shuffle(grp)
+        sampled: list[dict[str, Any]] = []
+        while len(sampled) < args.max_pages:
+            progressed = False
+            for src in sorted(by_src):
+                if by_src[src]:
+                    sampled.append(by_src[src].pop())
+                    progressed = True
+                    if len(sampled) >= args.max_pages:
+                        break
+            if not progressed:
+                break
+        pages = sampled
+        print(f"[router-v5] stratified sample selected {len(pages)} disjoint pages", flush=True)
+
+    feat_cache = step_a_feature_cache(pages, work_dir, max(1, args.workers))
+    sweep_records = step_b_rust_sweep(
+        pages=pages,
+        feat_cache=feat_cache,
+        binary=binary,
+        model_dir=model_dir,
+        work_dir=work_dir,
+        max_new_tokens=args.max_new_tokens,
+        batch_size=args.batch_size,
+    )
+    ids, labels = compute_tier_labels(
+        pages=pages,
+        feat_cache=feat_cache,
+        sweep_records=sweep_records,
+        cer_tol=args.cer_tol,
+        num_tol=args.num_tol,
+    )
+    fit_and_export_models(
+        ids=ids,
+        feat_cache=feat_cache,
+        labels=labels,
+        export_path=export_path,
+        work_dir=work_dir,
+        cer_tol=args.cer_tol,
+        num_tol=args.num_tol,
+        seed=args.seed,
+    )
+
+
+if __name__ == "__main__":
+    main()

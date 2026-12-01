@@ -398,7 +398,7 @@ pub fn linear(input: &[f32], rows: usize, in_dim: usize, weight: &[f32], out_dim
 /// [`linear`] with an explicit GEMV vector implementation.
 ///
 /// `Scalar` also selects a scalar matrix multiplication for numerical debugging.
-/// AVX2/AVX-512 selection controls batches of up to eight rows; larger calls
+/// AVX2/AVX-512 selection controls batches of up to 12 rows; larger calls
 /// use `gemm`, which independently selects supported matrix instructions.
 pub fn linear_with_simd(
     input: &[f32],
@@ -420,7 +420,7 @@ pub fn linear_with_simd(
         out.fill(0.0);
         return;
     }
-    if rows <= 8 {
+    if rows <= 12 {
         if rows > 1
             && let Some(dot_rows) = dot_rows_kernel(simd)
         {
@@ -432,7 +432,7 @@ pub fn linear_with_simd(
                 let start = b * block;
                 let end = (start + block).min(out_dim);
                 let out_ptr = shared.ptr();
-                let mut values = [0.0_f32; 8];
+                let mut values = [0.0_f32; 12];
                 for channel in start..end {
                     dot_rows(
                         input,
@@ -617,7 +617,7 @@ pub(crate) fn squared_relu_glu(gate: f32, up: f32) -> f32 {
 }
 
 /// `linear_with_simd` into interleaved `[gate, up]` channels followed by
-/// `squared_relu_gate`, fused for 1..=8 rows. Each gated value uses the same
+/// `squared_relu_gate`, fused for 1..=12 rows. Each gated value uses the same
 /// per-channel dot product and gate expression as the unfused pair, so the
 /// result is bit-identical while one parallel region replaces two and the
 /// `2 * ffn_dim` intermediate is never written. Returns `false` (and writes
@@ -634,7 +634,7 @@ pub fn linear_glu_with_simd(
     assert_eq!(input.len(), elements(rows, in_dim), "GLU input shape");
     assert_eq!(weight.len(), elements(elements(ffn_dim, 2), in_dim), "GLU weight shape");
     assert_eq!(gated.len(), elements(rows, ffn_dim), "GLU output shape");
-    if rows == 0 || rows > 8 || in_dim == 0 {
+    if rows == 0 || rows > 12 || in_dim == 0 {
         return false;
     }
     if rows > 1
@@ -646,7 +646,7 @@ pub fn linear_glu_with_simd(
             let start = b * block;
             let end = (start + block).min(ffn_dim);
             let out_ptr = shared.ptr();
-            let (mut gates, mut ups) = ([0.0_f32; 8], [0.0_f32; 8]);
+            let (mut gates, mut ups) = ([0.0_f32; 12], [0.0_f32; 12]);
             for channel in start..end {
                 dot_rows(
                     input,
@@ -695,9 +695,9 @@ pub fn linear_glu_with_simd(
 
 /// Dot product of equally sized FP32 slices.
 pub(crate) type Dot = fn(&[f32], &[f32]) -> f32;
-/// Dot product of `rows <= 8` strided FP32 rows with one weight row, bitwise
+/// Dot product of `rows <= 12` strided FP32 rows with one weight row, bitwise
 /// identical to [`Dot`] per row.
-type DotRows = fn(&[f32], usize, usize, &[f32], &mut [f32; 8]);
+type DotRows = fn(&[f32], usize, usize, &[f32], &mut [f32; 12]);
 /// Add a scalar multiple of an FP32 slice to an equally sized slice.
 pub(crate) type Axpy = fn(f32, &[f32], &mut [f32]);
 
@@ -721,8 +721,14 @@ fn dot_rows_kernel(simd: Simd) -> Option<DotRows> {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn dot_rows_chunked<S: crate::simd::Simd>(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
-    debug_assert!(rows <= 8);
+unsafe fn dot_rows_chunked<S: crate::simd::Simd>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    b: &[f32],
+    out: &mut [f32; 12],
+) {
+    debug_assert!(rows <= 12);
     let mut r = 0;
     unsafe {
         while r < rows {
@@ -802,9 +808,9 @@ mod x86 {
     /// Multi-row FP32 dot product under AVX2/FMA (up to 3 rows per pass).
     ///
     /// # Safety
-    /// AVX2 and FMA must be available; `rows <= 8`.
+    /// AVX2 and FMA must be available; `rows <= 12`.
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn dot_rows_avx2(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
+    pub(super) unsafe fn dot_rows_avx2(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 12]) {
         unsafe { super::dot_rows_chunked::<crate::simd::Avx2>(x, stride, rows, b, out) }
     }
 
@@ -812,11 +818,11 @@ mod x86 {
     /// YMM registers), bitwise identical to `dot_avx2` per row.
     ///
     /// # Safety
-    /// AVX2, FMA, AVX-512F and AVX-512VL must be available; `rows <= 8`.
+    /// AVX2, FMA, AVX-512F and AVX-512VL must be available; `rows <= 12`.
     #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
-    pub(super) unsafe fn dot_rows_avx512vl(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
+    pub(super) unsafe fn dot_rows_avx512vl(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 12]) {
         use crate::simd::{Avx2, dot_rows};
-        debug_assert!(rows <= 8);
+        debug_assert!(rows <= 12);
         let mut r = 0;
         unsafe {
             while r < rows {

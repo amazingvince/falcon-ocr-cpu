@@ -371,3 +371,23 @@ All drafters were trained and evaluated on `step_6000_w4_mixed.safetensors` with
   - Target checkpoints: `E:\falcon-ocr-qat\v2-mixed-w4w8-1536\best_w4_mixed.safetensors` (`V2`), `E:\falcon-ocr-qat\v3-sparse-full-1ep\step_6000_w4_mixed.safetensors` (`Full-6000`)
   - Prepacked W4 drafters: `E:\falcon-ocr-qat\eagle-lab-combos\C1_v1_gentle\best-draft-head-w4.safetensors` (`3-layer`, `14.8 MB`), `E:\falcon-ocr-qat\eagle-champion-4feat-25k\best-draft-head-w4.safetensors` (`4-layer`, `15.1 MB`)
   - Benchmark summary JSON: `E:\falcon-ocr-qat\final-eval-v3sparse-eagle\summary.json`
+
+---
+
+## 9. V5 End-to-End Hillclimb: 88-Matrix Sweep, DAgger + Unlikelihood QAT v5, BF16 Packing & Single-Shot Holdout (2026-12-01)
+
+Full end-to-end details and tables are recorded in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md). Key QAT, drafter, and packing outcomes (`E:\falcon-ocr-qat\v5-hillclimb\`):
+
+1. **88-Matrix Mixed-Precision Sensitivity Sweep ([sweep_matrix_sensitivity.py](sweep_matrix_sensitivity.py)):**
+   - Fixed per-matrix `weight_modes[i]` propagation in [train_qat_v3_sparse.py](train_qat_v3_sparse.py) and evaluated single-matrix W8 promotion across all `22 × 4 = 88` transformer projections on RTX 5090 (`E:\falcon-ocr-qat\v5-hillclimb\qat-v5\matrix_sensitivity.json`).
+   - **16 of the top 18 highest-efficiency W8 projections in the network belong to `layers 5, 6, 7, 8`**, confirming `w8_layers = 5,6,7,8` (`score = 5.771`) outperforms equal-budget output-projection swaps (`5.887`) and `+6.1 MiB` (`5.822`) / `+9.5 MiB` (`5.851`) expansions.
+2. **QAT v5 DAgger + Multi-Period Unlikelihood + Table/Numeric Polish ([train_qat_v5.py](train_qat_v5.py)):**
+   - Trained 2,500 steps (`20,000` multi-res views across all 7 adaptive tiers) on RTX 5090 from V4 Best with student-prefix scheduled sampling (`--dagger-prob 0.25 --dagger-mix 0.35`), periodic cycle unlikelihood (`--unlikelihood-w 0.15`), `2.5×` numeric/table token boost, and `0.05×` `img_projector` LR.
+   - Step 1500 (`best_w4_mixed.safetensors`) lowered validation `score` (`5.693 -> 5.610`) and cut multi-tier numeric/table flip rate by another **`-10.7%` relative (`1.605% -> 1.433%`)**.
+   - Packed with zero-copy `BF16` `tok_embeddings` + `output` (`E:\falcon-ocr-qat\v5-hillclimb\packed\falcon-ocr-v1.5-int4-qat-g32.safetensors`, **`376.0 MB`**, `-34.9%` vs V4's `577.4 MB`).
+3. **Multi-Resolution EAGLE-3 v5 Refresh ([train_eagle_v5.py](train_eagle_v5.py)):**
+   - Trained `12,000`-page (`self_feed=0.25`) and `4,000`-page (`self_feed=0.0`) 7-view drafters against QAT v5 Step 1500; live `b=4` CPU verification on `dev40` confirmed `100%` bit-exact output tokens across `C1_v1_gentle`, `eagle-v5-12k`, and `CHAMP_4feat_25k`, with `14.8 MB` `C1_v1_gentle` (`141.33 s`) fastest by `1.24 s`.
+4. **Pre-Registered Single-Shot Untouched Holdout (`v5_holdout_150`, 150 pages):**
+   - Under the identical frozen V5 adaptive pipeline, **QAT v5 + BF16 (`376.0 MB`) beat V4 weights (`577.4 MB`) by `-0.76 pt` GT CER (`21.43% -> 20.67%`)**, **`-1.86 pt` Median Page CER (`19.80% -> 17.94%`)**, and **`-4.52 pt` on Tables (`23.03% -> 18.51%`)** at `986.0 p/h`.
+   - With two-rung `--adaptive --escalate` (`w4 -> fast -> near-exact`), V5 achieved **`19.59%` GT CER** (`1` loop out of `150` pages, **`812.2 p/h`**), resolving `6/7` (`85.7%`) escalations at Rung 1 (`fast`) without loading `near-exact`.
+

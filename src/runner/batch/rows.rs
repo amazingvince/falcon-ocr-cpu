@@ -9,7 +9,7 @@ use super::{
         DecodeTeam, Decoder, OcrResult, Prefilled, Runner, Timings,
         cohort::{BatchInput, Planned, PreparedPage},
         generate::{Generation, Page},
-        select, validate_prepared_bounds,
+        select_with_margin, validate_prepared_bounds,
     },
     feed::{Alone, Feed},
     schedule::{Engine, FinishOutcome},
@@ -85,10 +85,13 @@ pub(super) struct Rows<'r, F> {
     /// Each page's row while it decodes.
     rows: Vec<Option<Row>>,
     batch: BatchWorkspace,
-    /// Scratch of one step: the fed tokens, the sessions, the selections.
+    /// Scratch of one step: the fed tokens, the sessions, the selections,
+    /// optional margins, and per-row probe flags.
     tokens: Vec<u32>,
     indices: Vec<usize>,
     selected: Vec<u32>,
+    margins: Vec<Option<f32>>,
+    probe_rows: Vec<bool>,
     /// The result of the page that ran alone.
     alone: Option<(usize, OcrResult)>,
     /// Persistent decode team held across consecutive joint decode steps and
@@ -160,6 +163,8 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             tokens: Vec::with_capacity(rows),
             indices: Vec::with_capacity(rows),
             selected: Vec::with_capacity(rows),
+            margins: Vec::with_capacity(rows),
+            probe_rows: Vec::with_capacity(rows),
             alone: None,
             team: None,
             draft_batch,
@@ -213,7 +218,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             }
             let rows_ref = &self.rows;
             let sessions_ref = &self.sessions;
-            let model = &runner.model;
+            let model = &*runner.model;
             let draft_batch = &mut self.draft_batch;
             let states = &mut taken[..feed_count];
             let slices = &tok_slices[..feed_count];
@@ -226,7 +231,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
                         let fed_row = row.spec.as_ref().unwrap().fed_rows[r];
                         sessions_ref[sess_idx[p]].features().expect("captured").row(fed_row)
                     },
-                    |t| model.embedding_row(t),
+                    model,
                     draft_batch,
                     simd,
                 )
@@ -241,7 +246,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
                             let fed_row = row.spec.as_ref().unwrap().fed_rows[r];
                             sessions_ref[sess_idx[p]].features().expect("captured").row(fed_row)
                         },
-                        |t| model.embedding_row(t),
+                        model,
                         draft_batch,
                         simd,
                     )
@@ -454,7 +459,10 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 if let Some(spec) = row.spec.as_mut() {
                     let rem_budget = row.generation.max_new_tokens.saturating_sub(row.generation.len() + 1);
                     let rem_cache = session.remaining_capacity().saturating_sub(1);
-                    let page_cap_nodes = max_draft.min(rem_cache).min(remaining_extra);
+                    let page_cap_nodes = max_draft
+                        .min(crate::draft_head::MAX_TREE - 1)
+                        .min(rem_cache)
+                        .min(remaining_extra);
                     let page_cap_depth = rem_budget.min(page_cap_nodes);
                     spec.draft_buf.clear();
                     spec.tree.clear();
@@ -512,14 +520,14 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 let root_res = h.draft_roots_batch(&taken_states[..root_count], &mut self.draft_batch, simd);
                 let expand_res = match root_res {
                     Ok(()) => {
-                        let model = &runner.model;
+                        let model = &*runner.model;
                         h.draft_trees_global_batch(
                             &mut taken_states[..root_count],
                             &mut self.draft_batch,
                             &root_max_nodes[..root_count],
                             &root_max_depth[..root_count],
                             remaining_extra,
-                            |t| model.embedding_row(t),
+                            model,
                             &mut taken_trees[..root_count],
                             simd,
                         )
@@ -535,9 +543,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             }
 
             // 2. Pack each page's finalized draft tree into the joint verification arrays.
+            let mut pack_probe_mask = 0_u16;
             for (p, &page) in pages.iter().enumerate() {
                 let row = self.rows[page].as_mut().context("a decoding page has a row")?;
                 let root_token = row.generation.last();
+                let probing = row.generation.probes_margin64();
                 if let Some(spec) = row.spec.as_mut() {
                     if spec.tree.drafted() == 0 {
                         spec.tree.len = 1;
@@ -552,6 +562,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                         pack_tokens[total_rows + r] = spec.tree.tokens[r];
                         pack_positions[total_rows + r] = base_positions[p] + spec.tree.depth[r] as usize;
                         pack_masks[total_rows + r] = spec.tree.mask[r];
+                        if probing {
+                            pack_probe_mask |= 1_u16 << (total_rows + r);
+                        }
                     }
                     total_rows += n;
                 } else {
@@ -559,6 +572,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     pack_tokens[total_rows] = root_token;
                     pack_positions[total_rows] = base_positions[p];
                     pack_masks[total_rows] = 1;
+                    if probing {
+                        pack_probe_mask |= 1_u16 << total_rows;
+                    }
                     total_rows += 1;
                 }
             }
@@ -583,14 +599,18 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     &mut self.batch,
                     runner.config.weight_layout,
                     self.screen,
+                    pack_probe_mask,
                 )?;
                 self.team
                     .as_ref()
                     .unwrap()
                     .record(started.elapsed().as_secs_f64() * 1000.0, total_rows);
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
-                for (r, slot) in predicted[..total_rows].iter_mut().enumerate() {
-                    *slot = select(&next, r, runner.model.config.vocab_size)?;
+                let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
+                for r in 0..total_rows {
+                    let need_margin = (pack_probe_mask >> r) & 1 != 0;
+                    (predicted[r], predicted_margins[r]) =
+                        select_with_margin(&next, r, runner.model.config.vocab_size, need_margin)?;
                 }
                 let mut row_off = 0_usize;
                 for (p, &page) in pages.iter().enumerate() {
@@ -599,6 +619,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     let mut keep = [0_usize; crate::draft_head::MAX_TREE];
                     let mut keep_len = 1_usize;
                     let mut accepted_tokens = [0_u32; crate::draft_head::MAX_TREE];
+                    let mut accepted_margins = [None; crate::draft_head::MAX_TREE];
                     let mut accepted = 0_usize;
                     let mut cur = 0_usize;
                     if n > 1
@@ -610,6 +631,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                             keep[keep_len] = child;
                             keep_len += 1;
                             accepted_tokens[accepted] = predicted[row_off + cur];
+                            accepted_margins[accepted] = predicted_margins[row_off + cur];
                             accepted += 1;
                             cur = child;
                         }
@@ -619,14 +641,15 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                         profile.matched += accepted;
                     }
                     let mut done = false;
-                    for &tok in &accepted_tokens[..accepted] {
-                        if row.generation.push(tok, &self.stops) {
+                    for (&tok, &margin) in accepted_tokens[..accepted].iter().zip(&accepted_margins[..accepted]) {
+                        if row.generation.push_with_margin(tok, margin, &self.stops) {
                             done = true;
                             break;
                         }
                     }
                     let bonus = predicted[row_off + cur];
-                    if !done && row.generation.push(bonus, &self.stops) {
+                    let bonus_margin = predicted_margins[row_off + cur];
+                    if !done && row.generation.push_with_margin(bonus, bonus_margin, &self.stops) {
                         done = true;
                     }
                     if done {
@@ -645,6 +668,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             }
         }
 
+        self.probe_rows.clear();
+        let mut any_probe = false;
+        for &page in pages {
+            let row = self.rows[page].as_ref().context("a decoding page has a row")?;
+            let probe = row.generation.probes_margin64();
+            self.probe_rows.push(probe);
+            any_probe |= probe;
+        }
+        let probe_slice = if any_probe { self.probe_rows.as_slice() } else { &[] };
+
         let next = if let Some(team) = self.team.as_ref() {
             let started = Instant::now();
             let next = runner.model.decode_batch_next(
@@ -656,6 +689,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 &mut NoTrace,
                 "",
                 self.screen,
+                probe_slice,
             )?;
             team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
             next
@@ -672,18 +706,22 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     &mut NoTrace,
                     "",
                     self.screen,
+                    probe_slice,
                 )?;
                 team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
                 Ok::<_, anyhow::Error>(next)
             })?
         };
         self.selected.clear();
+        self.margins.clear();
         for row in 0..self.tokens.len() {
-            self.selected.push(select(&next, row, runner.model.config.vocab_size)?);
+            let (tok, margin) = select_with_margin(&next, row, runner.model.config.vocab_size, self.probe_rows[row])?;
+            self.selected.push(tok);
+            self.margins.push(margin);
         }
-        for (&page, &token) in pages.iter().zip(&self.selected) {
+        for (&page, (&token, &margin)) in pages.iter().zip(self.selected.iter().zip(&self.margins)) {
             let row = self.rows[page].as_mut().context("a decoding page has a row")?;
-            if row.generation.push(token, &self.stops) {
+            if row.generation.push_with_margin(token, margin, &self.stops) {
                 finished.push(page);
             } else if let Some(spec) = row.spec.as_mut()
                 && spec.head_state.is_some()
@@ -701,11 +739,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         }
         let mut row = self.rows[page].take().context("a finished page has a row")?;
         self.sessions[row.session].retire_cache();
+        if let Some((route, _)) = row.route.as_mut()
+            && let Some(m) = row.generation.mean_margin64()
+        {
+            route.margin64 = Some(m);
+        }
         // Non-blocking safety-net re-queue: when a routed, adaptively pruned,
-        // or cropped page ends on Repetition or Length, prefill its uncropped
-        // dense `CAP` image and install it back into the active batch slot so
-        // it decodes jointly alongside the remaining pages instead of stalling
-        // the batch at b=1.
+        // or cropped page ends on Repetition, Length, or LowConfidence, prefill
+        // its uncropped dense `CAP` image and install it back into the active
+        // batch slot so it decodes jointly alongside the remaining pages instead
+        // of stalling the batch at b=1.
         let reason = row.generation.reason;
         let needs_rerun = row.route.as_ref().is_some_and(|(route, capped)| {
             capped.is_some() && super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason)
@@ -781,6 +824,8 @@ impl Runner {
     pub(super) fn prefill_row(&self, page: PreparedPage, options: &GenerationOptions) -> Result<Started> {
         let page_options = page.options(options);
         let PreparedPage { input, route } = page;
+        let early_routed =
+            super::super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
         let BatchInput {
             prepared,
             tokens,
@@ -792,6 +837,7 @@ impl Runner {
             tokens,
             &page_options,
             preprocessing_ms,
+            early_routed,
             &mut NoTrace,
             &[],
             Decoder::Row,
@@ -799,6 +845,7 @@ impl Runner {
         let Prefilled {
             mut session,
             next_token,
+            next_margin,
             max_new_tokens,
             budget_clamped,
             input_tokens,
@@ -809,12 +856,11 @@ impl Runner {
             ..
         } = prefilled;
         let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
-        // Use the faster 128-token routed loop stop under the adaptive policy
-        // when a dense 1536 fallback is ready to catch any premature stop.
-        let early_routed =
-            super::super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+        // Use the faster 128-token routed loop stop and 64-token margin probe
+        // under the adaptive policy when a dense 1536 fallback is ready.
         generation.set_early_routed_stop(early_routed && self.repetition_stop);
-        let finished = generation.push(next_token, &self.tokenizer.stop_ids());
+        generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+        let finished = generation.push_with_margin(next_token, next_margin, &self.tokenizer.stop_ids());
         if finished {
             session.retire_cache();
         }

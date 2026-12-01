@@ -342,7 +342,7 @@ fn main() -> Result<()> {
         );
     }
     let escalation_plan = match &job {
-        Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
+        Some(job) if job.escalate => Some(escalation_plans(&plan, &request)?),
         _ => None,
     };
     if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
@@ -372,8 +372,9 @@ fn main() -> Result<()> {
     }
     let tokenizer_dir = plan.source.tokenizer_dir(&cli.model);
     let runner = Runner::new(model, &tokenizer_dir, config.clone())?;
-    let escalation = escalation_plan.map(|near_exact| {
+    let escalation = escalation_plan.map(|(fast, near_exact)| {
         escalation(
+            fast,
             near_exact,
             &config,
             &cli.model,
@@ -716,16 +717,19 @@ impl RunJob {
                 };
                 let mode_label = result.mode.map_or("primary", Mode::label);
                 note!(
-                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it in near-exact mode",
+                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it via escalation",
                     path.display(),
                     result.output_tokens
                 );
                 let result = escalation.escalate(path, options, result);
                 match &result.escalation_error {
-                    Some(error) => note!(
-                        "warning: page {page} ({}): kept the {mode_label}-mode result: {error}",
-                        path.display()
-                    ),
+                    Some(error) => {
+                        let kept_label = result.mode.map_or(mode_label, Mode::label);
+                        note!(
+                            "warning: page {page} ({}): kept the {kept_label}-mode result: {error}",
+                            path.display()
+                        );
+                    }
                     None => print_tuning(&result),
                 }
                 result
@@ -802,9 +806,9 @@ fn print_tuning(result: &OcrResult) {
     }
 }
 
-/// Validate `--escalate` and locate its near-exact weights before loading the
-/// primary model (reads no tensors).
-fn escalation_weights(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<WeightsPlan> {
+/// Validate `--escalate` and locate its escalation weights (`(fast, near_exact)`)
+/// before loading the primary model (reads no tensors).
+fn escalation_plans(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<(Option<WeightsPlan>, WeightsPlan)> {
     match plan.mode {
         Some(Mode::Fast | Mode::W4) => {}
         Some(mode) => bail!(
@@ -818,14 +822,20 @@ fn escalation_weights(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<
             plan.profile.label()
         ),
     }
-    // Only the model files are shared: the near-exact run gets its own
+    // Only the model files are shared: the escalation runners get their own
     // weights and cache (no --w8-artifact, no --kv-cache).
-    escalate::near_exact_weights(request).context("--escalate needs a near-exact model")
+    let near_exact = escalate::near_exact_weights(request).context("--escalate needs a near-exact model")?;
+    let fast = (plan.mode == Some(Mode::W4))
+        .then(|| escalate::fast_weights(request).ok())
+        .flatten();
+    Ok((fast, near_exact))
 }
 
-/// `run --escalate` in fast mode: the near-exact runner loads when a page
-/// first needs it, sharing the primary runner's loaded draft head when present.
+/// `run --escalate` in fast or w4 mode: the escalation runner(s) load lazily
+/// when a page first needs them, sharing the primary runner's loaded draft head
+/// when present.
 fn escalation(
+    fast: Option<WeightsPlan>,
     near_exact: WeightsPlan,
     config: &RunnerConfig,
     model_dir: &Path,
@@ -837,22 +847,31 @@ fn escalation(
         ..config.clone()
     };
     let model_dir = model_dir.to_path_buf();
-    Escalation::new(move || {
-        let started = Instant::now();
-        let model = Arc::new(load_model(&near_exact, verify)?);
-        let runner = Runner::new_with_draft_head(
-            model,
-            near_exact.source.tokenizer_dir(&model_dir),
-            config.clone(),
-            draft_head.clone(),
-        )?;
-        note!(
-            "escalation: {} | loaded in {:.0} ms",
-            runner.resolved(),
-            started.elapsed().as_secs_f64() * 1000.
-        );
-        Ok(runner)
-    })
+    let make_loader = |weights: WeightsPlan| {
+        let config = config.clone();
+        let model_dir = model_dir.clone();
+        let draft_head = draft_head.clone();
+        move || {
+            let started = Instant::now();
+            let model = Arc::new(load_model(&weights, verify)?);
+            let runner = Runner::new_with_draft_head(
+                model,
+                weights.source.tokenizer_dir(&model_dir),
+                config.clone(),
+                draft_head.clone(),
+            )?;
+            note!(
+                "escalation: {} | loaded in {:.0} ms",
+                runner.resolved(),
+                started.elapsed().as_secs_f64() * 1000.
+            );
+            Ok(runner)
+        }
+    };
+    match fast {
+        Some(fast_plan) => Escalation::with_fast_ladder(make_loader(fast_plan), make_loader(near_exact)),
+        None => Escalation::new(make_loader(near_exact)),
+    }
 }
 
 #[cfg(test)]

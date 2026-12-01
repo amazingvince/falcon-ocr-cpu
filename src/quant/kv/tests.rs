@@ -1331,3 +1331,75 @@ fn all_neg_infinity_sinks_and_zero_keys_never_produce_nan() {
         }
     }
 }
+
+#[test]
+fn batched_tree_decode_twelve_rows_matches_single_row_bitwise() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let sinks: Vec<_> = (0..c.n_heads).map(|h| h as f32 * 0.09 - 0.5).collect();
+    // Four independent pages totaling MAX_ROWS (12) rows, each page <= MAX_TREE (8):
+    // 1 + 4 + 3 + 4 = 12 rows.
+    let specs: [(usize, usize, &[u8]); 4] = [
+        (31, 4, &[0b0001]),
+        (125, 2, &[0b0001, 0b0011, 0b0101, 0b1011]),
+        (520, 6, &[0b0001, 0b0011, 0b0101]),
+        (1050, 8, &[0b0001, 0b0011, 0b0111, 0b1111]),
+    ];
+    let qdim = c.query_dim();
+    let row_counts: Vec<usize> = specs.iter().map(|s| s.2.len()).collect();
+    let masks: Vec<u8> = specs.iter().flat_map(|s| s.2.iter().copied()).collect();
+    let total_rows: usize = row_counts.iter().sum();
+    assert_eq!(total_rows, MAX_ROWS);
+    let qs: Vec<f32> = (0..total_rows * qdim)
+        .map(|i| ((i * 23 + 9) % 59) as f32 / 71.0 - 0.37)
+        .collect();
+    let mut raw = Vec::new();
+    for (idx, &(p, base_tail, m)) in specs.iter().enumerate() {
+        let (k, v, _) = fixture(&c, p, idx * 17 + 5);
+        let generated = base_tail + m.len();
+        let tk: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * (idx + 13)) % 43) as f32 / 57.0 - 0.35)
+            .collect();
+        let tv: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * (idx + 19)) % 47) as f32 / 61.0 - 0.35)
+            .collect();
+        raw.push((p, generated, k, v, tk, tv));
+    }
+    for storage in storages() {
+        let mut caches = Vec::with_capacity(specs.len());
+        for (p, generated, k, v, tk, tv) in &raw {
+            let mut cache = SplitPrefix::seal(k, v, *p, *p + *generated, &c, storage, None).unwrap();
+            push_rows(&mut cache, &c, tk, tv);
+            caches.push(cache);
+        }
+        let cache_refs: Vec<&SplitPrefix> = caches.iter().collect();
+        for backend in backends() {
+            let mut batched = vec![f32::NAN; total_rows * qdim];
+            SplitPrefix::attention_decode_batch_trees(
+                &cache_refs,
+                &qs,
+                &row_counts,
+                &masks,
+                &sinks,
+                &mut batched,
+                backend,
+            );
+            let mut off = 0;
+            for (p, cache) in caches.iter().enumerate() {
+                let n = row_counts[p];
+                let mut single = vec![f32::NAN; n * qdim];
+                cache.attention_decode_tree(
+                    &qs[off * qdim..(off + n) * qdim],
+                    n,
+                    &masks[off..off + n],
+                    &sinks,
+                    &mut single,
+                    backend,
+                );
+                for (a, b) in batched[off * qdim..(off + n) * qdim].iter().zip(&single) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{storage:?} {backend:?} page {p}");
+                }
+                off += n;
+            }
+        }
+    }
+}

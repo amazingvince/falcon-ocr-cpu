@@ -146,6 +146,7 @@ impl Model {
                         Weight {
                             range: start..start + tensor.data().len(),
                             quantized: None,
+                            bf16: false,
                         },
                     ),
                 );
@@ -177,6 +178,7 @@ impl Model {
                         Weight {
                             range: start_word * 4..end_word * 4,
                             quantized: None,
+                            bf16: false,
                         },
                     ),
                 );
@@ -274,6 +276,7 @@ impl Model {
                     .iter()
                     .flat_map(|l| [&l.qkv, &l.wo, &l.w13, &l.w2, &l.sinks]),
             )
+            .filter(|w| !w.bf16)
             .map(|w| w.range.clone())
             .collect::<Vec<_>>();
         for range in ranges {
@@ -858,7 +861,7 @@ pub(crate) fn overlay_facts(path: &Path, layers: usize) -> Result<(usize, bool, 
 
 /// FP32 bits rounded to the nearest BF16 value (ties to even), as FP32 bits.
 /// NaN and infinity are returned unchanged.
-fn round_bf16_bits(bits: u32) -> u32 {
+pub(super) fn round_bf16_bits(bits: u32) -> u32 {
     if (bits & 0x7F80_0000) == 0x7F80_0000 {
         return bits;
     }

@@ -425,34 +425,38 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
 #[test]
 fn byte_budget_matches_the_documented_figures() {
     let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
-    let fast = byte_budget(&c, Profile::W8_BODY_KV_Q8, HeadMode::Screened);
+    let fast = byte_budget(&c, Profile::W8_BODY_KV_Q8, HeadMode::Screened, false);
     // 168.7M body parameters as INT8 plus FP32 scales per 64; the INT8
     // screen of the 50.3M-parameter head plus its scales.
     assert_eq!(fast.weights_per_token, 179_232_768);
     assert_eq!(fast.head_per_token, 53_477_376);
     // 22 layers x 8 groups x 170 bytes: 196 MB at the 6,544-token journal page.
     assert_eq!(fast.kv_per_position, 29_920);
-    let near = byte_budget(&c, Profile::W16_BODY_KV_Q16, HeadMode::Screened);
+    let near = byte_budget(&c, Profile::W16_BODY_KV_Q16, HeadMode::Screened, false);
     assert_eq!(near.weights_per_token, 2 * 168_689_664 + 10_543_104);
     assert_eq!(near.kv_per_position, 22 * 8 * 330);
-    let exact = byte_budget(&c, Profile::SPLIT_F32, HeadMode::Full);
+    let exact = byte_budget(&c, Profile::SPLIT_F32, HeadMode::Full, false);
     assert_eq!(exact.weights_per_token, 4 * 168_689_664);
     assert_eq!(exact.head_per_token, 4 * 65536 * 768);
+    assert_eq!(
+        byte_budget(&c, Profile::new(Weights::Int4, Kv::Q4Rot), HeadMode::Full, true).head_per_token,
+        2 * 65536 * 768
+    );
     assert_eq!(exact.kv_per_position, 22 * 8 * 640);
     assert_eq!(
-        byte_budget(&c, Profile::REFERENCE, HeadMode::Full).kv_per_position,
+        byte_budget(&c, Profile::REFERENCE, HeadMode::Full, false).kv_per_position,
         22 * 1536 * 4
     );
     // Rotation adds no bytes; 4-bit codes take half a byte per element.
-    let rotated = byte_budget(&c, Profile::W8_BODY_KV_Q8R, HeadMode::Screened);
+    let rotated = byte_budget(&c, Profile::W8_BODY_KV_Q8R, HeadMode::Screened, false);
     assert_eq!(rotated, fast);
     assert_eq!(
-        byte_budget(&c, Profile::W8_BODY_KV_Q4R, HeadMode::Screened).kv_per_position,
+        byte_budget(&c, Profile::W8_BODY_KV_Q4R, HeadMode::Screened, false).kv_per_position,
         22 * 8 * 90
     );
     // Near-exact with the rotated 8-bit cache at the 6,544-position journal
     // page: 23% fewer bytes per decode step.
-    let cheaper = byte_budget(&c, Profile::W16_BODY_KV_Q8R, HeadMode::Screened);
+    let cheaper = byte_budget(&c, Profile::W16_BODY_KV_Q8R, HeadMode::Screened, false);
     let step = |b: &ByteBudget| b.weights_per_token + b.head_per_token + 6544 * b.kv_per_position;
     let saved = 1.0 - step(&cheaper) as f64 / step(&near) as f64;
     assert!((0.23..0.24).contains(&saved), "{saved}");

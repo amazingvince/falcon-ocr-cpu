@@ -393,10 +393,12 @@ impl Session {
         let rows = rows.max(1);
         let head = std::mem::take(&mut self.workspace.head);
         let selected = std::mem::take(&mut self.workspace.selected);
+        let margins = std::mem::take(&mut self.workspace.margins);
         let head_rows = std::mem::take(&mut self.workspace.head_rows);
         self.workspace = Workspace::default();
         self.workspace.head = head;
         self.workspace.selected = selected;
+        self.workspace.margins = margins;
         self.workspace.head_rows = head_rows;
         self.workspace.resize(rows, c);
         self.workspace.rope.resize(rows * c.query_dim() / 2, [1.0, 0.0]);
@@ -514,6 +516,8 @@ pub(super) struct Workspace {
     /// Screened-head scratch and per-row selected tokens; reserved before decode.
     pub(super) head: crate::head_screen::HeadScratch,
     pub(super) selected: Vec<u32>,
+    /// Per-row `L_top1 - L_top2` margins from probed screened-head steps.
+    pub(super) margins: Vec<f32>,
     /// Per-row screened-head scratch for draft verification.
     pub(super) head_rows: Vec<crate::head_screen::HeadScratch>,
     /// Per-row RMS-norm factors folded into prefill GEMMs.
@@ -538,6 +542,9 @@ impl Workspace {
             self.head.reserve(head);
             if self.selected.len() < rows {
                 self.selected.resize(rows, 0);
+            }
+            if self.margins.len() < rows {
+                self.margins.resize(rows, f32::NAN);
             }
             if rows > 1 {
                 let slots = rows.min(crate::head_screen::MAX_ROWS);

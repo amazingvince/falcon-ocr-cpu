@@ -459,6 +459,7 @@ fn a_resume_with_other_options_warns() {
         statistics_ms: 2.0,
         prune_patches: None,
         safety_net: None,
+        margin64: None,
     });
     let routed_text = record_line(Path::new("r.png"), 0, Ok(&routed_page), Some(&std_routed)).unwrap() + "\n";
     let routed_existing = scan_output(&routed_text);
@@ -911,6 +912,7 @@ fn a_resume_with_other_runner_choices_warns() {
         overlay_sha256: None,
         exception_bytes: 0,
         i16_misfit: false,
+        output_bf16: false,
     };
     let config = crate::RunnerConfig {
         repetition_stop: false,

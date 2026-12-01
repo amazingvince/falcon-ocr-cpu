@@ -52,10 +52,24 @@ pub(crate) const PACKED_FORMAT: &str = "falcon-ocr-draft-head-w4g32-v1";
 /// Safetensors metadata format string for prepacked `W4G32-Asym` v2 draft heads.
 pub(crate) const PACKED_FORMAT_V2: &str = "falcon-ocr-draft-head-w4g32-v2";
 const GROUP: usize = 64;
-/// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens).
-pub(crate) const MAX_TREE: usize = crate::head_screen::MAX_ROWS;
+/// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens, bounded by `u8` masks).
+pub(crate) const MAX_TREE: usize = 8;
 /// Candidate tokens considered per expanded node when building a draft tree.
 const TREE_TOP_K: usize = 3;
+
+/// Source of `DIM`-wide FP32 token embeddings for [`DraftHead`], returning
+/// either a zero-copy slice or unpacking into `scratch` without heap allocation.
+pub(crate) trait EmbedRow {
+    /// Returns the embedding row for `token`, optionally using `scratch`.
+    fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; DIM]) -> &'a [f32];
+}
+
+impl<F: Fn(u32, &mut [f32; DIM])> EmbedRow for F {
+    fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; DIM]) -> &'a [f32] {
+        self(token, scratch);
+        scratch
+    }
+}
 
 /// A speculative draft tree rooted at node 0 (the newest verified token).
 /// Drafted tokens occupy `1..len` in topological order (`parent[r] < r`).
@@ -451,20 +465,23 @@ impl DraftHead {
         }
     }
 
-    fn qkv<'e>(
+    #[allow(clippy::too_many_arguments)]
+    fn qkv(
         &self,
         st: &mut DraftState,
         rows: usize,
         hidden: &[f32],
-        embedding: impl Fn(usize) -> &'e [f32],
+        token_at: impl Fn(usize) -> u32,
+        embedding: &impl EmbedRow,
         pos: usize,
         simd: Simd,
     ) -> Result<()> {
         let b = &mut st.buf;
         b.a.resize(rows * 2 * DIM, 0.0);
+        let mut emb_buf = [0.0_f32; DIM];
         for r in 0..rows {
             let a = &mut b.a[r * 2 * DIM..(r + 1) * 2 * DIM];
-            rms(embedding(r), &mut a[..DIM]);
+            rms(embedding.embed_row(token_at(r), &mut emb_buf), &mut a[..DIM]);
             rms(&hidden[r * DIM..(r + 1) * DIM], &mut a[DIM..]);
         }
         b.qkv.resize(rows * QKV, 0.0);
@@ -525,12 +542,12 @@ impl DraftHead {
 
     /// Record verified positions in order (`features(r)` holds `layers.len() * 768`
     /// floats for `tokens[r]`).
-    pub(crate) fn push_rows<'f, 'e>(
+    pub(crate) fn push_rows<'f>(
         &self,
         st: &mut DraftState,
         tokens: &[u32],
         features: impl Fn(usize) -> &'f [f32],
-        embedding: impl Fn(u32) -> &'e [f32],
+        embedding: &impl EmbedRow,
         simd: Simd,
     ) -> Result<()> {
         let rows = tokens.len();
@@ -552,7 +569,7 @@ impl DraftHead {
         self.fc
             .linear(&st.buf.fused_in, rows, &mut hidden, &mut st.scratch, simd)?;
         let pos = st.len;
-        self.qkv(st, rows, &hidden, |r| embedding(tokens[r]), pos, simd)?;
+        self.qkv(st, rows, &hidden, |r| tokens[r], embedding, pos, simd)?;
         let k = HEADS * HEAD_DIM;
         for r in 0..rows {
             let row = &st.buf.qkv[r * QKV + k..][..2 * KV_WIDTH];
@@ -569,11 +586,11 @@ impl DraftHead {
 
     /// Propose up to `limit` linear draft tokens from `st` into `out`.
     #[cfg(test)]
-    pub(crate) fn draft<'e>(
+    pub(crate) fn draft(
         &self,
         st: &mut DraftState,
         limit: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut Vec<u32>,
         simd: Simd,
     ) -> Result<()> {
@@ -599,11 +616,11 @@ impl DraftHead {
     }
 
     #[cfg(test)]
-    fn draft_chain<'e>(
+    fn draft_chain(
         &self,
         st: &mut DraftState,
         limit: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut Vec<u32>,
         simd: Simd,
     ) -> Result<()> {
@@ -623,7 +640,7 @@ impl DraftHead {
                 st.buf.qkv.resize(QKV, 0.0);
                 st.buf.qkv[..k].copy_from_slice(&st.query);
             } else {
-                self.qkv(st, 1, &hidden, |_| embed(token), pos, simd)?;
+                self.qkv(st, 1, &hidden, |_| token, embed, pos, simd)?;
             }
             if j > 1 {
                 let (keys, values) = (&mut st.buf.chain_keys, &mut st.buf.chain_values);
@@ -652,12 +669,12 @@ impl DraftHead {
 
     /// Record verified positions across several pages in one `fc` + `qkv`
     /// weight pass.
-    pub(crate) fn push_rows_batch<'f, 'e>(
+    pub(crate) fn push_rows_batch<'f>(
         &self,
         states: &mut [DraftState],
         tokens_per_page: &[&[u32]],
         features: impl Fn(usize, usize) -> &'f [f32],
-        embedding: impl Fn(u32) -> &'e [f32],
+        embedding: &impl EmbedRow,
         work: &mut BatchDraftScratch,
         simd: Simd,
     ) -> Result<()> {
@@ -689,11 +706,12 @@ impl DraftHead {
         self.fc
             .linear(&b.fused_in, total_rows, &mut b.h, &mut work.scratch, simd)?;
         b.a.resize(total_rows * 2 * DIM, 0.0);
+        let mut emb_buf = [0.0_f32; DIM];
         flat_row = 0;
         for tokens in tokens_per_page {
             for &tok in *tokens {
                 let a = &mut b.a[flat_row * 2 * DIM..(flat_row + 1) * 2 * DIM];
-                rms(embedding(tok), &mut a[..DIM]);
+                rms(embedding.embed_row(tok, &mut emb_buf), &mut a[..DIM]);
                 rms(&b.h[flat_row * DIM..(flat_row + 1) * DIM], &mut a[DIM..]);
                 flat_row += 1;
             }

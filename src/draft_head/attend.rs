@@ -4,7 +4,7 @@ use crate::{
     kernels::{self, Simd},
 };
 
-use super::{Buffers, DraftState, HEAD_DIM, HEADS, KV_HEADS, KV_WIDTH, MAX_TREE};
+use super::{Buffers, DraftState, HEAD_DIM, HEADS, KV_HEADS, KV_WIDTH};
 
 /// The index of the largest logit and its softmax probability.
 #[cfg(test)]
@@ -251,13 +251,14 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
     }
 }
 
-/// Root-step attention across `states` (`1..=MAX_TREE` pages) in one
+/// Root-step attention across `states` (`1..=crate::head_screen::MAX_ROWS` pages) in one
 /// `team::for_each(states.len() * KV_HEADS, ...)` barrier.
 pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: Simd) {
     let pages = states.len();
-    let mut starts = [0_usize; MAX_TREE];
-    let mut totals = [0_usize; MAX_TREE];
-    let mut score_off = [0_usize; MAX_TREE];
+    debug_assert!(pages <= crate::head_screen::MAX_ROWS);
+    let mut starts = [0_usize; crate::head_screen::MAX_ROWS];
+    let mut totals = [0_usize; crate::head_screen::MAX_ROWS];
+    let mut score_off = [0_usize; crate::head_screen::MAX_ROWS];
     let mut total_scores = 0_usize;
     for (p, st) in states.iter().enumerate() {
         let bases = st.len;

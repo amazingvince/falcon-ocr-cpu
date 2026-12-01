@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::{DecodeTeam, FinishReason, OcrResult, Runner, Timings, select};
+use super::{DecodeTeam, FinishReason, OcrResult, Runner, Timings, select_with_margin};
 use crate::{
     kernels,
     model::{Next, Session},
@@ -21,6 +21,12 @@ pub(super) struct Generation {
     stop_loops: bool,
     /// Use the shorter 128-token routed loop window when a 1536 dense fallback exists.
     early_routed_stop: bool,
+    /// Sum of probed `L_top1 - L_top2` margins over the first 64 tokens.
+    margin64_sum: f32,
+    /// Count of margin samples accumulated in `margin64_sum` (at most 64).
+    margin64_count: u32,
+    /// Minimum mean `margin64` at token 64 before stopping with `LowConfidence`.
+    low_confidence_floor: f32,
     pub(super) max_new_tokens: usize,
 }
 
@@ -33,6 +39,9 @@ impl Generation {
             reason: FinishReason::Length,
             stop_loops,
             early_routed_stop: false,
+            margin64_sum: 0.0,
+            margin64_count: 0,
+            low_confidence_floor: 0.0,
             max_new_tokens,
         }
     }
@@ -41,11 +50,36 @@ impl Generation {
     pub(super) fn set_early_routed_stop(&mut self, enabled: bool) {
         self.early_routed_stop = enabled;
     }
-    /// Record `token`. True once the page is finished: a stop token, a
-    /// repetition loop (when enabled), or the output budget (the reason then
-    /// stays `Length`). Never allocates.
+    /// Set the minimum mean `margin64` floor (`0.0` disables `LowConfidence` stops).
+    pub(super) fn set_low_confidence_floor(&mut self, floor: f32) {
+        self.low_confidence_floor = floor;
+    }
+    /// Whether the next generated token still sits in the 64-token margin probe window.
+    pub(super) fn probes_margin64(&self) -> bool {
+        self.early_routed_stop && self.tokens.len() < 64
+    }
+    /// Mean `L_top1 - L_top2` logit margin across up to the first 64 probed tokens.
+    pub(super) fn mean_margin64(&self) -> Option<f32> {
+        (self.margin64_count > 0).then(|| self.margin64_sum / self.margin64_count as f32)
+    }
+    /// Record `token` without a margin probe.
+    #[cfg(test)]
     pub(super) fn push(&mut self, token: u32, stops: &[u32]) -> bool {
+        self.push_with_margin(token, None, stops)
+    }
+    /// Record `token` and optional `margin`. True once the page is finished:
+    /// a stop token, a repetition loop (when enabled), low early-token margin
+    /// confidence at token 64 (when enabled), or the output budget (the reason
+    /// then stays `Length`). Never allocates.
+    pub(super) fn push_with_margin(&mut self, token: u32, margin: Option<f32>, stops: &[u32]) -> bool {
         self.tokens.push(token);
+        if let Some(m) = margin
+            && self.margin64_count < 64
+            && m.is_finite()
+        {
+            self.margin64_sum += m;
+            self.margin64_count += 1;
+        }
         if stops.contains(&token) {
             self.reason = FinishReason::Eos;
             return true;
@@ -56,6 +90,15 @@ impl Generation {
                 .push_with_early_routed(&self.tokens, self.early_routed_stop)
         {
             self.reason = FinishReason::Repetition;
+            return true;
+        }
+        if self.early_routed_stop
+            && self.low_confidence_floor > 0.0
+            && self.tokens.len() == 64
+            && let Some(mean) = self.mean_margin64()
+            && mean < self.low_confidence_floor
+        {
+            self.reason = FinishReason::LowConfidence;
             return true;
         }
         self.tokens.len() == self.max_new_tokens
@@ -83,6 +126,8 @@ pub(super) struct DecodeLoop<'r, 's> {
     pub(super) simd: kernels::Simd,
     /// The token to feed next: the latest selection.
     pub(super) next_token: u32,
+    /// Optional `L_top1 - L_top2` margin of `next_token`.
+    pub(super) next_margin: Option<f32>,
 }
 
 /// A finished page, before the runner adds its provenance.
@@ -108,10 +153,11 @@ impl Runner {
         let c = &self.model.config;
         for step in 0..d.generation.max_new_tokens {
             let token = d.next_token;
-            if d.generation.push(token, d.stops) {
+            if d.generation.push_with_margin(token, d.next_margin, d.stops) {
                 break;
             }
             d.team.select();
+            let probe = d.generation.probes_margin64();
             let step_started = Instant::now();
             self.model.embed(&[token], None, d.simd, d.hidden)?;
             let phase = if d.trace.enabled() {
@@ -127,19 +173,21 @@ impl Runner {
                 d.trace,
                 &phase,
                 d.screen,
+                probe,
             )?;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
             d.team.record(step_ms, 1);
-            d.next_token = if let Some(&forced) = teacher.get(step + 1) {
+            (d.next_token, d.next_margin) = if let Some(&forced) = teacher.get(step + 1) {
                 if score {
-                    d.trace.teacher_step(step + 1, forced, select(&next, 0, c.vocab_size)?);
+                    let (greedy, _) = select_with_margin(&next, 0, c.vocab_size, false)?;
+                    d.trace.teacher_step(step + 1, forced, greedy);
                     if let Next::Logits(logits) = &next {
                         d.trace.teacher_logits(step + 1, &logits[..c.vocab_size]);
                     }
                 }
-                forced
+                (forced, None)
             } else {
-                select(&next, 0, c.vocab_size)?
+                select_with_margin(&next, 0, c.vocab_size, probe)?
             };
             d.trace.decode_step(1, step_ms, d.session.cache_bytes());
         }
@@ -209,5 +257,26 @@ mod tests {
         );
         assert!(stopped.len() < free.len());
         assert_eq!(stopped.tokens, free.tokens[..stopped.len()]);
+    }
+
+    #[test]
+    fn low_confidence_stops_at_token_64_when_enabled() {
+        let mut generation = Generation::new(128, true);
+        generation.set_early_routed_stop(true);
+        generation.set_low_confidence_floor(1.5);
+        for i in 0..80_u32 {
+            let done = generation.push_with_margin(1000 + i, Some(0.8), &[11]);
+            if i < 63 {
+                assert!(!done, "step {i}");
+                assert!(generation.probes_margin64());
+            } else {
+                assert!(done, "must stop at token 64");
+                break;
+            }
+        }
+        assert_eq!(generation.len(), 64);
+        assert_eq!(generation.reason, FinishReason::LowConfidence);
+        assert!((generation.mean_margin64().unwrap() - 0.8).abs() < 1e-5);
+        assert!(!generation.probes_margin64());
     }
 }

@@ -344,18 +344,18 @@ impl Runner {
                 image_decode_ms,
                 preprocessing_ms,
             } = page.input;
-            let mut prefilled = pool.install(|| {
+            let prefilled = pool.install(|| {
                 self.prefill(
                     prepared,
                     tokens,
                     &page_options,
                     preprocessing_ms,
+                    early_routed,
                     &mut NoTrace,
                     &[],
                     Decoder::Page,
                 )
             })?;
-            prefilled.early_routed_stop = early_routed;
             Ok(Staged {
                 prefilled,
                 route: page.route,
@@ -373,14 +373,14 @@ impl Runner {
             route,
             image_decode_ms,
         } = staged;
-        let mut result = self
+        let (mut result, margin64) = self
             .pool
             .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[]))?;
         let timings = &mut result.timings;
         timings.image_decode_ms = image_decode_ms;
         timings.time_to_first_token_ms = image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
         timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
-        self.finish_batch_page(result, route, options, &mut NoTrace)
+        self.finish_batch_page(result, margin64, route, options, &mut NoTrace)
     }
 }
 

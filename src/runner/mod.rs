@@ -36,6 +36,8 @@ pub enum FinishReason {
     Length,
     /// Stopped by the repetition stop (`RunnerConfig::repetition_stop`).
     Repetition,
+    /// Stopped early at token 64 due to low routed `margin64` confidence.
+    LowConfidence,
 }
 /// Per-page durations in milliseconds for preparation and inference.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -327,7 +329,7 @@ impl Runner {
         let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir);
         let speculation = config
             .speculation
-            .map(|s| (s.max_draft.min(crate::head_screen::MAX_ROWS - 1), s.min_match.max(1)));
+            .map(|s| (s.max_draft.min(crate::draft_head::MAX_TREE - 1), s.min_match.max(1)));
         let decode = match config.decode_threads {
             DecodeThreads::Auto => Decode::Auto(Box::new(auto_threads(host, pool_threads, speculation.is_some())?)),
             DecodeThreads::Fixed(threads) => {
@@ -539,8 +541,9 @@ impl Runner {
         let (first, mut route, capped, pre_crop) = self.plan_route(first_at, options)?;
         let page_options = options.at_route(&route);
         let early_routed = uses_early_routed_stop(options, capped.is_some());
-        let routed =
+        let (routed, margin64) =
             self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, early_routed, trace, start)?;
+        route.margin64 = margin64;
         let mut result = self.safety_net(routed, &mut route, capped, options, trace)?;
         result.route = Some(route);
         Ok(result)
@@ -655,7 +658,9 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
-        self.recognize_first_with_crop(first, None, decode_ms, options, false, trace, start)
+        Ok(self
+            .recognize_first_with_crop(first, None, decode_ms, options, false, trace, start)?
+            .0)
     }
 
     /// [`Self::recognize_first`] with an optional pre-applied crop (`pre_crop`),
@@ -671,7 +676,7 @@ impl Runner {
         early_routed_stop: bool,
         trace: &mut dyn Trace,
         start: Instant,
-    ) -> Result<OcrResult> {
+    ) -> Result<(OcrResult, Option<f32>)> {
         let prepared = match pre_crop {
             Some(crop) => PreparedImage {
                 crop: Some(crop),
@@ -684,12 +689,12 @@ impl Runner {
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
         let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
         crate::model::report_memory(self.config.tuning.phases, "preprocess");
-        let mut result =
+        let (mut result, margin64) =
             self.run_prepared_scoped_early(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
         result.timings.image_decode_ms = decode_ms;
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
-        Ok(result)
+        Ok((result, margin64))
     }
 
     fn run_prepared_scoped(
@@ -701,7 +706,9 @@ impl Runner {
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
     ) -> Result<OcrResult> {
-        self.run_prepared_scoped_early(prepared, tokens, options, prep_ms, false, trace, teacher_tokens)
+        Ok(self
+            .run_prepared_scoped_early(prepared, tokens, options, prep_ms, false, trace, teacher_tokens)?
+            .0)
     }
 
     /// Prefill and decode `prepared` on `self.pool` with an explicit
@@ -716,11 +723,18 @@ impl Runner {
         early_routed_stop: bool,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
-    ) -> Result<OcrResult> {
+    ) -> Result<(OcrResult, Option<f32>)> {
         self.pool.install(|| {
-            let mut prefilled =
-                self.prefill(prepared, tokens, options, prep_ms, trace, teacher_tokens, Decoder::Page)?;
-            prefilled.early_routed_stop = early_routed_stop;
+            let prefilled = self.prefill(
+                prepared,
+                tokens,
+                options,
+                prep_ms,
+                early_routed_stop,
+                trace,
+                teacher_tokens,
+                Decoder::Page,
+            )?;
             self.decode_prefilled(prefilled, trace, teacher_tokens)
         })
     }
@@ -739,6 +753,7 @@ impl Runner {
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
+        early_routed_stop: bool,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
         decoder: Decoder,
@@ -799,23 +814,31 @@ impl Runner {
         if screen {
             session.reserve_screened_head(&self.model, decode_rows);
         }
+        let probe_first = early_routed_stop && self.repetition_stop && teacher_tokens.is_empty() && !trace.enabled();
         let transformer_started = Instant::now();
-        let next = self
-            .model
-            .forward_next(&mut hidden, &pos_t, &pos_hw, &mut session, trace, "prefill", screen)?;
+        let next = self.model.forward_next(
+            &mut hidden,
+            &pos_t,
+            &pos_hw,
+            &mut session,
+            trace,
+            "prefill",
+            screen,
+            probe_first,
+        )?;
         let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
         crate::model::report_memory(self.config.tuning.phases, "forward");
         let score = trace.scores_teacher();
-        let next_token = if let Some(&forced) = teacher_tokens.first() {
+        let (next_token, next_margin) = if let Some(&forced) = teacher_tokens.first() {
             if score {
                 trace.teacher_step(0, forced, select(&next, 0, c.vocab_size)?);
                 if let Next::Logits(logits) = &next {
                     trace.teacher_logits(0, &logits[..c.vocab_size]);
                 }
             }
-            forced
+            (forced, None)
         } else {
-            select(&next, 0, c.vocab_size)?
+            select_with_margin(&next, 0, c.vocab_size, probe_first)?
         };
         crate::model::report_memory(self.config.tuning.phases, "sealed");
         if decoder == Decoder::Row {
@@ -837,9 +860,10 @@ impl Runner {
             session,
             hidden,
             next_token,
+            next_margin,
             max_new_tokens: budget,
             budget_clamped,
-            early_routed_stop: false,
+            early_routed_stop,
             screen,
             simd,
             input_tokens: tokens.len(),
@@ -854,11 +878,17 @@ impl Runner {
 
     /// The second half of `run_prepared`: decode a prefilled page to its
     /// result, on the calling thread's pool and the decode team.
-    fn decode_prefilled(&self, page: Prefilled, trace: &mut dyn Trace, teacher_tokens: &[u32]) -> Result<OcrResult> {
+    fn decode_prefilled(
+        &self,
+        page: Prefilled,
+        trace: &mut dyn Trace,
+        teacher_tokens: &[u32],
+    ) -> Result<(OcrResult, Option<f32>)> {
         let Prefilled {
             mut session,
             mut hidden,
             next_token,
+            next_margin,
             early_routed_stop,
             screen,
             simd,
@@ -870,6 +900,7 @@ impl Runner {
         let stop_loops = self.repetition_stop && teacher_tokens.is_empty();
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
         generation.set_early_routed_stop(early_routed_stop && stop_loops);
+        generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         let mut team = DecodeTeam::new(self);
         trace.decode_start();
         let speculate = self
@@ -887,6 +918,7 @@ impl Runner {
             screen,
             simd,
             next_token,
+            next_margin,
         };
         match speculate {
             Some((max_draft, min_match)) => self.decode_speculative(&mut decode, max_draft, min_match)?,
@@ -897,8 +929,9 @@ impl Runner {
         drop(team);
         crate::model::report_decode_phases(self.config.tuning.phases);
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.;
+        let margin64 = generation.mean_margin64();
         let prepared = &page.retained.0;
-        self.finish_result(Page {
+        let result = self.finish_result(Page {
             tokens: generation.tokens,
             reason: generation.reason,
             width: prepared.width,
@@ -918,7 +951,8 @@ impl Runner {
                 total_ms: page.prep_ms + page.started.elapsed().as_secs_f64() * 1000.,
                 time_to_first_token_ms: page.prep_ms + page.prefill_ms,
             },
-        })
+        })?;
+        Ok((result, margin64))
     }
 
     /// Runs exported canonical patches/tokens, bypassing image decode/resize so the
@@ -1041,6 +1075,8 @@ struct Prefilled {
     hidden: Vec<f32>,
     /// The first generated token (the model's choice, or the teacher's).
     next_token: u32,
+    /// Optional `L_top1 - L_top2` margin of `next_token` when probing routed steps.
+    next_margin: Option<f32>,
     /// The output budget after fitting it to the context.
     max_new_tokens: usize,
     budget_clamped: bool,
@@ -1075,7 +1111,10 @@ pub(super) fn needs_safety_net_rerun(
     was_cropped: bool,
     reason: FinishReason,
 ) -> bool {
-    let loop_or_len = matches!(reason, FinishReason::Repetition | FinishReason::Length);
+    let loop_or_len = matches!(
+        reason,
+        FinishReason::Repetition | FinishReason::Length | FinishReason::LowConfidence
+    );
     if !loop_or_len {
         return false;
     }
@@ -1126,12 +1165,58 @@ fn argmax(logits: &[f32]) -> Result<u32> {
     Ok(best as u32)
 }
 
+/// Greedy token and exact `L_top1 - L_top2` margin over full FP32 `logits`.
+fn argmax_and_margin(logits: &[f32]) -> Result<(u32, f32)> {
+    ensure!(!logits.is_empty(), "nonfinite or empty logits");
+    let mut best = 0_usize;
+    let mut best_val = logits[0];
+    let mut second_val = f32::NEG_INFINITY;
+    let mut finite = best_val.is_finite();
+    for (i, &val) in logits.iter().enumerate().skip(1) {
+        finite &= val.is_finite();
+        if val > best_val {
+            second_val = best_val;
+            best = i;
+            best_val = val;
+        } else if val > second_val {
+            second_val = val;
+        }
+    }
+    ensure!(finite, "nonfinite or empty logits");
+    let margin = if logits.len() > 1 {
+        (best_val - second_val).max(0.0)
+    } else {
+        0.0
+    };
+    Ok((best as u32, margin))
+}
+
 /// Greedy token for `row`: the screened head's exact choice, or the argmax of
 /// that row's full FP32 logits.
 fn select(next: &Next<'_>, row: usize, vocab: usize) -> Result<u32> {
     match next {
-        Next::Tokens(tokens) => Ok(tokens[row]),
+        Next::Tokens(tokens) | Next::ProbedTokens { tokens, .. } => Ok(tokens[row]),
         Next::Logits(logits) => argmax(&logits[row * vocab..(row + 1) * vocab]),
+    }
+}
+
+/// Greedy token and optional `L_top1 - L_top2` margin for `row`.
+fn select_with_margin(next: &Next<'_>, row: usize, vocab: usize, need_margin: bool) -> Result<(u32, Option<f32>)> {
+    match next {
+        Next::Tokens(tokens) => Ok((tokens[row], None)),
+        Next::ProbedTokens { tokens, margins } => {
+            let m = margins[row];
+            Ok((tokens[row], (need_margin && m.is_finite()).then_some(m)))
+        }
+        Next::Logits(logits) => {
+            let slice = &logits[row * vocab..(row + 1) * vocab];
+            if need_margin {
+                let (token, margin) = argmax_and_margin(slice)?;
+                Ok((token, Some(margin)))
+            } else {
+                Ok((argmax(slice)?, None))
+            }
+        }
     }
 }
 

@@ -754,6 +754,9 @@ pub struct ModelFacts {
     /// hold: its code width, group size or dimensions do not fill panels.
     #[serde(default)]
     pub i16_misfit: bool,
+    /// Whether `output.weight` is stored as BF16 (`2` bytes per weight).
+    #[serde(default)]
+    pub output_bf16: bool,
 }
 
 impl ModelFacts {
@@ -769,10 +772,12 @@ impl ModelFacts {
 
     fn from_plan_with_overlay_error(plan: &WeightsPlan) -> Result<(Self, Option<anyhow::Error>)> {
         let mut qat_overlay = None;
+        let mut output_bf16 = false;
         let (config, overlay_sha256, overlay_facts) = match &plan.source {
             WeightsSource::Packed { path } => {
                 let packed = crate::model::packed_facts(path)?;
                 qat_overlay = packed.qat_overlay;
+                output_bf16 = packed.output_bf16;
                 (
                     packed.config,
                     packed.overlay_sha256,
@@ -829,6 +834,7 @@ impl ModelFacts {
             overlay_sha256,
             exception_bytes,
             i16_misfit,
+            output_bf16,
         };
         Ok((facts, overlay_error))
     }
@@ -846,6 +852,7 @@ impl Model {
             overlay_sha256: self.overlay_sha256().map(str::to_owned),
             exception_bytes: self.exception_bytes(),
             i16_misfit: self.i16_misfit(),
+            output_bf16: self.output_bf16(),
         }
     }
 }
@@ -885,7 +892,7 @@ pub struct ByteBudget {
 }
 
 /// The plan a runner executes for a host, config and model.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resolved {
     /// `None` for a research profile (the eval binary's, or one
     /// `falcon-ocr --kv-cache` makes).
@@ -979,7 +986,7 @@ impl Resolved {
             },
             kv_cache: kv_cache_label(profile).to_owned(),
             bytes: {
-                let mut budget = byte_budget(&facts.config, profile, config.head);
+                let mut budget = byte_budget(&facts.config, profile, config.head, facts.output_bf16);
                 if let Some(overlay) = facts.qat_overlay {
                     budget.weights_per_token = overlay.body_bytes;
                 }
@@ -1021,7 +1028,7 @@ fn kv_cache_label(profile: Profile) -> &'static str {
 }
 
 /// Bytes a decode step streams for this model and profile.
-fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode) -> ByteBudget {
+fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, output_bf16: bool) -> ByteBudget {
     let (qdim, kdim) = (c.query_dim(), c.kv_dim());
     let body_params = c.n_layers * (c.dim * (qdim + 2 * kdim) + qdim * c.dim + 3 * c.ffn_dim * c.dim);
     let weights_per_token = if profile.weights == Weights::Int4 {
@@ -1036,7 +1043,7 @@ fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode) -> ByteBudget 
     let head_params = c.vocab_size * c.dim;
     let head_per_token = match head {
         HeadMode::Screened => head_params + head_params / 64 * 4,
-        HeadMode::Full => head_params * 4,
+        HeadMode::Full => head_params * if output_bf16 { 2 } else { 4 },
     };
     // Split records hold 160 elements per KV group and position (the shared
     // temporal key half, both heads' spatial halves and the value); the coded
