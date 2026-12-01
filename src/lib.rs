@@ -54,7 +54,7 @@ pub use config::{
     MaxDimension, ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning,
     WeightLayout,
 };
-pub use model::{Model, WeightsSource};
+pub use model::{Model, PACKED_FORMAT, PACKED_FORMAT_W4, WeightsSource};
 pub use router::RoutePolicy;
 pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Runner, Timings};
 pub use tune::TuneReport;

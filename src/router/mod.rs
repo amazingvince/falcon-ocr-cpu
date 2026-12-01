@@ -33,7 +33,7 @@ pub const ADAPTIVE_SIZES: [u32; 3] = [768, 1024, 1280];
 pub const LINE_FLOOR_PX: f64 = 8.0;
 
 /// How the resolution router chooses per-page resolution (and optional pruning).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoutePolicy {
     /// Existing 3-tier `{768, 1024, 1536}` GBDT router (`--max-dimension auto`).
@@ -543,6 +543,30 @@ pub fn route(page: &RgbImage) -> Route {
     }
 }
 
+/// Promote `chosen` up through `[768, 1024, 1280, CAP]` when downscaling
+/// `(width, height)` to `chosen` would shrink the shorter side below the
+/// 16-pixel patch size (`aligned_dimensions` minimum).
+pub(crate) fn promote_tier_for_min_patch_side(chosen: u32, width: u32, height: u32) -> u32 {
+    let long = width.max(height);
+    let short = width.min(height);
+    if long <= chosen || short == 0 {
+        return chosen;
+    }
+    for tier in [768_u32, 1024, 1280, CAP] {
+        if tier < chosen {
+            continue;
+        }
+        if long <= tier {
+            return tier;
+        }
+        let scaled_short = ((short as f64 * (tier as f64 / long as f64)).round() as u32).max(1);
+        if scaled_short >= 16 {
+            return tier;
+        }
+    }
+    CAP
+}
+
 /// Choose both resolution (`768`, `1024`, `1280` or `CAP`) and optional
 /// per-page blank-patch pruning from the `CAP`-resized page, taking an
 /// optional margin crop and active model mode into account.
@@ -560,12 +584,22 @@ pub fn route_adaptive(
     crop_margins: Option<u32>,
     explicit_prune: Option<BlankPatchPrune>,
 ) -> Route {
+    let crop = crop_margins.and_then(|pad| margin_crop(page, pad));
+    route_adaptive_with_crop(page, mode, crop, explicit_prune)
+}
+
+/// [`route_adaptive`] reusing a precomputed `CAP`-space [`crate::preprocess::Crop`]
+/// so `Runner::plan_route` does not compute `margin_crop` twice per page.
+pub(crate) fn route_adaptive_with_crop(
+    page: &RgbImage,
+    mode: Option<Mode>,
+    crop: Option<crate::preprocess::Crop>,
+    explicit_prune: Option<BlankPatchPrune>,
+) -> Route {
     let started = std::time::Instant::now();
     let x = statistics(page);
     let line = x[LINE_HEIGHT_PX];
-    let content_long = crop_margins
-        .and_then(|pad| margin_crop(page, pad))
-        .map_or_else(|| x[0].max(x[1]), |crop| crop.width.max(crop.height) as f64);
+    let content_long = crop.map_or_else(|| x[0].max(x[1]), |crop| crop.width.max(crop.height) as f64);
     let (max_dimension, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
         let std_scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
         let w4 = w4_trees();
@@ -574,7 +608,7 @@ pub fn route_adaptive(
         (dim, prune, std_scores[0], std_scores[1])
     } else {
         let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
-        let (dim, prune) = choose_adaptive(&x, &scores, content_long, mode);
+        let (dim, prune) = choose_adaptive(&x, &scores, content_long);
         (dim, prune, scores[0], scores[1])
     };
     let prune_patches = explicit_prune.or(adaptive_prune);
@@ -590,10 +624,9 @@ pub fn route_adaptive(
 }
 
 /// Ensemble adaptive router for `Mode::W4` combining the W4-native 6-head GBDT
-/// (`trees_w4.json`, trained on exact W4 decode-flip + numeric-flip outcomes)
-/// with the free-running multi-resolution GBDTs (`trees.json`) and optical
-/// prose/slide/density guards. Calibrated on unseen `router-dev` (389 pages:
-/// `-0.73 pt` CER vs 1536, lowest `>2 pt` regressions).
+/// (`trees_w4.json`, trained on W4 decode-flip + numeric-flip outcomes) with
+/// the free-running multi-resolution GBDTs (`trees.json`) and optical
+/// prose/slide/density guards calibrated on `router-dev` multi-resolution sweeps.
 fn choose_w4_adaptive(
     x: &Statistics,
     w4_scores: &[f64; 6],
@@ -635,13 +668,9 @@ fn sigmoid(logit: f64) -> f64 {
 }
 
 /// Adaptive 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning
-/// policy calibrated on `router-dev` (389 English OmniDocBench pages).
-fn choose_adaptive(
-    x: &Statistics,
-    scores: &[f64],
-    content_long: f64,
-    mode: Option<Mode>,
-) -> (u32, Option<BlankPatchPrune>) {
+/// policy for FP32 / W16 / W8 modes, calibrated on `router-dev` (389 English
+/// OmniDocBench pages).
+fn choose_adaptive(x: &Statistics, scores: &[f64], content_long: f64) -> (u32, Option<BlankPatchPrune>) {
     let p768 = sigmoid(scores[0]);
     let p1024 = sigmoid(scores[1]);
     let line = x[LINE_HEIGHT_PX];
@@ -666,14 +695,7 @@ fn choose_adaptive(
     let safe_paper = !slide_like && gray_mean >= 180.0;
     let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
 
-    // W4 QAT was trained on 1280/1536, so require clean layout and slightly larger
-    // effective text height before sending a W4 page all the way down to 768.
-    let (thr_768, floor_768, require_clean_768) = match mode {
-        Some(Mode::W4) => (0.55, 8.5, true),
-        _ => (0.55, LINE_FLOOR_PX, false),
-    };
-
-    if p768 >= thr_768 && eff_line(768) >= floor_768 && !slide_like && (!require_clean_768 || !dense_or_math) {
+    if p768 >= 0.55 && eff_line(768) >= LINE_FLOOR_PX && !slide_like {
         let prune = safe_paper.then_some(BlankPatchPrune::Safe);
         return (768, prune);
     }
@@ -878,46 +900,40 @@ mod tests {
 
         // Tier 0: confident clean large-text page routes to 768 + Safe.
         assert_eq!(
-            choose_adaptive(&clean, &[1.0, 1.5], 1536.0, Some(Mode::W4)),
+            choose_adaptive(&clean, &[1.0, 1.5], 1536.0),
             (768, Some(BlankPatchPrune::Safe))
         );
         // Tier 1: confident clean page at 1024 gets Aggressive pruning.
         assert_eq!(
-            choose_adaptive(&clean, &[-0.2, 1.0], 1536.0, Some(Mode::W4)),
+            choose_adaptive(&clean, &[-0.2, 1.0], 1536.0),
             (1024, Some(BlankPatchPrune::Aggressive))
         );
         // Tier 2: borderline 1024 clean prose lands on 1280 + Aggressive.
         assert_eq!(
-            choose_adaptive(&clean, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
+            choose_adaptive(&clean, &[-1.0, 0.0], 1536.0),
             (1280, Some(BlankPatchPrune::Aggressive))
         );
         // Landscape colorful slide skips 1280 and stays at 1536 Dense.
         let mut slide = clean;
         slide[ASPECT] = 1.33;
         slide[SATURATION] = 24.0;
-        assert_eq!(
-            choose_adaptive(&slide, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
-            (CAP, None)
-        );
+        assert_eq!(choose_adaptive(&slide, &[-1.0, 0.0], 1536.0), (CAP, None));
         // Dense light-background formula/tiny-blob page keeps Safe halo pruning (never Aggressive),
         // while dark/low-contrast scans stay 100% Dense.
         let mut math = clean;
         math[SMALL_BLOBS] = 1.4;
         math[LOSS_1024] = 52.0;
         assert_eq!(
-            choose_adaptive(&math, &[-1.0, 0.0], 1536.0, Some(Mode::W4)),
+            choose_adaptive(&math, &[-1.0, 0.0], 1536.0),
             (1280, Some(BlankPatchPrune::Safe))
         );
         assert_eq!(
-            choose_adaptive(&math, &[-2.0, -1.0], 1536.0, Some(Mode::W4)),
+            choose_adaptive(&math, &[-2.0, -1.0], 1536.0),
             (CAP, Some(BlankPatchPrune::Safe))
         );
         let mut dark = math;
         dark[GRAY_MEAN] = 150.0;
-        assert_eq!(
-            choose_adaptive(&dark, &[-2.0, -1.0], 1536.0, Some(Mode::W4)),
-            (CAP, None)
-        );
+        assert_eq!(choose_adaptive(&dark, &[-2.0, -1.0], 1536.0), (CAP, None));
         // Safety net triggers even at CAP when adaptive pruning was applied.
         let pruned_cap = Route {
             max_dimension: CAP,
@@ -930,6 +946,72 @@ mod tests {
         };
         assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::Repetition));
         assert!(!needs_rerun(&pruned_cap, crate::runner::FinishReason::Eos));
+    }
+
+    #[test]
+    fn w4_adaptive_policy_routes_all_six_tiers_and_guards() {
+        let mut clean = [0.0; 26];
+        clean[0] = 1100.0;
+        clean[1] = 1536.0;
+        clean[ASPECT] = 1100.0 / 1536.0;
+        clean[GRAY_MEAN] = 245.0;
+        clean[SATURATION] = 2.0;
+        clean[LINE_HEIGHT_P10] = 0.008;
+        clean[LINE_HEIGHT_PX] = 22.0;
+        clean[SMALL_BLOBS] = 0.2;
+        clean[LOSS_1024] = 12.0;
+
+        // 1. High-confidence 768_safe.
+        assert_eq!(
+            choose_w4_adaptive(&clean, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.5, 1.0], 1536.0),
+            (768, Some(BlankPatchPrune::Safe))
+        );
+        // 2. 1024_agg on clean prose when 768 head is below 0.80.
+        assert_eq!(
+            choose_w4_adaptive(&clean, &[0.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.0, 0.5], 1536.0),
+            (1024, Some(BlankPatchPrune::Aggressive))
+        );
+        // 3. 1024_safe when dense_or_math blocks Aggressive.
+        let mut math = clean;
+        math[SMALL_BLOBS] = 1.3;
+        assert_eq!(
+            choose_w4_adaptive(&math, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.5, 0.5], 1536.0),
+            (1024, Some(BlankPatchPrune::Safe))
+        );
+        // 4. 1280_agg on clean prose when 1024 heads are low.
+        assert_eq!(
+            choose_w4_adaptive(&clean, &[-2.0, -2.0, -2.0, 2.0, 2.0, 2.0], &[-1.0, 0.0], 1536.0),
+            (1280, Some(BlankPatchPrune::Aggressive))
+        );
+        // 5. 1280_safe when dense_or_math blocks Aggressive.
+        assert_eq!(
+            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, 2.0, 2.0, 2.0], &[-1.0, -0.4], 1536.0),
+            (1280, Some(BlankPatchPrune::Safe))
+        );
+        // 6. 1536_safe vs 1536 dense fallback.
+        assert_eq!(
+            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, -2.0, -2.0, 1.0], &[-2.0, -2.0], 1536.0),
+            (CAP, Some(BlankPatchPrune::Safe))
+        );
+        let mut slide = clean;
+        slide[ASPECT] = 1.35;
+        slide[SATURATION] = 25.0;
+        assert_eq!(
+            choose_w4_adaptive(&slide, &[2.0, 2.0, -2.0, 2.0, 2.0, 2.0], &[1.0, -2.0], 1536.0),
+            (CAP, None)
+        );
+    }
+
+    #[test]
+    fn promote_tier_prevents_sub_16px_downscale() {
+        // 1536 x 20 cropped strip: 768 -> 10px (<16), 1024 -> 13px (<16), 1280 -> 17px (>=16).
+        assert_eq!(promote_tier_for_min_patch_side(768, 1536, 20), 1280);
+        assert_eq!(promote_tier_for_min_patch_side(1024, 1536, 20), 1280);
+        assert_eq!(promote_tier_for_min_patch_side(1280, 1536, 20), 1280);
+        // 1536 x 16 cropped strip: only 1536 keeps short side >= 16px.
+        assert_eq!(promote_tier_for_min_patch_side(768, 1536, 16), CAP);
+        // Normal page stays at chosen tier.
+        assert_eq!(promote_tier_for_min_patch_side(768, 1100, 1536), 768);
     }
 
     #[test]

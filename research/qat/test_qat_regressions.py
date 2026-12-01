@@ -346,6 +346,66 @@ class QatRegressions(unittest.TestCase):
                 self.assertEqual(trimmed.get_tensor("vocab_ids").tolist(), [30, 40])
                 self.assertEqual(trimmed.metadata()["draft_vocab"], "2")
 
+    def test_v4_adaptive_fp32_head_tier_promotion_and_router_exclusions(self):
+        import json
+        import research.qat.train_qat_v4_adaptive as v4_mod
+
+        # 1. Exact parity with Rust `router::promote_tier_for_min_patch_side`.
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 20), 1280)
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(1024, 1536, 20), 1280)
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 16), 1536)
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1100, 1536), 768)
+
+        # 2. `weighted_mode_seeking_loss` uses frozen FP32 `fp32_output_weight`.
+        torch.manual_seed(11)
+        fp32_w = torch.randn(9, 4, dtype=torch.float32)
+        bf16_zero = torch.zeros(9, 4, dtype=torch.bfloat16)
+        teacher = SimpleNamespace(
+            fp32_output_weight=fp32_w,
+            model=SimpleNamespace(output=SimpleNamespace(weight=bf16_zero)),
+        )
+        student = SimpleNamespace(model=SimpleNamespace(output=SimpleNamespace(weight=fp32_w)))
+        sh = torch.randn(4, 4, dtype=torch.bfloat16, requires_grad=True)
+        th = torch.randn(4, 4, dtype=torch.bfloat16)
+        num_mask = torch.tensor([True, False, True, False, False, False, False, False, False])
+        loss, _, flips, n, _, _ = v4_mod.weighted_mode_seeking_loss(
+            student, teacher, sh, th, num_mask, digit_boost=2.0, chunk=2
+        )
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertEqual(n, 4)
+        t_arg = (th.float() @ fp32_w.T).argmax(-1)
+        s_arg = (sh.float() @ fp32_w.T).argmax(-1)
+        self.assertEqual(flips, int((s_arg != t_arg).sum().item()))
+
+        # 3. `train_w4_router.load_excluded_ids` parses both JSONL and JSON array manifests.
+        import importlib.util
+        import sys
+
+        for mod_name in ("sklearn", "sklearn.ensemble", "sklearn.metrics", "router_features", "train_trees"):
+            sys.modules.setdefault(
+                mod_name,
+                SimpleNamespace(
+                    HistGradientBoostingClassifier=object,
+                    roc_auc_score=lambda *a, **k: 0.5,
+                    CAP=1536,
+                    FEATURES=[],
+                    export=lambda *a: {},
+                    raw_score=lambda *a: 0.0,
+                ),
+            )
+        router_script = Path(__file__).resolve().parents[1] / "adaptive-pipeline" / "train_w4_router.py"
+        spec = importlib.util.spec_from_file_location("train_w4_router_mod", router_script)
+        router_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(router_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "qat.jsonl"
+            p2 = Path(tmp) / "dev.json"
+            p1.write_text(json.dumps({"id": "doc/p1", "path": "/data/img_01.png"}) + "\n", encoding="utf-8")
+            p2.write_text(json.dumps([{"id": "doc/p2", "path": "/data/img_02.png"}]), encoding="utf-8")
+            excl = router_mod.load_excluded_ids([p1, p2])
+            self.assertEqual(excl, {"doc/p1", "img_01.png", "doc/p2", "img_02.png"})
+
+
 
 if __name__ == "__main__":
     unittest.main()

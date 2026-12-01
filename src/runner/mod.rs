@@ -538,7 +538,9 @@ impl Runner {
     ) -> Result<OcrResult> {
         let (first, mut route, capped, pre_crop) = self.plan_route(first_at, options)?;
         let page_options = options.at_route(&route);
-        let routed = self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, trace, start)?;
+        let early_routed = uses_early_routed_stop(options, capped.is_some());
+        let routed =
+            self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, early_routed, trace, start)?;
         let mut result = self.safety_net(routed, &mut route, capped, options, trace)?;
         result.route = Some(route);
         Ok(result)
@@ -546,7 +548,7 @@ impl Runner {
 
     /// The router's choice for a page, the first resize at the chosen size,
     /// the capped page kept for the safety net (when routed below `CAP` or
-    /// adaptively pruned), and an optional crop already applied before resize
+    /// pruned), and an optional crop already applied before resize
     /// (`RoutePolicy::Adaptive` with `crop_margins`).
     fn plan_route(
         &self,
@@ -554,29 +556,30 @@ impl Runner {
         options: &GenerationOptions,
     ) -> Result<(RgbImage, Route, Option<RgbImage>, Option<Crop>)> {
         let capped = first_at(router::CAP)?;
+        let pre_crop = (options.route_policy == RoutePolicy::Adaptive)
+            .then(|| options.crop_margins.and_then(|pad| margin_crop(&capped, pad)))
+            .flatten();
         // A caller already on a pool routes there: the page reader of a
         // pipelined run on its own one-thread pool (`read_pages`), away from
         // the decode on the runner's pool. The route is the same on any pool.
-        let route = match options.route_policy {
+        let mut route = match options.route_policy {
             RoutePolicy::Standard => match rayon::current_thread_index() {
                 Some(_) => router::route(&capped),
                 None => self.pool.install(|| router::route(&capped)),
             },
             RoutePolicy::Adaptive => {
                 let mode = self.resolved.mode;
-                let crop = options.crop_margins;
                 let prune = options.prune_patches;
                 match rayon::current_thread_index() {
-                    Some(_) => router::route_adaptive(&capped, mode, crop, prune),
-                    None => self.pool.install(|| router::route_adaptive(&capped, mode, crop, prune)),
+                    Some(_) => router::route_adaptive_with_crop(&capped, mode, pre_crop, prune),
+                    None => self
+                        .pool
+                        .install(|| router::route_adaptive_with_crop(&capped, mode, pre_crop, prune)),
                 }
             }
         };
-        let keep_capped = route.max_dimension != router::CAP || route.prune_patches.is_some();
-        if options.route_policy == RoutePolicy::Adaptive
-            && let Some(pad) = options.crop_margins
-            && let Some(crop) = margin_crop(&capped, pad)
-        {
+        if let Some(crop) = pre_crop {
+            route.max_dimension = router::promote_tier_for_min_patch_side(route.max_dimension, crop.width, crop.height);
             // Crop margins at CAP first so white borders never consume the
             // target resolution's pixel budget, then cap the cropped content box.
             let cropped = image::imageops::crop_imm(&capped, crop.x, crop.y, crop.width, crop.height).to_image();
@@ -589,6 +592,10 @@ impl Runner {
             // net can retry the uncropped full-resolution page on a loop.
             return Ok((resized, route, Some(capped), Some(crop)));
         }
+        route.max_dimension =
+            router::promote_tier_for_min_patch_side(route.max_dimension, capped.width(), capped.height());
+        let keep_capped =
+            route.max_dimension != router::CAP || route.prune_patches.is_some() || options.prune_patches.is_some();
         if route.max_dimension == router::CAP {
             let fallback = keep_capped.then(|| capped.clone());
             return Ok((capped, route, fallback, None));
@@ -596,10 +603,10 @@ impl Runner {
         Ok((first_at(route.max_dimension)?, route, Some(capped), None))
     }
 
-    /// Rerun a routed or adaptively pruned page at the cap (dense) when it
-    /// stopped by repetition or length; the rerun's `total_ms` includes the
-    /// routed attempt, and its tensors are traced under `rerun.`, apart from
-    /// the attempt's.
+    /// Rerun a routed or pruned page at the cap (dense) when it stopped by
+    /// repetition or length; the rerun's `total_ms` includes the routed
+    /// attempt, and its tensors are traced under `rerun.`, apart from the
+    /// attempt's.
     fn safety_net(
         &self,
         routed: OcrResult,
@@ -608,10 +615,8 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
-        let cropped_retry = options.route_policy == RoutePolicy::Adaptive
-            && routed.crop.is_some()
-            && matches!(routed.finish_reason, FinishReason::Repetition | FinishReason::Length);
-        let Some(capped) = capped.filter(|_| router::needs_rerun(route, routed.finish_reason) || cropped_retry) else {
+        let should_rerun = needs_safety_net_rerun(route, options, routed.crop.is_some(), routed.finish_reason);
+        let Some(capped) = capped.filter(|_| should_rerun) else {
             return Ok(routed);
         };
         route.safety_net = Some(RoutedAttempt {
@@ -650,18 +655,20 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
-        self.recognize_first_with_crop(first, None, decode_ms, options, trace, start)
+        self.recognize_first_with_crop(first, None, decode_ms, options, false, trace, start)
     }
 
     /// [`Self::recognize_first`] with an optional pre-applied crop (`pre_crop`),
     /// avoiding double-cropping when crop-first adaptive routing already cut
     /// the margins at `router::CAP`.
+    #[allow(clippy::too_many_arguments)]
     fn recognize_first_with_crop(
         &self,
         first: RgbImage,
         pre_crop: Option<Crop>,
         decode_ms: f64,
         options: &GenerationOptions,
+        early_routed_stop: bool,
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
@@ -677,7 +684,8 @@ impl Runner {
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
         let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
         crate::model::report_memory(self.config.tuning.phases, "preprocess");
-        let mut result = self.run_prepared_scoped(prepared, tokens, options, prep_ms, trace, &[])?;
+        let mut result =
+            self.run_prepared_scoped_early(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
         result.timings.image_decode_ms = decode_ms;
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
@@ -693,20 +701,28 @@ impl Runner {
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
     ) -> Result<OcrResult> {
-        self.pool
-            .install(|| self.run_prepared(prepared, tokens, options, prep_ms, trace, teacher_tokens))
+        self.run_prepared_scoped_early(prepared, tokens, options, prep_ms, false, trace, teacher_tokens)
     }
-    fn run_prepared(
+
+    /// Prefill and decode `prepared` on `self.pool` with an explicit
+    /// `early_routed_stop` loop-window choice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_prepared_scoped_early(
         &self,
         prepared: PreparedImage,
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
+        early_routed_stop: bool,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
     ) -> Result<OcrResult> {
-        let prefilled = self.prefill(prepared, tokens, options, prep_ms, trace, teacher_tokens, Decoder::Page)?;
-        self.decode_prefilled(prefilled, trace, teacher_tokens)
+        self.pool.install(|| {
+            let mut prefilled =
+                self.prefill(prepared, tokens, options, prep_ms, trace, teacher_tokens, Decoder::Page)?;
+            prefilled.early_routed_stop = early_routed_stop;
+            self.decode_prefilled(prefilled, trace, teacher_tokens)
+        })
     }
 
     /// The first half of `run_prepared`: the session, the forward pass over
@@ -823,6 +839,7 @@ impl Runner {
             next_token,
             max_new_tokens: budget,
             budget_clamped,
+            early_routed_stop: false,
             screen,
             simd,
             input_tokens: tokens.len(),
@@ -842,6 +859,7 @@ impl Runner {
             mut session,
             mut hidden,
             next_token,
+            early_routed_stop,
             screen,
             simd,
             ..
@@ -851,6 +869,7 @@ impl Runner {
         let stops = self.tokenizer.stop_ids();
         let stop_loops = self.repetition_stop && teacher_tokens.is_empty();
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
+        generation.set_early_routed_stop(early_routed_stop && stop_loops);
         let mut team = DecodeTeam::new(self);
         trace.decode_start();
         let speculate = self
@@ -1025,6 +1044,8 @@ struct Prefilled {
     /// The output budget after fitting it to the context.
     max_new_tokens: usize,
     budget_clamped: bool,
+    /// Whether the 128-token early periodic repetition window is active.
+    pub(super) early_routed_stop: bool,
     screen: bool,
     simd: crate::kernels::Simd,
     input_tokens: usize,
@@ -1038,6 +1059,29 @@ struct Prefilled {
     image_projection_ms: f64,
     transformer_prefill_ms: f64,
     prefill_ms: f64,
+}
+
+/// Shared predicate enabling the 128-token early periodic repetition stop
+/// uniformly across single-page, pipelined, cohort, and batched execution.
+pub(super) fn uses_early_routed_stop(options: &GenerationOptions, has_capped_fallback: bool) -> bool {
+    options.route_policy == RoutePolicy::Adaptive && has_capped_fallback
+}
+
+/// Shared predicate deciding whether a routed, cropped, or pruned attempt
+/// triggers a dense `router::CAP` safety-net rerun.
+pub(super) fn needs_safety_net_rerun(
+    route: &Route,
+    options: &GenerationOptions,
+    was_cropped: bool,
+    reason: FinishReason,
+) -> bool {
+    let loop_or_len = matches!(reason, FinishReason::Repetition | FinishReason::Length);
+    if !loop_or_len {
+        return false;
+    }
+    router::needs_rerun(route, reason)
+        || options.prune_patches.is_some()
+        || (options.route_policy == RoutePolicy::Adaptive && was_cropped)
 }
 
 /// Runs compared with a reference of the whole page (tensor traces, teacher

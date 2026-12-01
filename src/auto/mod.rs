@@ -282,7 +282,8 @@ impl HostInfo {
 /// Small CPUs (<= 3 effective cores) or RAM-constrained hosts fall back to `1`
 /// or `2` instead of thrashing L3 cache or swapping; mid-range 6-11 core hosts
 /// use `2..=3`; workstation 12-23 core hosts use `4` for W4/Fast; and 24+ core
-/// servers scale up to `6` (keeping speculation within the 16-row tree budget).
+/// servers cap at `4` when speculating (preserving draft slots within the
+/// 8-row joint tree ceiling) or `6` when speculation is disabled.
 pub fn recommend_batch_size(
     host: &HostInfo,
     threads: usize,
@@ -329,9 +330,10 @@ pub fn recommend_batch_size(
             _ => 2,
         },
         _ => match mode {
-            // Draft-tree verification shares a 16-row ceiling across active pages:
-            // above 4 rows on <32 cores, extra pages crowd out draft depth.
-            Some(Mode::W4 | Mode::Fast) if speculating && eff_cores < 32 => 4,
+            // Joint draft-tree verification shares MAX_ROWS = 8 across active pages:
+            // cap speculative runs at 4 so every page averages at least 1 draft slot,
+            // while non-speculative runs (--speculate 0) can scale up to 6.
+            Some(Mode::W4 | Mode::Fast) if speculating => 4,
             Some(Mode::W4 | Mode::Fast) => 6,
             Some(Mode::NearExact) => 4,
             _ => 3,
@@ -961,7 +963,7 @@ impl Resolved {
             decode_isa: format!("{:?}", simd.resolved()).to_lowercase(),
             wide_rows: profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
             prefill: crate::kernels::prefill_plan(facts.body_bits, facts.i16_misfit, simd, &config.tuning),
-            escalation_prefill: (Mode::of_profile(profile) == Some(Mode::Fast))
+            escalation_prefill: matches!(Mode::of_profile(profile), Some(Mode::Fast | Mode::W4))
                 .then(|| crate::kernels::prefill_plan(Some(16), true, simd, &config.tuning)),
             exp: config.exp,
             head: config.head,

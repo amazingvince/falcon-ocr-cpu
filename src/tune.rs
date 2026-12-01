@@ -260,9 +260,11 @@ impl Tuner {
     /// Choose from the measured candidates within the limit and build the
     /// report.
     fn choose(&mut self) {
-        let medians: Vec<f64> = self.comparable().iter().map(|s| median(s)).collect();
-        let best = medians.iter().copied().fold(f64::INFINITY, f64::min);
-        let allowed = &medians[..=self.allowed()];
+        let (ranking, step_samples) = self.comparable();
+        let rank_medians: Vec<f64> = ranking.iter().map(|s| median(s)).collect();
+        let report_medians: Vec<f64> = step_samples.iter().map(|s| median(s)).collect();
+        let best = rank_medians.iter().copied().fold(f64::INFINITY, f64::min);
+        let allowed = &rank_medians[..=self.allowed()];
         let index = allowed
             .iter()
             .position(|&ms| ms <= best * (1.0 + TOLERANCE))
@@ -270,7 +272,7 @@ impl Tuner {
         self.chosen = Some(index);
         self.report = Some(TuneReport {
             candidates: self.sizes.clone(),
-            median_ms: medians,
+            median_ms: report_medians,
             verify_median_ms: self
                 .verify_samples
                 .iter()
@@ -322,7 +324,7 @@ impl Tuner {
     /// candidate measured, with the most samples (the smallest on a tie);
     /// with none in common the samples stand as they are, so a run that
     /// never repeats a row count still chooses.
-    fn comparable(&self) -> Vec<Vec<f64>> {
+    fn comparable(&self) -> (Vec<Vec<f64>>, Vec<Vec<f64>>) {
         let at = |rows: usize| -> Vec<Vec<f64>> {
             self.samples
                 .iter()
@@ -338,15 +340,24 @@ impl Tuner {
             .filter(|(_, per)| !per.iter().any(Vec::is_empty))
             .max_by_key(|(rows, per)| (per.iter().map(Vec::len).sum::<usize>(), usize::MAX - *rows));
         match shared {
-            Some((_, per)) => per,
+            Some((_, per)) => (per.clone(), per),
             // When variable-row speculative steps never repeat one exact row
-            // count across every candidate, compare per-row step time so a
-            // candidate that verified fewer tree rows cannot win artificially.
-            None => self
-                .samples
-                .iter()
-                .map(|s| s.iter().map(|&(rows, ms)| ms / rows.max(1) as f64).collect())
-                .collect(),
+            // count across every candidate, rank by per-row time so a candidate
+            // that verified fewer tree rows cannot win artificially, while
+            // keeping `TuneReport::median_ms` in true `ms/step` units.
+            None => {
+                let per_row = self
+                    .samples
+                    .iter()
+                    .map(|s| s.iter().map(|&(rows, ms)| ms / rows.max(1) as f64).collect())
+                    .collect();
+                let per_step = self
+                    .samples
+                    .iter()
+                    .map(|s| s.iter().map(|&(_, ms)| ms).collect())
+                    .collect();
+                (per_row, per_step)
+            }
         }
     }
 }
@@ -617,6 +628,8 @@ mod tests {
             tuner.record(idx, ms, rows);
         }
         assert_eq!(tuner.chosen(), Some(16));
+        let report = tuner.take_report().unwrap();
+        assert_eq!(report.median_ms, vec![10.0, 16.0], "report keeps ms/step units");
     }
 
     #[test]

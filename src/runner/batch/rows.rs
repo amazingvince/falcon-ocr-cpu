@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::{
     super::{
-        DecodeTeam, Decoder, FinishReason, OcrResult, Prefilled, Runner, Timings,
+        DecodeTeam, Decoder, OcrResult, Prefilled, Runner, Timings,
         cohort::{BatchInput, Planned, PreparedPage},
         generate::{Generation, Page},
         select, validate_prepared_bounds,
@@ -707,13 +707,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         // it decodes jointly alongside the remaining pages instead of stalling
         // the batch at b=1.
         let reason = row.generation.reason;
-        let cropped_retry = self.options.route_policy == RoutePolicy::Adaptive
-            && row.crop.is_some()
-            && matches!(reason, FinishReason::Repetition | FinishReason::Length);
-        let needs_rerun = row
-            .route
-            .as_ref()
-            .is_some_and(|(route, capped)| capped.is_some() && (router::needs_rerun(route, reason) || cropped_retry));
+        let needs_rerun = row.route.as_ref().is_some_and(|(route, capped)| {
+            capped.is_some() && super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason)
+        });
         if needs_rerun && let Some((mut route, Some(capped))) = row.route.take() {
             let decode_ms = row
                 .decoding
@@ -813,9 +809,11 @@ impl Runner {
             ..
         } = prefilled;
         let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
-        // Use the faster 128-token routed loop stop when a dense 1536 fallback
-        // is ready to catch any premature stop without losing accuracy.
-        generation.set_early_routed_stop(route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+        // Use the faster 128-token routed loop stop under the adaptive policy
+        // when a dense 1536 fallback is ready to catch any premature stop.
+        let early_routed =
+            super::super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+        generation.set_early_routed_stop(early_routed && self.repetition_stop);
         let finished = generation.push(next_token, &self.tokenizer.stop_ids());
         if finished {
             session.retire_cache();

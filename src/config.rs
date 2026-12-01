@@ -366,10 +366,10 @@ impl std::str::FromStr for BatchSize {
         if value.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
-        match value.parse::<usize>() {
-            Ok(n) if (1..=8).contains(&n) => Ok(Self::Fixed(n)),
-            _ => Err(format!("expected `auto` or a batch size in 1..=8, got `{value}`")),
-        }
+        value
+            .parse::<usize>()
+            .map(Self::Fixed)
+            .map_err(|_| format!("expected `auto` or a batch size, got `{value}`"))
     }
 }
 impl std::fmt::Display for BatchSize {

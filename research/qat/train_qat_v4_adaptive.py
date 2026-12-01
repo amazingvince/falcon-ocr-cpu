@@ -72,17 +72,39 @@ def build_numeric_vocab_mask(tokenizer, vocab_size: int, device: torch.device) -
     return mask.to(device)
 
 
+def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
+    """Match Rust `router::promote_tier_for_min_patch_side`: step `chosen` up
+    through `(768, 1024, 1280, 1536)` if downscaling `(width, height)` would
+    shrink the shorter side below the 16-pixel patch size."""
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if long_side <= chosen or short_side == 0:
+        return chosen
+    for tier in (768, 1024, 1280, 1536):
+        if tier < chosen:
+            continue
+        if long_side <= tier:
+            return tier
+        scaled_short = max(1, int(round(short_side * (tier / float(long_side)))))
+        if scaled_short >= 16:
+            return tier
+    return 1536
+
+
 def crop_first_student_image(mod, image: Image.Image, target_dim: int, crop_first: bool) -> Image.Image:
     """Exact match to Rust `RoutePolicy::Adaptive` crop-first preparation:
-    resize to 1536, detect 24px margin crop, crop first, then cap at `target_dim`."""
+    resize in source mode to 1536, detect 24px margin crop, promote `target_dim`
+    if downscaling would drop the short side below 16px, and cap at `target_dim`
+    without re-inflating narrow post-crop strips (`min_dimension=16`)."""
     resize = sys.modules[mod.process_batch.__module__].resize_image_if_necessary
     first = resize(image, 64, 1536).convert("RGB")
     if crop_first:
         box = margin_box(first, pad=24)
         if box is not None:
             first = first.crop(box)
+    target_dim = promote_tier_for_min_patch_side(target_dim, first.width, first.height)
     if max(first.size) > target_dim:
-        first = resize(first, 64, target_dim).convert("RGB")
+        first = resize(first, 16, target_dim).convert("RGB")
     return first
 
 
@@ -101,7 +123,9 @@ def weighted_mode_seeking_loss(
     """Chunked 65,536-vocab mode-seeking distillation loss with normalized numeric/table weighting.
     Returns `(loss, fkl_sum, flips, n_tokens, num_flips, num_tokens)`."""
     n = s_hidden.shape[0]
-    w_out = teacher.model.output.weight
+    w_out = getattr(teacher, "fp32_output_weight", None)
+    if w_out is None:
+        w_out = teacher.model.output.weight.float()
     total_loss = None
     weight_sum = 0.0
     fkl_sum = 0.0
@@ -114,13 +138,13 @@ def weighted_mode_seeking_loss(
         sh = s_hidden[s:e]
         th = t_hidden[s:e]
         with torch.no_grad():
-            t_lg = F.linear(th.to(w_out.dtype), w_out).float()
+            t_lg = F.linear(th.float(), w_out).float()
             t_logp = F.log_softmax(t_lg, dim=-1)
             t_p = t_logp.exp()
             t_arg = t_lg.argmax(dim=-1)
             is_num = num_mask[t_arg]
             tok_w = torch.where(is_num, digit_boost, 1.0)
-        s_lg = F.linear(sh.to(w_out.dtype), w_out).float()
+        s_lg = F.linear(sh.float(), w_out).float()
         s_logp = F.log_softmax(s_lg, dim=-1)
         s_p = s_logp.exp()
 
@@ -170,7 +194,9 @@ class AdaptiveMultiViewDataset(Dataset):
     def __getitem__(self, idx: int):
         r = self.records[idx]
         try:
-            image = Image.open(r["path"]).convert("RGB")
+            raw_image = Image.open(r["path"])
+            raw_image.load()
+            image = raw_image.convert("RGB") if self.aug_prob > 0.0 else raw_image
             if self.aug_prob > 0.0:
                 image = v2.maybe_augment_camera(image, self.aug_prob)
             t_batch = self.mod.process_batch(
@@ -202,7 +228,7 @@ class AdaptiveMultiViewDataset(Dataset):
                 img_s = crop_first_student_image(self.mod, image, dim, crop_first)
                 s_batch = self.mod.process_batch(
                     self.tokenizer, self.config, [(img_s, tq.PROMPT)],
-                    max_length=self.config.max_seq_len, min_dimension=64, max_dimension=dim,
+                    max_length=self.config.max_seq_len, min_dimension=16, max_dimension=max(dim, max(img_s.size)),
                 )
                 s_view = v3.pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
             except Exception:
@@ -330,8 +356,9 @@ def main():
     num_mask = build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
     print(f"[v4-adaptive] numeric/table vocab tokens: {int(num_mask.sum().item())} / {config.vocab_size}", flush=True)
 
-    # Frozen BF16 teacher
+    # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
     source = load_file(str(args.model_dir / "model.safetensors"))
+    fp32_out = source["output.weight"].float().to(device)
     t_model = mod.FalconOCRForCausalLM(config)
     t_model.load_state_dict(source, strict=True, assign=True)
     for _, param in t_model.named_parameters():
@@ -342,6 +369,7 @@ def main():
     t_model._ensure_device_buffers()
     t_model.eval()
     teacher = v2.QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
+    teacher.fp32_output_weight = fp32_out
 
     # FP32 master-weight student warm-started from V3-Sparse best
     s_src = load_file(str(args.init_from))

@@ -142,8 +142,12 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
         assert_eq!(output.status.code(), Some(2), "clap rejects {run:?}");
         assert_error(&output, missing);
     }
-    // The pipeline works with batches.
+    // The pipeline works with batches, and --adaptive rejects conflicting --max-dimension.
     assert_error(&case.run(&["--batch-size", "2"], &[valid, "--pipeline"]), NO_MODEL);
+    assert_error(
+        &case.run(&[], &[valid, "--adaptive", "--max-dimension", "1024"]),
+        "--adaptive already selects --max-dimension adaptive",
+    );
     // The second pool has at least one thread and at most the runner's.
     for threads in ["0", "5"] {
         assert_error(
@@ -235,7 +239,7 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     let output = case.path("out.jsonl");
     assert_error(
         &case.run_with(&models, &[], &[valid, "--escalate", "--output", arg(&output)]),
-        "--escalate rereads fast-mode pages in near-exact mode; this run is near-exact already",
+        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
     );
     assert!(!output.exists());
     // A research KV cache makes fast mode a research profile, which is not

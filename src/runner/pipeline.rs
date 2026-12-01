@@ -336,13 +336,15 @@ impl Runner {
             .context("the page reader stopped")?;
         let staged = page.and_then(|page| {
             let page_options = page.options(options);
+            let early_routed =
+                super::uses_early_routed_stop(options, page.route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
             let BatchInput {
                 prepared,
                 tokens,
                 image_decode_ms,
                 preprocessing_ms,
             } = page.input;
-            let prefilled = pool.install(|| {
+            let mut prefilled = pool.install(|| {
                 self.prefill(
                     prepared,
                     tokens,
@@ -353,6 +355,7 @@ impl Runner {
                     Decoder::Page,
                 )
             })?;
+            prefilled.early_routed_stop = early_routed;
             Ok(Staged {
                 prefilled,
                 route: page.route,

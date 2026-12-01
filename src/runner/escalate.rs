@@ -74,7 +74,14 @@ pub fn rerun_options(options: &GenerationOptions, fast: &OcrResult) -> Generatio
         }
     } else {
         match &fast.route {
-            Some(route) if route.safety_net.is_some() => options.at(crate::router::CAP),
+            Some(route) if route.safety_net.is_some() => GenerationOptions {
+                crop_margins: if options.route_policy == crate::router::RoutePolicy::Adaptive {
+                    None
+                } else {
+                    options.crop_margins
+                },
+                ..options.at(crate::router::CAP)
+            },
             Some(route) => options.at(route.max_dimension),
             None => options.clone(),
         }
@@ -264,6 +271,17 @@ mod tests {
         fast.route = Some(route(768, true));
         let rerun = rerun_options(&options, &fast);
         assert!(!rerun.route && rerun.max_dimension == crate::router::CAP);
+        // Under RoutePolicy::Adaptive, the safety net already dropped crop_margins,
+        // so escalation preserves uncropped CAP rather than re-cropping.
+        let adaptive_opts = GenerationOptions {
+            route: true,
+            route_policy: crate::router::RoutePolicy::Adaptive,
+            crop_margins: Some(24),
+            ..GenerationOptions::default()
+        };
+        let adaptive_rerun = rerun_options(&adaptive_opts, &fast);
+        assert_eq!(adaptive_rerun.crop_margins, None);
+        assert_eq!(adaptive_rerun.max_dimension, crate::router::CAP);
     }
 
     #[test]

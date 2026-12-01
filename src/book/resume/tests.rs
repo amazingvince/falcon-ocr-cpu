@@ -441,6 +441,91 @@ fn a_resume_with_other_options_warns() {
         warning.contains(": 1 in near-exact (w16-body-kv-q16, no options);"),
         "{warning}"
     );
+    // Standard (`auto`) and Adaptive (`adaptive`) routing policies warn when mixed.
+    let std_routed = with(&|options| {
+        options.route = true;
+        options.route_policy = crate::router::RoutePolicy::Standard;
+    });
+    let adp_routed = with(&|options| {
+        options.route = true;
+        options.route_policy = crate::router::RoutePolicy::Adaptive;
+    });
+    let mut routed_page = page.clone();
+    routed_page.route = Some(crate::router::Route {
+        max_dimension: 1024,
+        score_768: -1.0,
+        score_1024: 1.0,
+        line_height_px: 14.0,
+        statistics_ms: 2.0,
+        prune_patches: None,
+        safety_net: None,
+    });
+    let routed_text = record_line(Path::new("r.png"), 0, Ok(&routed_page), Some(&std_routed)).unwrap() + "\n";
+    let routed_existing = scan_output(&routed_text);
+    assert_eq!(
+        resume_warning(
+            &routed_existing,
+            &this_run(Some(Mode::NearExact), "w16-body-kv-q16", None, &std_routed, None, false),
+        ),
+        None
+    );
+    let policy_warn = resume_warning(
+        &routed_existing,
+        &this_run(Some(Mode::NearExact), "w16-body-kv-q16", None, &adp_routed, None, false),
+    )
+    .unwrap();
+    assert!(
+        policy_warn.contains("--max-dimension adaptive") && policy_warn.contains("--max-dimension auto"),
+        "{policy_warn}"
+    );
+    // W4 escalation matches its NearExact rerun cleanly despite W4 QAT `kv_q8_layers`,
+    // and warns on unescalated W4 repetition stops.
+    let w4_plan = serde_json::json!({
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q4r",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 3}
+    });
+    let ne_rerun_plan = serde_json::json!({
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q16",
+        "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 0}
+    });
+    let w4_escalated_rec = serde_json::json!({
+        "path": "w4_esc.png", "text": "t", "mode": "near-exact", "precision": "w16-body-kv-q16",
+        "plan": ne_rerun_plan,
+        "escalated_from": {
+            "mode": "w4", "precision": "w4-body-kv-q4r", "overlay_sha256": "deadbeefcafe",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+        }
+    });
+    let w4_loop_rec = serde_json::json!({
+        "path": "w4_loop.png", "text": "t", "mode": "w4", "precision": "w4-body-kv-q4r",
+        "finish_reason": "repetition",
+        "plan": {
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "kv_cache": "q4r",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+            "overlay_sha256": "deadbeefcafe",
+            "tuning": {"kv_q8_layers": 3}
+        }
+    });
+    let w4_existing =
+        scan_output(&(line(&w4_escalated_rec.to_string(), &fixed) + &line(&w4_loop_rec.to_string(), &fixed)));
+    let w4_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("deadbeefcafe"),
+        &fixed,
+        Kernels::from_plan(&w4_plan),
+        true,
+    );
+    assert_eq!(resume_warning(&w4_existing, &w4_this), None);
+    let w4_esc_warn = escalation_warning(&w4_existing).unwrap();
+    assert!(w4_esc_warn.contains("1 w4-mode records"), "{w4_esc_warn}");
 }
 
 /// The FP32 tiles' softmax is a runner choice: records with the static

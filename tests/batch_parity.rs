@@ -443,5 +443,74 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
             &actual_pipe,
             &cross_expected,
         );
+
+        // Adaptive pipeline + non-blocking safety-net re-queue + narrow post-crop
+        // strip (<16 px downscale tier promotion) parity across b=1, cohort, and
+        // pipelined b=2.
+        let mut strip_img = RgbImage::from_pixel(1536, 400, image::Rgb([255, 255, 255]));
+        for y in 192..210 {
+            for x in 16..1520 {
+                if (x / 7 + y) % 3 == 0 {
+                    strip_img.put_pixel(x, y, image::Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let strip_path = save(&format!("adaptive-strip-{mode}.png"), &strip_img);
+        let adaptive_pages = [routed_pages[0].clone(), strip_path, routed_pages[1].clone()];
+        let adaptive_cfg = falcon_ocr::AdaptivePipeline {
+            pipeline: Pipeline {
+                prefill_threads: Some(2),
+            },
+            crop_margins: Some(0),
+        };
+        let adaptive_opts = adaptive_cfg.apply(&GenerationOptions {
+            max_new_tokens: 24,
+            ..Default::default()
+        });
+        let seq_adp = Runner::new(model.clone(), packed, config(1)).unwrap();
+        let adp_expected: Vec<OcrResult> = adaptive_pages
+            .iter()
+            .map(|p| seq_adp.recognize_file(p, &adaptive_opts).unwrap())
+            .collect();
+        assert!(
+            adp_expected[1].crop.is_some() || adp_expected[1].route.as_ref().is_some_and(|r| r.safety_net.is_some()),
+            "narrow strip must either stay cropped or retry uncropped via safety_net"
+        );
+        drop(seq_adp);
+
+        let adp_runner = Runner::new(
+            model.clone(),
+            packed,
+            RunnerConfig {
+                threads: 8,
+                decode_threads: DecodeThreads::Fixed(4),
+                ..config(2)
+            },
+        )
+        .unwrap();
+        let actual_adp = collect(|on_page| {
+            adp_runner
+                .recognize_files_adaptive(
+                    &adaptive_pages,
+                    &GenerationOptions {
+                        max_new_tokens: 24,
+                        ..Default::default()
+                    },
+                    &adaptive_cfg,
+                    on_page,
+                )
+                .unwrap()
+        });
+        assert_same_pages(
+            &format!("{mode}, adaptive pipeline, batch 2"),
+            &actual_adp,
+            &adp_expected,
+        );
+        let actual_cohort = adp_runner.recognize_files(&adaptive_pages, &adaptive_opts).unwrap();
+        assert_same_pages(
+            &format!("{mode}, adaptive cohort, batch 2"),
+            &actual_cohort,
+            &adp_expected,
+        );
     }
 }

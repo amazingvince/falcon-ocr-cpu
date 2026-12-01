@@ -12,12 +12,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune};
+use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune, router::RoutePolicy};
 
 /// The generation options a record's page was asked to run with (its
 /// `options`) that change the output: the output cap and whether it is
-/// fitted to the context, the image size bounds, routing, the margin
-/// crop and blank-patch pruning.
+/// fitted to the context, the image size bounds, routing, routing policy,
+/// the margin crop and blank-patch pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Settings {
     pub max_new_tokens: usize,
@@ -25,6 +25,7 @@ pub struct Settings {
     pub min_dimension: u32,
     pub max_dimension: u32,
     pub route: bool,
+    pub route_policy: RoutePolicy,
     pub crop_margins: Option<u32>,
     pub prune_patches: Option<BlankPatchPrune>,
 }
@@ -37,6 +38,11 @@ impl From<&GenerationOptions> for Settings {
             min_dimension: options.min_dimension,
             max_dimension: options.max_dimension,
             route: options.route,
+            route_policy: if options.route {
+                options.route_policy
+            } else {
+                RoutePolicy::Standard
+            },
             crop_margins: options.crop_margins,
             prune_patches: options.prune_patches,
         }
@@ -56,7 +62,10 @@ impl Settings {
             flags.push(format!("--min-dimension {}", self.min_dimension));
         }
         if self.route {
-            flags.push("--max-dimension auto".to_owned());
+            match self.route_policy {
+                RoutePolicy::Standard => flags.push("--max-dimension auto".to_owned()),
+                RoutePolicy::Adaptive => flags.push("--max-dimension adaptive".to_owned()),
+            }
         } else if self.max_dimension != defaults.max_dimension {
             flags.push(format!("--max-dimension {}", self.max_dimension));
         }
@@ -275,14 +284,18 @@ impl Run {
                         std::mem::replace(&mut expected.escalation_attention, kernels.escalation_attention.clone());
                     if self.escalated {
                         // Escalation shares the run's configuration, but its
-                        // 16-bit body cannot use fast mode's BF16 attention
-                        // (online or static softmax) or INT16 projections:
-                        // it runs the FP32 tiles with a 16-bit body's FP32
-                        // softmax.
+                        // 16-bit body cannot use fast/w4 mode's BF16 attention
+                        // (online or static softmax) or INT16 projections, nor
+                        // does a W4 QAT overlay's `kv_q8_layers` apply to the
+                        // near-exact W16 cache: it runs the FP32 tiles with a
+                        // 16-bit body's FP32 softmax.
                         if let Some(rerun) = rerun {
                             expected.attention = rerun;
                         }
                         expected.projection = "fp32".to_owned();
+                        if run.mode.as_deref() == Some("w4") {
+                            expected.kv_q8_layers = kernels.kv_q8_layers;
+                        }
                     }
                 }
                 Some(kernels) == expected.as_ref()
@@ -358,10 +371,12 @@ pub struct Existing {
     /// object with a `path`): a file that holds one is not an output, and
     /// is not appended to.
     pub foreign: Option<usize>,
-    /// Successful fast-mode records that the repetition stop ended and that
-    /// were not reread in near-exact mode (a run without `--escalate`, or an
-    /// escalation that failed).
+    /// Successful fast-mode or w4-mode records that the repetition stop ended
+    /// and that were not reread in near-exact mode (a run without `--escalate`,
+    /// or an escalation that failed).
     pub unescalated: usize,
+    /// Subset of `unescalated` originating from `w4` mode, for accurate messaging.
+    pub unescalated_w4: usize,
 }
 
 impl Existing {
@@ -383,10 +398,13 @@ impl Existing {
         let mode = original("mode").and_then(Value::as_str);
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
         if attempt.is_none()
-            && mode == Some("fast")
+            && matches!(mode, Some("fast" | "w4"))
             && record.get("finish_reason").and_then(Value::as_str) == Some("repetition")
         {
             self.unescalated += 1;
+            if mode == Some("w4") {
+                self.unescalated_w4 += 1;
+            }
         }
         let settings = record
             .get("options")
@@ -594,8 +612,13 @@ pub fn this_run(
 /// pages count as done, so this run does not reread them.
 pub fn escalation_warning(existing: &Existing) -> Option<String> {
     (existing.unescalated > 0).then(|| {
+        let label = match (existing.unescalated - existing.unescalated_w4, existing.unescalated_w4) {
+            (_, 0) => "fast-mode",
+            (0, _) => "w4-mode",
+            _ => "fast/w4-mode",
+        };
         format!(
-            "the output holds {} fast-mode records that the repetition stop ended and that were not reread in \
+            "the output holds {} {label} records that the repetition stop ended and that were not reread in \
              near-exact mode; --resume skips their pages, --escalate does not reach them",
             existing.unescalated
         )
@@ -621,7 +644,7 @@ pub fn resume_warning(existing: &Existing, this: &Run) -> Option<String> {
         .collect();
     (!others.is_empty()).then(|| {
         let escalated = existing.runs.keys().any(|run| run.escalated && !run.matches(this));
-        let rerun = if escalated && !this.escalate && this.mode.as_deref() == Some("fast") {
+        let rerun = if escalated && !this.escalate && matches!(this.mode.as_deref(), Some("fast" | "w4")) {
             " (--escalate is off)".to_owned()
         } else {
             escalated

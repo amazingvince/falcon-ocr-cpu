@@ -80,7 +80,8 @@ def eval_page_tiers(
 ) -> dict[str, dict[str, float]] | None:
     """Measure exact W4 student argmax & numeric-token agreement of every tier vs 1536-dense."""
     try:
-        image = Image.open(img_path).convert("RGB")
+        image = Image.open(img_path)
+        image.load()
         t_batch = mod.process_batch(
             tokenizer, config, [(image, tq.PROMPT)],
             max_length=config.max_seq_len, min_dimension=64, max_dimension=1536,
@@ -111,11 +112,11 @@ def eval_page_tiers(
         dm = tq.make_decode_mask(pl, gl, device)
         h, _ = v3.forward_sparse_hidden_and_feats(student, tok, cos, sin, vp, pl, pm, dm, fm, ())
         sel = h[0, pl - 1 : pl - 1 + n_y]
-        # Chunked argmax + top-1 log-prob (keeps VRAM tiny on 65k vocab)
+        # Chunked argmax + top-1 log-prob against FP32 LM head (matching Rust)
         args_list = []
         lse_list = []
         for s in range(0, n_y, 256):
-            lg = torch.nn.functional.linear(sel[s : s + 256].to(w_out.dtype), w_out).float()
+            lg = torch.nn.functional.linear(sel[s : s + 256].float(), w_out).float()
             args_list.append(lg.argmax(dim=-1))
             lse_list.append(lg.log_softmax(dim=-1).amax(dim=-1))
         return torch.cat(args_list, dim=0), torch.cat(lse_list, dim=0)
@@ -133,7 +134,7 @@ def eval_page_tiers(
             img_s = v4.crop_first_student_image(mod, image, dim, crop_first)
             s_batch = mod.process_batch(
                 tokenizer, config, [(img_s, tq.PROMPT)],
-                max_length=config.max_seq_len, min_dimension=64, max_dimension=dim,
+                max_length=config.max_seq_len, min_dimension=16, max_dimension=max(dim, max(img_s.size)),
             )
             sv = v3.pack_sparse_view(config, s_batch, extra_ids, prune_mode=prune)
             s_arg, s_lp = run_view(sv)
@@ -154,14 +155,43 @@ def eval_page_tiers(
     return metrics
 
 
+def load_excluded_ids(paths: list[pathlib.Path]) -> set[str]:
+    """Collect page IDs and basenames from QAT train/dev manifests so router
+    training remains strictly disjoint from QAT distillation splits."""
+    excluded: set[str] = set()
+    for path in paths:
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            continue
+        rows = json.loads(text) if text.startswith("[") else [json.loads(line) for line in text.splitlines() if line.strip()]
+        for row in rows:
+            if isinstance(row, dict):
+                if "id" in row:
+                    excluded.add(str(row["id"]))
+                if "path" in row:
+                    excluded.add(pathlib.Path(str(row["path"])).name)
+            elif isinstance(row, str):
+                excluded.add(row)
+                excluded.add(pathlib.Path(row).name)
+    return excluded
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
     ap.add_argument("--student", type=pathlib.Path, required=True, help="FP32 master checkpoint of W4 QAT model")
     ap.add_argument("--w8-layers", type=str, default="5,6,7,8")
-    ap.add_argument("--router-dir", type=pathlib.Path, default=pathlib.Path("/mnt/d/falcon-draft/router"))
-    ap.add_argument("--outputs-dir", type=pathlib.Path, default=pathlib.Path("/mnt/d/falcon-draft/outputs/stage3"))
-    ap.add_argument("--work-dir", type=pathlib.Path, default=pathlib.Path("/mnt/e/falcon-ocr-qat/w4-router-v4"))
+    ap.add_argument("--kv-q8-layers", type=str, default="0,1,4,5,7,8,16,21")
+    ap.add_argument("--router-dir", type=pathlib.Path, required=True)
+    ap.add_argument("--outputs-dir", type=pathlib.Path, required=True)
+    ap.add_argument("--work-dir", type=pathlib.Path, required=True)
+    ap.add_argument(
+        "--exclude-jsonl",
+        type=pathlib.Path,
+        action="append",
+        default=[],
+        help="Repeatable JSON/JSONL manifest(s) of QAT train/dev/gate pages to exclude from router fitting",
+    )
     ap.add_argument("--export", type=pathlib.Path, default=ROOT / "src" / "router" / "trees_w4.json")
     ap.add_argument("--max-pages", type=int, default=1600)
     ap.add_argument("--max-total-tokens", type=int, default=10240)
@@ -183,10 +213,18 @@ def main():
     assert len(all_feats) == len(meta), (len(all_feats), len(meta))
     feat_by_id = {m["id"]: all_feats[i] for i, m in enumerate(meta)}
 
+    excluded = load_excluded_ids(args.exclude_jsonl)
+    eligible_meta = [
+        m for m in meta
+        if m["id"] not in excluded and pathlib.Path(sample.get(m["id"], {}).get("path", "")).name not in excluded
+    ]
+    if args.exclude_jsonl and not eligible_meta:
+        raise ValueError("all candidate router pages overlapped --exclude-jsonl manifests; supply disjoint pages")
+
     # Stratified sample across document sources so every category is well-represented
     rng = random.Random(args.seed)
     by_src = defaultdict(list)
-    for m in meta:
+    for m in eligible_meta:
         by_src[m["id"].split("/")[0]].append(m["id"])
     for ids in by_src.values():
         rng.shuffle(ids)
@@ -228,16 +266,18 @@ def main():
         s_src = load_file(str(args.student))
         s_model = mod.FalconOCRForCausalLM(config)
         s_model.load_state_dict(s_src, strict=True, assign=True)
+        # Keep FP32 master weights + FP32 LM head to match Rust quantization & logits.
         for _, param in s_model.named_parameters():
-            param.data = param.data.to(device=device, dtype=torch.bfloat16)
+            param.data = param.data.to(device=device, dtype=torch.float32)
             param.requires_grad_(False)
         s_model.freqs_cis_golden = s_src["freqs_cis_golden"].float().to(device)
         s_model._weights_fused = False
         s_model._ensure_device_buffers()
         s_model.eval()
         w8_layers = {int(x) for x in args.w8_layers.split(",") if x.strip()}
-        student = v2.QATFalconV2(s_model, mod, w8_layers, set(), rot_mats, lsq=None, is_teacher=False).eval()
-        w_out = s_model.output.weight
+        kv_q8_layers = {int(x) for x in args.kv_q8_layers.split(",") if x.strip()}
+        student = v2.QATFalconV2(s_model, mod, w8_layers, kv_q8_layers, rot_mats, lsq=None, is_teacher=False).eval()
+        w_out = s_model.output.weight.float()
 
         t0 = time.time()
         with labels_path.open("a", encoding="utf-8") as fout:

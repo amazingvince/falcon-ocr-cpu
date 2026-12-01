@@ -445,6 +445,17 @@ fn main() -> Result<()> {
         );
     }
     let profile = run_profile(args.model_file.as_deref(), args.profile)?;
+    let mut config = config;
+    if args.runner.batch_size == Some(falcon_ocr::BatchSize::Auto) {
+        config.batch_size = falcon_ocr::auto::recommend_batch_size(
+            falcon_ocr::HostInfo::detect(),
+            config.threads,
+            falcon_ocr::Mode::of_profile(profile),
+            config.speculation.is_some(),
+            falcon_ocr::cpu::available_memory_bytes(),
+            None,
+        );
+    }
     // Fail invalid output/options before model allocation and any recognition.
     match &args.command {
         Command::Bench {

@@ -66,9 +66,15 @@ impl Runner {
             }
             let first = chunk_index * self.config.batch_size;
             let requests: Vec<usize> = (first..first + chunk.len()).collect();
+            let early_routed: Vec<bool> = routes
+                .iter()
+                .map(|route| {
+                    super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()))
+                })
+                .collect();
             let outputs = self
                 .pool
-                .install(|| self.run_batch_chunk(inputs, options, started, trace, &requests))?;
+                .install(|| self.run_batch_chunk(inputs, options, &early_routed, started, trace, &requests))?;
             for ((output, route), request) in outputs.into_iter().zip(routes).zip(requests) {
                 let prefix = format!("request.{request}");
                 let mut scoped = PrefixedTrace::new(trace, &prefix);
@@ -205,9 +211,15 @@ impl Runner {
             return Ok(ControlFlow::Continue(()));
         }
         let requests: Vec<usize> = pages.iter().map(|&(index, _)| index).collect();
+        let early_routed: Vec<bool> = pages
+            .iter()
+            .map(|(_, route)| {
+                super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()))
+            })
+            .collect();
         let outputs = self
             .pool
-            .install(|| self.run_batch_chunk(inputs, options, started, trace, &requests));
+            .install(|| self.run_batch_chunk(inputs, options, &early_routed, started, trace, &requests));
         match outputs {
             Ok(outputs) => {
                 for (output, (index, route)) in outputs.into_iter().zip(pages) {
@@ -244,13 +256,23 @@ impl Runner {
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
         let page_options = page.options(options);
+        let early_routed =
+            super::uses_early_routed_stop(options, page.route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
         let BatchInput {
             prepared,
             tokens,
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let mut result = self.run_prepared_scoped(prepared, tokens, &page_options, preprocessing_ms, trace, &[])?;
+        let mut result = self.run_prepared_scoped_early(
+            prepared,
+            tokens,
+            &page_options,
+            preprocessing_ms,
+            early_routed,
+            trace,
+            &[],
+        )?;
         result.timings.image_decode_ms = image_decode_ms;
         result.timings.total_ms += image_decode_ms;
         result.timings.time_to_first_token_ms += image_decode_ms;
@@ -333,11 +355,13 @@ impl Runner {
         &self,
         inputs: Vec<BatchInput>,
         options: &GenerationOptions,
+        early_routed: &[bool],
         chunk_started: Instant,
         trace: &mut dyn Trace,
         requests: &[usize],
     ) -> Result<Vec<OcrResult>> {
         debug_assert_eq!(requests.len(), inputs.len());
+        debug_assert_eq!(early_routed.len(), inputs.len());
         if trace.enabled() {
             require_uncropped(options, "a tensor trace")?;
         }
@@ -362,7 +386,7 @@ impl Runner {
                 c.max_seq_len
             );
         }
-        for (mut input, request) in inputs.into_iter().zip(requests) {
+        for ((mut input, request), &early) in inputs.into_iter().zip(requests).zip(early_routed) {
             let prefill_started = Instant::now();
             let (image_start, image_end) = image_range(&input.tokens, c)?;
             let (pos_t, pos_hw) = positions(&input.tokens, &input.prepared.positions_hw, c)?;
@@ -401,6 +425,7 @@ impl Runner {
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.;
             let first_token_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
             let mut generation = Generation::new(budget, self.repetition_stop);
+            generation.set_early_routed_stop(early && self.repetition_stop);
             let finished = generation.push(token, &stops);
             states.push(BatchState {
                 width: input.prepared.width,

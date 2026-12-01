@@ -129,15 +129,16 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35) |
 | `--stop-repetition=false` | Let loops run to the cap |
 | `--head screened\|full` | Both select the same token |
-| `--batch-size N` | Pages decoded jointly (1..=8); in `run`, a finished page's row goes straight to the next page |
+| `--batch-size N\|auto` | Pages decoded jointly (`1..=8`, or `auto` sized from cores, RAM and mode); in `run`, a finished page's row goes straight to the next page |
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192 --text` | Image size bounds, output cap, text only |
-| `run --max-dimension auto` | The resolution router picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing); changes the output) |
+| `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
+| `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([docs/MODES.md](docs/MODES.md#margin-cropping)) |
 | `run --prune-patches safe\|aggressive` | Experimental: drop uniform blank 16×16 patches while keeping 2D coordinates; changes model input and output ([docs/MODES.md](docs/MODES.md#blank-patch-pruning-experimental)) |
 | `run --progress` | Print live page throughput and elapsed time to stderr during multi-page runs |
 | `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
-| `run --escalate` | Fast mode: reread a page that got stuck in a loop with the near-exact model |
+| `run --escalate` | Fast or `w4` mode: reread a page that got stuck in a loop with the near-exact model |
 | `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; verify the checkpoint; capture tensors; show the plan |
 
 `falcon-ocr-eval` is the research binary: any weights × KV profile, timed
@@ -207,7 +208,9 @@ or repetition stop, and a pool-sized decode team.
 `recognize_batch` and `recognize_files` return `OcrResult`s in input order,
 each carrying its `plan`. `recognize_files_streaming` hands each page's
 result (or error) to a callback as soon as it and every earlier page are
-done, and `recognize_files_pipelined` does the same with the page pipeline.
+done, `recognize_files_pipelined` does the same with the page pipeline, and
+`recognize_files_adaptive` combines pipelined execution with `AdaptivePipeline`
+routing and margin cropping.
 See [multi-page execution](docs/ARCHITECTURE.md#multi-page-execution) for
 streaming, fixed cohorts and pipeline behavior.
 

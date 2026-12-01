@@ -119,6 +119,7 @@ enum Command {
     /// Recognize full-page PNG/JPEG images: one JSON line per page, in input
     /// order, each printed as soon as its page and every earlier one are
     /// done.
+    #[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
     Run {
         /// Page images, in order [required unless --list].
         #[arg(required_unless_present = "list")]
@@ -140,13 +141,14 @@ enum Command {
         min_dimension: u32,
         /// Resolution cap in pixels, `auto` (standard 3-tier `{768, 1024, 1536}`
         /// router), or `adaptive` (4-tier `{768, 1024, 1280, 1536}` resolution +
-        /// per-page blank-patch pruning router with crop-first scale awareness).
+        /// per-page blank-patch pruning router with crop-first scale awareness)
+        /// [default: 1536, or `adaptive` under `--adaptive`].
         /// Routed pages rerun at dense 1536 on repetition or length stops.
-        #[arg(long, default_value = "1536")]
-        max_dimension: MaxDimension,
+        #[arg(long)]
+        max_dimension: Option<MaxDimension>,
         /// Adaptive throughput pipeline: enables `--max-dimension adaptive`,
-        /// `--crop-margins=24` (unless `--crop-margins` was given), and
-        /// `--pipeline` overlapped prefill/decode in one flag.
+        /// `--crop-margins=24` (unless `--crop-margins` or `--no-crop-margins`
+        /// was given), and `--pipeline` overlapped prefill/decode in one flag.
         #[arg(long)]
         adaptive: bool,
         /// Cut blank page margins after the first resize, keeping PAD pixels
@@ -156,6 +158,9 @@ enum Command {
         /// its crop (docs/MODES.md).
         #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
         crop_margins: Option<u32>,
+        /// Disable margin cropping even when `--adaptive` is active.
+        #[arg(long, conflicts_with = "crop_margins")]
+        no_crop_margins: bool,
         /// Prune uniform blank-background 16x16 patches while keeping exact 2D
         /// spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
         /// `aggressive` = no halo + stride-3 anchor). Changes the model input
@@ -193,7 +198,7 @@ enum Command {
         /// team then taking at most half of 3 or more --threads; when that
         /// leaves fewer than 2, pages prefill between decodes instead]. Given
         /// explicitly, it leaves an automatic team unlimited.
-        #[arg(long)]
+        #[arg(long, requires = "pipelined")]
         prefill_threads: Option<usize>,
         /// Reread fast-mode or w4-mode pages that the repetition stop ended
         /// with the near-exact model (loaded when first needed; the packed
@@ -219,6 +224,9 @@ fn main() -> Result<()> {
     falcon_ocr::cpu::return_large_frees_to_os();
     let cli = Cli::parse();
     let start = Instant::now();
+    let can_split_exact = matches!(cli.command, Command::Run { .. } | Command::Doctor { .. })
+        && cli.cache_layout.is_none_or(|layout| layout == CacheLayout::Compact)
+        && cli.weight_layout == WeightLayout::Unpacked;
     let batch_is_one = match cli.runner.batch_size {
         Some(BatchSize::Fixed(n)) => n == 1,
         Some(BatchSize::Auto) => false,
@@ -226,10 +234,7 @@ fn main() -> Result<()> {
     };
     // Exact recognition uses the split FP32 cache (bit-identical to compact,
     // about 7% faster decode); traces and batches keep the reference loader.
-    let split_exact = matches!(cli.command, Command::Run { .. } | Command::Doctor { .. })
-        && batch_is_one
-        && cli.cache_layout.is_none_or(|layout| layout == CacheLayout::Compact)
-        && cli.weight_layout == WeightLayout::Unpacked;
+    let split_exact = can_split_exact && batch_is_one;
     let mode = match (&cli.command, cli.mode) {
         // Traces stay bit-comparable with the recorded FP32 references.
         (Command::Trace { .. }, Some(mode)) if mode != Mode::Exact => {
@@ -253,7 +258,7 @@ fn main() -> Result<()> {
         cli.kv_cache.is_none() || matches!(cli.command, Command::Run { .. } | Command::Doctor { .. }),
         "--kv-cache applies to run and doctor; trace, pack and inspect use the mode's own cache"
     );
-    let request = ModelRequest {
+    let mut request = ModelRequest {
         model_dir: &cli.model,
         model_file: cli.model_file.as_deref(),
         mode,
@@ -275,8 +280,20 @@ fn main() -> Result<()> {
     } else {
         request.mode
     };
-    let config = with_default_draft_head_for_mode(config, &model_files_dir(&request), draft_mode, explicit);
+    let mut config = with_default_draft_head_for_mode(config, &model_files_dir(&request), draft_mode, explicit);
     if let Command::Doctor { text, load, probe } = &cli.command {
+        if cli.runner.batch_size == Some(BatchSize::Auto) {
+            let doc_mode = draft_mode.or(Some(Mode::NearExact));
+            config.batch_size = recommend_batch_size(
+                HostInfo::detect(),
+                config.threads,
+                doc_mode,
+                config.speculation.is_some(),
+                falcon_ocr::cpu::available_memory_bytes(),
+                None,
+            );
+            request.split_exact = can_split_exact && config.batch_size == 1;
+        }
         return print_doctor(&request, &config, *text, *load, *probe);
     }
     // `run` checks its options and inputs, then the weights (and those
@@ -284,14 +301,22 @@ fn main() -> Result<()> {
     // configuration before the output file is created or repaired, so a
     // run that cannot start leaves no output.
     let job = RunJob::new(&cli.command, &config)?;
-    let plan = resolve_weights(&request)?;
+    let mut plan = resolve_weights(&request)?;
     let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
         || (cli.runner.batch_size.is_none() && job.as_ref().is_some_and(|j| j.adaptive.is_some()));
-    let mut config = config;
     if auto_batch {
         let host = HostInfo::detect();
-        let avail_ram = falcon_ocr::cpu::available_memory_bytes();
-        let pages = job.as_ref().map(|j| j.inputs.len());
+        let raw_ram = falcon_ocr::cpu::available_memory_bytes();
+        // Reserve ~1.8 GiB headroom when `--escalate` may lazily load NearExact
+        // alongside the primary batch sessions so 8 GiB hosts do not swap.
+        let avail_ram = raw_ram.map(|b| {
+            if job.as_ref().is_some_and(|j| j.escalate) {
+                b.saturating_sub(1800 * 1024 * 1024)
+            } else {
+                b
+            }
+        });
+        let pages = job.as_ref().map(|j| j.todo_count.max(1));
         let chosen = recommend_batch_size(
             host,
             config.threads,
@@ -301,7 +326,11 @@ fn main() -> Result<()> {
             pages,
         );
         config.batch_size = chosen;
-        let ram_note = avail_ram.map_or_else(
+        if chosen == 1 && can_split_exact && !request.split_exact {
+            request.split_exact = true;
+            plan = resolve_weights(&request)?;
+        }
+        let ram_note = raw_ram.map_or_else(
             || "unknown RAM".to_owned(),
             |b| format!("{:.1} GiB available RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)),
         );
@@ -413,21 +442,30 @@ impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`) and `--pipeline`; `None`
 /// for other commands.
-fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline>, Option<AdaptivePipeline>)> {
+type RunSettings = (GenerationOptions, Option<Pipeline>, Option<AdaptivePipeline>);
+
+fn run_settings(command: &Command) -> Result<Option<RunSettings>> {
     let Command::Run {
         max_new_tokens,
         min_dimension,
         max_dimension,
         adaptive,
         crop_margins,
+        no_crop_margins,
         prune_patches,
         pipeline,
         prefill_threads,
         ..
     } = command
     else {
-        return None;
+        return Ok(None);
     };
+    if *adaptive
+        && let Some(dim) = max_dimension
+        && *dim != MaxDimension::Adaptive
+    {
+        bail!("--adaptive already selects --max-dimension adaptive; drop --max-dimension {dim}");
+    }
     let mut options = GenerationOptions {
         max_new_tokens: max_new_tokens.unwrap_or(8192),
         min_dimension: *min_dimension,
@@ -437,26 +475,31 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         prune_patches: prune_patches.map(Into::into),
         ..GenerationOptions::default()
     };
-    max_dimension.apply(&mut options);
+    max_dimension.unwrap_or(MaxDimension::Fixed(1536)).apply(&mut options);
     if *adaptive {
         let adaptive_cfg = AdaptivePipeline {
             pipeline: Pipeline {
                 prefill_threads: *prefill_threads,
             },
-            crop_margins: crop_margins.or(Some(24)),
+            crop_margins: if *no_crop_margins {
+                None
+            } else {
+                crop_margins.or(Some(24))
+            },
         };
         let options = adaptive_cfg.apply(&options);
-        return Some((options, Some(adaptive_cfg.pipeline), Some(adaptive_cfg)));
+        return Ok(Some((options, Some(adaptive_cfg.pipeline), Some(adaptive_cfg))));
     }
     let pipeline = pipeline.then_some(Pipeline {
         prefill_threads: *prefill_threads,
     });
-    Some((options, pipeline, None))
+    Ok(Some((options, pipeline, None)))
 }
 
 /// A `run` command checked before the model loads: its options and inputs.
 struct RunJob {
     inputs: Vec<PathBuf>,
+    todo_count: usize,
     options: GenerationOptions,
     text: bool,
     /// `--output` ([`RunJob::open_output`]).
@@ -488,7 +531,7 @@ impl RunJob {
                 progress,
                 ..
             },
-        ) = (run_settings(command), command)
+        ) = (run_settings(command)?, command)
         else {
             return Ok(None);
         };
@@ -578,13 +621,16 @@ impl RunJob {
             }
         }
         let done = if *resume { existing.done } else { Default::default() };
+        let mut todo_count = 0_usize;
         for input in &inputs {
             if !done.contains(input.to_string_lossy().as_ref()) {
                 book::check_input(input)?;
+                todo_count += 1;
             }
         }
         Ok(Some(Self {
             inputs,
+            todo_count,
             options,
             text: *text,
             output: output.clone(),
@@ -841,7 +887,7 @@ mod tests {
             "--prefill-threads",
             "1",
         ]);
-        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
         assert_eq!(
             (options.max_new_tokens, options.fit_budget, options.min_dimension),
             (24, false, 32)
@@ -859,7 +905,7 @@ mod tests {
         assert_eq!((config.batch_size, config.decode_threads), (3, DecodeThreads::Fixed(1)));
         // Defaults: the fitted budget, no crop, no pipeline, one page at a time.
         let cli = parse(&["run", "page.png", "--max-dimension", "1024"]);
-        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
         assert_eq!((options.max_new_tokens, options.fit_budget), (8192, true));
         assert_eq!(
             (options.max_dimension, options.route, options.crop_margins),
@@ -871,14 +917,14 @@ mod tests {
         // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
         // second pool from the decode team; --progress toggles per-page updates.
         let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
-        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
         assert_eq!(options.crop_margins, Some(24));
         assert_eq!(pipeline, Some(Pipeline::default()));
         assert_eq!(adaptive, None);
         assert!(matches!(cli.command, Command::Run { progress: true, .. }));
         // --adaptive enables adaptive routing, crop-margins=24, and pipelined prefill.
         let cli = parse(&["run", "page.png", "--adaptive", "--prefill-threads", "4"]);
-        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap();
+        let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
         assert_eq!(options.max_dimension, 1536);
         assert!(options.route);
         assert_eq!(options.route_policy, falcon_ocr::RoutePolicy::Adaptive);
@@ -898,6 +944,14 @@ mod tests {
                 crop_margins: Some(24),
             })
         );
-        assert!(run_settings(&parse(&["doctor"]).command).is_none());
+        // --adaptive --no-crop-margins disables margin cropping cleanly, while
+        // conflicting --max-dimension values are rejected instead of clobbered.
+        let cli = parse(&["run", "page.png", "--adaptive", "--no-crop-margins"]);
+        let (options, _, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+        assert_eq!(options.crop_margins, None);
+        assert_eq!(adaptive.unwrap().crop_margins, None);
+        let conflict = parse(&["run", "page.png", "--adaptive", "--max-dimension", "1024"]);
+        assert!(run_settings(&conflict.command).is_err());
+        assert!(run_settings(&parse(&["doctor"]).command).unwrap().is_none());
     }
 }

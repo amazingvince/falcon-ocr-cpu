@@ -788,6 +788,30 @@ number "6-7" where the whole pages read "could" and "6".
 [DEVELOPMENT.md](DEVELOPMENT.md) describes how to compare cropped and whole
 pages on a book before choosing this option.
 
+### Adaptive routing and pipeline (experimental)
+
+`run --max-dimension adaptive` (`RoutePolicy::Adaptive`) and the shorthand
+`run --adaptive` (which also enables `--crop-margins=24`, `--pipeline` and
+`--batch-size auto`; pass `--no-crop-margins` to keep full margins) select an
+experimental 4-tier `{768, 1024, 1280, 1536}` router paired with per-page
+[`safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
+
+- **Crop-first scale awareness:** when margin cropping is active, margins are
+  trimmed on the `1536`-capped page before downscaling to the chosen tier so
+  wide white borders do not consume the target pixel budget. If downscaling a
+  narrow cropped strip would shrink its shorter side below 16 pixels, the tier
+  is promoted automatically so patch alignment never fails.
+- **Early routed loop abort & non-blocking safety net:** adaptive attempts
+  carrying a dense `1536` fallback use a 128-token exact-cycle repetition
+  window (periods `<= 64`) uniformly across single-page, pipelined, cohort and
+  batched runs, then retry the uncropped, unpruned `1536` page (re-queued into
+  the active batch slot without blocking remaining slots).
+- **Experimental provenance:** in `--mode w4`, `route_adaptive` ensembles
+  `src/router/trees_w4.json` with `src/router/trees.json` and optical
+  slide/math/dark-background guards; see
+  [Adaptive Pipeline Results](../research/adaptive-pipeline/RESULTS.md) for
+  post-selection caveats and QAT training-overlap disclosures.
+
 ## Experimental 4-bit QAT mode
 
 `--mode w4` (`w4-body-kv-q4r`) is an experimental quantization-aware-trained

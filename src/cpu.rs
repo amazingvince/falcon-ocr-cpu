@@ -136,17 +136,17 @@ fn detect_performance() -> Option<usize> {
     let cpus: Vec<usize> = match std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
         Ok(list) => parse_cpu_list(&list),
         Err(_) => {
+            let candidates: Vec<usize> = std::fs::read_to_string("/sys/devices/system/cpu/online")
+                .or_else(|_| std::fs::read_to_string("/sys/devices/system/cpu/present"))
+                .map(|list| parse_cpu_list(&list))
+                .unwrap_or_else(|_| (0..logical_cpus() * 2).collect());
             let mut capacities = Vec::new();
-            for cpu in 0..logical_cpus() * 2 {
+            for cpu in candidates {
                 let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
-                match std::fs::read_to_string(path) {
-                    Ok(text) => {
-                        if let Ok(cap) = text.trim().parse::<u64>() {
-                            capacities.push((cpu, cap));
-                        }
-                    }
-                    Err(_) if cpu >= logical_cpus() => break,
-                    Err(_) => {}
+                if let Ok(text) = std::fs::read_to_string(path)
+                    && let Ok(cap) = text.trim().parse::<u64>()
+                {
+                    capacities.push((cpu, cap));
                 }
             }
             let top = capacities.iter().map(|&(_, c)| c).max()?;
@@ -270,6 +270,30 @@ fn memory_info() -> Option<(u64, u64)> {
     (ok != 0 && status.ull_total_phys > 0).then_some((status.ull_total_phys, status.ull_avail_phys))
 }
 
+/// Clamp host `(total, avail)` bytes to an active container cgroup memory limit
+/// when `cg_limit` is finite and strictly below `total`.
+#[cfg(any(target_os = "linux", test))]
+fn apply_cgroup_memory_limit(total: u64, avail: u64, cg_limit: Option<u64>, cg_usage: Option<u64>) -> (u64, u64) {
+    let Some(limit) = cg_limit.filter(|&lim| lim > 0 && lim < total) else {
+        return (total, avail);
+    };
+    let cg_avail = match cg_usage {
+        Some(used) => limit.saturating_sub(used).max(1),
+        None => avail.min(limit),
+    };
+    (limit, avail.min(cg_avail).min(limit))
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_u64(path: &str) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("max") {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
 #[cfg(target_os = "linux")]
 fn memory_info() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
@@ -291,6 +315,15 @@ fn memory_info() -> Option<(u64, u64)> {
     }
     let total = total_kb?.checked_mul(1024)?;
     let avail = avail_kb.or(free_kb)?.checked_mul(1024)?.min(total);
+    // Respect cgroup v2 or cgroup v1 container memory caps when active.
+    let (cg_limit, cg_usage) = match read_cgroup_u64("/sys/fs/cgroup/memory.max") {
+        Some(lim) => (Some(lim), read_cgroup_u64("/sys/fs/cgroup/memory.current")),
+        None => (
+            read_cgroup_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            read_cgroup_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        ),
+    };
+    let (total, avail) = apply_cgroup_memory_limit(total, avail, cg_limit, cg_usage);
     (total > 0).then_some((total, avail))
 }
 
@@ -304,6 +337,8 @@ fn memory_info() -> Option<(u64, u64)> {
             new: *mut std::ffi::c_void,
             new_len: usize,
         ) -> i32;
+        fn mach_host_self() -> u32;
+        fn host_statistics64(host_priv: u32, flavor: i32, host_info_out: *mut u32, host_info_out_cnt: *mut u32) -> i32;
     }
     let mut total: u64 = 0;
     let mut size = std::mem::size_of::<u64>();
@@ -320,7 +355,19 @@ fn memory_info() -> Option<(u64, u64)> {
     if status != 0 || total == 0 {
         return None;
     }
-    // Conservative available-RAM estimate on macOS without Mach host_statistics64.
+    static HOST_PORT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let page_size = sysctl_i32(c"vm.pagesize").unwrap_or(16384) as u64;
+    let host = *HOST_PORT.get_or_init(|| unsafe { mach_host_self() });
+    // `HOST_VM_INFO64 = 4`, `HOST_VM_INFO64_COUNT = 38` (`vm_statistics64`):
+    // word 0 is `free_count` and word 2 is `inactive_count`.
+    let mut vm_info = [0_u32; 64];
+    let mut count: u32 = 38;
+    let vm_ok = unsafe { host_statistics64(host, 4, vm_info.as_mut_ptr(), &mut count) };
+    if vm_ok == 0 && count >= 4 {
+        let reclaimable_pages = u64::from(vm_info[0]) + u64::from(vm_info[2]);
+        let avail = reclaimable_pages.saturating_mul(page_size).clamp(1, total);
+        return Some((total, avail));
+    }
     Some((total, total * 6 / 10))
 }
 
@@ -390,6 +437,20 @@ mod tests {
             assert!(total >= 64 * 1024 * 1024, "total={total}");
             assert!(avail > 0 && avail <= total, "avail={avail} total={total}");
         }
+        // Container cgroup clamp logic works across unlimited, active, and full limits.
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, None, None),
+            (64 * gib, 48 * gib)
+        );
+        assert_eq!(
+            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, Some(u64::MAX), Some(gib)),
+            (64 * gib, 48 * gib)
+        );
+        assert_eq!(
+            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, Some(8 * gib), Some(3 * gib)),
+            (8 * gib, 5 * gib)
+        );
     }
 
     #[cfg(target_os = "linux")]

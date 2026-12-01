@@ -910,6 +910,17 @@ fn recommend_batch_size_adapts_to_cores_ram_mode_and_pages() {
             Some(128 * GIB),
             Some(500)
         ),
+        4
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(64, None, true),
+            0,
+            Some(Mode::W4),
+            false,
+            Some(128 * GIB),
+            Some(500)
+        ),
         6
     );
     assert_eq!(
