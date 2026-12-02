@@ -12,6 +12,16 @@ use crate::{
     trace::Trace,
 };
 
+/// Margin threshold (`L_top1 - L_top2`) below which a generated digit token is
+/// counted as low-margin for selective `Mode::W4` table escalation.
+const LOW_DIGIT_MARGIN: f32 = 1.25;
+
+/// Whether `token` is one of the pinned tokenizer's isolated ASCII digit
+/// tokens `'0'..='9'` (`DIGIT_ZERO..DIGIT_ZERO + 10`).
+pub(crate) const fn is_digit_token(token: u32) -> bool {
+    token >= crate::tokenizer::DIGIT_ZERO && token < crate::tokenizer::DIGIT_ZERO + 10
+}
+
 /// A page's generated tokens and the stop they reached.
 pub(super) struct Generation {
     pub(super) tokens: Vec<u32>,
@@ -27,6 +37,12 @@ pub(super) struct Generation {
     margin64_count: u32,
     /// Minimum mean `margin64` at token 64 before stopping with `LowConfidence`.
     low_confidence_floor: f32,
+    /// Probe `L_top1 - L_top2` logit margins across the entire page for digit tracking.
+    probe_digits: bool,
+    /// Count of non-stop digit tokens generated with a finite probed margin.
+    digit_tokens: u32,
+    /// Count of non-stop digit tokens whose finite probed margin fell below `1.25`.
+    low_margin_digits: u32,
     pub(super) max_new_tokens: usize,
 }
 
@@ -42,6 +58,9 @@ impl Generation {
             margin64_sum: 0.0,
             margin64_count: 0,
             low_confidence_floor: 0.0,
+            probe_digits: false,
+            digit_tokens: 0,
+            low_margin_digits: 0,
             max_new_tokens,
         }
     }
@@ -54,13 +73,32 @@ impl Generation {
     pub(super) fn set_low_confidence_floor(&mut self, floor: f32) {
         self.low_confidence_floor = floor;
     }
+    /// Enable full-page logit-margin probing for digit confidence tracking.
+    pub(super) fn set_probe_digits(&mut self, enabled: bool) {
+        self.probe_digits = enabled;
+    }
     /// Whether the next generated token still sits in the 64-token margin probe window.
     pub(super) fn probes_margin64(&self) -> bool {
         self.early_routed_stop && self.tokens.len() < 64
     }
+    /// Whether the next generated step requires a top-2 logit margin probe.
+    pub(super) fn probes_margin(&self) -> bool {
+        self.probes_margin64() || self.probe_digits
+    }
     /// Mean `L_top1 - L_top2` logit margin across up to the first 64 probed tokens.
     pub(super) fn mean_margin64(&self) -> Option<f32> {
         (self.margin64_count > 0).then(|| self.margin64_sum / self.margin64_count as f32)
+    }
+    /// Count of low-margin (`< 1.25`) digit tokens observed when at least one
+    /// digit token was recorded with a finite margin.
+    #[allow(dead_code)]
+    pub(super) fn low_margin_digits(&self) -> Option<u32> {
+        (self.digit_tokens > 0).then_some(self.low_margin_digits)
+    }
+    /// Count of low-margin (`< 1.25`) digit tokens for `OcrResult::low_margin_digits`,
+    /// populated only when full-page digit probing (`probe_digits`) was active.
+    pub(super) fn recorded_low_margin_digits(&self) -> Option<u32> {
+        self.probe_digits.then_some(self.low_margin_digits)
     }
     /// Record `token` without a margin probe.
     #[cfg(test)]
@@ -83,6 +121,15 @@ impl Generation {
         if stops.contains(&token) {
             self.reason = FinishReason::Eos;
             return true;
+        }
+        if is_digit_token(token)
+            && let Some(m) = margin
+            && m.is_finite()
+        {
+            self.digit_tokens += 1;
+            if m < LOW_DIGIT_MARGIN {
+                self.low_margin_digits += 1;
+            }
         }
         if self.stop_loops
             && self
@@ -142,6 +189,8 @@ pub(super) struct Page {
     pub(super) input_tokens: usize,
     pub(super) teacher_forced: bool,
     pub(super) budget_clamped: bool,
+    /// Low-margin (`< 1.25`) digit token count when full-page digit probing was active.
+    pub(super) low_margin_digits: Option<u32>,
     pub(super) timings: Timings,
 }
 
@@ -157,7 +206,7 @@ impl Runner {
                 break;
             }
             d.team.select();
-            let probe = d.generation.probes_margin64();
+            let probe = d.generation.probes_margin();
             let step_started = Instant::now();
             self.model.embed(&[token], None, d.simd, d.hidden)?;
             let phase = if d.trace.enabled() {
@@ -222,6 +271,7 @@ impl Runner {
             pruned_patches: page.pruned_patches,
             escalated_from: None,
             escalation_error: None,
+            low_margin_digits: page.low_margin_digits,
             timings: page.timings,
         })
     }
@@ -278,5 +328,52 @@ mod tests {
         assert_eq!(generation.reason, FinishReason::LowConfidence);
         assert!((generation.mean_margin64().unwrap() - 0.8).abs() < 1e-5);
         assert!(!generation.probes_margin64());
+    }
+
+    #[test]
+    fn is_digit_token_matches_only_isolated_ascii_digits() {
+        assert!(!is_digit_token(DIGIT_ZERO - 1));
+        for d in 0..10 {
+            assert!(is_digit_token(DIGIT_ZERO + d), "digit {d}");
+        }
+        assert!(!is_digit_token(DIGIT_ZERO + 10));
+        assert!(!is_digit_token(11));
+        assert!(!is_digit_token(0));
+    }
+
+    #[test]
+    fn low_margin_digits_counts_only_finite_non_stop_digits_below_threshold() {
+        let mut generation = Generation::new(32, true);
+        assert_eq!(generation.low_margin_digits(), None);
+        assert_eq!(generation.recorded_low_margin_digits(), None);
+
+        // Non-digits never count, even with tiny margins.
+        assert!(!generation.push_with_margin(1000, Some(0.1), &[11]));
+        // Digits without a margin or with non-finite margins never count.
+        assert!(!generation.push_with_margin(DIGIT_ZERO, None, &[11]));
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 1, Some(f32::NAN), &[11]));
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 2, Some(f32::INFINITY), &[11]));
+        assert_eq!(generation.low_margin_digits(), None);
+
+        // Exactly 1.25 is not `< 1.25`, while strictly below 1.25 increments both counters.
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 3, Some(1.25), &[11]));
+        assert_eq!(generation.digit_tokens, 1);
+        assert_eq!(generation.low_margin_digits(), Some(0));
+
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 4, Some(1.24), &[11]));
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 9, Some(0.0), &[11]));
+        assert!(!generation.push_with_margin(DIGIT_ZERO + 5, Some(2.5), &[11]));
+        assert_eq!(generation.digit_tokens, 4);
+        assert_eq!(generation.low_margin_digits(), Some(2));
+        // Stop tokens do not count even if a digit were listed as a stop in a synthetic test.
+        assert!(generation.push_with_margin(DIGIT_ZERO, Some(0.1), &[DIGIT_ZERO]));
+        assert_eq!(generation.digit_tokens, 4);
+        assert_eq!(generation.low_margin_digits(), Some(2));
+
+        // `recorded_low_margin_digits` is only populated when `probe_digits` is enabled.
+        assert_eq!(generation.recorded_low_margin_digits(), None);
+        generation.set_probe_digits(true);
+        assert!(generation.probes_margin());
+        assert_eq!(generation.recorded_low_margin_digits(), Some(2));
     }
 }

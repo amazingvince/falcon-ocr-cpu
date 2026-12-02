@@ -30,6 +30,8 @@ pub(crate) const GROUP: usize = 64;
 pub(crate) const CANDIDATE_LIMIT: usize = 1024;
 /// Vocabulary rows per parallel screening task.
 const BLOCK: usize = 512;
+/// Vocabulary rows quantized per parallel task during [`ScreenedHead::build`] and [`ScreenedHead::build_bf16`].
+const ROW_BLOCK: usize = 256;
 /// Absolute slack covering subnormal rounding in the screen.
 const ETA: f32 = 7.888_609e-31; // 2^-100
 /// Inputs per [`ScreenedHead::select_rows`] call.
@@ -168,28 +170,22 @@ impl ScreenIsa {
 impl ScreenedHead {
     /// Quantize and verify `weights` (`[vocab][dim]`, row-major FP32).
     pub(crate) fn build(weights: &[f32], vocab: usize, dim: usize) -> Result<Self> {
-        ensure!(
-            vocab > 0 && dim > 0 && dim.is_multiple_of(GROUP),
-            "screened head needs a nonempty head with 64-channel groups"
-        );
-        ensure!(
-            vocab.checked_mul(dim) == Some(weights.len()) && vocab <= u32::MAX as usize,
-            "screened head shape"
-        );
-        let groups = dim / GROUP;
-        let mut codes = vec![0_i8; weights.len()];
-        let mut scales = vec![0.0_f32; vocab * groups];
-        let weight_abs_max = codes
-            .par_chunks_mut(dim)
-            .zip(scales.par_chunks_mut(groups))
-            .zip(weights.par_chunks(dim))
-            .map(|((codes, scales), row)| quantize_row(row, codes, scales))
-            .try_reduce(|| 0.0_f32, |a, b| Ok(a.max(b)))?;
-        Self::finish_build(vocab, dim, groups, codes, scales, weight_abs_max)
+        Self::build_with(weights, vocab, dim, quantize_row)
     }
 
     /// Quantize and verify BF16 `weights` (`[vocab][dim]`, row-major raw `u16` bits).
     pub(crate) fn build_bf16(weights: &[u16], vocab: usize, dim: usize) -> Result<Self> {
+        Self::build_with(weights, vocab, dim, quantize_row_bf16)
+    }
+
+    /// Quantize `[vocab][dim]` weights deterministically across parallel row
+    /// blocks of [`ROW_BLOCK`] rows and assemble a verified [`ScreenedHead`].
+    fn build_with<T: Sync>(
+        weights: &[T],
+        vocab: usize,
+        dim: usize,
+        quantize: impl Fn(&[T], &mut [i8], &mut [f32]) -> Result<f32> + Sync,
+    ) -> Result<Self> {
         ensure!(
             vocab > 0 && dim > 0 && dim.is_multiple_of(GROUP),
             "screened head needs a nonempty head with 64-channel groups"
@@ -199,21 +195,24 @@ impl ScreenedHead {
             "screened head shape"
         );
         let groups = dim / GROUP;
+        let block_rows = ROW_BLOCK.min(vocab);
         let mut codes = vec![0_i8; weights.len()];
         let mut scales = vec![0.0_f32; vocab * groups];
         let weight_abs_max = codes
-            .par_chunks_mut(dim)
-            .zip(scales.par_chunks_mut(groups))
-            .zip(weights.par_chunks(dim))
-            .map_init(
-                || vec![0.0_f32; dim],
-                |row_buf, ((codes, scales), row16)| {
-                    for (dst, &u) in row_buf.iter_mut().zip(row16) {
-                        *dst = f32::from_bits((u as u32) << 16);
-                    }
-                    quantize_row(row_buf, codes, scales)
-                },
-            )
+            .par_chunks_mut(block_rows * dim)
+            .zip(scales.par_chunks_mut(block_rows * groups))
+            .zip(weights.par_chunks(block_rows * dim))
+            .map(|((codes_block, scales_block), weights_block)| {
+                let mut block_max = 0.0_f32;
+                for ((row_codes, row_scales), row) in codes_block
+                    .chunks_exact_mut(dim)
+                    .zip(scales_block.chunks_exact_mut(groups))
+                    .zip(weights_block.chunks_exact(dim))
+                {
+                    block_max = block_max.max(quantize(row, row_codes, row_scales)?);
+                }
+                Ok::<_, anyhow::Error>(block_max)
+            })
             .try_reduce(|| 0.0_f32, |a, b| Ok(a.max(b)))?;
         Self::finish_build(vocab, dim, groups, codes, scales, weight_abs_max)
     }
@@ -668,7 +667,44 @@ impl ScreenedHead {
     }
 }
 
-/// Quantize one row and verify the quantization-error premise of the bound.
+/// Quantize one [`GROUP`]-element weight slice and verify the bound premise.
+/// Returns the group's maximum absolute weight.
+fn quantize_group(values: &[f32], codes: &mut [i8], scale_out: &mut f32) -> Result<f32> {
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "screened head weights must be finite"
+    );
+    let maximum = values.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
+    let scale = if maximum == 0.0 {
+        0.0
+    } else {
+        let mut s = ((f64::from(maximum) / 127.0) as f32).max(f32::from_bits(1));
+        if s < f32::MIN_POSITIVE && f64::from(s) * 127.0 < f64::from(maximum) {
+            s = s.next_up();
+        }
+        s
+    };
+    *scale_out = scale;
+    let tolerance = f64::from(scale) * 0.5 * (1.0 + 2f64.powi(-20));
+    for (code, &value) in codes.iter_mut().zip(values) {
+        *code = if scale == 0.0 {
+            0
+        } else {
+            (f64::from(value) / f64::from(scale))
+                .round_ties_even()
+                .clamp(-127.0, 127.0) as i8
+        };
+        let reconstructed = f64::from(*code) * f64::from(scale);
+        ensure!(
+            (f64::from(value) - reconstructed).abs() <= tolerance
+                && f64::from(value.abs()) <= 127.5 * f64::from(scale) * (1.0 + 2f64.powi(-20)),
+            "screened head quantization premise violated"
+        );
+    }
+    Ok(maximum)
+}
+
+/// Quantize one FP32 row and verify the quantization-error premise of the bound.
 /// Returns the row's maximum absolute weight.
 fn quantize_row(row: &[f32], codes: &mut [i8], scales: &mut [f32]) -> Result<f32> {
     let mut row_max = 0.0_f32;
@@ -677,38 +713,25 @@ fn quantize_row(row: &[f32], codes: &mut [i8], scales: &mut [f32]) -> Result<f32
         .zip(codes.chunks_exact_mut(GROUP))
         .zip(scales.iter_mut())
     {
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "screened head weights must be finite"
-        );
-        let maximum = values.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-        row_max = row_max.max(maximum);
-        let scale = if maximum == 0.0 {
-            0.0
-        } else {
-            let mut s = ((f64::from(maximum) / 127.0) as f32).max(f32::from_bits(1));
-            if s < f32::MIN_POSITIVE && f64::from(s) * 127.0 < f64::from(maximum) {
-                s = s.next_up();
-            }
-            s
-        };
-        *scale_out = scale;
-        let tolerance = f64::from(scale) * 0.5 * (1.0 + 2f64.powi(-20));
-        for (code, &value) in codes.iter_mut().zip(values) {
-            *code = if scale == 0.0 {
-                0
-            } else {
-                (f64::from(value) / f64::from(scale))
-                    .round_ties_even()
-                    .clamp(-127.0, 127.0) as i8
-            };
-            let reconstructed = f64::from(*code) * f64::from(scale);
-            ensure!(
-                (f64::from(value) - reconstructed).abs() <= tolerance
-                    && f64::from(value.abs()) <= 127.5 * f64::from(scale) * (1.0 + 2f64.powi(-20)),
-                "screened head quantization premise violated"
-            );
+        row_max = row_max.max(quantize_group(values, codes, scale_out)?);
+    }
+    Ok(row_max)
+}
+
+/// Quantize one BF16 row (`u16` bits) and verify the quantization-error premise.
+/// Returns the row's maximum absolute weight.
+fn quantize_row_bf16(row16: &[u16], codes: &mut [i8], scales: &mut [f32]) -> Result<f32> {
+    let mut row_max = 0.0_f32;
+    let mut buf = [0.0_f32; GROUP];
+    for ((values16, codes), scale_out) in row16
+        .chunks_exact(GROUP)
+        .zip(codes.chunks_exact_mut(GROUP))
+        .zip(scales.iter_mut())
+    {
+        for (dst, &u) in buf.iter_mut().zip(values16) {
+            *dst = f32::from_bits((u as u32) << 16);
         }
+        row_max = row_max.max(quantize_group(&buf, codes, scale_out)?);
     }
     Ok(row_max)
 }
@@ -1596,5 +1619,76 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_build_and_build_bf16_are_bitwise_identical_across_thread_pools() {
+        // Non-multiple of ROW_BLOCK (256) so both full and partial tail blocks run.
+        let (vocab, dim) = (1025, 256);
+        let mut rng = Lcg(2026);
+        let head_bf16: Vec<u16> = (0..vocab * dim)
+            .map(|_| half::bf16::from_f32(rng.next() * 0.25).to_bits())
+            .collect();
+        let head_f32: Vec<f32> = head_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+
+        let single_pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+        let multi_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+
+        let assert_same = |a: &ScreenedHead, b: &ScreenedHead| {
+            let (ac, asc, aw, ak) = a.raw_parts();
+            let (bc, bsc, bw, bk) = b.raw_parts();
+            assert_eq!(ac, bc);
+            assert_eq!(asc, bsc);
+            assert_eq!(aw.to_bits(), bw.to_bits());
+            assert_eq!(ak.to_bits(), bk.to_bits());
+        };
+
+        let seq_f32 = single_pool
+            .install(|| ScreenedHead::build(&head_f32, vocab, dim))
+            .unwrap();
+        let par_f32 = multi_pool
+            .install(|| ScreenedHead::build(&head_f32, vocab, dim))
+            .unwrap();
+        let def_f32 = ScreenedHead::build(&head_f32, vocab, dim).unwrap();
+        assert_same(&seq_f32, &par_f32);
+        assert_same(&seq_f32, &def_f32);
+
+        let seq_bf16 = single_pool
+            .install(|| ScreenedHead::build_bf16(&head_bf16, vocab, dim))
+            .unwrap();
+        let par_bf16 = multi_pool
+            .install(|| ScreenedHead::build_bf16(&head_bf16, vocab, dim))
+            .unwrap();
+        let def_bf16 = ScreenedHead::build_bf16(&head_bf16, vocab, dim).unwrap();
+        assert_same(&seq_bf16, &par_bf16);
+        assert_same(&seq_bf16, &def_bf16);
+        assert_same(&seq_f32, &seq_bf16);
+
+        // Non-finite weights in a later row block are rejected cleanly across pools.
+        let mut bad_f32 = head_f32.clone();
+        bad_f32[800 * dim + 19] = f32::NAN;
+        assert!(
+            single_pool
+                .install(|| ScreenedHead::build(&bad_f32, vocab, dim))
+                .is_err()
+        );
+        assert!(
+            multi_pool
+                .install(|| ScreenedHead::build(&bad_f32, vocab, dim))
+                .is_err()
+        );
+
+        let mut bad_bf16 = head_bf16.clone();
+        bad_bf16[900 * dim + 33] = 0xFF80; // -inf
+        assert!(
+            single_pool
+                .install(|| ScreenedHead::build_bf16(&bad_bf16, vocab, dim))
+                .is_err()
+        );
+        assert!(
+            multi_pool
+                .install(|| ScreenedHead::build_bf16(&bad_bf16, vocab, dim))
+                .is_err()
+        );
     }
 }

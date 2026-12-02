@@ -401,7 +401,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
     let mut model = Model {
         config: c.clone(),
         map: Store::Owned(stored),
-        embedding: weight(None),
+        embedding: super::EmbeddingWeight::Dense(weight(None)),
         projector: weight(None),
         norm: weight(None),
         output: weight(None),
@@ -532,5 +532,208 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
             )
             .unwrap();
         assert_eq!(bits(&decode), bits(&expected), "{mode:?} mask={mask}: decode");
+    }
+}
+
+/// Zero-copy `embed_row` (`EmbedRow` trait and inherent method) and `embed`
+/// match exact reference values across `F32`, `BF16`, and `INT8 G=64` (both
+/// `BF16` and `F32` scales) backed directly by `Store::Mapped`.
+#[test]
+fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
+    use super::{EmbeddingWeight, Model, Store, WeightsSource};
+    use crate::{draft_head::EmbedRow, quant::Profile};
+
+    let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    c.vocab_size = 16;
+    c.dim = 128;
+    c.ffn_dim = 128;
+    c.n_heads = 2;
+    c.n_kv_heads = 1;
+    c.n_layers = 1;
+    c.img_id = 15;
+    let d = c.dim;
+    let groups = d / 64;
+    let v = c.vocab_size;
+
+    let emb_f32 = values(v * d, 31);
+    let proj_f32 = values(d * c.patch_dim(), 37);
+    let patch_f32 = values(2 * c.patch_dim(), 41);
+
+    let make_model = |embedding: EmbeddingWeight, payload: Vec<u8>, proj_range: std::ops::Range<usize>| {
+        let mut mmap = memmap2::MmapMut::map_anon(payload.len()).unwrap();
+        mmap.copy_from_slice(&payload);
+        let map = Arc::new(mmap.make_read_only().unwrap());
+        Model {
+            config: c.clone(),
+            map: Store::Mapped(map),
+            embedding,
+            projector: Weight {
+                range: proj_range,
+                quantized: None,
+                bf16: false,
+            },
+            norm: weight(None),
+            output: weight(None),
+            golden: weight(None),
+            temporal: temporal_factors(&c),
+            layers: Vec::new(),
+            packed: Default::default(),
+            screened: Default::default(),
+            profile: Profile::new(crate::quant::Weights::Int4, Kv::Q4Rot),
+            quantize_ms: 0.0,
+            qat_overlay: None,
+            overlay_sha256: None,
+            source: WeightsSource::Checkpoint {
+                dir: "unused".into(),
+                overlay: None,
+                rtn: false,
+            },
+            weights_sha256: String::new(),
+        }
+    };
+
+    let proj_bytes: &[u8] = bytemuck::cast_slice(&proj_f32);
+    let mut expected_proj = vec![0.0_f32; 2 * d];
+    kernels::linear_with_simd(
+        &patch_f32,
+        2,
+        c.patch_dim(),
+        &proj_f32,
+        d,
+        &mut expected_proj,
+        Simd::Auto,
+    );
+
+    let tokens = [0_u32, 3, c.img_id, 11, c.img_id, 7];
+
+    // 1. FP32 dense embedding (zero-copy borrow on embed_row).
+    {
+        let mut payload = bytemuck::cast_slice::<f32, u8>(&emb_f32).to_vec();
+        let emb_range = 0..payload.len();
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+        let model = make_model(
+            EmbeddingWeight::Dense(Weight {
+                range: emb_range,
+                quantized: None,
+                bf16: false,
+            }),
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for &tok in &[0_u32, 3, 7, 11] {
+            let expected_row = &emb_f32[tok as usize * d..(tok as usize + 1) * d];
+            assert_eq!(<Model as EmbedRow>::embed_row(&model, tok, &mut scratch), expected_row);
+        }
+        assert_eq!(&h[0..d], &emb_f32[0..d]);
+        assert_eq!(&h[2 * d..3 * d], &expected_proj[0..d]);
+        assert_eq!(&h[4 * d..5 * d], &expected_proj[d..2 * d]);
+    }
+
+    // 2. BF16 dense embedding.
+    {
+        let emb_bf16: Vec<u16> = emb_f32
+            .iter()
+            .map(|&x| (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16)
+            .collect();
+        let mut payload = bytemuck::cast_slice::<u16, u8>(&emb_bf16).to_vec();
+        let emb_range = 0..payload.len();
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+        let model = make_model(
+            EmbeddingWeight::Dense(Weight {
+                range: emb_range,
+                quantized: None,
+                bf16: true,
+            }),
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == c.img_id {
+                continue;
+            }
+            let expected_row: Vec<f32> = emb_bf16[tok as usize * d..(tok as usize + 1) * d]
+                .iter()
+                .map(|&u| f32::from_bits((u as u32) << 16))
+                .collect();
+            assert_eq!(
+                <Model as EmbedRow>::embed_row(&model, tok, &mut scratch),
+                &expected_row[..]
+            );
+            assert_eq!(&h[idx * d..(idx + 1) * d], &expected_row[..]);
+        }
+    }
+
+    // 3 & 4. INT8 G=64 with BF16 scales and F32 scales.
+    let q_i8: Vec<i8> = (0..v * d).map(|i| ((i * 19 % 251) as i32 - 125) as i8).collect();
+    let q_u8: Vec<u8> = q_i8.iter().map(|&q| q as u8).collect();
+    let scales_f32: Vec<f32> = (0..v * groups).map(|i| 0.003 * ((i % 13) as f32 + 1.0)).collect();
+    let scales_bf16: Vec<u16> = scales_f32
+        .iter()
+        .map(|&s| (super::load::round_bf16_bits(s.to_bits()) >> 16) as u16)
+        .collect();
+
+    for scale_bf16 in [true, false] {
+        let mut payload = q_u8.clone();
+        let q_range = 0..payload.len();
+        let scale_bytes: &[u8] = if scale_bf16 {
+            bytemuck::cast_slice(&scales_bf16)
+        } else {
+            bytemuck::cast_slice(&scales_f32)
+        };
+        let scale_start = payload.len();
+        payload.extend_from_slice(scale_bytes);
+        let scale_range = scale_start..payload.len();
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+
+        let model = make_model(
+            EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16,
+            },
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == c.img_id {
+                continue;
+            }
+            let mut expected_row = vec![0.0_f32; d];
+            for g in 0..groups {
+                let s = if scale_bf16 {
+                    f32::from_bits((scales_bf16[tok as usize * groups + g] as u32) << 16)
+                } else {
+                    scales_f32[tok as usize * groups + g]
+                };
+                for j in 0..64 {
+                    expected_row[g * 64 + j] = q_i8[tok as usize * d + g * 64 + j] as f32 * s;
+                }
+            }
+            assert_eq!(
+                <Model as EmbedRow>::embed_row(&model, tok, &mut scratch),
+                &expected_row[..]
+            );
+            assert_eq!(&h[idx * d..(idx + 1) * d], &expected_row[..]);
+        }
+        assert_eq!(&h[2 * d..3 * d], &expected_proj[0..d]);
+        assert_eq!(&h[4 * d..5 * d], &expected_proj[d..2 * d]);
     }
 }

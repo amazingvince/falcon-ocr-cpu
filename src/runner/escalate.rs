@@ -57,10 +57,87 @@ pub struct EscalatedAttempt {
     pub prefill: Option<crate::kernels::PrefillPlan>,
 }
 
+/// Whether `text` contains an unclosed HTML `<table>` or `<tbody>` block.
+fn has_unclosed_table(text: &str) -> bool {
+    text.contains("<table")
+        && (text.matches("<table").count() > text.matches("</table>").count()
+            || text.matches("<tbody").count() > text.matches("</tbody>").count())
+}
+
+/// Count non-whitespace Unicode scalar values in `text`.
+fn non_ws_chars(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Count non-whitespace characters across deduplicated lines and HTML table rows of `text`.
+fn unique_non_ws_chars(text: &str) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    text.split_inclusive("</tr>")
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty() && seen.insert(*segment))
+        .map(non_ws_chars)
+        .sum()
+}
+
+/// Whether a `Mode::W4` page's Rung 1 (`Mode::Fast`) result still requires Rung 2
+/// (`Mode::NearExact`): either `Fast` hit `Repetition`, or it stopped at `Eos`
+/// with an unclosed HTML table or severe premature truncation relative to the
+/// deduplicated `W4` attempt.
+fn needs_rung2_after_fast(w4_attempt_text: &str, r1_res: &OcrResult) -> bool {
+    if r1_res.finish_reason == FinishReason::Repetition {
+        return true;
+    }
+    if r1_res.finish_reason != FinishReason::Eos {
+        return false;
+    }
+    if has_unclosed_table(&r1_res.text) {
+        return true;
+    }
+    let w4_unique_non_ws_chars = unique_non_ws_chars(w4_attempt_text);
+    let r1_non_ws_chars = non_ws_chars(&r1_res.text);
+    w4_unique_non_ws_chars >= 2000 && r1_non_ws_chars * 100 < w4_unique_non_ws_chars * 65
+}
+
 /// Whether `result` is reread in near-exact mode: a fast-mode or W4-mode page
 /// that the repetition stop ended.
 pub fn needs_escalation(result: &OcrResult) -> bool {
     matches!(result.mode, Some(Mode::Fast | Mode::W4)) && result.finish_reason == FinishReason::Repetition
+}
+
+/// Whether `result` is tabular or numeric-heavy output eligible for
+/// selective `Mode::W4` digit-margin escalation.
+fn is_tabular_output(result: &OcrResult) -> bool {
+    if result.text.contains("<table") {
+        return true;
+    }
+    if result.output_tokens < 96 {
+        return false;
+    }
+    let text_digits = result.text.bytes().filter(u8::is_ascii_digit).count();
+    let token_digits = result
+        .token_ids
+        .iter()
+        .filter(|&&token| super::generate::is_digit_token(token))
+        .count();
+    text_digits.max(token_digits) >= 24
+}
+
+/// Whether `result` should be reread via escalation under `strict_digits`:
+/// either it satisfies [`needs_escalation`] (repetition stop), or it is a
+/// `Mode::W4` page ending at `FinishReason::Eos` with tabular output whose
+/// probed `low_margin_digits` meets or exceeds `strict_digits` (`> 0`).
+pub fn needs_escalation_with_tuning(result: &OcrResult, strict_digits: Option<u32>) -> bool {
+    if needs_escalation(result) {
+        return true;
+    }
+    let Some(threshold) = strict_digits.filter(|&n| n > 0) else {
+        return false;
+    };
+    result.mode == Some(Mode::W4)
+        && result.finish_reason == FinishReason::Eos
+        && is_tabular_output(result)
+        && result.low_margin_digits.is_some_and(|digits| digits >= threshold)
 }
 
 /// The options that reread `fast`'s page: `options` at the size `fast` was
@@ -196,6 +273,9 @@ struct EscalationLadder<'a, R> {
     fast: Option<Rung<'a, R>>,
     /// Final Rung 2 (`Mode::NearExact`) runner.
     near_exact: Rung<'a, R>,
+    /// Optional low-margin digit count threshold (`--tune strict-digits=N`)
+    /// that escalates `Mode::W4` tabular `Eos` pages to Rung 1 (`Mode::Fast`).
+    strict_digits: Option<u32>,
 }
 
 impl<'a, R> EscalationLadder<'a, R> {
@@ -204,6 +284,7 @@ impl<'a, R> EscalationLadder<'a, R> {
         Self {
             fast: None,
             near_exact: Rung::new("near-exact", load_near_exact),
+            strict_digits: None,
         }
     }
 
@@ -212,7 +293,15 @@ impl<'a, R> EscalationLadder<'a, R> {
         Self {
             fast: Some(Rung::new("fast", load_fast)),
             near_exact: Rung::new("near-exact", load_near_exact),
+            strict_digits: None,
         }
+    }
+
+    /// Configure the `strict-digits` low-margin digit threshold for selective
+    /// `Mode::W4` tabular `Eos` escalation.
+    fn with_strict_digits(mut self, strict_digits: Option<u32>) -> Self {
+        self.strict_digits = strict_digits;
+        self
     }
 
     /// Run escalation on `primary` using `recognize` for each invoked rung.
@@ -223,7 +312,7 @@ impl<'a, R> EscalationLadder<'a, R> {
         mut primary: OcrResult,
         mut recognize: impl FnMut(&R, &Path, &GenerationOptions) -> Result<OcrResult>,
     ) -> OcrResult {
-        if !needs_escalation(&primary) {
+        if !needs_escalation_with_tuning(&primary, self.strict_digits) {
             return primary;
         }
         let rerun_opts = rerun_options(options, &primary);
@@ -231,7 +320,7 @@ impl<'a, R> EscalationLadder<'a, R> {
             && let Some(fast) = &mut self.fast
             && let Ok(fast_rerun) = fast.run(path, &rerun_opts, &mut recognize)
         {
-            if fast_rerun.finish_reason != FinishReason::Repetition {
+            if !needs_rung2_after_fast(&primary.text, &fast_rerun) {
                 return escalated(primary, fast_rerun);
             }
             return match self.near_exact.run(path, &rerun_opts, &mut recognize) {
@@ -275,8 +364,9 @@ impl<'a> Escalation<'a> {
 
     /// Build a two-rung escalation ladder for `Mode::W4` pages: tries
     /// `load_fast` (`Mode::Fast`) first, and only loads `load_near_exact`
-    /// (`Mode::NearExact`) when `Fast` also hits `FinishReason::Repetition` or
-    /// fails to load/run.
+    /// (`Mode::NearExact`) when `Fast` also hits `FinishReason::Repetition`,
+    /// ends at `Eos` with an unclosed HTML table or severe premature
+    /// truncation, or fails to load/run.
     pub fn with_fast_ladder(
         load_fast: impl FnMut() -> Result<Runner> + 'a,
         load_near_exact: impl FnMut() -> Result<Runner> + 'a,
@@ -284,6 +374,18 @@ impl<'a> Escalation<'a> {
         Self {
             ladder: EscalationLadder::with_fast(load_fast, load_near_exact),
         }
+    }
+
+    /// Configure the `strict-digits` low-margin digit threshold for selective
+    /// `Mode::W4` tabular `Eos` escalation.
+    pub fn with_strict_digits(mut self, strict_digits: Option<u32>) -> Self {
+        self.ladder = self.ladder.with_strict_digits(strict_digits);
+        self
+    }
+
+    /// Whether `result` should be reread by this escalation ladder.
+    pub fn needs_escalation(&self, result: &OcrResult) -> bool {
+        needs_escalation_with_tuning(result, self.ladder.strict_digits)
     }
 
     /// `fast` unchanged when it does not need escalation; else the
@@ -650,5 +752,229 @@ mod tests {
             assert_eq!(out.escalated_from.as_ref().and_then(|f| f.mode), Some(Mode::W4));
         }
         assert_eq!((fast_loads.get(), near_loads.get()), (1, 1));
+    }
+
+    #[test]
+    fn fast_clean_eos_stays_at_rung1_without_loading_near_exact() {
+        let fast_loads = std::cell::Cell::new(0usize);
+        let near_loads = std::cell::Cell::new(0usize);
+        let mut ladder = EscalationLadder::with_fast(
+            || {
+                fast_loads.set(fast_loads.get() + 1);
+                Ok("fast-runner")
+            },
+            || {
+                near_loads.set(near_loads.get() + 1);
+                Ok("near-runner")
+            },
+        );
+        let mut primary = w4_loop_result(110.0);
+        primary.text = (0..100)
+            .map(|i| format!("line-{i:03}: abcdefghijklmnopqrstuvwxyz"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let options = GenerationOptions::default();
+        let page = Path::new("clean_table.png");
+        let out = ladder.escalate_with(page, &options, primary, |runner, _, _| {
+            assert_eq!(*runner, "fast-runner");
+            let mut r = result(Some(Mode::Fast), FinishReason::Eos, 200.0);
+            r.output_tokens = 900;
+            r.text = format!(
+                "<table><tbody><tr><td>ok</td></tr></tbody></table>\n{}",
+                (0..95)
+                    .map(|i| format!("line-{i:03}: abcdefghijklmnopqrstuvwxyz"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            Ok(r)
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 0));
+        assert_eq!((out.mode, out.finish_reason), (Some(Mode::Fast), FinishReason::Eos));
+    }
+
+    #[test]
+    fn fast_eos_with_unclosed_table_promotes_to_rung2() {
+        let fast_loads = std::cell::Cell::new(0usize);
+        let near_loads = std::cell::Cell::new(0usize);
+        let mut ladder = EscalationLadder::with_fast(
+            || {
+                fast_loads.set(fast_loads.get() + 1);
+                Ok("fast-runner")
+            },
+            || {
+                near_loads.set(near_loads.get() + 1);
+                Ok("near-runner")
+            },
+        );
+        let options = GenerationOptions::default();
+        let page = Path::new("unclosed_table.png");
+
+        // Unclosed <table> promotes to Rung 2.
+        let out_table = ladder.escalate_with(page, &options, w4_loop_result(100.0), |runner, _, _| match *runner {
+            "fast-runner" => {
+                let mut r = result(Some(Mode::Fast), FinishReason::Eos, 180.0);
+                r.text = "<table><tbody><tr><td>cell</td></tr></tbody>".to_owned();
+                Ok(r)
+            }
+            "near-runner" => Ok(result(Some(Mode::NearExact), FinishReason::Eos, 350.0)),
+            other => unreachable!("unexpected runner {other}"),
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 1));
+        assert_eq!(out_table.mode, Some(Mode::NearExact));
+        assert_eq!(out_table.timings.total_ms, 630.0);
+
+        // Closed <table> with unclosed <tbody> also promotes to Rung 2.
+        let out_tbody = ladder.escalate_with(page, &options, w4_loop_result(100.0), |runner, _, _| match *runner {
+            "fast-runner" => {
+                let mut r = result(Some(Mode::Fast), FinishReason::Eos, 150.0);
+                r.text = "<table><tbody><tr><td>cell</td></tr></table>".to_owned();
+                Ok(r)
+            }
+            "near-runner" => Ok(result(Some(Mode::NearExact), FinishReason::Eos, 320.0)),
+            other => unreachable!("unexpected runner {other}"),
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 1));
+        assert_eq!(out_tbody.mode, Some(Mode::NearExact));
+    }
+
+    #[test]
+    fn fast_severe_premature_eos_truncation_promotes_to_rung2() {
+        let fast_loads = std::cell::Cell::new(0usize);
+        let near_loads = std::cell::Cell::new(0usize);
+        let mut ladder = EscalationLadder::with_fast(
+            || {
+                fast_loads.set(fast_loads.get() + 1);
+                Ok("fast-runner")
+            },
+            || {
+                near_loads.set(near_loads.get() + 1);
+                Ok("near-runner")
+            },
+        );
+        let mut primary = w4_loop_result(120.0);
+        // 100 unique lines * 25 non-ws chars = 2500 unique chars, plus 150 repeated loop lines.
+        let mut lines: Vec<String> = (0..100).map(|i| format!("row{i:03}abcdefghij0123456789")).collect();
+        for _ in 0..150 {
+            lines.push("loop_row_repeated_forever".to_owned());
+        }
+        primary.text = lines.join("\n");
+        let options = GenerationOptions::default();
+        let page = Path::new("truncated_giant.png");
+        let out = ladder.escalate_with(page, &options, primary, |runner, _, _| match *runner {
+            "fast-runner" => {
+                let mut r = result(Some(Mode::Fast), FinishReason::Eos, 190.0);
+                r.output_tokens = 128;
+                // Only ~400 non-ws chars (< 60% of 2500 = 1500).
+                r.text = (0..20)
+                    .map(|i| format!("short{i:02}abcdefghijklm"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(r)
+            }
+            "near-runner" => Ok(result(Some(Mode::NearExact), FinishReason::Eos, 410.0)),
+            other => unreachable!("unexpected runner {other}"),
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 1));
+        assert_eq!(out.mode, Some(Mode::NearExact));
+        assert_eq!(out.timings.total_ms, 720.0);
+    }
+
+    #[test]
+    fn strict_digits_escalates_w4_low_margin_table_to_rung1_fast_only() {
+        let fast_loads = std::cell::Cell::new(0usize);
+        let near_loads = std::cell::Cell::new(0usize);
+        let mut ladder = EscalationLadder::with_fast(
+            || {
+                fast_loads.set(fast_loads.get() + 1);
+                Ok("fast-runner")
+            },
+            || {
+                near_loads.set(near_loads.get() + 1);
+                Ok("near-runner")
+            },
+        )
+        .with_strict_digits(Some(6));
+
+        let options = GenerationOptions {
+            route: true,
+            ..GenerationOptions::default()
+        };
+        let page = Path::new("ledger.png");
+
+        // W4 Eos HTML table with `low_margin_digits >= 6` escalates to Rung 1 `Fast`
+        // and stays at Rung 1 without loading `NearExact`.
+        let mut table_low_margin = w4_loop_result(95.0);
+        table_low_margin.finish_reason = FinishReason::Eos;
+        table_low_margin.text = "<table><tbody><tr><td>1,234.56</td></tr></tbody></table>".to_owned();
+        table_low_margin.low_margin_digits = Some(6);
+        assert!(!needs_escalation(&table_low_margin));
+        assert!(needs_escalation_with_tuning(&table_low_margin, Some(6)));
+        let expected_route = table_low_margin.route.clone();
+
+        let out = ladder.escalate_with(page, &options, table_low_margin, |runner, _, opts| {
+            assert_eq!(*runner, "fast-runner");
+            assert_eq!(opts.max_dimension, crate::router::CAP);
+            let mut r = result(Some(Mode::Fast), FinishReason::Eos, 180.0);
+            r.text = "<table><tbody><tr><td>1,234.56</td></tr></tbody></table>".to_owned();
+            Ok(r)
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 0));
+        assert_eq!((out.mode, out.finish_reason), (Some(Mode::Fast), FinishReason::Eos));
+        assert_eq!(out.timings.total_ms, 275.0);
+        assert_eq!(out.route, expected_route);
+        assert_eq!(out.escalated_from.as_ref().and_then(|f| f.mode), Some(Mode::W4));
+        assert_eq!(
+            out.escalated_from.as_ref().map(|f| f.finish_reason),
+            Some(FinishReason::Eos)
+        );
+
+        // Numeric-heavy non-HTML page (`output_tokens >= 96 && digit_count >= 24`) also escalates.
+        let mut dense_numeric = w4_loop_result(90.0);
+        dense_numeric.finish_reason = FinishReason::Eos;
+        dense_numeric.output_tokens = 96;
+        dense_numeric.text = "20240101 20240202 20240303 20240404".to_owned();
+        dense_numeric.low_margin_digits = Some(7);
+        let out_numeric = ladder.escalate_with(page, &options, dense_numeric, |runner, _, _| {
+            assert_eq!(*runner, "fast-runner");
+            Ok(result(Some(Mode::Fast), FinishReason::Eos, 160.0))
+        });
+        assert_eq!((fast_loads.get(), near_loads.get()), (1, 0));
+        assert_eq!(out_numeric.mode, Some(Mode::Fast));
+
+        // Prose with low-margin digits and `< 24` digits does NOT escalate.
+        let mut prose = w4_loop_result(80.0);
+        prose.finish_reason = FinishReason::Eos;
+        prose.output_tokens = 120;
+        prose.text = "Chapter 12: plain narrative prose without tables.".to_owned();
+        prose.low_margin_digits = Some(10);
+        let out_prose = ladder.escalate_with(page, &options, prose.clone(), |_, _, _| {
+            panic!("prose must not escalate");
+        });
+        assert_eq!(out_prose.mode, Some(Mode::W4));
+        assert!(out_prose.escalated_from.is_none());
+
+        // High-margin table (`low_margin_digits < 6` or `None`) does NOT escalate.
+        let mut high_margin_table = w4_loop_result(85.0);
+        high_margin_table.finish_reason = FinishReason::Eos;
+        high_margin_table.text = "<table><tr><td>99.95</td></tr></table>".to_owned();
+        high_margin_table.low_margin_digits = Some(5);
+        let out_high = ladder.escalate_with(page, &options, high_margin_table, |_, _, _| {
+            panic!("high-margin table must not escalate");
+        });
+        assert_eq!(out_high.mode, Some(Mode::W4));
+        assert!(out_high.escalated_from.is_none());
+
+        // Fast-mode `Eos` tables and `strict-digits=0` / `None` never escalate.
+        let mut fast_table = result(Some(Mode::Fast), FinishReason::Eos, 100.0);
+        fast_table.text = "<table><tr><td>123</td></tr></table>".to_owned();
+        fast_table.low_margin_digits = Some(12);
+        assert!(!needs_escalation_with_tuning(&fast_table, Some(6)));
+
+        let mut w4_table = w4_loop_result(85.0);
+        w4_table.finish_reason = FinishReason::Eos;
+        w4_table.text = "<table><tr><td>123</td></tr></table>".to_owned();
+        w4_table.low_margin_digits = Some(12);
+        assert!(!needs_escalation_with_tuning(&w4_table, None));
+        assert!(!needs_escalation_with_tuning(&w4_table, Some(0)));
     }
 }

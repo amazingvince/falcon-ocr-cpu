@@ -23,6 +23,9 @@ def pack(source, out):
             raise ValueError("expected a text-only FP32 draft export")
         if meta.get("num_layers") not in (None, "1") or meta.get("vis_mode") not in (None, "none"):
             raise ValueError("packer supports single-layer text-only draft exports")
+        if "draft_window" in meta:
+            if int(meta["draft_window"]) < 0:
+                raise ValueError(f"invalid draft_window metadata: {meta['draft_window']}")
         for name in f.keys():
             w = f.get_tensor(name)
             dst_name = name.removeprefix("blocks.0.") if fmt == "falcon-ocr-draft-head-v2" else name

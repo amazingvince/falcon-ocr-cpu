@@ -418,17 +418,34 @@ fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
     } else {
         RunnerConfig::default()
     };
-    Ok(RunnerConfig {
+    let mut config = RunnerConfig {
         cache_layout: cli.cache_layout.unwrap_or(CacheLayout::Compact),
         weight_layout: cli.weight_layout,
         ..cli.runner.apply(base)?
-    })
+    };
+    if matches!(
+        cli.command,
+        Command::Run {
+            adaptive: true,
+            escalate: true,
+            ..
+        }
+    ) {
+        if config.tuning.routed_margin_floor.is_none() {
+            config.tuning.routed_margin_floor = Some(3.0);
+        }
+        if config.tuning.strict_digits.is_none() {
+            config.tuning.strict_digits = Some(10);
+        }
+    }
+    Ok(config)
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum PrunePatchesArg {
     Safe,
     Aggressive,
+    ScanSafe,
 }
 
 impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
@@ -436,6 +453,7 @@ impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
         match arg {
             PrunePatchesArg::Safe => Self::Safe,
             PrunePatchesArg::Aggressive => Self::Aggressive,
+            PrunePatchesArg::ScanSafe => Self::ScanSafe,
         }
     }
 }
@@ -712,15 +730,24 @@ impl RunJob {
             let (page, path) = todo[index];
             let result = result.map(|result| {
                 print_tuning(&result);
-                let Some(escalation) = escalation.as_mut().filter(|_| escalate::needs_escalation(&result)) else {
+                let Some(escalation) = escalation.as_mut().filter(|esc| esc.needs_escalation(&result)) else {
                     return result;
                 };
                 let mode_label = result.mode.map_or("primary", Mode::label);
-                note!(
-                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it via escalation",
-                    path.display(),
-                    result.output_tokens
-                );
+                if result.finish_reason == falcon_ocr::FinishReason::Repetition {
+                    note!(
+                        "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it via escalation",
+                        path.display(),
+                        result.output_tokens
+                    );
+                } else {
+                    note!(
+                        "page {page} ({}): {} low-margin digits in {mode_label} tabular output after {} tokens; rereading it via escalation",
+                        path.display(),
+                        result.low_margin_digits.unwrap_or(0),
+                        result.output_tokens
+                    );
+                }
                 let result = escalation.escalate(path, options, result);
                 match &result.escalation_error {
                     Some(error) => {
@@ -868,10 +895,11 @@ fn escalation(
             Ok(runner)
         }
     };
-    match fast {
+    let escalation = match fast {
         Some(fast_plan) => Escalation::with_fast_ladder(make_loader(fast_plan), make_loader(near_exact)),
         None => Escalation::new(make_loader(near_exact)),
-    }
+    };
+    escalation.with_strict_digits(config.tuning.strict_digits)
 }
 
 #[cfg(test)]
@@ -972,5 +1000,111 @@ mod tests {
         let conflict = parse(&["run", "page.png", "--adaptive", "--max-dimension", "1024"]);
         assert!(run_settings(&conflict.command).is_err());
         assert!(run_settings(&parse(&["doctor"]).command).unwrap().is_none());
+    }
+
+    #[test]
+    fn adaptive_escalate_defaults_routed_margin_floor_to_three() {
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--adaptive"]))
+                .unwrap()
+                .tuning
+                .routed_margin_floor,
+            None
+        );
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--escalate"]))
+                .unwrap()
+                .tuning
+                .routed_margin_floor,
+            None
+        );
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--adaptive", "--escalate"]))
+                .unwrap()
+                .tuning
+                .routed_margin_floor,
+            Some(3.0)
+        );
+        assert_eq!(
+            runner_config(&parse(&[
+                "--tune",
+                "routed-margin-floor=1.5",
+                "run",
+                "page.png",
+                "--adaptive",
+                "--escalate"
+            ]))
+            .unwrap()
+            .tuning
+            .routed_margin_floor,
+            Some(1.5)
+        );
+        assert_eq!(
+            runner_config(&parse(&[
+                "--tune",
+                "routed-margin-floor=0",
+                "run",
+                "page.png",
+                "--adaptive",
+                "--escalate"
+            ]))
+            .unwrap()
+            .tuning
+            .routed_margin_floor,
+            Some(0.0)
+        );
+    }
+
+    #[test]
+    fn adaptive_escalate_defaults_strict_digits_to_ten() {
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--adaptive"]))
+                .unwrap()
+                .tuning
+                .strict_digits,
+            None
+        );
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--escalate"]))
+                .unwrap()
+                .tuning
+                .strict_digits,
+            None
+        );
+        assert_eq!(
+            runner_config(&parse(&["run", "page.png", "--adaptive", "--escalate"]))
+                .unwrap()
+                .tuning
+                .strict_digits,
+            Some(10)
+        );
+        assert_eq!(
+            runner_config(&parse(&[
+                "--tune",
+                "strict-digits=6",
+                "run",
+                "page.png",
+                "--adaptive",
+                "--escalate"
+            ]))
+            .unwrap()
+            .tuning
+            .strict_digits,
+            Some(6)
+        );
+        assert_eq!(
+            runner_config(&parse(&[
+                "--tune",
+                "strict-digits=0",
+                "run",
+                "page.png",
+                "--adaptive",
+                "--escalate"
+            ]))
+            .unwrap()
+            .tuning
+            .strict_digits,
+            Some(0)
+        );
     }
 }

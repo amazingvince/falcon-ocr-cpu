@@ -1,0 +1,231 @@
+"""Unit and regression tests for the V5.1 long-context QAT, drafter, router, and slim W4 packer."""
+from __future__ import annotations
+
+import json
+import pathlib
+import random
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from safetensors import safe_open
+import torch
+from torch import nn
+
+from research.qat import build_longctx_teacher_index as blti
+from research.qat import pack_draft_head
+from research.qat import pack_w4_v51
+from research.qat import train_draft_qat as draft
+from research.qat import train_qat_v2 as v2
+from research.qat import train_qat_v51_longctx as v51
+
+
+class V51LongCtxTests(unittest.TestCase):
+    def test_decontam_blocklist_exact_and_nondegenerate_dhash_matching(self):
+        # 1. Non-degenerate hash (popcount 24) matches fuzzy hamming <= 3, while
+        #    near-blank degenerate hash (popcount 2) only matches exact ham == 0.
+        nondeg_hash = (1 << 24) - 1  # popcount = 24
+        deg_hash = 0b11              # popcount = 2
+        bl = blti.DecontamBlocklist(
+            blocked_ids={"corpus/blocked_doc"},
+            blocked_dir_keys={"9a3e3580dd0428be"},
+            blocked_basenames={"unique_long_page_name_001.png"},
+            blocked_paths={"/mnt/e/protected/img.png"},
+            blocked_shas={"deadbeef"},
+            blocked_dhashes=np.array([nondeg_hash, deg_hash], dtype=np.uint64),
+        )
+        self.assertEqual(bl.match_metadata({"id": "corpus/blocked_doc", "path": "/a/b.png"}), "id")
+        self.assertEqual(bl.match_metadata({"id": "v2/9a3e3580dd0428be", "path": "/a/source.png"}), "dir_key_id")
+        self.assertIsNone(bl.match_metadata({"id": "v25/clean", "path": "/data/page_0001.png"}))
+
+        fps = [
+            ("deadbeef", (123456, 123456, 123456, 123456)),                 # exact sha256
+            ("cafebabe", (nondeg_hash ^ 0b101, 0, 0, 0)),                   # ham == 2 on nondeg -> blocked
+            ("feedface", (0b111, 0b111, 0b111, 0b111)),                     # ham == 1 on deg (popcount 3) -> NOT blocked
+            ("01020304", (deg_hash, 999999, 999999, 999999)),               # exact ham == 0 -> blocked
+        ]
+        reasons = bl.match_fingerprints_batch(fps, hamming_thresh=3)
+        self.assertEqual(reasons[0], "sha256")
+        self.assertEqual(reasons[1], "dhash_ham<=3")
+        self.assertIsNone(reasons[2])
+        self.assertEqual(reasons[3], "dhash_exact")
+
+    def test_v51_sampling_weights_and_tail_anchors(self):
+        num_mask = torch.zeros(32, dtype=torch.bool)
+        records = [
+            {"id": "short/1", "token_ids": [1] * 512},
+            {"id": "mid/1", "token_ids": [1] * 2500},
+            {"id": "long3k/1", "token_ids": [1] * 3600},
+            {"id": "long5k/1", "token_ids": [1] * 5000},
+        ]
+        weights, stats = v51.build_v51_sampling_weights(records, num_mask, vocab_size=32)
+        self.assertAlmostEqual(weights[1] / weights[0], 3.5)
+        self.assertAlmostEqual(weights[2] / weights[0], 8.0)
+        self.assertAlmostEqual(weights[3] / weights[0], 16.0)
+        self.assertEqual(stats["cnt_2049_3072"], 1)
+        self.assertEqual(stats["cnt_gt_3072"], 2)
+        self.assertEqual(stats["cnt_gt_4096"], 1)
+
+        rng = random.Random(7)
+        anchors = v51._sample_tail_anchors(n_y=4200, num_rollouts=3, rollout_len=8, rng=rng)
+        self.assertEqual(len(anchors), 3)
+        self.assertTrue(any(a >= 2800 for a in anchors))
+        self.assertTrue(all(0 <= a <= 4200 - 16 for a in anchors))
+
+    def test_v51_mode_seeking_loss_tail_eos_boost_and_row_cycle_unlikelihood(self):
+        torch.manual_seed(19)
+        vocab, dim = 16, 8
+        fp32_w = torch.randn(vocab, dim, dtype=torch.float32)
+        teacher = SimpleNamespace(
+            fp32_output_weight=fp32_w,
+            model=SimpleNamespace(output=SimpleNamespace(weight=fp32_w)),
+        )
+        student = SimpleNamespace(model=SimpleNamespace(output=SimpleNamespace(weight=fp32_w)))
+        # Create a 24-token sequence with an exact period-8 table-row cycle [1..8, 1..8, ...].
+        sh = torch.randn(24, dim, dtype=torch.bfloat16, requires_grad=True)
+        th = torch.randn(24, dim, dtype=torch.bfloat16)
+        dec_prefix = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8] * 3, dtype=torch.long)
+        num_mask = torch.zeros(vocab, dtype=torch.bool)
+        term_mask = torch.zeros(vocab, dtype=torch.bool)
+        term_mask[11] = True
+        loss, fkl_s, ul_val, flips, n, _, _ = v51.v51_mode_seeking_loss(
+            student,
+            teacher,
+            sh,
+            th,
+            num_mask=num_mask,
+            term_mask=term_mask,
+            eos_id=11,
+            eoq_id=12,
+            dec_prefix=dec_prefix,
+            unlikelihood_w=0.20,
+            chunk=16,
+        )
+        self.assertTrue(torch.isfinite(loss).item())
+        self.assertGreater(ul_val, 0.0)
+        self.assertEqual(n, 24)
+        loss.backward()
+        self.assertIsNotNone(sh.grad)
+        self.assertTrue(torch.isfinite(sh.grad).all().item())
+
+    def test_pack_w4_v51_i8g64_bf16_and_omit_screen_cache(self):
+        torch.manual_seed(31)
+        vocab, dim = 32, 64
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = pathlib.Path(tmp)
+            model_dir = tmp_p / "stock"
+            model_dir.mkdir()
+            (model_dir / "config.json").write_text(
+                json.dumps({"n_layers": 1, "vocab_size": vocab, "dim": dim}),
+                encoding="utf-8",
+            )
+            from safetensors.torch import save_file
+
+            stock_tensors = {
+                "tok_embeddings.weight": torch.randn(vocab, dim, dtype=torch.float32),
+                "img_projector.weight": torch.ones(dim, 16, dtype=torch.float32),
+                "norm.weight": torch.ones(dim, dtype=torch.float32),
+                "output.weight": torch.randn(vocab, dim, dtype=torch.float32),
+                "freqs_cis_golden": torch.randn(16, 32, dtype=torch.float32),
+                "layers.0.attention.sinks": torch.zeros(2, dtype=torch.float32),
+            }
+            save_file(stock_tensors, str(model_dir / "model.safetensors"))
+
+            # Master overrides img_projector.weight and norm.weight.
+            master_path = tmp_p / "master.safetensors"
+            save_file(
+                {
+                    "img_projector.weight": torch.full((dim, 16), 2.5, dtype=torch.float32),
+                    "norm.weight": torch.full((dim,), 1.25, dtype=torch.float32),
+                    "layers.0.attention.sinks": torch.full((2,), -0.5, dtype=torch.float32),
+                },
+                str(master_path),
+            )
+
+            ov_tensors = {}
+            for suffix in pack_w4_v51.BODY_MATRICES:
+                prefix = f"layers.0.{suffix}"
+                ov_tensors[f"{prefix}.qweight"] = torch.randint(0, 255, (dim, 2, 16), dtype=torch.uint8)
+                ov_tensors[f"{prefix}.scales"] = torch.full((dim, 2), 0.05, dtype=torch.bfloat16)
+                ov_tensors[f"{prefix}.zeros"] = torch.full((dim, 2), -0.2, dtype=torch.bfloat16)
+            ov_path = tmp_p / "overlay.safetensors"
+            save_file(ov_tensors, str(ov_path))
+
+            out_i8 = tmp_p / "packed_i8.safetensors"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "pack_w4_v51.py",
+                    "--model-dir",
+                    str(model_dir),
+                    "--overlay",
+                    str(ov_path),
+                    "--master",
+                    str(master_path),
+                    "--embed-dtype",
+                    "i8g64",
+                    "--head-dtype",
+                    "bf16",
+                    "--output",
+                    str(out_i8),
+                ],
+            ):
+                pack_w4_v51.main()
+
+            with safe_open(str(out_i8), framework="pt") as f:
+                self.assertIn("tok_embeddings.qweight", f.keys())
+                self.assertIn("tok_embeddings.scales", f.keys())
+                self.assertIn("output.__screen_codes", f.keys())
+                self.assertIn("screen_kappa", f.metadata())
+                self.assertTrue(torch.allclose(f.get_tensor("img_projector.weight"), torch.full((dim, 16), 2.5)))
+                self.assertTrue(torch.allclose(f.get_tensor("norm.weight"), torch.full((dim,), 1.25)))
+
+            out_slim = tmp_p / "packed_slim.safetensors"
+            with patch.object(
+                sys,
+                "argv",
+                [
+                    "pack_w4_v51.py",
+                    "--model-dir",
+                    str(model_dir),
+                    "--overlay",
+                    str(ov_path),
+                    "--master",
+                    str(master_path),
+                    "--embed-dtype",
+                    "bf16",
+                    "--head-dtype",
+                    "bf16",
+                    "--omit-screen-cache",
+                    "--output",
+                    str(out_slim),
+                ],
+            ):
+                pack_w4_v51.main()
+
+            with safe_open(str(out_slim), framework="pt") as f:
+                self.assertIn("tok_embeddings.weight", f.keys())
+                self.assertNotIn("output.__screen_codes", f.keys())
+                self.assertNotIn("screen_kappa", f.metadata())
+                self.assertLess(out_slim.stat().st_size, out_i8.stat().st_size + vocab * dim)
+
+    def test_pack_draft_head_preserves_draft_window_metadata(self):
+        embed = torch.randn(4, draft.DIM)
+        norm = torch.ones(draft.DIM)
+        ids = torch.tensor([0, 1, 2])
+        model = draft.DraftHead(ids, embed, embed, image=False, final_norm=norm)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "draft.safetensors"
+            dst = pathlib.Path(tmp) / "draft-w4.safetensors"
+            draft.export_safetensors(model, src, {"draft_window": "1024"})
+            pack_draft_head.pack(src, dst)
+            with safe_open(str(dst), framework="pt") as f:
+                self.assertEqual(f.metadata().get("draft_window"), "1024")
+
+
+if __name__ == "__main__":
+    unittest.main()

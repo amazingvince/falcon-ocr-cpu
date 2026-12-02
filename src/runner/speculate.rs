@@ -35,14 +35,16 @@ impl Runner {
         let drafter = self.config.drafter;
         // The trained head, when the session captured the features it reads.
         let head = self.draft_head.as_deref().filter(|_| d.session.features().is_some());
-        let options = crate::draft_head::DraftOptions {
-            confidence: self.config.draft_confidence,
-            backoff: self.config.tuning.draft_backoff,
-            window: self.config.tuning.draft_window,
-            kv: self.config.tuning.draft_kv,
-            path_gate: self.config.tuning.draft_path_gate,
-        };
-        let mut head_state = head.map(|h| h.new_state(options, d.generation.max_new_tokens));
+        let mut head_state = head.map(|h| {
+            let options = crate::draft_head::DraftOptions {
+                confidence: self.config.draft_confidence,
+                backoff: self.config.tuning.draft_backoff,
+                window: h.resolve_window(self.config.tuning.draft_window),
+                kv: self.config.tuning.draft_kv,
+                path_gate: self.config.tuning.draft_path_gate,
+            };
+            h.new_state(options, d.generation.max_new_tokens)
+        });
         // Tokens whose features the latest forward left for the head: the
         // accepted drafts of a verify step, then the next token (row
         // `fed_rows[r]`'s output is `fed[r]`).
@@ -55,7 +57,7 @@ impl Runner {
                 break;
             }
             d.team.select();
-            let probe = d.generation.probes_margin64();
+            let probe = d.generation.probes_margin();
             if let (Some(h), Some(state)) = (head, head_state.as_mut()) {
                 fed.push(token);
                 fed_rows.push(last_feature_row);

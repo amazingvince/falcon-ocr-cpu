@@ -7,6 +7,8 @@
 //! The Pillow resampling port is in `resample`, the opt-in margin crop in
 //! `crop`.
 mod crop;
+/// Adaptive sub-page gutter and horizontal-band tiler for ultra-dense pages.
+pub mod gutter;
 mod resample;
 
 use anyhow::{Context, Result, ensure};
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub use crop::{Crop, margin_crop, prepare_first_cropped, prepare_first_cropped_pruned};
+pub use gutter::{GutterSplitConfig, PlannedTile, ZoneKind, crop_tiles, plan_gutter_tiles, plan_gutter_zones};
 pub(crate) use resample::{Filter, resize_gray};
 use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
 
@@ -29,6 +32,12 @@ pub enum BlankPatchPrune {
     /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`)
     /// plus a stride-3 spatial anchor grid (no halo).
     Aggressive,
+    /// Noise-tolerant pruning for gray-tinted or vignetted scans: classifies a
+    /// 16x16 patch as blank when its 90th-to-10th percentile luma spread is
+    /// `<= 16` and its 2x2-smoothed local gradient is `<= 18` (after suppressing
+    /// isolated 1-pixel dust impulses), keeping an 8-connected 1-patch safety
+    /// halo and a stride-4 spatial anchor grid.
+    ScanSafe,
 }
 
 impl BlankPatchPrune {
@@ -37,6 +46,20 @@ impl BlankPatchPrune {
         match self {
             Self::Safe => "safe",
             Self::Aggressive => "aggressive",
+            Self::ScanSafe => "scan-safe",
+        }
+    }
+}
+
+impl std::str::FromStr for BlankPatchPrune {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "safe" => Ok(Self::Safe),
+            "aggressive" => Ok(Self::Aggressive),
+            "scan-safe" => Ok(Self::ScanSafe),
+            _ => anyhow::bail!("unknown blank-patch prune mode `{s}` (expected safe, aggressive, or scan-safe)"),
         }
     }
 }
@@ -359,6 +382,128 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
     prepare_resized_rgb_pruned(first, None)
 }
 
+/// Maximum 90th-to-10th percentile luma spread allowed inside a blank `ScanSafe` patch.
+const SCAN_SAFE_MAX_SPREAD: u8 = 16;
+/// Maximum 2x2-smoothed local luma gradient allowed inside a blank `ScanSafe` patch.
+const SCAN_SAFE_MAX_GRAD: u8 = 18;
+/// Four times [`SCAN_SAFE_MAX_GRAD`] so 2x2 box sums avoid integer rounding loss.
+const SCAN_SAFE_MAX_GRAD_X4: i32 = SCAN_SAFE_MAX_GRAD as i32 * 4;
+
+/// Read the ITU-R 601-2 luma at pixel `(x, y)` in row-major RGB buffer `raw`.
+#[inline]
+fn luma_at(raw: &[u8], width: usize, x: usize, y: usize) -> u8 {
+    let off = (y * width + x) * 3;
+    luma(&raw[off..off + 3])
+}
+
+/// Classify a single 16x16 patch at grid `(px, py)` as ink (`true`) or blank
+/// (`false`) for [`BlankPatchPrune::ScanSafe`].
+fn is_scan_safe_ink_patch(raw: &[u8], width: usize, height: usize, px: usize, py: usize) -> bool {
+    let mut clean = [[0u8; PATCH_SIZE]; PATCH_SIZE];
+    let mut hist = [0u16; 256];
+    let x_base = px * PATCH_SIZE;
+    let y_base = py * PATCH_SIZE;
+
+    for (y, row) in clean.iter_mut().enumerate() {
+        let gy = y_base + y;
+        let ny0 = gy.saturating_sub(1);
+        let ny1 = (gy + 1).min(height - 1);
+        for (x, slot) in row.iter_mut().enumerate() {
+            let gx = x_base + x;
+            let center = luma_at(raw, width, gx, gy);
+            let nx0 = gx.saturating_sub(1);
+            let nx1 = (gx + 1).min(width - 1);
+
+            let mut nbr_min = 255u8;
+            let mut nbr_max = 0u8;
+            let mut nbr_sum = 0u32;
+            let mut nbr_count = 0u32;
+            for ny in ny0..=ny1 {
+                for nx in nx0..=nx1 {
+                    if nx == gx && ny == gy {
+                        continue;
+                    }
+                    let v = luma_at(raw, width, nx, ny);
+                    nbr_min = nbr_min.min(v);
+                    nbr_max = nbr_max.max(v);
+                    nbr_sum += v as u32;
+                    nbr_count += 1;
+                }
+            }
+            let val = if nbr_count > 0 {
+                let nbr_mean = ((nbr_sum + nbr_count / 2) / nbr_count) as u8;
+                if nbr_max - nbr_min <= SCAN_SAFE_MAX_GRAD && center.abs_diff(nbr_mean) > SCAN_SAFE_MAX_GRAD {
+                    nbr_mean
+                } else {
+                    center
+                }
+            } else {
+                center
+            };
+            *slot = val;
+            hist[val as usize] += 1;
+        }
+    }
+
+    const PATCH_AREA: usize = PATCH_SIZE * PATCH_SIZE;
+    const RANK_10: usize = PATCH_AREA * 10 / 100;
+    const RANK_90: usize = PATCH_AREA * 90 / 100;
+    let mut below = 0usize;
+    let mut p10 = 0u8;
+    let mut p90 = 255u8;
+    let mut found_p10 = false;
+    for (val, &count) in hist.iter().enumerate() {
+        below += count as usize;
+        if !found_p10 && below > RANK_10 {
+            p10 = val as u8;
+            found_p10 = true;
+        }
+        if below > RANK_90 {
+            p90 = val as u8;
+            break;
+        }
+    }
+    if p90.saturating_sub(p10) > SCAN_SAFE_MAX_SPREAD {
+        return true;
+    }
+
+    let mut sum2 = [[0i32; PATCH_SIZE - 1]; PATCH_SIZE - 1];
+    for y in 0..(PATCH_SIZE - 1) {
+        for x in 0..(PATCH_SIZE - 1) {
+            sum2[y][x] =
+                clean[y][x] as i32 + clean[y][x + 1] as i32 + clean[y + 1][x] as i32 + clean[y + 1][x + 1] as i32;
+        }
+    }
+
+    for y in 0..(PATCH_SIZE - 1) {
+        for x in 0..(PATCH_SIZE - 1) {
+            let cur = sum2[y][x];
+            if x + 1 < PATCH_SIZE - 1 && (sum2[y][x + 1] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
+                return true;
+            }
+            if y + 1 < PATCH_SIZE - 1 && (sum2[y + 1][x] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
+                return true;
+            }
+            if x + 2 < PATCH_SIZE - 1 && (sum2[y][x + 2] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
+                return true;
+            }
+            if y + 2 < PATCH_SIZE - 1 && (sum2[y + 2][x] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compute the noise-tolerant [`BlankPatchPrune::ScanSafe`] patch keep mask
+/// for a pre-resized RGB buffer (`width * height * 3` bytes).
+pub fn blank_patch_keep_mask_scan_safe(raw: &[u8], width: usize, height: usize) -> Option<Vec<bool>> {
+    if raw.len() < width.checked_mul(height)?.checked_mul(3)? {
+        return None;
+    }
+    blank_patch_keep_mask(raw, width, height, BlankPatchPrune::ScanSafe)
+}
+
 fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPatchPrune) -> Option<Vec<bool>> {
     let gw = width / PATCH_SIZE;
     let gh = height / PATCH_SIZE;
@@ -379,32 +524,42 @@ fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPat
     if bg < 160 {
         return None;
     }
-    const DELTA: u8 = 24;
-    let dark_thresh = bg.saturating_sub(DELTA);
     let mut ink = vec![false; n_patches];
-    for py in 0..gh {
-        for px in 0..gw {
-            let mut min_v = 255u8;
-            let mut max_v = 0u8;
-            for y in 0..PATCH_SIZE {
-                let row_start = ((py * PATCH_SIZE + y) * width + px * PATCH_SIZE) * 3;
-                for pixel in raw[row_start..row_start + PATCH_SIZE * 3].chunks_exact(3) {
-                    let v = luma(pixel);
-                    if v < min_v {
-                        min_v = v;
-                    }
-                    if v > max_v {
-                        max_v = v;
-                    }
+    if mode == BlankPatchPrune::ScanSafe {
+        for py in 0..gh {
+            for px in 0..gw {
+                if is_scan_safe_ink_patch(raw, width, height, px, py) {
+                    ink[py * gw + px] = true;
                 }
             }
-            if min_v <= dark_thresh || max_v.saturating_sub(min_v) >= DELTA {
-                ink[py * gw + px] = true;
+        }
+    } else {
+        const DELTA: u8 = 24;
+        let dark_thresh = bg.saturating_sub(DELTA);
+        for py in 0..gh {
+            for px in 0..gw {
+                let mut min_v = 255u8;
+                let mut max_v = 0u8;
+                for y in 0..PATCH_SIZE {
+                    let row_start = ((py * PATCH_SIZE + y) * width + px * PATCH_SIZE) * 3;
+                    for pixel in raw[row_start..row_start + PATCH_SIZE * 3].chunks_exact(3) {
+                        let v = luma(pixel);
+                        if v < min_v {
+                            min_v = v;
+                        }
+                        if v > max_v {
+                            max_v = v;
+                        }
+                    }
+                }
+                if min_v <= dark_thresh || max_v.saturating_sub(min_v) >= DELTA {
+                    ink[py * gw + px] = true;
+                }
             }
         }
     }
     let (halo, stride) = match mode {
-        BlankPatchPrune::Safe => (1usize, 4usize),
+        BlankPatchPrune::Safe | BlankPatchPrune::ScanSafe => (1usize, 4usize),
         BlankPatchPrune::Aggressive => (0usize, 3usize),
     };
     let mut keep = if halo == 0 {
@@ -954,5 +1109,141 @@ mod tests {
                 true,
             ]
         );
+    }
+
+    /// Build a 256x256 gray-shaded scan (`luma ~ 195..208` in interior, smoothly
+    /// vignetted toward corners) with isolated 1-pixel salt-and-pepper dust specks.
+    fn noisy_gray_scan_256() -> RgbImage {
+        let mut img = RgbImage::from_fn(256, 256, |x, y| {
+            let dx = x.abs_diff(128);
+            let dy = y.abs_diff(128);
+            let vignette = (dx + dy) / 8;
+            let grain = (x * 17 + y * 31) % 5;
+            let v = (208u32.saturating_sub(vignette + grain)).clamp(172, 208) as u8;
+            image::Rgb([v, v, v])
+        });
+        // Scatter isolated 1-pixel salt-and-pepper scanner dust across every patch so
+        // `BlankPatchPrune::Safe` (`max_v - min_v >= 24`) cannot prune any patch.
+        for py in 0..16u32 {
+            for px in 0..16u32 {
+                let x = px * 16 + 7 + (py % 3);
+                let y = py * 16 + 7 + (px % 3);
+                let speck = if (px + py) % 2 == 0 { 12 } else { 250 };
+                img.put_pixel(x, y, image::Rgb([speck, speck, speck]));
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn scan_safe_prunes_noisy_vignetted_gray_scan_where_safe_drops_nothing() {
+        assert_eq!(BlankPatchPrune::ScanSafe.as_str(), "scan-safe");
+        assert_eq!(
+            "scan-safe".parse::<BlankPatchPrune>().unwrap(),
+            BlankPatchPrune::ScanSafe
+        );
+        assert_eq!("safe".parse::<BlankPatchPrune>().unwrap(), BlankPatchPrune::Safe);
+        assert_eq!(
+            "aggressive".parse::<BlankPatchPrune>().unwrap(),
+            BlankPatchPrune::Aggressive
+        );
+        assert!("unknown".parse::<BlankPatchPrune>().is_err());
+
+        let mut img = noisy_gray_scan_256();
+        // Small text-like ink block in the center [100..156) x [104..136).
+        for y in 104..136u32 {
+            if y % 6 < 3 {
+                for x in 100..156u32 {
+                    if x % 4 != 0 {
+                        img.put_pixel(x, y, image::Rgb([35, 35, 35]));
+                    }
+                }
+            }
+        }
+
+        let full = prepare_resized_rgb_pruned(&img, None).unwrap();
+        let safe = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Safe)).unwrap();
+        let scan_safe = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::ScanSafe)).unwrap();
+
+        assert_eq!(full.positions_hw.len(), 256);
+        assert_eq!(
+            safe.pruned_patches,
+            Some(0),
+            "Safe must drop 0 patches on vignetted speckled scan"
+        );
+        assert_eq!(safe.positions_hw.len(), 256);
+
+        let pruned_count = scan_safe.pruned_patches.expect("ScanSafe must report pruned count");
+        assert!(
+            pruned_count * 100 > 256 * 40,
+            "ScanSafe should prune > 40% of blank noisy patches, pruned {pruned_count}/256"
+        );
+        assert_eq!(scan_safe.positions_hw.len(), 256 - pruned_count);
+        assert_eq!(
+            blank_patch_keep_mask(img.as_raw(), 256, 256, BlankPatchPrune::ScanSafe),
+            blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256)
+        );
+
+        // Kept coordinates and pixel payloads must match `full` bit-for-bit.
+        let mut cursor = 0usize;
+        for (k, &pos) in scan_safe.positions_hw.iter().enumerate() {
+            let idx = full.positions_hw[cursor..]
+                .iter()
+                .position(|&p| p == pos)
+                .expect("kept coordinate must appear in ascending scan order")
+                + cursor;
+            cursor = idx + 1;
+            let got = &scan_safe.patches[k * PATCH_VALUES..(k + 1) * PATCH_VALUES];
+            let expected = &full.patches[idx * PATCH_VALUES..(idx + 1) * PATCH_VALUES];
+            assert_eq!(
+                got.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn scan_safe_preserves_faint_pencil_periods_minus_and_thin_rules() {
+        let mut img = noisy_gray_scan_256();
+
+        // 1) Faint pencil stroke inside patch (px=2, py=2) -> [32..48) x [32..48).
+        for step in 2..14u32 {
+            img.put_pixel(32 + step, 32 + step / 2 + 4, image::Rgb([148, 148, 148]));
+            img.put_pixel(32 + step, 32 + step / 2 + 5, image::Rgb([148, 148, 148]));
+        }
+        // 2) Single period '.' (2x2) inside patch (px=6, py=2) -> [96..112) x [32..48).
+        for dy in 0..2u32 {
+            for dx in 0..2u32 {
+                img.put_pixel(102 + dx, 40 + dy, image::Rgb([125, 125, 125]));
+            }
+        }
+        // 3) Minus sign '-' (1x6) inside patch (px=10, py=2) -> [160..176) x [32..48).
+        for dx in 5..11u32 {
+            img.put_pixel(160 + dx, 40, image::Rgb([135, 135, 135]));
+        }
+        // 4) Thin 1-px table rule across patch (px=14, py=6) -> [224..240) x [96..112).
+        for dx in 0..16u32 {
+            img.put_pixel(224 + dx, 104, image::Rgb([138, 138, 138]));
+        }
+
+        let mask = blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256)
+            .expect("ScanSafe should prune blank margin patches while keeping subtle ink");
+        let pruned = mask.iter().filter(|&&k| !k).count();
+        assert!(
+            pruned * 100 > 256 * 40,
+            "expected > 40% blank noisy patches pruned, got {pruned}/256"
+        );
+
+        let feature_patches = [(2usize, 2usize), (6, 2), (10, 2), (14, 6)];
+        for (fpx, fpy) in feature_patches {
+            for ny in fpy.saturating_sub(1)..=(fpy + 1).min(15) {
+                for nx in fpx.saturating_sub(1)..=(fpx + 1).min(15) {
+                    assert!(
+                        mask[ny * 16 + nx],
+                        "feature patch ({fpx}, {fpy}) and its 1-patch halo ({nx}, {ny}) must be preserved"
+                    );
+                }
+            }
+        }
     }
 }

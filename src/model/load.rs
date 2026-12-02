@@ -42,11 +42,17 @@ const W4G32_ASYM_FORMAT: &str = "falcon-ocr-w4g32-asym-v1";
 const W4G32_ASYM_V2_FORMAT: &str = "falcon-ocr-w4g32-asym-v2";
 
 /// Deployment policy and actual streamed tensor bytes of a mixed QAT body.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QatOverlayFacts {
+    /// Bitmask of transformer layers using 8-bit KV cache instead of Q4Rot.
     pub kv_q8_layers: u32,
+    /// Total byte payload of the body linear matrices.
     pub body_bytes: usize,
+    /// Whether any body matrix uses 8-bit (`W8G64`) quantization.
     pub has_w8: bool,
+    /// Total byte payload of `tok_embeddings` when known from a packed W4 header or model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_bytes: Option<usize>,
 }
 
 impl QatOverlayFacts {
@@ -84,6 +90,7 @@ impl QatOverlayFacts {
                 &[".qweight", ".scales", ".zeros", ".w8_codes", ".w8_scales"],
             ),
             has_w8: header.keys().any(|k| k.ends_with(".w8_codes")),
+            embedding_bytes: None,
         })
     }
 }
@@ -190,7 +197,7 @@ impl Model {
             Ok(w)
         };
         let c = &config;
-        let embedding = take("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
+        let embedding = super::EmbeddingWeight::Dense(take("tok_embeddings.weight", &[c.vocab_size, c.dim])?);
         let projector = take("img_projector.weight", &[c.dim, c.patch_dim()])?;
         let norm = take("norm.weight", &[c.dim])?;
         let output = take("output.weight", &[c.vocab_size, c.dim])?;
@@ -269,15 +276,25 @@ impl Model {
         let bytes = self.map.bytes();
         let mut words = vec![0u32; bytes.len().div_ceil(4)];
         bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
-        let ranges = [&self.embedding, &self.projector, &self.norm, &self.output, &self.golden]
+        let emb_range = match &self.embedding {
+            super::EmbeddingWeight::Dense(w) if !w.bf16 => Some(w.range.clone()),
+            _ => None,
+        };
+        let ranges = emb_range
             .into_iter()
+            .chain(
+                [&self.projector, &self.norm, &self.output, &self.golden]
+                    .into_iter()
+                    .filter(|w| !w.bf16)
+                    .map(|w| w.range.clone()),
+            )
             .chain(
                 self.layers
                     .iter()
-                    .flat_map(|l| [&l.qkv, &l.wo, &l.w13, &l.w2, &l.sinks]),
+                    .flat_map(|l| [&l.qkv, &l.wo, &l.w13, &l.w2, &l.sinks])
+                    .filter(|w| !w.bf16)
+                    .map(|w| w.range.clone()),
             )
-            .filter(|w| !w.bf16)
-            .map(|w| w.range.clone())
             .collect::<Vec<_>>();
         for range in ranges {
             debug_assert!(range.start % 4 == 0 && range.end % 4 == 0);

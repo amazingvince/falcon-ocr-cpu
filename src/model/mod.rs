@@ -75,6 +75,32 @@ struct Weight {
     quantized: Option<Arc<crate::quant::linear::QuantLinear>>,
     bf16: bool,
 }
+/// Storage representation of `tok_embeddings` inside [`Model`].
+#[derive(Clone)]
+enum EmbeddingWeight {
+    /// Unquantized row-major `[vocab_size, dim]` weights (`F32` when `!bf16`, `BF16` when `bf16`).
+    Dense(Weight),
+    /// Zero-copy symmetric group-64 INT8 embeddings backed directly by [`Model::map`].
+    Int8G64 {
+        /// Byte range of `tok_embeddings.qweight` (`I8`, `[vocab_size, dim]`).
+        q_range: Range<usize>,
+        /// Byte range of `tok_embeddings.scales` (`BF16` or `F32`, `[vocab_size, dim / 64]`).
+        scale_range: Range<usize>,
+        /// Whether `tok_embeddings.scales` stores `BF16` (`true`) or `F32` (`false`) scalars.
+        scale_bf16: bool,
+    },
+}
+impl EmbeddingWeight {
+    /// Total payload bytes occupied by the embedding tensor(s).
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Dense(w) => w.range.len(),
+            Self::Int8G64 {
+                q_range, scale_range, ..
+            } => q_range.len().saturating_add(scale_range.len()),
+        }
+    }
+}
 struct Layer {
     qkv: Weight,
     wo: Weight,
@@ -115,7 +141,7 @@ impl Store {
 pub struct Model {
     pub(crate) config: ModelConfig,
     map: Store,
-    embedding: Weight,
+    embedding: EmbeddingWeight,
     projector: Weight,
     norm: Weight,
     output: Weight,
@@ -353,19 +379,81 @@ impl Model {
         }
     }
 
-    /// The input embedding of `token`, borrowed zero-copy when FP32 or unpacked into `scratch` when BF16.
+    /// Dequantize or copy one embedding row for `token` directly into `dst` with zero heap allocations.
+    fn unpack_embedding_row(&self, token: u32, dst: &mut [f32]) {
+        let d = self.config.dim;
+        debug_assert_eq!(dst.len(), d, "embedding destination width mismatch");
+        debug_assert!((token as usize) < self.config.vocab_size, "token outside vocabulary");
+        match &self.embedding {
+            EmbeddingWeight::Dense(w) => {
+                let start = token as usize * d;
+                if w.bf16 {
+                    let row = &self.w16(w)[start..start + d];
+                    for (out, &u) in dst.iter_mut().zip(row) {
+                        *out = f32::from_bits((u as u32) << 16);
+                    }
+                } else {
+                    dst.copy_from_slice(&self.w(w)[start..start + d]);
+                }
+            }
+            EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16,
+            } => {
+                debug_assert!(
+                    d.is_multiple_of(64),
+                    "INT8 G=64 embedding width must be a multiple of 64"
+                );
+                let bytes = self.map.bytes();
+                let tok = token as usize;
+                let q_row = &bytes[q_range.start + tok * d..q_range.start + (tok + 1) * d];
+                let groups = d / 64;
+                let scale_stride = if *scale_bf16 { 2 } else { 4 };
+                let s_start = scale_range.start + tok * groups * scale_stride;
+                let s_bytes = &bytes[s_start..s_start + groups * scale_stride];
+                if *scale_bf16 {
+                    for ((q_grp, s_raw), out_grp) in q_row
+                        .chunks_exact(64)
+                        .zip(s_bytes.chunks_exact(2))
+                        .zip(dst.chunks_exact_mut(64))
+                    {
+                        let s_bits = (u16::from_le_bytes([s_raw[0], s_raw[1]]) as u32) << 16;
+                        let scale = f32::from_bits(s_bits);
+                        for (out, &q_byte) in out_grp.iter_mut().zip(q_grp) {
+                            *out = (q_byte as i8) as f32 * scale;
+                        }
+                    }
+                } else {
+                    for ((q_grp, s_raw), out_grp) in q_row
+                        .chunks_exact(64)
+                        .zip(s_bytes.chunks_exact(4))
+                        .zip(dst.chunks_exact_mut(64))
+                    {
+                        let scale = f32::from_le_bytes([s_raw[0], s_raw[1], s_raw[2], s_raw[3]]);
+                        for (out, &q_byte) in out_grp.iter_mut().zip(q_grp) {
+                            *out = (q_byte as i8) as f32 * scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The input embedding of `token`, borrowed zero-copy when FP32 or unpacked into `scratch` when BF16 or INT8 G=64.
     pub(crate) fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; 768]) -> &'a [f32] {
         let d = self.config.dim;
         debug_assert!(d <= scratch.len(), "embedding width exceeds 768 scratch");
-        let start = token as usize * d;
-        if self.embedding.bf16 {
-            let row = &self.w16(&self.embedding)[start..start + d];
-            for (dst, &u) in scratch[..d].iter_mut().zip(row) {
-                *dst = f32::from_bits((u as u32) << 16);
+        assert!((token as usize) < self.config.vocab_size, "token outside vocabulary");
+        match &self.embedding {
+            EmbeddingWeight::Dense(w) if !w.bf16 => {
+                let start = token as usize * d;
+                &self.w(w)[start..start + d]
             }
-            &scratch[..d]
-        } else {
-            &self.w(&self.embedding)[start..start + d]
+            _ => {
+                self.unpack_embedding_row(token, &mut scratch[..d]);
+                &scratch[..d]
+            }
         }
     }
 
@@ -413,28 +501,12 @@ impl Model {
         }
         h.resize(tokens.len() * c.dim, 0.);
         let mut image_index = 0;
-        if self.embedding.bf16 {
-            let embedding = self.w16(&self.embedding);
-            for (token, row) in tokens.iter().zip(h.chunks_exact_mut(c.dim)) {
-                if *token == c.img_id && image_patches.is_some() {
-                    row.copy_from_slice(&features[image_index * c.dim..(image_index + 1) * c.dim]);
-                    image_index += 1;
-                } else {
-                    let src = &embedding[*token as usize * c.dim..(*token as usize + 1) * c.dim];
-                    for (dst, &u) in row.iter_mut().zip(src) {
-                        *dst = f32::from_bits((u as u32) << 16);
-                    }
-                }
-            }
-        } else {
-            let embedding = self.w(&self.embedding);
-            for (token, row) in tokens.iter().zip(h.chunks_exact_mut(c.dim)) {
-                if *token == c.img_id && image_patches.is_some() {
-                    row.copy_from_slice(&features[image_index * c.dim..(image_index + 1) * c.dim]);
-                    image_index += 1;
-                } else {
-                    row.copy_from_slice(&embedding[*token as usize * c.dim..(*token as usize + 1) * c.dim]);
-                }
+        for (token, row) in tokens.iter().zip(h.chunks_exact_mut(c.dim)) {
+            if *token == c.img_id && image_patches.is_some() {
+                row.copy_from_slice(&features[image_index * c.dim..(image_index + 1) * c.dim]);
+                image_index += 1;
+            } else {
+                self.unpack_embedding_row(*token, row);
             }
         }
         Ok(image_projection_ms)

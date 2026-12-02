@@ -423,7 +423,8 @@ impl Runner {
                 .model
                 .forward(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase)?;
             let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
-            let (token, first_margin) = if early && self.repetition_stop {
+            let probe_digits = self.probes_digits() && !trace.enabled();
+            let (token, first_margin) = if (early && self.repetition_stop) || probe_digits {
                 let (tok, m) = argmax_and_margin(logits)?;
                 (tok, Some(m))
             } else {
@@ -434,6 +435,7 @@ impl Runner {
             let mut generation = Generation::new(budget, self.repetition_stop);
             generation.set_early_routed_stop(early && self.repetition_stop);
             generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+            generation.set_probe_digits(probe_digits);
             let finished = generation.push_with_margin(token, first_margin, &stops);
             states.push(BatchState {
                 width: input.prepared.width,
@@ -489,7 +491,7 @@ impl Runner {
             let mut any_probe = false;
             for &index in &active {
                 tokens.push(states[index].generation.last());
-                let probe = states[index].generation.probes_margin64();
+                let probe = states[index].generation.probes_margin();
                 probe_rows.push(probe);
                 any_probe |= probe;
             }
@@ -542,6 +544,7 @@ impl Runner {
             .into_iter()
             .map(|state| {
                 let margin64 = state.generation.mean_margin64();
+                let low_margin_digits = state.generation.recorded_low_margin_digits();
                 let result = self.finish_result(Page {
                     tokens: state.generation.tokens,
                     reason: state.generation.reason,
@@ -552,6 +555,7 @@ impl Runner {
                     input_tokens: state.input_tokens,
                     teacher_forced: false,
                     budget_clamped,
+                    low_margin_digits,
                     timings: state.timings,
                 })?;
                 Ok((result, margin64))

@@ -97,7 +97,7 @@ pub struct RunnerArgs {
     /// `split-chunks=1..4`, `phases=1`, `prefill-profile=1`,
     /// `draft-backoff=N`, `draft-window=N`, `draft-kv=f32|q8`,
     /// `draft-gate=token|path`, `decode-exp=exact|fast`,
-    /// `routed-margin-floor=N` and `kv-layers=0,3` (docs/DEVELOPMENT.md).
+    /// `routed-margin-floor=N`, `strict-digits=N` and `kv-layers=0,3` (docs/DEVELOPMENT.md).
     #[arg(long = "tune", value_name = "KEY=VALUE", hide = true, global = true)]
     pub tune: Vec<String>,
 }

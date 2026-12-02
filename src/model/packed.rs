@@ -80,17 +80,52 @@ impl Model {
         let emb_bf16_storage;
         let out_bf16_storage;
         let mut bf16_screen = None;
-        let (emb_dtype, emb_bytes): (Dtype, &[u8]) = if format == PackedFormat::MixedW4 {
-            let bytes = if self.embedding.bf16 {
-                fp32(&self.embedding)
-            } else {
-                emb_bf16_storage = to_bf16(&self.embedding);
-                bytemuck::cast_slice(&emb_bf16_storage)
-            };
-            (Dtype::BF16, bytes)
-        } else {
-            (Dtype::F32, fp32(&self.embedding))
-        };
+        let mut tensors: Vec<(String, Dtype, Vec<usize>, &[u8])> = Vec::new();
+        match &self.embedding {
+            super::EmbeddingWeight::Dense(w) => {
+                let (emb_dtype, emb_bytes): (Dtype, &[u8]) = if format == PackedFormat::MixedW4 {
+                    let bytes = if w.bf16 {
+                        fp32(w)
+                    } else {
+                        emb_bf16_storage = to_bf16(w);
+                        bytemuck::cast_slice(&emb_bf16_storage)
+                    };
+                    (Dtype::BF16, bytes)
+                } else {
+                    ensure!(!w.bf16, "non-MixedW4 packed files require FP32 embeddings");
+                    (Dtype::F32, fp32(w))
+                };
+                tensors.push((
+                    "tok_embeddings.weight".into(),
+                    emb_dtype,
+                    vec![c.vocab_size, c.dim],
+                    emb_bytes,
+                ));
+            }
+            super::EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16,
+            } => {
+                ensure!(
+                    format == PackedFormat::MixedW4,
+                    "INT8 G=64 tok_embeddings is only supported in MixedW4 packed files"
+                );
+                let map_bytes = self.map.bytes();
+                tensors.push((
+                    "tok_embeddings.qweight".into(),
+                    Dtype::I8,
+                    vec![c.vocab_size, c.dim],
+                    &map_bytes[q_range.clone()],
+                ));
+                tensors.push((
+                    "tok_embeddings.scales".into(),
+                    if *scale_bf16 { Dtype::BF16 } else { Dtype::F32 },
+                    vec![c.vocab_size, c.dim / 64],
+                    &map_bytes[scale_range.clone()],
+                ));
+            }
+        }
         let (out_dtype, out_bytes): (Dtype, &[u8]) = if format == PackedFormat::MixedW4 {
             let bytes = if self.output.bf16 {
                 fp32(&self.output)
@@ -108,13 +143,7 @@ impl Model {
             (Dtype::F32, fp32(&self.output))
         };
         let screen = bf16_screen.as_ref().unwrap_or(prepared_screen);
-        let mut tensors: Vec<(String, Dtype, Vec<usize>, &[u8])> = vec![
-            (
-                "tok_embeddings.weight".into(),
-                emb_dtype,
-                vec![c.vocab_size, c.dim],
-                emb_bytes,
-            ),
+        tensors.extend([
             (
                 "img_projector.weight".into(),
                 Dtype::F32,
@@ -129,7 +158,7 @@ impl Model {
                 vec![c.n_heads, c.head_dim / 4, 2],
                 fp32(&self.golden),
             ),
-        ];
+        ]);
         let mut bits = None;
         let shapes = body_shapes(c);
         for (i, layer) in self.layers.iter().enumerate() {
@@ -264,11 +293,25 @@ impl Model {
     /// `--allow-unverified-weights` skips only the pinned `WEIGHTS_SHA256`
     /// comparison while preserving every structural and metadata check.
     pub(crate) fn load_packed_checked(path: impl AsRef<Path>, verify: bool, check_source_digest: bool) -> Result<Self> {
-        let started = Instant::now();
-        let file = File::open(path.as_ref()).with_context(|| format!("open {}", path.as_ref().display()))?;
+        let path = path.as_ref();
+        let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         // SAFETY: read-only mapping shared by every tensor view; the file must
         // stay unchanged while the model is loaded (as for `Model::load`).
         let map = Arc::new(unsafe { Mmap::map(&file)? });
+        Self::load_packed_from_map(map, path, verify, check_source_digest, true)
+    }
+
+    /// Map and validate a kernel-ready model from an existing `Mmap`,
+    /// optionally skipping `ModelConfig::validate` in unit tests that use
+    /// compact synthetic dimensions.
+    fn load_packed_from_map(
+        map: Arc<Mmap>,
+        path: &Path,
+        verify: bool,
+        check_source_digest: bool,
+        validate_config: bool,
+    ) -> Result<Self> {
+        let started = Instant::now();
         let tensors = SafeTensors::deserialize(&map)?;
         let (_, header) = SafeTensors::read_metadata(&map)?;
         let meta = header.metadata().as_ref().context("packed model metadata missing")?;
@@ -290,7 +333,9 @@ impl Model {
             "packed file comes from another revision"
         );
         let config: ModelConfig = serde_json::from_str(get("config")?)?;
-        config.validate()?;
+        if validate_config {
+            config.validate()?;
+        }
         let profile = packed_profile(meta, format)?;
         validate_weight_format(meta, format, profile)?;
         let bits = profile.weight_bits();
@@ -302,7 +347,7 @@ impl Model {
             map_packed_weight(&tensors, &map, name, shape, format == PackedFormat::MixedW4)
         };
         let c = &config;
-        let embedding = fp32_or_bf16("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
+        let embedding = map_packed_embedding(&tensors, &map, c, format)?;
         let projector = fp32("img_projector.weight", &[c.dim, c.patch_dim()])?;
         let norm = fp32("norm.weight", &[c.dim])?;
         let output = fp32_or_bf16("output.weight", &[c.vocab_size, c.dim])?;
@@ -367,22 +412,37 @@ impl Model {
                 kv_q8_layers,
                 body_bytes: mixed_body_bytes,
                 has_w8: mixed_has_w8,
+                embedding_bytes: Some(embedding.byte_len()),
             })
         } else {
             None
         };
-        let screen = crate::head_screen::ScreenedHead::from_mapped(
-            c.vocab_size,
-            c.dim,
-            &map,
-            find("output.__screen_codes", Dtype::I8, &[c.vocab_size, c.dim])?,
-            find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
-            constant("screen_weight_abs_max")?,
-            constant("screen_kappa")?,
-        )?;
+        let has_screen_codes = tensors.tensor("output.__screen_codes").is_ok();
+        let has_screen_scales = tensors.tensor("output.__screen_scales").is_ok();
+        ensure!(
+            has_screen_codes == has_screen_scales,
+            "packed file has incomplete output screen (expected both output.__screen_codes and output.__screen_scales)"
+        );
+        if format != PackedFormat::MixedW4 {
+            ensure!(has_screen_codes, "packed tensor output.__screen_codes missing");
+        }
+        let screened = OnceLock::new();
+        if has_screen_codes {
+            let screen = crate::head_screen::ScreenedHead::from_mapped(
+                c.vocab_size,
+                c.dim,
+                &map,
+                find("output.__screen_codes", Dtype::I8, &[c.vocab_size, c.dim])?,
+                find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
+                constant("screen_weight_abs_max")?,
+                constant("screen_kappa")?,
+            )?;
+            let _ = screened.set(screen);
+        }
         if verify {
             // Recompute in the tensor order `write_packed` hashes.
             let names = tensors.names();
+            let embed_i8g64 = matches!(embedding, super::EmbeddingWeight::Int8G64 { .. });
             let order = packed_order(
                 &config,
                 format,
@@ -392,6 +452,8 @@ impl Model {
                         .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
                 },
                 |matrix| names.iter().any(|n| n.strip_suffix(".__qweight") == Some(matrix)),
+                embed_i8g64,
+                has_screen_codes,
             );
             ensure!(names.len() == order.len(), "packed file has unexpected tensors");
             let digest = packed_digest(
@@ -401,8 +463,6 @@ impl Model {
             );
             ensure!(digest == get("tensors_sha256")?, "packed tensor digest mismatch");
         }
-        let screened = OnceLock::new();
-        let _ = screened.set(screen);
         let temporal = temporal_factors(&config);
         Ok(Self {
             config,
@@ -421,7 +481,7 @@ impl Model {
             qat_overlay,
             overlay_sha256: overlay_digest(meta),
             source: super::WeightsSource::Packed {
-                path: path.as_ref().to_path_buf(),
+                path: path.to_path_buf(),
             },
             weights_sha256: source_sha256.to_owned(),
         })
@@ -502,6 +562,113 @@ fn body_shapes(c: &ModelConfig) -> [(usize, usize); 4] {
         (2 * c.ffn_dim, c.dim),
         (c.dim, c.ffn_dim),
     ]
+}
+
+/// Map `tok_embeddings` from `tensors`, supporting `Dtype::F32` always and
+/// either `Dtype::BF16` (`tok_embeddings.weight`) or symmetric group-64 INT8
+/// (`tok_embeddings.qweight` + `tok_embeddings.scales`) in `MixedW4` files.
+fn map_packed_embedding(
+    tensors: &SafeTensors<'_>,
+    map: &Arc<Mmap>,
+    c: &ModelConfig,
+    format: PackedFormat,
+) -> Result<super::EmbeddingWeight> {
+    let has_weight = tensors.tensor("tok_embeddings.weight").is_ok();
+    let has_qweight = tensors.tensor("tok_embeddings.qweight").is_ok();
+    let has_scales = tensors.tensor("tok_embeddings.scales").is_ok();
+    ensure!(
+        !(has_weight && (has_qweight || has_scales)),
+        "packed file contains both tok_embeddings.weight and quantized tok_embeddings"
+    );
+    if format != PackedFormat::MixedW4 {
+        ensure!(
+            !has_qweight && !has_scales,
+            "quantized tok_embeddings is only supported in {PACKED_FORMAT_W4} files"
+        );
+        return Ok(super::EmbeddingWeight::Dense(map_packed_weight(
+            tensors,
+            map,
+            "tok_embeddings.weight",
+            &[c.vocab_size, c.dim],
+            false,
+        )?));
+    }
+    if has_weight {
+        return Ok(super::EmbeddingWeight::Dense(map_packed_weight(
+            tensors,
+            map,
+            "tok_embeddings.weight",
+            &[c.vocab_size, c.dim],
+            true,
+        )?));
+    }
+    ensure!(
+        has_qweight && has_scales,
+        "packed file lacks complete tok_embeddings (expected tok_embeddings.weight or tok_embeddings.qweight + tok_embeddings.scales)"
+    );
+    ensure!(
+        c.dim > 0 && c.dim.is_multiple_of(64),
+        "INT8 G=64 tok_embeddings requires dim to be a positive multiple of 64"
+    );
+    let q_range = tensor_range(
+        tensors,
+        map,
+        "tok_embeddings.qweight",
+        Dtype::I8,
+        &[c.vocab_size, c.dim],
+    )?;
+    let expected_q_bytes = c
+        .vocab_size
+        .checked_mul(c.dim)
+        .context("tok_embeddings.qweight byte count overflow")?;
+    ensure!(
+        q_range.len() == expected_q_bytes,
+        "tok_embeddings.qweight byte length mismatch"
+    );
+    let groups = c.dim / 64;
+    let sc_tensor = tensors.tensor("tok_embeddings.scales")?;
+    let scale_bf16 = match sc_tensor.dtype() {
+        Dtype::BF16 => true,
+        Dtype::F32 => false,
+        other => anyhow::bail!("packed tensor tok_embeddings.scales: unexpected dtype {other:?}"),
+    };
+    let scale_range = tensor_range(
+        tensors,
+        map,
+        "tok_embeddings.scales",
+        sc_tensor.dtype(),
+        &[c.vocab_size, groups],
+    )?;
+    let scale_elem_bytes = if scale_bf16 { 2 } else { 4 };
+    let expected_s_bytes = c
+        .vocab_size
+        .checked_mul(groups)
+        .and_then(|n| n.checked_mul(scale_elem_bytes))
+        .context("tok_embeddings.scales byte count overflow")?;
+    ensure!(
+        scale_range.len() == expected_s_bytes,
+        "tok_embeddings.scales byte length mismatch"
+    );
+    let scale_bytes = &map[scale_range.clone()];
+    if scale_bf16 {
+        for chunk in scale_bytes.chunks_exact(2) {
+            let bits = (u16::from_le_bytes([chunk[0], chunk[1]]) as u32) << 16;
+            ensure!(
+                f32::from_bits(bits).is_finite(),
+                "non-finite BF16 scale in tok_embeddings.scales"
+            );
+        }
+    } else {
+        for chunk in scale_bytes.chunks_exact(4) {
+            let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            ensure!(val.is_finite(), "non-finite F32 scale in tok_embeddings.scales");
+        }
+    }
+    Ok(super::EmbeddingWeight::Int8G64 {
+        q_range,
+        scale_range,
+        scale_bf16,
+    })
 }
 
 /// Map an unquantized `Weight` from `tensors`, accepting `Dtype::F32` always and
@@ -709,19 +876,39 @@ pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
                         .iter()
                         .any(|suffix| name.ends_with(suffix))
             })
-            .filter_map(|(_, info)| {
-                let offsets = info.get("data_offsets")?.as_array()?;
-                let (start, end) = (offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?);
-                usize::try_from(end.checked_sub(start)?).ok()
-            })
+            .filter_map(|(_, info)| tensor_info_bytes(info))
             .fold(0, usize::saturating_add);
         let has_w8 = header
             .keys()
             .any(|name| name.starts_with("layers.") && name.ends_with(".__codes"));
+        let has_w = header.contains_key("tok_embeddings.weight");
+        let has_qw = header.contains_key("tok_embeddings.qweight");
+        let has_sc = header.contains_key("tok_embeddings.scales");
+        ensure!(
+            !(has_w && (has_qw || has_sc)),
+            "packed file contains both tok_embeddings.weight and quantized tok_embeddings"
+        );
+        ensure!(has_qw == has_sc, "packed file has incomplete quantized tok_embeddings");
+        let embedding_bytes = if has_qw && has_sc {
+            let qw_bytes = header
+                .get("tok_embeddings.qweight")
+                .and_then(tensor_info_bytes)
+                .context("invalid tok_embeddings.qweight offsets")?;
+            let sc_bytes = header
+                .get("tok_embeddings.scales")
+                .and_then(tensor_info_bytes)
+                .context("invalid tok_embeddings.scales offsets")?;
+            Some(qw_bytes.saturating_add(sc_bytes))
+        } else if has_w {
+            header.get("tok_embeddings.weight").and_then(tensor_info_bytes)
+        } else {
+            None
+        };
         Some(super::QatOverlayFacts {
             kv_q8_layers,
             body_bytes,
             has_w8,
+            embedding_bytes,
         })
     } else {
         None
@@ -763,6 +950,13 @@ fn packed_metadata(path: &Path) -> Result<HashMap<String, String>> {
     metadata(&safetensors_header(path)?)
 }
 
+/// Byte length recorded by a safetensors header tensor entry's `data_offsets`.
+fn tensor_info_bytes(info: &serde_json::Value) -> Option<usize> {
+    let offsets = info.get("data_offsets")?.as_array()?;
+    let (start, end) = (offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?);
+    usize::try_from(end.checked_sub(start)?).ok()
+}
+
 /// Total data bytes of the tensors in a safetensors header whose names end
 /// in one of `suffixes`.
 pub(super) fn tensor_bytes_with_suffix(
@@ -772,31 +966,36 @@ pub(super) fn tensor_bytes_with_suffix(
     header
         .iter()
         .filter(|(name, _)| suffixes.iter().any(|suffix| name.ends_with(suffix)))
-        .filter_map(|(_, info)| {
-            let offsets = info.get("data_offsets")?.as_array()?;
-            let (start, end) = (offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?);
-            usize::try_from(end.checked_sub(start)?).ok()
-        })
+        .filter_map(|(_, info)| tensor_info_bytes(info))
         .fold(0, usize::saturating_add)
 }
 
 /// Tensor names in the order `write_packed` pushes (and hashes) them;
 /// `exceptions(prefix)` says whether body matrix `layers.{i}.{matrix}` has
-/// exception columns, and `is_w4(prefix)` says whether a `MixedW4` matrix
-/// uses 4-bit asymmetric storage (`__qweight`/`__sz`) vs W8G64 (`__codes`/`__scales`).
+/// exception columns, `is_w4(prefix)` says whether a `MixedW4` matrix
+/// uses 4-bit asymmetric storage (`__qweight`/`__sz`) vs W8G64 (`__codes`/`__scales`),
+/// `embed_i8g64` selects `tok_embeddings.qweight` + `tok_embeddings.scales`
+/// over `tok_embeddings.weight` in `MixedW4`, and `include_screen` appends
+/// `output.__screen_codes` + `output.__screen_scales` when present.
 fn packed_order(
     c: &ModelConfig,
     format: PackedFormat,
     exceptions: impl Fn(&str) -> bool,
     is_w4: impl Fn(&str) -> bool,
+    embed_i8g64: bool,
+    include_screen: bool,
 ) -> Vec<String> {
-    let mut names = vec![
-        "tok_embeddings.weight".to_owned(),
+    let mut names = if format == PackedFormat::MixedW4 && embed_i8g64 {
+        vec!["tok_embeddings.qweight".to_owned(), "tok_embeddings.scales".to_owned()]
+    } else {
+        vec!["tok_embeddings.weight".to_owned()]
+    };
+    names.extend([
         "img_projector.weight".to_owned(),
         "norm.weight".to_owned(),
         "output.weight".to_owned(),
         "freqs_cis_golden".to_owned(),
-    ];
+    ]);
     for i in 0..c.n_layers {
         names.push(format!("layers.{i}.attention.sinks"));
         for name in BODY {
@@ -822,8 +1021,10 @@ fn packed_order(
             }
         }
     }
-    names.push("output.__screen_codes".to_owned());
-    names.push("output.__screen_scales".to_owned());
+    if include_screen {
+        names.push("output.__screen_codes".to_owned());
+        names.push("output.__screen_scales".to_owned());
+    }
     names
 }
 
@@ -1032,7 +1233,14 @@ mod tests {
         assert_eq!(format("falcon-ocr-kernel-v3"), None);
         let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
         // Without exception columns: the v1 order, unchanged.
-        let v1 = packed_order(&c, PackedFormat::Quantized { exceptions: false }, |_| false, |_| false);
+        let v1 = packed_order(
+            &c,
+            PackedFormat::Quantized { exceptions: false },
+            |_| false,
+            |_| false,
+            false,
+            true,
+        );
         assert_eq!(v1.len(), 5 + 22 * 9 + 2);
         assert_eq!(
             v1[5..8],
@@ -1047,6 +1255,8 @@ mod tests {
             PackedFormat::Quantized { exceptions: true },
             |matrix| matrix == "layers.3.feed_forward.w2",
             |_| false,
+            false,
+            true,
         );
         assert_eq!(v2.len(), v1.len() + 2);
         let at = v2
@@ -1066,10 +1276,46 @@ mod tests {
             PackedFormat::Fp32,
             |_| panic!("FP32 has no exception columns"),
             |_| false,
+            false,
+            true,
         );
         assert_eq!(fp32.len(), 5 + 22 * 5 + 2);
-        let w4 = packed_order(&c, PackedFormat::MixedW4, |_| false, |m| !m.starts_with("layers.5."));
+        let w4 = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| !m.starts_with("layers.5."),
+            false,
+            true,
+        );
         assert_eq!(w4.len(), v1.len());
+        let w4_i8 = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| !m.starts_with("layers.5."),
+            true,
+            true,
+        );
+        assert_eq!(w4_i8.len(), v1.len() + 1);
+        let w4_i8_no_screen = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| !m.starts_with("layers.5."),
+            true,
+            false,
+        );
+        assert_eq!(w4_i8_no_screen.len(), w4_i8.len() - 2);
+        assert!(!w4_i8_no_screen.iter().any(|n| n.starts_with("output.__screen_")));
+        assert_eq!(
+            &w4_i8[..3],
+            [
+                "tok_embeddings.qweight",
+                "tok_embeddings.scales",
+                "img_projector.weight"
+            ]
+        );
         assert_eq!(
             w4[5..8],
             [
@@ -1276,7 +1522,7 @@ mod tests {
         let model = Model {
             config: c.clone(),
             map: Store::Owned(stored),
-            embedding: emb_w,
+            embedding: crate::model::EmbeddingWeight::Dense(emb_w),
             projector: proj_w,
             norm: norm_w,
             output: out_w,
@@ -1291,6 +1537,7 @@ mod tests {
                 kv_q8_layers: 1,
                 body_bytes: 0,
                 has_w8: false,
+                embedding_bytes: None,
             }),
             overlay_sha256: None,
             source: super::super::WeightsSource::Checkpoint {
@@ -1449,7 +1696,7 @@ mod tests {
         let mut model_bf16 = Model {
             config: c.clone(),
             map: Store::Mapped(map),
-            embedding: mapped_emb,
+            embedding: crate::model::EmbeddingWeight::Dense(mapped_emb),
             projector: mapped_proj,
             norm: mapped_norm,
             output: mapped_out,
@@ -1537,5 +1784,714 @@ mod tests {
 
         model_bf16.round_weights_to_bf16();
         assert_eq!(model_bf16.embed_row(7, &mut emb_scratch), &expected_row7[..]);
+    }
+
+    #[test]
+    fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
+        let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        c.vocab_size = 64;
+        c.n_layers = 1;
+        c.n_heads = 2;
+        c.n_kv_heads = 1;
+        c.ffn_dim = 128;
+        let dim = c.dim;
+        let groups = dim / 64;
+        let qdim = c.query_dim();
+        let kdim = c.kv_dim();
+        let fill = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7919 + seed) % 2003) as f32 - 1001.0) / 977.0)
+                .collect()
+        };
+        let emb_f32 = fill(c.vocab_size * dim, 11);
+        let q_bytes: Vec<i8> = (0..c.vocab_size * dim)
+            .map(|i| ((i % 251) as i32 - 125) as i8)
+            .collect();
+        let q_raw: Vec<u8> = q_bytes.iter().map(|&v| v as u8).collect();
+        let scales_f32: Vec<f32> = (0..c.vocab_size * groups)
+            .map(|i| 0.0025 * ((i % 17) as f32 + 1.0))
+            .collect();
+        let scales_bf16_u16: Vec<u16> = scales_f32
+            .iter()
+            .map(|&v| (super::super::load::round_bf16_bits(v.to_bits()) >> 16) as u16)
+            .collect();
+
+        // Validation rejects neither, both, missing partner, non-MixedW4, and non-finite scales.
+        let serialize_map = |entries: Vec<(&str, Dtype, Vec<usize>, Vec<u8>)>| {
+            let views = entries
+                .iter()
+                .map(|(n, dt, sh, d)| (*n, safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap()));
+            let bytes = safetensors::serialize(views, None).unwrap();
+            let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+            map.copy_from_slice(&bytes);
+            Arc::new(map.make_read_only().unwrap())
+        };
+        let w_bytes: Vec<u8> = bytemuck::cast_slice(&emb_f32).to_vec();
+        let sf32_bytes: Vec<u8> = bytemuck::cast_slice(&scales_f32).to_vec();
+        let sbf16_bytes: Vec<u8> = bytemuck::cast_slice(&scales_bf16_u16).to_vec();
+        let mut nan_f32 = scales_f32.clone();
+        nan_f32[3] = f32::NAN;
+        let mut inf_bf16 = scales_bf16_u16.clone();
+        inf_bf16[5] = 0x7F80;
+
+        let bad_cases = [
+            ("neither", vec![]),
+            (
+                "both",
+                vec![
+                    (
+                        "tok_embeddings.weight",
+                        Dtype::F32,
+                        vec![c.vocab_size, dim],
+                        w_bytes.clone(),
+                    ),
+                    (
+                        "tok_embeddings.qweight",
+                        Dtype::I8,
+                        vec![c.vocab_size, dim],
+                        q_raw.clone(),
+                    ),
+                    (
+                        "tok_embeddings.scales",
+                        Dtype::F32,
+                        vec![c.vocab_size, groups],
+                        sf32_bytes.clone(),
+                    ),
+                ],
+            ),
+            (
+                "only qweight",
+                vec![(
+                    "tok_embeddings.qweight",
+                    Dtype::I8,
+                    vec![c.vocab_size, dim],
+                    q_raw.clone(),
+                )],
+            ),
+            (
+                "only scales",
+                vec![(
+                    "tok_embeddings.scales",
+                    Dtype::BF16,
+                    vec![c.vocab_size, groups],
+                    sbf16_bytes.clone(),
+                )],
+            ),
+            (
+                "non-finite f32 scale",
+                vec![
+                    (
+                        "tok_embeddings.qweight",
+                        Dtype::I8,
+                        vec![c.vocab_size, dim],
+                        q_raw.clone(),
+                    ),
+                    (
+                        "tok_embeddings.scales",
+                        Dtype::F32,
+                        vec![c.vocab_size, groups],
+                        bytemuck::cast_slice(&nan_f32).to_vec(),
+                    ),
+                ],
+            ),
+            (
+                "non-finite bf16 scale",
+                vec![
+                    (
+                        "tok_embeddings.qweight",
+                        Dtype::I8,
+                        vec![c.vocab_size, dim],
+                        q_raw.clone(),
+                    ),
+                    (
+                        "tok_embeddings.scales",
+                        Dtype::BF16,
+                        vec![c.vocab_size, groups],
+                        bytemuck::cast_slice(&inf_bf16).to_vec(),
+                    ),
+                ],
+            ),
+        ];
+        for (label, entries) in bad_cases {
+            let map = serialize_map(entries);
+            let st = SafeTensors::deserialize(&map).unwrap();
+            assert!(
+                map_packed_embedding(&st, &map, &c, PackedFormat::MixedW4).is_err(),
+                "{label} must be rejected"
+            );
+        }
+        // Non-MixedW4 rejects INT8 G=64 embeddings.
+        let valid_i8_map = serialize_map(vec![
+            (
+                "tok_embeddings.qweight",
+                Dtype::I8,
+                vec![c.vocab_size, dim],
+                q_raw.clone(),
+            ),
+            (
+                "tok_embeddings.scales",
+                Dtype::BF16,
+                vec![c.vocab_size, groups],
+                sbf16_bytes.clone(),
+            ),
+        ]);
+        let valid_i8_st = SafeTensors::deserialize(&valid_i8_map).unwrap();
+        assert!(
+            map_packed_embedding(
+                &valid_i8_st,
+                &valid_i8_map,
+                &c,
+                PackedFormat::Quantized { exceptions: false }
+            )
+            .is_err()
+        );
+
+        // Full write_packed + load_packed(..., verify=true) round-trip for both BF16 and F32 scales.
+        for scale_bf16 in [true, false] {
+            let mut stored = Vec::<u8>::new();
+            let push_bytes = |buf: &mut Vec<u8>, data: &[u8]| -> Range<usize> {
+                while !buf.len().is_multiple_of(4) {
+                    buf.push(0);
+                }
+                let start = buf.len();
+                buf.extend_from_slice(data);
+                start..buf.len()
+            };
+            let q_range = push_bytes(&mut stored, &q_raw);
+            let scale_range = push_bytes(&mut stored, if scale_bf16 { &sbf16_bytes } else { &sf32_bytes });
+            let store_f32 = |buf: &mut Vec<u8>, data: &[f32]| -> Weight {
+                Weight {
+                    range: push_bytes(buf, bytemuck::cast_slice(data)),
+                    quantized: None,
+                    bf16: false,
+                }
+            };
+            let proj_w = store_f32(&mut stored, &fill(dim * c.patch_dim(), 3));
+            let norm_w = store_f32(&mut stored, &fill(dim, 4));
+            let out_w = store_f32(&mut stored, &fill(c.vocab_size * dim, 2));
+            let golden_w = store_f32(&mut stored, &fill(c.n_heads * (c.head_dim / 4) * 2, 5));
+            let sinks_w = store_f32(&mut stored, &fill(c.n_heads, 6));
+            while !stored.len().is_multiple_of(4) {
+                stored.push(0);
+            }
+            let words: Vec<u32> = bytemuck::cast_slice(&stored).to_vec();
+            let q4 = |o: usize, i: usize, seed: usize| Weight {
+                range: 0..0,
+                quantized: Some(Arc::new(
+                    QuantLinear::quantize_w4g32_asym(&fill(o * i, seed), o, i).unwrap(),
+                )),
+                bf16: false,
+            };
+            let model = Model {
+                config: c.clone(),
+                map: Store::Owned(words),
+                embedding: crate::model::EmbeddingWeight::Int8G64 {
+                    q_range,
+                    scale_range,
+                    scale_bf16,
+                },
+                projector: proj_w,
+                norm: norm_w,
+                output: out_w,
+                golden: golden_w,
+                temporal: temporal_factors(&c),
+                layers: vec![Layer {
+                    qkv: q4(qdim + 2 * kdim, dim, 10),
+                    wo: q4(dim, qdim, 11),
+                    w13: q4(2 * c.ffn_dim, dim, 12),
+                    w2: q4(dim, c.ffn_dim, 13),
+                    sinks: sinks_w,
+                }],
+                packed: OnceLock::new(),
+                screened: OnceLock::new(),
+                profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
+                quantize_ms: 0.0,
+                qat_overlay: Some(super::super::QatOverlayFacts {
+                    kv_q8_layers: 1,
+                    body_bytes: 0,
+                    has_w8: false,
+                    embedding_bytes: None,
+                }),
+                overlay_sha256: None,
+                source: super::super::WeightsSource::Checkpoint {
+                    dir: "unused".into(),
+                    overlay: None,
+                    rtn: false,
+                },
+                weights_sha256: WEIGHTS_SHA256.to_owned(),
+            };
+            model.prepare_screened_head().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let out_path = dir.path().join(format!("packed-i8-{scale_bf16}.safetensors"));
+            model.write_packed(&out_path).unwrap();
+
+            // Verify header-only `packed_facts` on pinned v1.5 config.
+            let v15_config = include_str!("../../tests/fixtures/model-config.json");
+            let probe_path = dir.path().join(format!("probe-i8-{scale_bf16}.safetensors"));
+            let meta = HashMap::from([
+                ("format".to_owned(), PACKED_FORMAT_W4.to_owned()),
+                ("profile".to_owned(), "w4-body-kv-q4r".to_owned()),
+                ("weight_bits".to_owned(), "4".to_owned()),
+                ("group_size".to_owned(), "32".to_owned()),
+                ("config".to_owned(), v15_config.to_owned()),
+            ]);
+            safetensors::serialize_to_file(
+                [
+                    (
+                        "tok_embeddings.qweight",
+                        safetensors::tensor::TensorView::new(Dtype::I8, vec![c.vocab_size, dim], &q_raw).unwrap(),
+                    ),
+                    (
+                        "tok_embeddings.scales",
+                        safetensors::tensor::TensorView::new(
+                            if scale_bf16 { Dtype::BF16 } else { Dtype::F32 },
+                            vec![c.vocab_size, groups],
+                            if scale_bf16 { &sbf16_bytes } else { &sf32_bytes },
+                        )
+                        .unwrap(),
+                    ),
+                ],
+                Some(meta),
+                &probe_path,
+            )
+            .unwrap();
+            let facts = packed_facts(&probe_path).unwrap();
+            let expected_emb_bytes = c.vocab_size * dim + c.vocab_size * groups * if scale_bf16 { 2 } else { 4 };
+            assert_eq!(facts.qat_overlay.unwrap().embedding_bytes, Some(expected_emb_bytes));
+
+            let file = File::open(&out_path).unwrap();
+            // SAFETY: temporary file is read-only for the duration of this test.
+            let map = Arc::new(unsafe { Mmap::map(&file).unwrap() });
+            let parsed = SafeTensors::deserialize(&map).unwrap();
+            let (_, header) = SafeTensors::read_metadata(&map).unwrap();
+            let out_meta = header.metadata().as_ref().unwrap();
+            let names = parsed.names();
+            let order = packed_order(
+                &c,
+                PackedFormat::MixedW4,
+                |_| false,
+                |m| names.iter().any(|n| n.strip_suffix(".__qweight") == Some(m)),
+                true,
+                true,
+            );
+            assert_eq!(names.len(), order.len());
+            let digest = packed_digest(order.iter().map(|n| (n.as_str(), parsed.tensor(n).unwrap().data())));
+            assert_eq!(digest, out_meta["tensors_sha256"]);
+
+            let mapped_emb = map_packed_embedding(&parsed, &map, &c, PackedFormat::MixedW4).unwrap();
+            assert_eq!(mapped_emb.byte_len(), expected_emb_bytes);
+            let mapped_proj =
+                map_packed_weight(&parsed, &map, "img_projector.weight", &[dim, c.patch_dim()], false).unwrap();
+            let mapped_norm = map_packed_weight(&parsed, &map, "norm.weight", &[dim], false).unwrap();
+            let mapped_out = map_packed_weight(&parsed, &map, "output.weight", &[c.vocab_size, dim], true).unwrap();
+            let mapped_golden = map_packed_weight(
+                &parsed,
+                &map,
+                "freqs_cis_golden",
+                &[c.n_heads, c.head_dim / 4, 2],
+                false,
+            )
+            .unwrap();
+            let mapped_sinks =
+                map_packed_weight(&parsed, &map, "layers.0.attention.sinks", &[c.n_heads], false).unwrap();
+            let mut reloaded = Model {
+                config: c.clone(),
+                map: Store::Mapped(map.clone()),
+                embedding: mapped_emb,
+                projector: mapped_proj,
+                norm: mapped_norm,
+                output: mapped_out,
+                golden: mapped_golden,
+                temporal: temporal_factors(&c),
+                layers: vec![Layer {
+                    qkv: Weight {
+                        range: 0..0,
+                        quantized: Some(Arc::new(
+                            map_mixed_w4_matrix(&parsed, &map, "layers.0.attention.wqkv", (qdim + 2 * kdim, dim))
+                                .unwrap(),
+                        )),
+                        bf16: false,
+                    },
+                    wo: Weight {
+                        range: 0..0,
+                        quantized: Some(Arc::new(
+                            map_mixed_w4_matrix(&parsed, &map, "layers.0.attention.wo", (dim, qdim)).unwrap(),
+                        )),
+                        bf16: false,
+                    },
+                    w13: Weight {
+                        range: 0..0,
+                        quantized: Some(Arc::new(
+                            map_mixed_w4_matrix(&parsed, &map, "layers.0.feed_forward.w13", (2 * c.ffn_dim, dim))
+                                .unwrap(),
+                        )),
+                        bf16: false,
+                    },
+                    w2: Weight {
+                        range: 0..0,
+                        quantized: Some(Arc::new(
+                            map_mixed_w4_matrix(&parsed, &map, "layers.0.feed_forward.w2", (dim, c.ffn_dim)).unwrap(),
+                        )),
+                        bf16: false,
+                    },
+                    sinks: mapped_sinks,
+                }],
+                packed: OnceLock::new(),
+                screened: OnceLock::new(),
+                profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
+                quantize_ms: 0.0,
+                qat_overlay: Some(super::super::QatOverlayFacts {
+                    kv_q8_layers: 1,
+                    body_bytes: 0,
+                    has_w8: false,
+                    embedding_bytes: Some(expected_emb_bytes),
+                }),
+                overlay_sha256: None,
+                source: super::super::WeightsSource::Packed { path: out_path },
+                weights_sha256: WEIGHTS_SHA256.to_owned(),
+            };
+
+            let mut scratch = [0.0_f32; 768];
+            let mut h = Vec::new();
+            reloaded.embed(&[5, 19], None, Simd::Auto, &mut h).unwrap();
+            for (row_idx, &tok) in [5_u32, 19].iter().enumerate() {
+                let row = reloaded.embed_row(tok, &mut scratch);
+                let mut expected = vec![0.0_f32; dim];
+                for g in 0..groups {
+                    let s = if scale_bf16 {
+                        f32::from_bits((scales_bf16_u16[tok as usize * groups + g] as u32) << 16)
+                    } else {
+                        scales_f32[tok as usize * groups + g]
+                    };
+                    for j in 0..64 {
+                        expected[g * 64 + j] = q_bytes[tok as usize * dim + g * 64 + j] as f32 * s;
+                    }
+                }
+                assert_eq!(row, &expected[..]);
+                assert_eq!(&h[row_idx * dim..(row_idx + 1) * dim], &expected[..]);
+            }
+            // round_weights_to_bf16 preserves Int8G64 embedding bytes untouched.
+            reloaded.round_weights_to_bf16();
+            let row5 = reloaded.embed_row(5, &mut scratch);
+            assert_eq!(row5, &h[..dim]);
+        }
+    }
+
+    /// `MixedW4` (`BF16` `output.weight` + `I8 G=64` `tok_embeddings`) loads
+    /// both with and without `output.__screen_codes` / `output.__screen_scales`,
+    /// passes `verify = true` (`tensors_sha256`), rejects partial screen pairs
+    /// and non-`MixedW4` omissions, and lazily rebuilds a bit-for-bit identical
+    /// `ScreenedHead`.
+    #[test]
+    fn mixed_w4_optional_screen_cache_loads_verifies_and_rebuilds_bitwise_identical() {
+        let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        c.vocab_size = 64;
+        c.n_layers = 1;
+        c.n_heads = 2;
+        c.n_kv_heads = 1;
+        c.ffn_dim = 128;
+        let dim = c.dim;
+        let groups = dim / 64;
+        let qdim = c.query_dim();
+        let kdim = c.kv_dim();
+        let fill = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7919 + seed) % 2003) as f32 - 1001.0) / 977.0)
+                .collect()
+        };
+        let q_raw: Vec<u8> = (0..c.vocab_size * dim)
+            .map(|i| (((i % 251) as i32 - 125) as i8) as u8)
+            .collect();
+        let scales_bf16_u16: Vec<u16> = (0..c.vocab_size * groups)
+            .map(|i| 0.0025 * ((i % 17) as f32 + 1.0))
+            .map(|v| (super::super::load::round_bf16_bits(v.to_bits()) >> 16) as u16)
+            .collect();
+        let sbf16_bytes: Vec<u8> = bytemuck::cast_slice(&scales_bf16_u16).to_vec();
+
+        let mut stored = Vec::<u8>::new();
+        let push_bytes = |buf: &mut Vec<u8>, data: &[u8]| -> Range<usize> {
+            while !buf.len().is_multiple_of(4) {
+                buf.push(0);
+            }
+            let start = buf.len();
+            buf.extend_from_slice(data);
+            start..buf.len()
+        };
+        let q_range = push_bytes(&mut stored, &q_raw);
+        let scale_range = push_bytes(&mut stored, &sbf16_bytes);
+        let store_f32 = |buf: &mut Vec<u8>, data: &[f32]| -> Weight {
+            Weight {
+                range: push_bytes(buf, bytemuck::cast_slice(data)),
+                quantized: None,
+                bf16: false,
+            }
+        };
+        let proj_w = store_f32(&mut stored, &fill(dim * c.patch_dim(), 3));
+        let norm_w = store_f32(&mut stored, &fill(dim, 4));
+        let out_w = store_f32(&mut stored, &fill(c.vocab_size * dim, 2));
+        let golden_w = store_f32(&mut stored, &fill(c.n_heads * (c.head_dim / 4) * 2, 5));
+        let sinks_w = store_f32(&mut stored, &fill(c.n_heads, 6));
+        while !stored.len().is_multiple_of(4) {
+            stored.push(0);
+        }
+        let words: Vec<u32> = bytemuck::cast_slice(&stored).to_vec();
+        let q4 = |o: usize, i: usize, seed: usize| Weight {
+            range: 0..0,
+            quantized: Some(Arc::new(
+                QuantLinear::quantize_w4g32_asym(&fill(o * i, seed), o, i).unwrap(),
+            )),
+            bf16: false,
+        };
+        let model = Model {
+            config: c.clone(),
+            map: Store::Owned(words),
+            embedding: crate::model::EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16: true,
+            },
+            projector: proj_w,
+            norm: norm_w,
+            output: out_w,
+            golden: golden_w,
+            temporal: temporal_factors(&c),
+            layers: vec![Layer {
+                qkv: q4(qdim + 2 * kdim, dim, 10),
+                wo: q4(dim, qdim, 11),
+                w13: q4(2 * c.ffn_dim, dim, 12),
+                w2: q4(dim, c.ffn_dim, 13),
+                sinks: sinks_w,
+            }],
+            packed: OnceLock::new(),
+            screened: OnceLock::new(),
+            profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
+            quantize_ms: 0.0,
+            qat_overlay: Some(super::super::QatOverlayFacts {
+                kv_q8_layers: 1,
+                body_bytes: 0,
+                has_w8: false,
+                embedding_bytes: None,
+            }),
+            overlay_sha256: None,
+            source: super::super::WeightsSource::Checkpoint {
+                dir: "unused".into(),
+                overlay: None,
+                rtn: false,
+            },
+            weights_sha256: WEIGHTS_SHA256.to_owned(),
+        };
+        model.prepare_screened_head().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let cached_path = dir.path().join("cached-w4.safetensors");
+        model.write_packed(&cached_path).unwrap();
+
+        let cached_file = File::open(&cached_path).unwrap();
+        // SAFETY: temporary file is read-only for the duration of this test.
+        let cached_map = Arc::new(unsafe { Mmap::map(&cached_file).unwrap() });
+        let cached_model = Model::load_packed_from_map(cached_map.clone(), &cached_path, true, true, false).unwrap();
+        assert!(cached_model.output_bf16());
+        let cached_screen = cached_model.screened.get().expect("pre-cached screen must be loaded");
+
+        // Strip `output.__screen_codes`, `output.__screen_scales`,
+        // `screen_weight_abs_max`, and `screen_kappa`, and recompute `tensors_sha256`.
+        let parsed = SafeTensors::deserialize(&cached_map).unwrap();
+        let (_, header) = SafeTensors::read_metadata(&cached_map).unwrap();
+        let cached_meta = header.metadata().as_ref().unwrap();
+        let names = parsed.names();
+        let slim_order = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| names.iter().any(|n| n.strip_suffix(".__qweight") == Some(m)),
+            true,
+            false,
+        );
+        let mut slim_meta = cached_meta.clone();
+        slim_meta.remove("screen_weight_abs_max");
+        slim_meta.remove("screen_kappa");
+        slim_meta.insert(
+            "tensors_sha256".to_owned(),
+            packed_digest(
+                slim_order
+                    .iter()
+                    .map(|n| (n.as_str(), parsed.tensor(n).unwrap().data())),
+            ),
+        );
+        let slim_views: Vec<_> = slim_order
+            .iter()
+            .map(|n| {
+                let t = parsed.tensor(n).unwrap();
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(t.dtype(), t.shape().to_vec(), t.data()).unwrap(),
+                )
+            })
+            .collect();
+        let slim_path = dir.path().join("slim-w4.safetensors");
+        safetensors::serialize_to_file(slim_views, Some(slim_meta), &slim_path).unwrap();
+
+        let slim_file = File::open(&slim_path).unwrap();
+        // SAFETY: temporary file is read-only for the duration of this test.
+        let slim_map = Arc::new(unsafe { Mmap::map(&slim_file).unwrap() });
+        let slim_model = Model::load_packed_from_map(slim_map, &slim_path, true, true, false).unwrap();
+        assert!(slim_model.output_bf16());
+        assert!(slim_model.screened.get().is_none());
+        assert_eq!(slim_model.screened_head_bytes(), 0);
+        slim_model.prepare_screened_head().unwrap();
+        let rebuilt_screen = slim_model.screened.get().expect("lazy screened head must be built");
+        let (cached_codes, cached_scales, cached_max, cached_kappa) = cached_screen.raw_parts();
+        let (rebuilt_codes, rebuilt_scales, rebuilt_max, rebuilt_kappa) = rebuilt_screen.raw_parts();
+        assert_eq!(rebuilt_codes, cached_codes);
+        assert_eq!(rebuilt_scales, cached_scales);
+        assert_eq!(rebuilt_max.to_bits(), cached_max.to_bits());
+        assert_eq!(rebuilt_kappa.to_bits(), cached_kappa.to_bits());
+
+        // Partial screen tensor pairs (only codes or only scales) must be rejected.
+        for only_tensor in ["output.__screen_codes", "output.__screen_scales"] {
+            let mut partial_order = slim_order.clone();
+            partial_order.push(only_tensor.to_owned());
+            let mut partial_meta = cached_meta.clone();
+            partial_meta.insert(
+                "tensors_sha256".to_owned(),
+                packed_digest(
+                    partial_order
+                        .iter()
+                        .map(|n| (n.as_str(), parsed.tensor(n).unwrap().data())),
+                ),
+            );
+            let partial_views: Vec<_> = partial_order
+                .iter()
+                .map(|n| {
+                    let t = parsed.tensor(n).unwrap();
+                    (
+                        n.clone(),
+                        safetensors::tensor::TensorView::new(t.dtype(), t.shape().to_vec(), t.data()).unwrap(),
+                    )
+                })
+                .collect();
+            let bytes = safetensors::serialize(partial_views, Some(partial_meta)).unwrap();
+            let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+            map.copy_from_slice(&bytes);
+            let map = Arc::new(map.make_read_only().unwrap());
+            let err = Model::load_packed_from_map(map, &slim_path, true, true, false)
+                .err()
+                .expect("partial screen pair must be rejected");
+            assert!(
+                err.to_string().contains("incomplete output screen"),
+                "unexpected error for {only_tensor}: {err}"
+            );
+        }
+
+        // Non-MixedW4 formats must still reject omitted screen tensors.
+        let non_w4_bytes = safetensors::serialize(
+            [
+                (
+                    "tok_embeddings.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![c.vocab_size, dim],
+                        bytemuck::cast_slice(&fill(c.vocab_size * dim, 7)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "img_projector.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![dim, c.patch_dim()],
+                        bytemuck::cast_slice(&fill(dim * c.patch_dim(), 8)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "norm.weight",
+                    safetensors::tensor::TensorView::new(Dtype::F32, vec![dim], bytemuck::cast_slice(&fill(dim, 9)))
+                        .unwrap(),
+                ),
+                (
+                    "output.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![c.vocab_size, dim],
+                        bytemuck::cast_slice(&fill(c.vocab_size * dim, 10)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "freqs_cis_golden",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![c.n_heads, c.head_dim / 4, 2],
+                        bytemuck::cast_slice(&fill(c.n_heads * (c.head_dim / 4) * 2, 11)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "layers.0.attention.sinks",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![c.n_heads],
+                        bytemuck::cast_slice(&fill(c.n_heads, 12)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "layers.0.attention.wqkv.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![qdim + 2 * kdim, dim],
+                        bytemuck::cast_slice(&fill((qdim + 2 * kdim) * dim, 13)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "layers.0.attention.wo.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![dim, qdim],
+                        bytemuck::cast_slice(&fill(dim * qdim, 14)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "layers.0.feed_forward.w13.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![2 * c.ffn_dim, dim],
+                        bytemuck::cast_slice(&fill(2 * c.ffn_dim * dim, 15)),
+                    )
+                    .unwrap(),
+                ),
+                (
+                    "layers.0.feed_forward.w2.weight",
+                    safetensors::tensor::TensorView::new(
+                        Dtype::F32,
+                        vec![dim, c.ffn_dim],
+                        bytemuck::cast_slice(&fill(dim * c.ffn_dim, 16)),
+                    )
+                    .unwrap(),
+                ),
+            ],
+            Some(HashMap::from([
+                ("format".to_owned(), PACKED_FORMAT_FP32.to_owned()),
+                ("profile".to_owned(), "reference".to_owned()),
+                ("weight_bits".to_owned(), "32".to_owned()),
+                ("source_sha256".to_owned(), WEIGHTS_SHA256.to_owned()),
+                ("model_revision".to_owned(), crate::config::MODEL_REVISION.to_owned()),
+                ("config".to_owned(), serde_json::to_string(&c).unwrap()),
+            ])),
+        )
+        .unwrap();
+        let mut non_w4_map = memmap2::MmapMut::map_anon(non_w4_bytes.len()).unwrap();
+        non_w4_map.copy_from_slice(&non_w4_bytes);
+        let non_w4_map = Arc::new(non_w4_map.make_read_only().unwrap());
+        let non_w4_err = Model::load_packed_from_map(non_w4_map, &slim_path, false, true, false)
+            .err()
+            .expect("Fp32 without screen tensors must be rejected");
+        assert!(
+            non_w4_err.to_string().contains("output.__screen_codes"),
+            "unexpected non-MixedW4 error: {non_w4_err}"
+        );
     }
 }

@@ -111,6 +111,8 @@ pub(crate) struct DraftHead {
     vocab: Vec<u32>,
     /// Rotary inverse frequencies for the 32 rotated pairs of a 64-wide head.
     inv_freq: [f32; HEAD_DIM / 2],
+    /// Default verified-KV sliding-window size from metadata (`0` = unlimited).
+    draft_window: usize,
 }
 
 /// How a page's head drafts (`RunnerConfig::draft_confidence`, `Tuning`).
@@ -351,6 +353,10 @@ impl DraftHead {
             );
         }
         ensure_distinct_layers(&layers)?;
+        let draft_window = meta("draft_window")
+            .map(|s| s.parse::<usize>().context("invalid draft head draft_window"))
+            .transpose()?
+            .unwrap_or(0);
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {
@@ -416,6 +422,7 @@ impl DraftHead {
             norm: tensor_f32(&tensors, "norm.weight", &[DIM])?,
             vocab,
             inv_freq: std::array::from_fn(|i| theta.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+            draft_window,
         })
     }
 
@@ -449,6 +456,18 @@ impl DraftHead {
     /// The target layers whose outputs the head reads (0-based).
     pub(crate) fn layers(&self) -> &[usize] {
         &self.layers
+    }
+
+    /// Default verified-KV sliding-window size from the head's metadata (`0` = unlimited).
+    #[cfg(test)]
+    pub(crate) fn draft_window(&self) -> usize {
+        self.draft_window
+    }
+
+    /// Resolve the effective verified-KV window: `--tune draft-window` overrides
+    /// the head's metadata (`Some(0)` disables windowing).
+    pub(crate) fn resolve_window(&self, override_window: Option<usize>) -> usize {
+        override_window.unwrap_or(self.draft_window)
     }
 
     fn rope_factors(&self, pos: usize) -> [(f32, f32); HEAD_DIM / 2] {

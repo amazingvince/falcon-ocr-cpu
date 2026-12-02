@@ -140,6 +140,11 @@ pub struct OcrResult {
     /// (`--escalate`); the result is the fast one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_error: Option<String>,
+    /// Count of low-margin (`L_top1 - L_top2 < 1.25`) digit tokens observed
+    /// when full-page digit-margin probing was active (`Mode::W4` with
+    /// `strict-digits > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_margin_digits: Option<u32>,
     pub timings: Timings,
 }
 
@@ -374,6 +379,11 @@ impl Runner {
     pub fn repetition_stop(&self) -> bool {
         self.repetition_stop
     }
+    /// Whether full-page digit-margin probing is active (`Mode::W4` with
+    /// `Tuning::strict_digits > 0`).
+    pub(super) fn probes_digits(&self) -> bool {
+        self.resolved.mode == Some(crate::auto::Mode::W4) && self.config.tuning.strict_digits.is_some_and(|n| n > 0)
+    }
     fn document_history(&self) -> Option<std::sync::MutexGuard<'_, crate::draft::DocumentHistory>> {
         self.document
             .as_ref()
@@ -607,9 +617,9 @@ impl Runner {
     }
 
     /// Rerun a routed or pruned page at the cap (dense) when it stopped by
-    /// repetition or length; the rerun's `total_ms` includes the routed
-    /// attempt, and its tensors are traced under `rerun.`, apart from the
-    /// attempt's.
+    /// repetition, length, low confidence, or broken adaptive table structure;
+    /// the rerun's `total_ms` includes the routed attempt, and its tensors are
+    /// traced under `rerun.`, apart from the attempt's.
     fn safety_net(
         &self,
         routed: OcrResult,
@@ -618,7 +628,13 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
-        let should_rerun = needs_safety_net_rerun(route, options, routed.crop.is_some(), routed.finish_reason);
+        let should_rerun = needs_safety_net_rerun(
+            route,
+            options,
+            routed.crop.is_some(),
+            routed.finish_reason,
+            &routed.text,
+        );
         let Some(capped) = capped.filter(|_| should_rerun) else {
             return Ok(routed);
         };
@@ -814,7 +830,10 @@ impl Runner {
         if screen {
             session.reserve_screened_head(&self.model, decode_rows);
         }
-        let probe_first = early_routed_stop && self.repetition_stop && teacher_tokens.is_empty() && !trace.enabled();
+        let probe_digits = self.probes_digits() && teacher_tokens.is_empty() && !trace.enabled();
+        let probe_first = ((early_routed_stop && self.repetition_stop) || probe_digits)
+            && teacher_tokens.is_empty()
+            && !trace.enabled();
         let transformer_started = Instant::now();
         let next = self.model.forward_next(
             &mut hidden,
@@ -898,9 +917,11 @@ impl Runner {
         let score = trace.scores_teacher();
         let stops = self.tokenizer.stop_ids();
         let stop_loops = self.repetition_stop && teacher_tokens.is_empty();
+        let probe_digits = self.probes_digits() && teacher_tokens.is_empty() && !trace.enabled();
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
         generation.set_early_routed_stop(early_routed_stop && stop_loops);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+        generation.set_probe_digits(probe_digits);
         let mut team = DecodeTeam::new(self);
         trace.decode_start();
         let speculate = self
@@ -930,6 +951,7 @@ impl Runner {
         crate::model::report_decode_phases(self.config.tuning.phases);
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.;
         let margin64 = generation.mean_margin64();
+        let low_margin_digits = generation.recorded_low_margin_digits();
         let prepared = &page.retained.0;
         let result = self.finish_result(Page {
             tokens: generation.tokens,
@@ -941,6 +963,7 @@ impl Runner {
             input_tokens: page.input_tokens,
             teacher_forced: !teacher_tokens.is_empty(),
             budget_clamped: page.budget_clamped,
+            low_margin_digits,
             timings: Timings {
                 image_decode_ms: 0.,
                 preprocessing_ms: page.prep_ms,
@@ -1103,6 +1126,20 @@ pub(super) fn uses_early_routed_stop(options: &GenerationOptions, has_capped_fal
     options.route_policy == RoutePolicy::Adaptive && has_capped_fallback
 }
 
+/// Whether recognized output ends with an unclosed HTML or LaTeX table block
+/// (`<table>`, `<tbody>`, `\begin{tabular}`, or `\begin{array}`).
+pub(super) fn has_broken_structure(text: &str) -> bool {
+    const PAIRS: [(&str, &str); 4] = [
+        ("<table", "</table>"),
+        ("<tbody", "</tbody>"),
+        ("\\begin{tabular}", "\\end{tabular}"),
+        ("\\begin{array}", "\\end{array}"),
+    ];
+    PAIRS
+        .iter()
+        .any(|&(open, close)| text.contains(open) && text.matches(open).count() > text.matches(close).count())
+}
+
 /// Shared predicate deciding whether a routed, cropped, or pruned attempt
 /// triggers a dense `router::CAP` safety-net rerun.
 pub(super) fn needs_safety_net_rerun(
@@ -1110,17 +1147,23 @@ pub(super) fn needs_safety_net_rerun(
     options: &GenerationOptions,
     was_cropped: bool,
     reason: FinishReason,
+    text: &str,
 ) -> bool {
-    let loop_or_len = matches!(
+    if matches!(
         reason,
         FinishReason::Repetition | FinishReason::Length | FinishReason::LowConfidence
-    );
-    if !loop_or_len {
-        return false;
+    ) {
+        return router::needs_rerun(route, reason)
+            || options.prune_patches.is_some()
+            || (options.route_policy == RoutePolicy::Adaptive && was_cropped);
     }
-    router::needs_rerun(route, reason)
-        || options.prune_patches.is_some()
-        || (options.route_policy == RoutePolicy::Adaptive && was_cropped)
+    options.route_policy == RoutePolicy::Adaptive
+        && reason == FinishReason::Eos
+        && (route.max_dimension < router::CAP
+            || route.prune_patches.is_some()
+            || options.prune_patches.is_some()
+            || was_cropped)
+        && has_broken_structure(text)
 }
 
 /// Runs compared with a reference of the whole page (tensor traces, teacher
@@ -1307,5 +1350,144 @@ mod tests {
         };
         let prune_err = require_uncropped(&pruned, "a tensor trace").unwrap_err().to_string();
         assert!(prune_err.contains("--prune-patches"), "{prune_err}");
+    }
+
+    #[test]
+    fn has_broken_structure_detects_unclosed_html_and_latex_tables() {
+        assert!(!has_broken_structure("plain text without tables"));
+        assert!(!has_broken_structure(
+            "<table><tbody><tr><td>1</td></tr></tbody></table>"
+        ));
+        assert!(!has_broken_structure(
+            "<table><tr><td><table><tr><td>nested</td></tr></table></td></tr></table>"
+        ));
+        assert!(!has_broken_structure("\\begin{tabular}{ll}a & b\\end{tabular}"));
+        assert!(!has_broken_structure("\\begin{array}{cc}1 & 2\\end{array}"));
+
+        assert!(has_broken_structure("<table><tr><td>truncated"));
+        assert!(has_broken_structure("<table class=\"t\"><tbody><tr><td>1"));
+        assert!(has_broken_structure("<table><tbody><tr><td>1</td></tr></table>"));
+        assert!(has_broken_structure(
+            "<table><tr><td><table><tr><td>1</td></tr></table>"
+        ));
+        assert!(has_broken_structure("\\begin{tabular}{ll}a & b"));
+        assert!(has_broken_structure("\\begin{array}{cc}1 & 2"));
+    }
+
+    #[test]
+    fn needs_safety_net_rerun_checks_adaptive_structural_eos() {
+        let make_route = |max_dimension: u32, prune_patches: Option<crate::preprocess::BlankPatchPrune>| Route {
+            max_dimension,
+            score_768: 0.0,
+            score_1024: 0.0,
+            line_height_px: 12.0,
+            statistics_ms: 0.0,
+            prune_patches,
+            safety_net: None,
+            margin64: None,
+        };
+        let adaptive = GenerationOptions {
+            route: true,
+            route_policy: RoutePolicy::Adaptive,
+            ..GenerationOptions::default()
+        };
+        let standard = GenerationOptions {
+            route: true,
+            route_policy: RoutePolicy::Standard,
+            ..GenerationOptions::default()
+        };
+
+        let r1024_safe = make_route(1024, Some(crate::preprocess::BlankPatchPrune::Safe));
+        let r1280_safe = make_route(1280, Some(crate::preprocess::BlankPatchPrune::Safe));
+        let r1536_safe = make_route(router::CAP, Some(crate::preprocess::BlankPatchPrune::Safe));
+        let r1536_dense = make_route(router::CAP, None);
+
+        let broken = "<table><tbody><tr><td>cut off";
+        let closed = "<table><tbody><tr><td>ok</td></tr></tbody></table>";
+
+        // Adaptive + Eos + eligible fallback + broken table triggers rerun.
+        assert!(needs_safety_net_rerun(
+            &r1024_safe,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            broken
+        ));
+        assert!(needs_safety_net_rerun(
+            &r1280_safe,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            "\\begin{tabular}{ll}a & b"
+        ));
+        assert!(needs_safety_net_rerun(
+            &r1536_safe,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            "\\begin{array}{cc}1"
+        ));
+        assert!(needs_safety_net_rerun(
+            &r1536_dense,
+            &adaptive,
+            true,
+            FinishReason::Eos,
+            broken
+        ));
+
+        // Closed tables or already dense uncropped CAP do not rerun on Eos.
+        assert!(!needs_safety_net_rerun(
+            &r1024_safe,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            closed
+        ));
+        assert!(!needs_safety_net_rerun(
+            &r1536_dense,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            broken
+        ));
+
+        // Standard route policy must never trigger structural Eos reruns.
+        assert!(!needs_safety_net_rerun(
+            &r1024_safe,
+            &standard,
+            false,
+            FinishReason::Eos,
+            broken
+        ));
+        assert!(!needs_safety_net_rerun(
+            &make_route(768, None),
+            &standard,
+            true,
+            FinishReason::Eos,
+            broken
+        ));
+
+        // Existing Repetition / Length / LowConfidence behavior stays unchanged.
+        assert!(needs_safety_net_rerun(
+            &r1024_safe,
+            &standard,
+            false,
+            FinishReason::Repetition,
+            closed
+        ));
+        assert!(needs_safety_net_rerun(
+            &r1280_safe,
+            &adaptive,
+            false,
+            FinishReason::LowConfidence,
+            closed
+        ));
+        assert!(!needs_safety_net_rerun(
+            &r1536_dense,
+            &adaptive,
+            false,
+            FinishReason::Length,
+            closed
+        ));
     }
 }

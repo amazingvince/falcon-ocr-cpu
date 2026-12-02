@@ -391,3 +391,26 @@ Full end-to-end details and tables are recorded in [research/adaptive-pipeline/R
    - Under the identical frozen V5 adaptive pipeline, **QAT v5 + BF16 (`376.0 MB`) beat V4 weights (`577.4 MB`) by `-0.76 pt` GT CER (`21.43% -> 20.67%`)**, **`-1.86 pt` Median Page CER (`19.80% -> 17.94%`)**, and **`-4.52 pt` on Tables (`23.03% -> 18.51%`)** at `986.0 p/h`.
    - With two-rung `--adaptive --escalate` (`w4 -> fast -> near-exact`), V5 achieved **`19.59%` GT CER** (`1` loop out of `150` pages, **`812.2 p/h`**), resolving `6/7` (`85.7%`) escalations at Rung 1 (`fast`) without loading `near-exact`.
 
+---
+
+## 10. V5.1 `8,192`-Token Teacher Corpus, Long-Context Process QAT, Sliding-Window EAGLE-3 (`W=1024`), and Slim W4 Packing (2026-12-01)
+
+Full end-to-end benchmark tables and diagnostics are in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md) (`§3`). Key QAT, drafter, and packing outcomes (`E:\falcon-ocr-qat\v5.1-longctx\`):
+
+1. **Decontaminated `8,192`-Token BF16+FP32 Teacher Corpus ([build_longctx_teacher_index.py](build_longctx_teacher_index.py)):**
+   - Verified `100.0%` greedy token parity (`B=1` and `B=2`) between KV-cached `FalconOCRForCausalLM` (BF16 body + FP32 `output.weight`) and uncached teacher forward passes.
+   - Re-transcribed `435` decontaminated `4,096`-ceiling pages up to `8,192` tokens on RTX 5090 (`retranscribed_8k.jsonl`): **`255` clean (`250` EOS-completed `4k–8k` pages) and `180` looping teacher pages purged**, yielding `v51_longctx_index.jsonl` (`48,913` clean pages) and `long_val_36.json` (`36` stratified `2,871..8,192`-token pages, `0%` overlap with all 7 protected splits).
+2. **Long-Context Process QAT v5.1 ([train_qat_v51_longctx.py](train_qat_v51_longctx.py)):**
+   - Trained `1,600` steps (`12,800` multi-res views, `--max-gen-tokens 8192 --max-total-tokens 16384`, `use_reentrant=False` per-layer activation checkpointing at `>= 7,680` tokens, `23.5 GiB` peak VRAM on RTX 5090) with `3.5×` (`2k..3k`), `8.0×` (`3k..4k`), and `16.0×` (`>4k`) upsampling (`21.7%` `>2k`, `11.9%` `>3k` sample share), tail student DAgger rollouts, `<|end_of_query|>` (`263`) protection, and period `(1,2,3,4,6,8,12,16)` row-cycle unlikelihood.
+   - **Validation curve (`val_32` 7-view + `long_val_36` `1536` / `1280-safe`):**
+     - Step `0` (V5 Champion): `score_std = 7.020` (`mean_df = 5.63%`, `mean_nf = 2.78%`, `kl = 0.18392`), `long_df = 4.07%`, **`tail_3k_df = 5.18%`**, `long_nf = 1.55%`, `combined = 6.648`.
+     - Step `1200` (`best_tail`): `score_std = 6.989`, `long_df = 3.76%`, **`tail_3k_df = 4.53%` (`-12.5%` relative)**, `long_nf = 1.47%`, `combined = 6.384`.
+     - Step `1600` (`best_combined`): **`score_std = 6.903`** (`mean_df = 5.54%`, `mean_nf = 2.73%`, `kl = 0.17725`), `long_df = 3.77%`, `tail_3k_df = 4.57%`, `long_nf = 1.48%`, `eos_flip = 0.00%`, **`combined = 6.345`**.
+3. **Sliding-Window `6,144`-Token EAGLE-3 v5.1 ([train_eagle_v5.py](train_eagle_v5.py), [pack_draft_head.py](pack_draft_head.py)):**
+   - Trained `eagle-v51-w1024` (`--draft-window 1024 --self-feed-prob 0.10`, `6,000` pages) vs `eagle-v51-fullkv` (`--draft-window 0 --self-feed-prob 0.0`, `6,000` pages) on RTX 5090: Step `750` (`last-draft-head-w4.safetensors`, `14.8 MB`) kept short-page `verified_045` flat (`1.2004` vs `1.1962`) while boosting `long_ver_045` by **`+4.3%` (`1.4059 -> 1.4658`)** and `>2,048`-token `tail_2k_ver_045` by **`+8.4%` (`1.2856 -> 1.3931`)**, and ran faster on CPU (`37.44 s` vs `38.45 s` on 3 long `--batch-size 1` pages, `100%` bit-exact tokens).
+4. **Slim Packed W4 Variants ([pack_w4_v51.py](pack_w4_v51.py)):**
+   - `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`376.04 MB`, `bf16` emb + `bf16` head + cached screen; won `dev40` at `35.56%` CER vs `40.19%` for `i8g64` emb).
+   - `falcon-ocr-v1.5-int4-qat-g32-bf16emb-slim323m.safetensors` (**`322.56 MB`**, `--omit-screen-cache`, **100% decode-lossless** vs `376.04 MB` via `~8 ms` `rayon`-parallel `ScreenedHead::build_bf16`, `20.6 ms` total load).
+   - `falcon-ocr-v1.5-int4-qat-g32-slim274m.safetensors` (**`273.81 MB`**, `i8g64` emb + `--omit-screen-cache` for RAM-constrained deployments).
+
+

@@ -1403,3 +1403,249 @@ fn batched_tree_decode_twelve_rows_matches_single_row_bitwise() {
         }
     }
 }
+
+#[test]
+fn q4_simd_unpack_is_bitwise_exact_across_all_bytes_and_isas() {
+    let all_bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
+    let scale_bits: [u16; 9] = [0x0000, 0x8000, 0x0001, 0x3F80, 0xBF80, 0x3E9A, 0xC123, 0x7F7F, 0x7FC0];
+
+    /// Unpacks `all_bytes` in 4-byte (`load_i4_8`) and 16-byte (`load_i4_32`) chunks via `S`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support `S`'s instruction set.
+    #[inline(always)]
+    unsafe fn eval_simd<S: crate::simd::Simd>(bytes: &[u8; 256], scale: f32) -> (Vec<u32>, Vec<u32>) {
+        let mut out8 = vec![0.0_f32; 512];
+        let mut out32 = vec![0.0_f32; 512];
+        unsafe {
+            for chunk in 0..64 {
+                let v = S::load_i4_8(bytes.as_ptr().add(chunk * 4));
+                S::store(out8.as_mut_ptr().add(chunk * 8), v);
+            }
+            for block in 0..16 {
+                let vs = S::load_i4_32(bytes.as_ptr().add(block * 16), scale);
+                for (j, v) in vs.into_iter().enumerate() {
+                    S::store(out32.as_mut_ptr().add(block * 32 + j * 8), v);
+                }
+            }
+        }
+        (
+            out8.into_iter().map(f32::to_bits).collect(),
+            out32.into_iter().map(f32::to_bits).collect(),
+        )
+    }
+
+    let ref8: Vec<u32> = (0..512)
+        .map(|i| f32::from(nibble(all_bytes[i / 2], i % 2)).to_bits())
+        .collect();
+
+    for &sb in &scale_bits {
+        let scale = bf16_f32(sb);
+        let ref32: Vec<u32> = (0..512)
+            .map(|i| (f32::from(nibble(all_bytes[i / 2], i % 2)) * scale).to_bits())
+            .collect();
+
+        let (p8, p32) = unsafe { eval_simd::<crate::simd::Portable>(&all_bytes, scale) };
+        assert_eq!(p8, ref8, "Portable load_i4_8 scale={sb:#06x}");
+        assert_eq!(p32, ref32, "Portable load_i4_32 scale={sb:#06x}");
+
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            /// Runs `eval_simd` for `Avx2` and `Avx2Fast`.
+            ///
+            /// # Safety
+            ///
+            /// The CPU must support AVX2 and FMA.
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn run_avx2(bytes: &[u8; 256], scale: f32) -> [(Vec<u32>, Vec<u32>); 2] {
+                unsafe {
+                    [
+                        eval_simd::<crate::simd::Avx2>(bytes, scale),
+                        eval_simd::<crate::simd::Avx2Fast>(bytes, scale),
+                    ]
+                }
+            }
+            for (idx, (g8, g32)) in unsafe { run_avx2(&all_bytes, scale) }.into_iter().enumerate() {
+                assert_eq!(g8, ref8, "Avx2[{idx}] load_i4_8 scale={sb:#06x}");
+                assert_eq!(g32, ref32, "Avx2[{idx}] load_i4_32 scale={sb:#06x}");
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (n8, n32) = unsafe { eval_simd::<crate::simd::Neon>(&all_bytes, scale) };
+            assert_eq!(n8, ref8, "Neon load_i4_8 scale={sb:#06x}");
+            assert_eq!(n32, ref32, "Neon load_i4_32 scale={sb:#06x}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("fma")
+        && std::is_x86_feature_detected!("avx512f")
+    {
+        /// Verifies `Q4Rec::load32_wide`, `load64_wide`, and `load32_pair_wide` against scalar bits.
+        ///
+        /// # Safety
+        ///
+        /// The CPU must support AVX2, FMA, and AVX-512F.
+        #[target_feature(enable = "avx2,fma,avx512f")]
+        unsafe fn run_avx512(bytes: &[u8; 256], scale_bits: &[u16; 9]) {
+            use std::arch::x86_64::_mm512_storeu_ps;
+            // Pack 2 records of 128 elements (64 bytes, 4 blocks of 32) each, with distinct scales per block.
+            let mut scales = [0_u16; 16];
+            for (i, slot) in scales.iter_mut().enumerate() {
+                *slot = scale_bits[i % scale_bits.len()];
+            }
+            let store = Q4Rec::<128> {
+                codes: bytes,
+                scales: &scales,
+            };
+            for rec in 0..4 {
+                for block in 0..4 {
+                    let offset = block * 32;
+                    let at = rec * 128 + offset;
+                    let s = bf16_f32(scales[at / 32]);
+                    let expected: Vec<u32> = (0..32)
+                        .map(|i| (f32::from(nibble(bytes[(at + i) / 2], (at + i) % 2)) * s).to_bits())
+                        .collect();
+                    let [v0, v1] = unsafe { store.load32_wide(rec, offset) };
+                    let mut buf = [0.0_f32; 32];
+                    unsafe {
+                        _mm512_storeu_ps(buf.as_mut_ptr(), v0);
+                        _mm512_storeu_ps(buf.as_mut_ptr().add(16), v1);
+                    }
+                    let got: Vec<u32> = buf.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(got, expected, "load32_wide rec={rec} offset={offset}");
+                }
+                for offset in [0, 64] {
+                    let at = rec * 128 + offset;
+                    let mut expected = Vec::with_capacity(64);
+                    for i in 0..64 {
+                        let s = bf16_f32(scales[(at + i) / 32]);
+                        expected.push((f32::from(nibble(bytes[(at + i) / 2], (at + i) % 2)) * s).to_bits());
+                    }
+                    let vs = unsafe { store.load64_wide(rec, offset) };
+                    let mut buf = [0.0_f32; 64];
+                    for (c, v) in vs.into_iter().enumerate() {
+                        unsafe { _mm512_storeu_ps(buf.as_mut_ptr().add(c * 16), v) };
+                    }
+                    let got: Vec<u32> = buf.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(got, expected, "load64_wide rec={rec} offset={offset}");
+                }
+            }
+            for offset in [0, 32, 64, 96] {
+                let ([a0, a1], [b0, b1]) = unsafe { store.load32_pair_wide(0, 3, offset) };
+                let ([ra0, ra1], [rb0, rb1]) = unsafe { (store.load32_wide(0, offset), store.load32_wide(3, offset)) };
+                let mut buf = [0.0_f32; 32];
+                let mut ref_buf = [0.0_f32; 32];
+                unsafe {
+                    _mm512_storeu_ps(buf.as_mut_ptr(), a0);
+                    _mm512_storeu_ps(buf.as_mut_ptr().add(16), a1);
+                    _mm512_storeu_ps(ref_buf.as_mut_ptr(), ra0);
+                    _mm512_storeu_ps(ref_buf.as_mut_ptr().add(16), ra1);
+                    assert_eq!(buf.map(f32::to_bits), ref_buf.map(f32::to_bits));
+
+                    _mm512_storeu_ps(buf.as_mut_ptr(), b0);
+                    _mm512_storeu_ps(buf.as_mut_ptr().add(16), b1);
+                    _mm512_storeu_ps(ref_buf.as_mut_ptr(), rb0);
+                    _mm512_storeu_ps(ref_buf.as_mut_ptr().add(16), rb1);
+                    assert_eq!(buf.map(f32::to_bits), ref_buf.map(f32::to_bits));
+                }
+            }
+        }
+        unsafe { run_avx512(&all_bytes, &scale_bits) };
+    }
+}
+
+#[test]
+fn q4rot_single_and_multi_row_attention_is_bitwise_identical_across_backends() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let qdim = c.query_dim();
+    let sinks: Vec<f32> = (0..c.n_heads).map(|h| h as f32 * 0.17 - 0.8).collect();
+    let rows = 5;
+    let masks: [u8; 5] = [0b00001, 0b00011, 0b00101, 0b01011, 0b10101];
+    let storage = Storage::of(Kv::Q4Rot).unwrap();
+    let all_backends = backends();
+    let vec_backends: Vec<Simd> = all_backends.iter().copied().filter(|&b| b != Simd::Scalar).collect();
+
+    for (p, generated) in [(17_usize, 5_usize), (127, 6), (128, 7), (260, 11)] {
+        let (k, v, _) = fixture(&c, p, p * 7 + 19);
+        let tk: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * 19 + 5) % 43) as f32 / 57.0 - 0.35)
+            .collect();
+        let tv: Vec<f32> = (0..generated * c.kv_dim())
+            .map(|i| ((i * 23 + 11) % 47) as f32 / 61.0 - 0.35)
+            .collect();
+        let qs: Vec<f32> = (0..rows * qdim)
+            .map(|i| ((i * 31 + 13) % 59) as f32 / 29.0 - 1.0)
+            .collect();
+
+        for fast_exp in [false, true] {
+            let mut cache = SplitPrefix::seal(&k, &v, p, p + generated, &c, storage, None)
+                .unwrap()
+                .with_fast_exp(fast_exp);
+            push_rows(&mut cache, &c, &tk, &tv);
+
+            let mut single_ref: Option<Vec<u32>> = None;
+            let mut rows_ref: Option<Vec<u32>> = None;
+            let mut tree_ref: Option<Vec<u32>> = None;
+
+            for &backend in &all_backends {
+                let mut multi = vec![f32::NAN; rows * qdim];
+                cache.attention_decode_rows(&qs, rows, &sinks, &mut multi, backend);
+                let multi_bits: Vec<u32> = multi.iter().map(|x| x.to_bits()).collect();
+
+                let mut single_concat = Vec::with_capacity(rows * qdim);
+                for r in 0..rows {
+                    let mut single_cache = SplitPrefix::seal(&k, &v, p, p + generated, &c, storage, None)
+                        .unwrap()
+                        .with_fast_exp(fast_exp);
+                    let row_gen = generated - (rows - 1 - r);
+                    let d = c.kv_dim();
+                    push_rows(&mut single_cache, &c, &tk[..row_gen * d], &tv[..row_gen * d]);
+                    let mut out = vec![f32::NAN; qdim];
+                    single_cache.attention_decode(
+                        &qs[r * qdim..(r + 1) * qdim],
+                        p + row_gen,
+                        &sinks,
+                        &mut out,
+                        backend,
+                    );
+                    single_concat.extend(out.iter().map(|x| x.to_bits()));
+                }
+                assert_eq!(
+                    multi_bits, single_concat,
+                    "Q4Rot rows vs single fast_exp={fast_exp} {backend:?} p={p}"
+                );
+
+                let mut tree = vec![f32::NAN; rows * qdim];
+                cache.attention_decode_tree(&qs, rows, &masks, &sinks, &mut tree, backend);
+                let tree_bits: Vec<u32> = tree.iter().map(|x| x.to_bits()).collect();
+
+                // When `fast_exp` is enabled, every vector ISA (`Avx2`, `Neon`, `Auto`/AVX-512)
+                // agrees bitwise; when disabled, `Avx2` and `Auto` agree on x86_64.
+                let compare_vec = fast_exp && vec_backends.contains(&backend)
+                    || (!fast_exp && matches!(backend, Simd::Avx2 | Simd::Auto));
+                if compare_vec {
+                    if let Some(ref sr) = single_ref {
+                        assert_eq!(&single_concat, sr, "Q4Rot single fast_exp={fast_exp} {backend:?} p={p}");
+                    } else {
+                        single_ref = Some(single_concat);
+                    }
+                    if let Some(ref rr) = rows_ref {
+                        assert_eq!(&multi_bits, rr, "Q4Rot rows fast_exp={fast_exp} {backend:?} p={p}");
+                    } else {
+                        rows_ref = Some(multi_bits);
+                    }
+                    if let Some(ref tr) = tree_ref {
+                        assert_eq!(&tree_bits, tr, "Q4Rot tree fast_exp={fast_exp} {backend:?} p={p}");
+                    } else {
+                        tree_ref = Some(tree_bits);
+                    }
+                }
+            }
+        }
+    }
+}

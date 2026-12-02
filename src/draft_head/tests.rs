@@ -327,6 +327,7 @@ fn draft_head_validation_rejects_bad_vocab_and_layers() {
             norm: vec![1.0; DIM],
             vocab,
             inv_freq: [1.0; HEAD_DIM / 2],
+            draft_window: 0,
         }
     };
     let cfg: crate::config::ModelConfig =
@@ -389,6 +390,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
         norm: vec![1.0; DIM],
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: 0,
     };
     let mut opt = options(DraftKv::Q8, 0);
     opt.confidence = 0.0;
@@ -486,6 +488,7 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
         norm: vec![1.0; DIM],
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: 0,
     };
     let mut opt = options(DraftKv::Q8, 0);
     opt.confidence = 0.0;
@@ -565,6 +568,7 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
             norm: (0..DIM).map(|i| 0.8 + (i % 13) as f32 * 0.03).collect(),
             vocab: (200..224).collect(),
             inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+            draft_window: 0,
         };
         let row_counts = [1_usize, 3, 2, 5];
         let feats: Vec<Vec<f32>> = row_counts
@@ -733,6 +737,32 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
     let loaded_v1 = DraftHead::load(&v1_ok).unwrap();
     assert_eq!(loaded_v1.fc.bits(), 8, "FP32 draft head must stay INT8 group-64");
     assert_eq!(loaded_v1.fc.group_size(), 64);
+    assert_eq!(loaded_v1.draft_window(), 0);
+    assert_eq!(loaded_v1.resolve_window(None), 0);
+    assert_eq!(loaded_v1.resolve_window(Some(128)), 128);
+
+    // Metadata `draft_window` loads and can be overridden (or disabled via Some(0)).
+    let v2_win = write_fp32_head(
+        "v2_win.safetensors",
+        FORMAT_V2,
+        "2,11,19",
+        &[("n_feat_layers", "3"), ("draft_window", "512")],
+    );
+    let loaded_win = DraftHead::load(&v2_win).unwrap();
+    assert_eq!(loaded_win.draft_window(), 512);
+    assert_eq!(loaded_win.resolve_window(None), 512);
+    assert_eq!(loaded_win.resolve_window(Some(0)), 0);
+    assert_eq!(loaded_win.resolve_window(Some(64)), 64);
+    let v2_bad_win = write_fp32_head(
+        "v2_bad_win.safetensors",
+        FORMAT_V2,
+        "2,11,19",
+        &[("n_feat_layers", "3"), ("draft_window", "nope")],
+    );
+    assert!(
+        DraftHead::load(&v2_bad_win).is_err(),
+        "non-numeric draft_window must fail"
+    );
 
     // 2. v1 rejects != 3 layers and duplicate layers.
     let v1_four = write_fp32_head("v1_four.safetensors", FORMAT, "0,7,14,21", &[]);
@@ -883,6 +913,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         norm: vec![1.0; DIM],
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: 0,
     };
     let mut opt = options(DraftKv::Q8, 8);
     opt.confidence = 0.0;
@@ -958,6 +989,7 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
         norm: vec![1.0; DIM],
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: 0,
     };
     let mut opt = options(DraftKv::Q8, 8);
     opt.confidence = 0.05;
@@ -1030,4 +1062,64 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
     let total_drafted_hi: usize = trees.iter().map(DraftTree::drafted).sum();
     assert_eq!(total_drafted_hi, 8);
     assert!(trees.iter().all(|t| t.len <= super::MAX_TREE));
+}
+
+#[test]
+fn draft_window_caps_base_kv_while_keeping_tree_ancestors() {
+    let q = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q(DIM, 3 * DIM, 1),
+        qkv: q(QKV, 2 * DIM, 2),
+        o: q(DIM, HEADS * HEAD_DIM, 3),
+        w13: q(2 * FFN, DIM, 4),
+        w2: q(DIM, FFN, 5),
+        head: Head::Dense(q(16, DIM, 6)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: 4,
+    };
+    let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
+    let make_feat = |seed: usize| -> Vec<f32> {
+        (0..3 * DIM)
+            .map(|i| ((i * 13 + seed * 7) % 31) as f32 * 0.03 - 0.4)
+            .collect()
+    };
+
+    // Two histories of 10 verified tokens that differ ONLY in base positions 0..6
+    // (outside draft_window = 4) and match identically on positions 6..10.
+    let mut opt = options(DraftKv::Q8, head.resolve_window(None));
+    opt.confidence = 0.0;
+    let mut st_a = head.new_state(opt, 16);
+    let mut st_b = head.new_state(opt, 16);
+    for pos in 0..10 {
+        let fa = make_feat(pos);
+        let fb = if pos < 6 { make_feat(pos + 100) } else { fa.clone() };
+        head.push_rows(&mut st_a, &[100 + (pos % 8) as u32], |_| &fa, &copy_emb, Simd::Scalar)
+            .unwrap();
+        head.push_rows(&mut st_b, &[100 + (pos % 8) as u32], |_| &fb, &copy_emb, Simd::Scalar)
+            .unwrap();
+    }
+
+    let mut tree_a = DraftTree::default();
+    let mut tree_b = DraftTree::default();
+    head.draft_tree(&mut st_a, 7, 4, &copy_emb, &mut tree_a, Simd::Scalar)
+        .unwrap();
+    head.draft_tree(&mut st_b, 7, 4, &copy_emb, &mut tree_b, Simd::Scalar)
+        .unwrap();
+    assert_eq!(tree_a.len, 8);
+    assert_eq!(tree_a.tokens[1..tree_a.len], tree_b.tokens[1..tree_b.len]);
+    assert_eq!(tree_a.mask[..tree_a.len], tree_b.mask[..tree_b.len]);
+
+    // Overriding with Some(0) disables the window, so positions 0..6 now influence drafting.
+    let mut opt_unlim = options(DraftKv::Q8, head.resolve_window(Some(0)));
+    opt_unlim.confidence = 0.0;
+    assert_eq!(opt_unlim.window, 0);
 }

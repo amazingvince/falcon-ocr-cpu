@@ -74,6 +74,20 @@ pub(crate) trait Simd: Copy + Send + Sync + 'static {
     /// The calling function must enable the features required by `Self`.
     /// `p` must be valid to read eight initialized elements.
     unsafe fn load_i16(p: *const i16) -> Self::V;
+    /// Eight consecutive signed 4-bit codes packed two per byte (low nibble
+    /// first) converted exactly to `f32`.
+    ///
+    /// # Safety
+    /// The calling function must enable the features required by `Self`.
+    /// `ptr` must be valid to read four initialized bytes.
+    unsafe fn load_i4_8(ptr: *const u8) -> Self::V;
+    /// Thirty-two consecutive signed 4-bit codes packed two per byte (low
+    /// nibble first) converted to `f32` and multiplied by `scale`.
+    ///
+    /// # Safety
+    /// The calling function must enable the features required by `Self`.
+    /// `ptr` must be valid to read sixteen initialized bytes.
+    unsafe fn load_i4_32(ptr: *const u8, scale: f32) -> [Self::V; 4];
     /// Sixteen split-half 4-bit unsigned byte pairs (`byte j = q[j] | (q[j + 16] << 4)`)
     /// expanded into four 8-lane `f32` vectors (`0..8`, `8..16`, `16..24`, `24..32`).
     ///
@@ -264,6 +278,26 @@ impl Simd for Portable {
         codes.map(f32::from)
     }
     #[inline(always)]
+    unsafe fn load_i4_8(ptr: *const u8) -> Self::V {
+        let bytes = unsafe { ptr.cast::<[u8; 4]>().read_unaligned() };
+        std::array::from_fn(|i| {
+            let code = ((bytes[i / 2] << (4 - 4 * (i % 2))) as i8) >> 4;
+            f32::from(code)
+        })
+    }
+    #[inline(always)]
+    unsafe fn load_i4_32(ptr: *const u8, scale: f32) -> [Self::V; 4] {
+        let bytes = unsafe { ptr.cast::<[u8; 16]>().read_unaligned() };
+        std::array::from_fn(|chunk| {
+            let base = chunk * 8;
+            std::array::from_fn(|j| {
+                let idx = base + j;
+                let code = ((bytes[idx / 2] << (4 - 4 * (idx % 2))) as i8) >> 4;
+                f32::from(code) * scale
+            })
+        })
+    }
+    #[inline(always)]
     unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
         let b = unsafe { p.cast::<[u8; 16]>().read_unaligned() };
         [
@@ -378,6 +412,38 @@ impl Simd for Avx2 {
     unsafe fn load_i16(p: *const i16) -> Self::V {
         use std::arch::x86_64::*;
         unsafe { _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()))) }
+    }
+    #[inline(always)]
+    unsafe fn load_i4_8(ptr: *const u8) -> Self::V {
+        use std::arch::x86_64::*;
+        unsafe {
+            let raw = _mm_cvtsi32_si128(ptr.cast::<i32>().read_unaligned());
+            let hi_mask = _mm_set1_epi8(0xF0_u8 as i8);
+            let evens = _mm_and_si128(_mm_slli_epi16(raw, 4), hi_mask);
+            let odds = _mm_and_si128(raw, hi_mask);
+            let lo8 = _mm_unpacklo_epi8(evens, odds);
+            _mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_cvtepi8_epi32(lo8), 4))
+        }
+    }
+    #[inline(always)]
+    unsafe fn load_i4_32(ptr: *const u8, scale: f32) -> [Self::V; 4] {
+        use std::arch::x86_64::*;
+        unsafe {
+            let raw = _mm_loadu_si128(ptr.cast());
+            let hi_mask = _mm_set1_epi8(0xF0_u8 as i8);
+            let evens = _mm_and_si128(_mm_slli_epi16(raw, 4), hi_mask);
+            let odds = _mm_and_si128(raw, hi_mask);
+            let lo16 = _mm_unpacklo_epi8(evens, odds);
+            let hi16 = _mm_unpackhi_epi8(evens, odds);
+            let sv = _mm256_set1_ps(scale);
+            let cvt = |v: __m128i| _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_srai_epi32(_mm256_cvtepi8_epi32(v), 4)), sv);
+            [
+                cvt(lo16),
+                cvt(_mm_bsrli_si128::<8>(lo16)),
+                cvt(hi16),
+                cvt(_mm_bsrli_si128::<8>(hi16)),
+            ]
+        }
     }
     #[inline(always)]
     unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
@@ -548,6 +614,14 @@ impl Simd for Avx2Fast {
         unsafe { Avx2::load_i16(p) }
     }
     #[inline(always)]
+    unsafe fn load_i4_8(ptr: *const u8) -> Self::V {
+        unsafe { Avx2::load_i4_8(ptr) }
+    }
+    #[inline(always)]
+    unsafe fn load_i4_32(ptr: *const u8, scale: f32) -> [Self::V; 4] {
+        unsafe { Avx2::load_i4_32(ptr, scale) }
+    }
+    #[inline(always)]
     unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
         unsafe { Avx2::load_u4x32(p) }
     }
@@ -689,6 +763,46 @@ impl Simd for Neon {
                 vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide))),
                 vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide))),
             )
+        }
+    }
+    #[inline(always)]
+    unsafe fn load_i4_8(ptr: *const u8) -> Self::V {
+        use std::arch::aarch64::*;
+        unsafe {
+            let raw = vreinterpret_u8_u32(vdup_n_u32(ptr.cast::<u32>().read_unaligned()));
+            let evens = vreinterpret_s8_u8(vshl_n_u8::<4>(raw));
+            let odds = vreinterpret_s8_u8(vand_u8(raw, vdup_n_u8(0xF0)));
+            let codes = vshr_n_s8::<4>(vzip1_s8(evens, odds));
+            let wide = vmovl_s8(codes);
+            (
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide))),
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide))),
+            )
+        }
+    }
+    #[inline(always)]
+    unsafe fn load_i4_32(ptr: *const u8, scale: f32) -> [Self::V; 4] {
+        use std::arch::aarch64::*;
+        unsafe {
+            let raw = vld1q_u8(ptr);
+            let evens = vreinterpretq_s8_u8(vshlq_n_u8::<4>(raw));
+            let odds = vreinterpretq_s8_u8(vandq_u8(raw, vdupq_n_u8(0xF0)));
+            let lo16 = vshrq_n_s8::<4>(vzip1q_s8(evens, odds));
+            let hi16 = vshrq_n_s8::<4>(vzip2q_s8(evens, odds));
+            let sv = vdupq_n_f32(scale);
+            let half = |bytes8: int8x8_t| -> Self::V {
+                let wide = vmovl_s8(bytes8);
+                (
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(wide))), sv),
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(wide))), sv),
+                )
+            };
+            [
+                half(vget_low_s8(lo16)),
+                half(vget_high_s8(lo16)),
+                half(vget_low_s8(hi16)),
+                half(vget_high_s8(hi16)),
+            ]
         }
     }
     #[inline(always)]

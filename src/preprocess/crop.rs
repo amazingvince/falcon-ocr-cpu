@@ -276,4 +276,25 @@ mod tests {
             (34 * 34, 50 * 62)
         );
     }
+
+    #[test]
+    fn cropped_preparation_forwards_scan_safe_pruning() {
+        // Gray-shaded page with sparse ink blocks separated by a wide blank interior.
+        let mut img = RgbImage::from_fn(512, 512, |x, y| {
+            let v = (204u32.saturating_sub((x.abs_diff(256) + y.abs_diff(256)) / 16)) as u8;
+            image::Rgb([v, v, v])
+        });
+        for y in 160..200u32 {
+            for x in 160..352u32 {
+                if (x + y) % 3 == 0 {
+                    img.put_pixel(x, y, image::Rgb([30, 30, 30]));
+                }
+            }
+        }
+        let prepared = prepare_first_cropped_pruned(&img, Some(24), Some(BlankPatchPrune::ScanSafe)).unwrap();
+        assert!(prepared.crop.is_some());
+        assert!(prepared.pruned_patches.is_some());
+        let unpruned = prepare_first_cropped_pruned(&img, None, Some(BlankPatchPrune::ScanSafe)).unwrap();
+        assert!(unpruned.pruned_patches.unwrap() > 0);
+    }
 }

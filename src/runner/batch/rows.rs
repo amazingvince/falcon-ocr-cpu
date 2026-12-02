@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::{
     super::{
-        DecodeTeam, Decoder, OcrResult, Prefilled, Runner, Timings,
+        DecodeTeam, Decoder, FinishReason, OcrResult, Prefilled, Runner, Timings,
         cohort::{BatchInput, Planned, PreparedPage},
         generate::{Generation, Page},
         select_with_margin, validate_prepared_bounds,
@@ -280,7 +280,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
                     crate::draft_head::DraftOptions {
                         confidence: self.runner.config.draft_confidence,
                         backoff: self.runner.config.tuning.draft_backoff,
-                        window: self.runner.config.tuning.draft_window,
+                        window: h.resolve_window(self.runner.config.tuning.draft_window),
                         kv: self.runner.config.tuning.draft_kv,
                         path_gate: self.runner.config.tuning.draft_path_gate,
                     },
@@ -344,6 +344,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms
         };
         timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        let low_margin_digits = row.generation.recorded_low_margin_digits();
         let mut result = self.runner.finish_result(Page {
             tokens: row.generation.tokens,
             reason: row.generation.reason,
@@ -354,6 +355,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             input_tokens: row.input_tokens,
             teacher_forced: false,
             budget_clamped: row.budget_clamped,
+            low_margin_digits,
             timings,
         })?;
         if let Some((route, _)) = row.route {
@@ -547,7 +549,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             for (p, &page) in pages.iter().enumerate() {
                 let row = self.rows[page].as_mut().context("a decoding page has a row")?;
                 let root_token = row.generation.last();
-                let probing = row.generation.probes_margin64();
+                let probing = row.generation.probes_margin();
                 if let Some(spec) = row.spec.as_mut() {
                     if spec.tree.drafted() == 0 {
                         spec.tree.len = 1;
@@ -672,7 +674,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         let mut any_probe = false;
         for &page in pages {
             let row = self.rows[page].as_ref().context("a decoding page has a row")?;
-            let probe = row.generation.probes_margin64();
+            let probe = row.generation.probes_margin();
             self.probe_rows.push(probe);
             any_probe |= probe;
         }
@@ -745,14 +747,23 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             route.margin64 = Some(m);
         }
         // Non-blocking safety-net re-queue: when a routed, adaptively pruned,
-        // or cropped page ends on Repetition, Length, or LowConfidence, prefill
-        // its uncropped dense `CAP` image and install it back into the active
-        // batch slot so it decodes jointly alongside the remaining pages instead
-        // of stalling the batch at b=1.
+        // or cropped page ends on Repetition, Length, LowConfidence, or an
+        // adaptive structural EOS truncation, prefill its uncropped dense `CAP`
+        // image and install it back into the active batch slot so it decodes
+        // jointly alongside the remaining pages instead of stalling at b=1.
         let reason = row.generation.reason;
-        let needs_rerun = row.route.as_ref().is_some_and(|(route, capped)| {
-            capped.is_some() && super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason)
-        });
+        let needs_rerun = if let Some((route, capped)) = row.route.as_ref()
+            && capped.is_some()
+        {
+            if self.options.route_policy == RoutePolicy::Adaptive && reason == FinishReason::Eos {
+                let text = self.runner.tokenizer.decode(&row.generation.tokens)?;
+                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, &text)
+            } else {
+                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, "")
+            }
+        } else {
+            false
+        };
         if needs_rerun && let Some((mut route, Some(capped))) = row.route.take() {
             let decode_ms = row
                 .decoding
@@ -860,6 +871,7 @@ impl Runner {
         // under the adaptive policy when a dense 1536 fallback is ready.
         generation.set_early_routed_stop(early_routed && self.repetition_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+        generation.set_probe_digits(self.probes_digits());
         let finished = generation.push_with_margin(next_token, next_margin, &self.tokenizer.stop_ids());
         if finished {
             session.retire_cache();

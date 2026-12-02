@@ -1071,3 +1071,156 @@ fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
         );
     }
 }
+
+#[test]
+fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let v15_config = include_str!("../../tests/fixtures/model-config.json");
+
+    let write_header = |name: &str, tensors: serde_json::Map<String, serde_json::Value>| {
+        let path = dir.join(name);
+        let meta = serde_json::json!({
+            "format": crate::model::PACKED_FORMAT_W4,
+            "profile": "w4-body-kv-q4r",
+            "weight_bits": "4",
+            "group_size": "32",
+            "config": v15_config,
+        });
+        let mut root = serde_json::Map::new();
+        root.insert("__metadata__".to_owned(), meta);
+        root.extend(tensors);
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(root)).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&bytes).unwrap();
+        path
+    };
+
+    let entry = |dtype: &str, shape: Vec<usize>, start: u64, end: u64| {
+        serde_json::json!({
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [start, end],
+        })
+    };
+
+    // 1. INT8 G=64 with BF16 scales (50,331,648 + 1,572,864 = 51,904,512 bytes) + BF16 head.
+    let i8_bf16 = write_header(
+        "i8-bf16.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("BF16", vec![65536, 12], 50_331_648, 50_331_648 + 1_572_864),
+            ),
+            (
+                "output.weight".to_owned(),
+                entry("BF16", vec![65536, 768], 51_904_512, 51_904_512 + 100_663_296),
+            ),
+        ]),
+    );
+    let report = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&i8_bf16),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    let resolved = report.plan.unwrap();
+    assert_eq!(resolved.bytes.embedding_bytes, Some(51_904_512));
+    assert_eq!(resolved.bytes.head_per_token, 53_477_376);
+
+    // 2. INT8 G=64 with F32 scales (50,331,648 + 3,145,728 = 53,477,376 bytes).
+    let i8_f32 = write_header(
+        "i8-f32.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("F32", vec![65536, 12], 50_331_648, 50_331_648 + 3_145_728),
+            ),
+        ]),
+    );
+    let resolved_f32 = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&i8_f32),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap()
+    .plan
+    .unwrap();
+    assert_eq!(resolved_f32.bytes.embedding_bytes, Some(53_477_376));
+
+    // 3. BF16 dense embedding (100,663,296 bytes).
+    let bf16_dense = write_header(
+        "bf16.safetensors",
+        serde_json::Map::from_iter([(
+            "tok_embeddings.weight".to_owned(),
+            entry("BF16", vec![65536, 768], 0, 100_663_296),
+        )]),
+    );
+    let resolved_bf16 = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&bf16_dense),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap()
+    .plan
+    .unwrap();
+    assert_eq!(resolved_bf16.bytes.embedding_bytes, Some(100_663_296));
+
+    // 4. Conflicting or incomplete tok_embeddings in header is rejected.
+    let both = write_header(
+        "both.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.weight".to_owned(),
+                entry("BF16", vec![65536, 768], 0, 100_663_296),
+            ),
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("BF16", vec![65536, 12], 50_331_648, 51_904_512),
+            ),
+        ]),
+    );
+    assert!(
+        doctor(
+            &ModelRequest {
+                model_dir: dir,
+                model_file: Some(&both),
+                ..Default::default()
+            },
+            &RunnerConfig::default(),
+            false,
+            false,
+        )
+        .is_err()
+    );
+}

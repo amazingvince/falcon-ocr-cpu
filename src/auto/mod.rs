@@ -889,6 +889,9 @@ pub struct ByteBudget {
     pub head_per_token: usize,
     /// KV cache bytes per cached position, summed over layers.
     pub kv_per_position: usize,
+    /// Total `tok_embeddings` payload bytes (`qweight` + `scales`, BF16, or FP32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_bytes: Option<usize>,
 }
 
 /// The plan a runner executes for a host, config and model.
@@ -989,6 +992,9 @@ impl Resolved {
                 let mut budget = byte_budget(&facts.config, profile, config.head, facts.output_bf16);
                 if let Some(overlay) = facts.qat_overlay {
                     budget.weights_per_token = overlay.body_bytes;
+                    if let Some(embedding_bytes) = overlay.embedding_bytes {
+                        budget.embedding_bytes = Some(embedding_bytes);
+                    }
                 }
                 if profile.kv == Kv::Q4Rot {
                     budget.kv_per_position +=
@@ -1059,6 +1065,7 @@ fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, output_bf16: b
         weights_per_token,
         head_per_token,
         kv_per_position: c.n_layers * c.n_kv_heads * record,
+        embedding_bytes: Some(head_params * 4),
     }
 }
 

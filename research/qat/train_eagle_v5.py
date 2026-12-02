@@ -49,6 +49,7 @@ import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as sp  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
+import research.qat.train_qat_v51_longctx as v51  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
 from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, gated_speedups, q8_prefix_row, rope  # noqa: E402
 
@@ -58,6 +59,7 @@ FORMAT_V2 = "falcon-ocr-draft-head-v2"
 V5_DRAFT_VIEWS = tuple(v4.V4_NAMES)
 V5_DRAFT_PROBS = (0.18, 0.10, 0.20, 0.12, 0.22, 0.10, 0.08)
 VAL_VIEWS = v4.VAL_VIEWS
+LONG_VAL_VIEWS = v51.LONG_VAL_VIEWS
 
 
 def pool_visual_tokens_exact(img_feats: torch.Tensor, max_tokens: int) -> torch.Tensor:
@@ -172,16 +174,20 @@ class EagleLabHead(nn.Module):
         num_layers: int = 1,
         vis_mode: str = "none",
         vis_tokens: int = 128,
+        draft_window: int = 0,
     ):
         super().__init__()
         if vis_mode not in ("none", "prefix", "xattn"):
             raise ValueError(f"unsupported vis_mode: {vis_mode}")
         if num_layers < 1:
             raise ValueError("num_layers must be >= 1")
+        if draft_window < 0:
+            raise ValueError("draft_window must be >= 0")
         self.feature_layers = tuple(feature_layers)
         self.num_layers = num_layers
         self.vis_mode = vis_mode
         self.vis_tokens = vis_tokens if vis_mode != "none" else 0
+        self.draft_window = int(draft_window)
         self.register_buffer("vocab_ids", vocab_ids.long(), persistent=True)
         self.embedding = nn.Embedding.from_pretrained(embedding.float(), freeze=True)
         self.fc = nn.Linear(len(self.feature_layers) * DIM, DIM, bias=False)
@@ -277,6 +283,7 @@ def unroll_v5(
     *,
     q8_prefix: bool = True,
     self_feed: bool = False,
+    draft_window: int | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Deployment-exact V5 EAGLE-3 training-time-test unroll with target-aligned
     chain tokens and optional self-feed rollout at steps `j >= 2`.
@@ -285,12 +292,17 @@ def unroll_v5(
     teacher-forced target KV history). Unrolled chain steps `j >= 2` feed either
     `chain_tokens` (target-aligned `s_arg` when `chain_tokens` is provided) or,
     when `self_feed=True`, the drafter's own detached greedy token from step `j-1`.
+    When `draft_window > 0`, verified base attention is masked to the newest
+    `draft_window` base positions (`pos_k >= pos_q + 1 - draft_window`), matching
+    Rust `bases.saturating_sub(window)`, while always attending to all in-flight
+    draft chain tokens.
     """
     device = text_feats.device
     end = start + width
     window = torch.arange(start, end, device=device)
     base_pos = torch.arange(end, device=device)
     chain_src = chain_tokens if chain_tokens is not None else base_tokens
+    eff_window = model.draft_window if draft_window is None else int(draft_window)
 
     vis_kv = model.compute_vis_kv(img_feats, q8_prefix=q8_prefix)
     use_vis_prefix = (model.vis_mode == "prefix") and (vis_kv is not None)
@@ -306,10 +318,15 @@ def unroll_v5(
     first_step_q: list[torch.Tensor] = []
     first_step_in_h: list[torch.Tensor] = []
 
-    if end > 0 and use_vis_prefix:
+    if end > 0 and (use_vis_prefix or eff_window > 0):
         causal_base = torch.tril(torch.ones((end, end), dtype=torch.bool, device=device))
-        vis_vis = torch.ones((end, n_vis), dtype=torch.bool, device=device)
-        base_mask = torch.cat([vis_vis, causal_base], dim=1)
+        if eff_window > 0:
+            causal_base = causal_base & (base_pos[None, :] >= (base_pos[:, None] + 1 - eff_window))
+        if use_vis_prefix:
+            vis_vis = torch.ones((end, n_vis), dtype=torch.bool, device=device)
+            base_mask = torch.cat([vis_vis, causal_base], dim=1)
+        else:
+            base_mask = causal_base
     else:
         base_mask = None
 
@@ -331,15 +348,18 @@ def unroll_v5(
         first_step_in_h.append(cur_base_h[start:end])
 
         if li + 1 < model.num_layers:
-            if li == 0 and use_vis_prefix:
-                attn_b = blk.attend(q_b, base_keys[li], base_vals[li], base_mask, is_causal=False)
+            if (li == 0 and use_vis_prefix) or base_mask is not None:
+                m_b = base_mask if (li == 0 or not use_vis_prefix) else base_mask[:, n_vis:]
+                attn_b = blk.attend(q_b, base_keys[li], base_vals[li], m_b, is_causal=False)
             else:
                 attn_b = blk.attend(q_b, base_keys[li], base_vals[li], None, is_causal=True)
             cur_base_h = blk.finish(cur_base_h, attn_b, xattn_kv if li == 0 else None)
 
     chain_keys: list[list[torch.Tensor]] = [[base_keys[li]] for li in range(model.num_layers)]
     chain_vals: list[list[torch.Tensor]] = [[base_vals[li]] for li in range(model.num_layers)]
-    base_vis_text = torch.arange(end, device=device)[None, :] <= window[:, None]
+    base_vis_text = base_pos[None, :] <= window[:, None]
+    if eff_window > 0:
+        base_vis_text = base_vis_text & (base_pos[None, :] >= (window[:, None] + 1 - eff_window))
     if use_vis_prefix:
         base_vis_l0 = torch.cat([torch.ones((width, n_vis), dtype=torch.bool, device=device), base_vis_text], dim=1)
     else:
@@ -492,6 +512,7 @@ class LabDraftQAT(nn.Module):
             steps,
             q8_prefix=True,
             self_feed=self_feed,
+            draft_window=self.draft.draft_window,
         )
 
     def quantized_forward(self, *args, **kwargs):
@@ -583,13 +604,26 @@ def load_frozen_student_overlay(
     model_dir: pathlib.Path,
     overlay_path: pathlib.Path,
     device: torch.device,
+    master_path: pathlib.Path | None = None,
 ):
-    """Load frozen bit-exact V2 / V3 / V4 / V5 mixed W4/W8 student overlay onto `device`."""
+    """Load frozen bit-exact V2 / V3 / V4 / V5 / V5.1 mixed W4/W8 student overlay onto `device`."""
     mod = tq.import_falcon_module(model_dir)
     config = mod.FalconOCRConfig.from_json_file(str(model_dir / "config.json"))
     src = load_file(str(model_dir / "model.safetensors"))
     s_model = mod.FalconOCRForCausalLM(config)
     s_model.load_state_dict(src, strict=True, assign=True)
+    if master_path is not None:
+        master_ov = load_file(str(master_path))
+        with torch.no_grad():
+            if "img_projector.weight" in master_ov:
+                s_model.img_projector.weight.copy_(master_ov["img_projector.weight"].float())
+            if "norm.weight" in master_ov:
+                s_model.norm.weight.copy_(master_ov["norm.weight"].float())
+            for i in range(config.n_layers):
+                sinks_k = f"layers.{i}.attention.sinks"
+                if sinks_k in master_ov:
+                    s_model.layers[str(i)].attention.sinks.copy_(master_ov[sinks_k].float())
+        del master_ov
     with safe_open(str(overlay_path), framework="pt") as ckpt:
         meta = ckpt.metadata() or {}
     kv_q8_layers = {int(x) for x in meta.get("kv_q8_layers", "").split(",") if x.strip()}
@@ -639,7 +673,8 @@ def load_frozen_student_overlay(
     s_model.eval()
     rot_mats = tq.build_kv_rotation_matrices(device)
     wrapper = v2.QATFalconV2(s_model, mod, set(), kv_q8_layers, rot_mats, is_teacher=False).eval()
-    print(f"[eagle-v5] loaded exact overlay {overlay_path.name} ({n_w8} W8, {n_w4} W4, kv_q8={sorted(kv_q8_layers)})", flush=True)
+    master_info = f", master={master_path.name}" if master_path is not None else ""
+    print(f"[eagle-v5] loaded exact overlay {overlay_path.name} ({n_w8} W8, {n_w4} W4, kv_q8={sorted(kv_q8_layers)}{master_info})", flush=True)
     return mod, config, wrapper
 
 
@@ -721,8 +756,9 @@ def evaluate_v5(
     device: torch.device,
     *,
     confidence: float = 0.45,
+    tail_start: int | None = None,
 ) -> dict:
-    """Deployment-exact W4G32-Asym + Q8-KV evaluation across all 5 adaptive validation views."""
+    """Deployment-exact W4G32-Asym + Q8-KV evaluation across adaptive or long-context validation views."""
     eval_draft = copy.deepcopy(draft, {id(draft.embedding): draft.embedding}).eval()
     for layer in eval_draft.modules():
         if isinstance(layer, nn.Linear):
@@ -730,6 +766,7 @@ def evaluate_v5(
 
     by_view: dict[str, dict] = {}
     all_runs, all_confs, all_hits = [], [], []
+    tail_runs, tail_confs, tail_hits = [], [], []
     correct = torch.zeros(steps)
     counted = torch.zeros(steps)
     in_vocab = 0
@@ -739,6 +776,10 @@ def evaluate_v5(
 
     with torch.autocast(device.type, enabled=False):
         for view, text_feats, img_feats, y_orig, s_arg in val_cache:
+            text_feats = text_feats.to(device, non_blocking=True)
+            img_feats = img_feats.to(device, non_blocking=True) if img_feats is not None else None
+            y_orig = y_orig.to(device, non_blocking=True)
+            s_arg = s_arg.to(device, non_blocking=True)
             n = y_orig.shape[0]
             if n < 8:
                 continue
@@ -784,6 +825,10 @@ def evaluate_v5(
             all_runs.append(vr)
             all_confs.append(vc)
             all_hits.append(vh)
+            if tail_start is not None and vr.shape[0] > tail_start:
+                tail_runs.append(vr[tail_start:])
+                tail_confs.append(vc[tail_start:])
+                tail_hits.append(vh[tail_start:])
             bucket = by_view.setdefault(view, {"runs": [], "confs": [], "hits": []})
             bucket["runs"].append(vr)
             bucket["confs"].append(vc)
@@ -805,13 +850,21 @@ def evaluate_v5(
         vc = torch.cat(b["confs"])
         vh = torch.cat(b["hits"])
         vp = (vc >= confidence).int().cumprod(1)
-        per_view[v] = {
+        pv = {
             "mean_accept": round(float(vr.mean().item()), 4),
             "verified_045": round(float((vp * vh).sum(1).float().mean().item()), 4),
             "proposed_045": round(float(vp.sum(1).float().mean().item()), 4),
         }
+        if tail_start is not None and any(r.shape[0] > tail_start for r in b["runs"]):
+            t_vr = torch.cat([r[tail_start:] for r in b["runs"] if r.shape[0] > tail_start])
+            t_vc = torch.cat([c[tail_start:] for c in b["confs"] if c.shape[0] > tail_start])
+            t_vh = torch.cat([h[tail_start:] for h in b["hits"] if h.shape[0] > tail_start])
+            t_vp = (t_vc >= confidence).int().cumprod(1)
+            pv["tail_2k_ver_045"] = round(float((t_vp * t_vh).sum(1).float().mean().item()), 4)
+            pv["tail_2k_mean_accept"] = round(float(t_vr.mean().item()), 4)
+        per_view[v] = pv
 
-    return {
+    out = {
         "mean_accept": round(float(runs.mean().item()), 4),
         "verified_045": round(ver_045, 4),
         "proposed_045": round(prop_045, 4),
@@ -821,6 +874,20 @@ def evaluate_v5(
         "per_view": per_view,
         "gated": gated,
     }
+    if tail_start is not None:
+        if tail_runs:
+            tr = torch.cat(tail_runs)
+            tc = torch.cat(tail_confs)
+            th = torch.cat(tail_hits)
+            tp = (tc >= confidence).int().cumprod(1)
+            out["tail_2k_ver_045"] = round(float((tp * th).sum(1).float().mean().item()), 4)
+            out["tail_2k_mean_accept"] = round(float(tr.mean().item()), 4)
+            out["tail_2k_tokens"] = int(tr.numel())
+        else:
+            out["tail_2k_ver_045"] = 0.0
+            out["tail_2k_mean_accept"] = 0.0
+            out["tail_2k_tokens"] = 0
+    return out
 
 
 def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_meta: dict[str, str]):
@@ -865,6 +932,7 @@ def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_met
         "rope_theta": "10000",
         "norm_eps": "1e-5",
         "draft_vocab": str(len(state["vocab_ids"])),
+        "draft_window": str(draft.draft_window),
         "image": "false" if draft.vis_mode == "none" else "pooled",
         "trainable_params": str(n_params),
         "est_w4_mb": f"{w4_bytes_est / (1024 * 1024):.2f}",
@@ -883,9 +951,13 @@ def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_met
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
+    p.add_argument("--master", type=pathlib.Path, default=None, help="Optional FP32 master student checkpoint for img_projector, norm, and sinks")
     p.add_argument("--overlay", type=pathlib.Path, required=True, help="Bit-exact W4/W8 target overlay safetensors")
     p.add_argument("--init-safetensors", type=pathlib.Path, required=True, help="Warm-start draft-head.safetensors")
     p.add_argument("--index", type=pathlib.Path, required=True, help="JSONL training index")
+    p.add_argument("--long-val-json", type=pathlib.Path, default=None, help="Optional long-context validation JSON/JSONL (evaluated at 1536 and 1280-safe)")
+    p.add_argument("--exclude-json", type=pathlib.Path, default=None, help="Optional JSON/JSONL of page IDs to exclude from training")
+    p.add_argument("--longctx-upsample", action="store_true", help="Use V5.1 long-context sampling weights (3.5x >2k, 8x >3k, 16x >4k)")
     p.add_argument("--run", type=pathlib.Path, required=True)
     p.add_argument("--layers", type=str, default="2,11,19", help="Target feature layers (e.g. '2,11,19' or '2,11,19,21')")
     p.add_argument("--num-layers", type=int, default=1, help="Number of stacked EAGLE-3 decoder blocks")
@@ -897,6 +969,7 @@ def main():
     p.add_argument("--steps", type=int, default=7)
     p.add_argument("--step-decay", type=float, default=0.85)
     p.add_argument("--window", type=int, default=384)
+    p.add_argument("--draft-window", type=int, default=0, help="Sliding window over verified base KV positions (0 = unlimited)")
     p.add_argument("--windows-per-page", type=int, default=3)
     p.add_argument("--accum", type=int, default=8)
     p.add_argument("--lr", type=float, default=3.5e-5)
@@ -917,6 +990,7 @@ def main():
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = torch.device("cuda")
+    assert "5090" in torch.cuda.get_device_name(0), f"Refusing non-5090 GPU: {torch.cuda.get_device_name(0)}"
     torch.set_float32_matmul_precision("highest")
     torch._inductor.config.triton.cudagraphs = False
 
@@ -924,7 +998,7 @@ def main():
     need_img_feats = args.vis_mode != "none"
 
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir.resolve()), local_files_only=True, trust_remote_code=True)
-    mod, config, student = load_frozen_student_overlay(args.model_dir, args.overlay, device)
+    mod, config, student = load_frozen_student_overlay(args.model_dir, args.overlay, device, master_path=args.master)
 
     with safe_open(str(args.init_safetensors), framework="pt") as f:
         init_state = {k: f.get_tensor(k) for k in f.keys()}
@@ -942,6 +1016,7 @@ def main():
         num_layers=args.num_layers,
         vis_mode=args.vis_mode,
         vis_tokens=args.vis_tokens,
+        draft_window=args.draft_window,
     ).to(device)
     draft.warm_start_from_v1(init_state, target_layers=student.model.layers)
     del init_state
@@ -955,47 +1030,97 @@ def main():
     print(
         f"[eagle-v5] run={args.run} layers={feature_layers} num_layers={args.num_layers} "
         f"vis={args.vis_mode}({args.vis_tokens}) params={n_trainable/1e6:.2f}M est_w4={w4_mb:.2f}MB "
-        f"steps={args.steps} decay={args.step_decay} lr={args.lr} self_feed={args.self_feed_prob}",
+        f"steps={args.steps} decay={args.step_decay} lr={args.lr} self_feed={args.self_feed_prob} "
+        f"draft_window={args.draft_window}",
         flush=True,
     )
 
+    exclude_ids: set[str] = set()
+    if args.exclude_json is not None:
+        exclude_ids.update(str(r["id"]) for r in v51.load_long_val_records(args.exclude_json))
+    long_val_records: list[dict] = []
+    if args.long_val_json is not None:
+        long_val_records = v51.load_long_val_records(args.long_val_json)
+        exclude_ids.update(str(r["id"]) for r in long_val_records)
+
     records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)
     train_pool, val_base = paired_split(records, args.val_pages, seed=20261135)
-    seen_ids = set()
+    seen_ids: set[str] = set()
+    excluded_seen: set[str] = set()
     train_records = []
     for r in train_pool:
-        if r["id"] not in seen_ids:
-            seen_ids.add(r["id"])
+        rid = str(r["id"])
+        if rid in exclude_ids:
+            excluded_seen.add(rid)
+            continue
+        if rid not in seen_ids:
+            seen_ids.add(rid)
             train_records.append(r)
 
     num_mask = v4.build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
-    sample_weights, num_boosted, stress_boosted = v5.build_v5_sampling_weights(
-        train_records, num_mask, config.vocab_size
-    )
+    if args.longctx_upsample:
+        sample_weights, w_stats = v51.build_v51_sampling_weights(
+            train_records, num_mask, config.vocab_size
+        )
+        num_boosted = w_stats["num_boosted"]
+        stress_boosted = w_stats["stress_boosted"]
+        upsample_str = (
+            f", >2048={w_stats['cnt_gt_2048']}[{100*w_stats['share_gt_2048']:.1f}%]"
+            f", >3072={w_stats['cnt_gt_3072']}[{100*w_stats['share_gt_3072']:.1f}%]"
+            f", >4096={w_stats['cnt_gt_4096']}[{100*w_stats['share_gt_4096']:.1f}%]"
+        )
+    else:
+        sample_weights, num_boosted, stress_boosted = v5.build_v5_sampling_weights(
+            train_records, num_mask, config.vocab_size
+        )
+        upsample_str = ""
     n_epoch_pages = args.max_pages if args.max_pages > 0 else len(train_records)
 
+    def _build_val_cache(views_list: list[dict], max_total: int, max_gen: int, *, on_cpu: bool = False):
+        ds = AdaptiveDraftDataset(views_list, mod, config, tokenizer, max_total, max_gen)
+        cache = []
+        for i in range(len(ds)):
+            it = ds[i]
+            if it is None:
+                continue
+            tf, imf, y_orig, s_arg, _ = extract_student_features_sparse(
+                student,
+                mod,
+                it,
+                feature_layers,
+                vocab_ids_gpu,
+                output_weight,
+                device,
+                need_probs=False,
+                need_img_feats=need_img_feats,
+            )
+            if on_cpu:
+                cache.append((
+                    it["view"],
+                    tf.cpu(),
+                    imf.cpu() if imf is not None else None,
+                    y_orig.cpu(),
+                    s_arg.cpu(),
+                ))
+            else:
+                cache.append((it["view"], tf, imf, y_orig, s_arg))
+        return cache
+
     val_views = [dict(r, view=v) for r in val_base for v in VAL_VIEWS]
-    val_ds = AdaptiveDraftDataset(val_views, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens)
-    val_cache = []
-    for i in range(len(val_ds)):
-        it = val_ds[i]
-        if it is None:
-            continue
-        tf, imf, y_orig, s_arg, _ = extract_student_features_sparse(
-            student,
-            mod,
-            it,
-            feature_layers,
-            vocab_ids_gpu,
-            output_weight,
-            device,
-            need_probs=False,
-            need_img_feats=need_img_feats,
-        )
-        val_cache.append((it["view"], tf, imf, y_orig, s_arg))
+    val_cache = _build_val_cache(val_views, args.max_total_tokens, args.max_gen_tokens, on_cpu=False)
+
+    long_val_cache = []
+    if long_val_records:
+        lv_max_gen = max(args.max_gen_tokens, 6144)
+        lv_max_total = max(args.max_total_tokens, 14336)
+        long_val_views = [dict(r, view=v) for r in long_val_records for v in LONG_VAL_VIEWS]
+        long_val_cache = _build_val_cache(long_val_views, lv_max_total, lv_max_gen, on_cpu=True)
+
+    torch.cuda.empty_cache()
     print(
-        f"[eagle-v5] train_pool={len(train_records)} sample_pages={n_epoch_pages} "
-        f"(num>=0.12 2.0x: {num_boosted}, stress 1.8x: {stress_boosted}) | val_views={len(val_cache)}",
+        f"[eagle-v5] train_pool={len(train_records)} excluded={len(excluded_seen)} sample_pages={n_epoch_pages} "
+        f"(num>=0.12 2.0x: {num_boosted}, stress 1.8x: {stress_boosted}{upsample_str}) "
+        f"| val_views={len(val_cache)} | long_val_views={len(long_val_cache)}",
         flush=True,
     )
 
@@ -1007,15 +1132,48 @@ def main():
         "self_feed_prob": str(args.self_feed_prob),
         "draft_qat": "true",
     }
+    if args.master is not None:
+        meta_base["target_master"] = args.master.name
 
-    m0 = evaluate_v5(draft, val_cache, args.steps, device)
-    print(
-        f"[step    0] VAL ver@0.45={m0['verified_045']:.4f} mean_acc={m0['mean_accept']:.4f} "
-        f"acc={m0['acc']} views={m0['per_view']}",
-        flush=True,
-    )
-    with (args.run / "metrics.jsonl").open("a", encoding="utf8") as f:
-        f.write(json.dumps({"step": 0, **m0}) + "\n")
+    def _evaluate_all(cur_step: int, best_so_far: float | None = None) -> dict:
+        m = evaluate_v5(draft, val_cache, args.steps, device)
+        long_str = ""
+        if long_val_cache:
+            lm = evaluate_v5(draft, long_val_cache, args.steps, device, tail_start=2048)
+            m["long_ver_045"] = lm["verified_045"]
+            m["long_mean_accept"] = lm["mean_accept"]
+            m["tail_2k_ver_045"] = lm["tail_2k_ver_045"]
+            m["tail_2k_mean_accept"] = lm["tail_2k_mean_accept"]
+            m["tail_2k_tokens"] = lm["tail_2k_tokens"]
+            m["long_val"] = lm
+            long_str = (
+                f" || LONG long_ver@0.45={m['long_ver_045']:.4f} "
+                f"tail_2k_ver@0.45={m['tail_2k_ver_045']:.4f} "
+                f"long_mean={m['long_mean_accept']:.4f} tail_2k_mean={m['tail_2k_mean_accept']:.4f}"
+            )
+        best_tag = f" (best={best_so_far:.4f})" if best_so_far is not None else ""
+        print(
+            f"[step {cur_step:4d}] VAL ver@0.45={m['verified_045']:.4f}{best_tag} "
+            f"mean_acc={m['mean_accept']:.4f} acc={m['acc']} views={m['per_view']}{long_str}",
+            flush=True,
+        )
+        with (args.run / "metrics.jsonl").open("a", encoding="utf8") as f:
+            f.write(json.dumps({"step": cur_step, **m}) + "\n")
+        return m
+
+    def _step_meta(cur_step: int, m: dict) -> dict[str, str]:
+        out_meta = {
+            **meta_base,
+            "step": str(cur_step),
+            "verified_045": f"{m['verified_045']:.4f}",
+            "mean_accept": f"{m['mean_accept']:.4f}",
+        }
+        if "long_ver_045" in m:
+            out_meta["long_ver_045"] = f"{m['long_ver_045']:.4f}"
+            out_meta["tail_2k_ver_045"] = f"{m['tail_2k_ver_045']:.4f}"
+        return out_meta
+
+    m0 = _evaluate_all(0)
     if args.eval_only:
         (args.run / "summary.json").write_text(json.dumps(m0, indent=2), encoding="utf8")
         return
@@ -1024,7 +1182,7 @@ def main():
     export_v5_safetensors(
         draft,
         args.run / "best-draft-head.safetensors",
-        {**meta_base, "step": "0", "verified_045": f"{best_sel:.4f}"},
+        _step_meta(0, m0),
     )
 
     qat = LabDraftQAT(draft)
@@ -1075,31 +1233,20 @@ def main():
 
     def _run_eval_and_save(cur_step: int):
         nonlocal best_sel
-        m = evaluate_v5(draft, val_cache, args.steps, device)
+        m = _evaluate_all(cur_step, best_so_far=best_sel)
         sel = m["verified_045"]
-        print(
-            f"[step {cur_step:4d}] VAL ver@0.45={sel:.4f} (best={best_sel:.4f}) "
-            f"mean_acc={m['mean_accept']:.4f} acc={m['acc']} views={m['per_view']}",
-            flush=True,
-        )
-        with (args.run / "metrics.jsonl").open("a", encoding="utf8") as f:
-            f.write(json.dumps({"step": cur_step, **m}) + "\n")
+        step_meta = _step_meta(cur_step, m)
         export_v5_safetensors(
             draft,
             args.run / "last-draft-head.safetensors",
-            {**meta_base, "step": str(cur_step), "verified_045": f"{sel:.4f}"},
+            step_meta,
         )
         if sel > best_sel:
             best_sel = sel
             export_v5_safetensors(
                 draft,
                 args.run / "best-draft-head.safetensors",
-                {
-                    **meta_base,
-                    "step": str(cur_step),
-                    "verified_045": f"{sel:.4f}",
-                    "mean_accept": f"{m['mean_accept']:.4f}",
-                },
+                step_meta,
             )
             print(f"[step {cur_step:4d}] -> saved NEW BEST ({best_sel:.4f})", flush=True)
 
