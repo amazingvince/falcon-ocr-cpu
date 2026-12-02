@@ -69,6 +69,32 @@ pub(crate) fn pipeline_half(threads: usize) -> Option<usize> {
     (threads >= 3).then_some(threads / 2)
 }
 
+/// The most threads an automatic decode team takes beside a page pipeline's
+/// prefill in a `threads`-thread runner on a host with `physical_cores`
+/// physical cores and continuous `batch_size`:
+/// - below three threads (`None`), the team keeps every thread (no overlap);
+/// - for single-page pipelines (`batch_size <= 1`), [`pipeline_half`];
+/// - for batched pipelines (`batch_size >= 2`), side prefill reserves
+///   `(threads / (batch_size + 1)).clamp(2, (threads / 3).max(2))` threads,
+///   and on SMT hosts (`threads > physical_cores`) active-overlap decode also
+///   caps at `physical_cores` so spin-barrier decode workers never collide
+///   with prefill threads on the same physical core (`Rows::step` reclaims
+///   [`Tuner::unconstrained_best`] once background prefill finishes).
+pub(crate) fn pipeline_decode_cap(physical_cores: usize, threads: usize, batch_size: usize) -> Option<usize> {
+    if threads < 3 {
+        return None;
+    }
+    if batch_size <= 1 {
+        return pipeline_half(threads);
+    }
+    let min_prefill = (threads / (batch_size + 1)).clamp(2, (threads / 3).max(2));
+    let mut cap = threads.saturating_sub(min_prefill).max(1);
+    if threads > physical_cores && physical_cores >= 2 {
+        cap = cap.min(physical_cores);
+    }
+    Some(cap)
+}
+
 /// The team held in reserve for a page pipeline beside a `threads`-thread
 /// runner whose tuner has the candidates `sizes` ([`Tuner::with_reserve`]):
 /// [`pipeline_half`] when every candidate is larger.
@@ -138,6 +164,9 @@ pub(crate) struct Tuner {
     start: usize,
     steps: usize,
     chosen: Option<usize>,
+    /// Index of the fastest candidate within [`TOLERANCE`] across all measured
+    /// candidates regardless of `max`.
+    unconstrained: Option<usize>,
     report: Option<TuneReport>,
     /// `take_report` handed the report out.
     reported: bool,
@@ -159,6 +188,7 @@ impl Tuner {
             start,
             steps: 0,
             chosen: None,
+            unconstrained: None,
         }
     }
 
@@ -200,6 +230,12 @@ impl Tuner {
         self.chosen.map(|index| self.sizes[index])
     }
 
+    /// Fastest candidate team size within [`TOLERANCE`] across all measured
+    /// candidates without [`Tuner::limit`], once tuning has finished.
+    pub(crate) fn unconstrained_best(&self) -> Option<usize> {
+        self.unconstrained.map(|index| self.sizes[index])
+    }
+
     /// Record the duration of a step that ran on `sizes[index]` and decoded
     /// `rows` rows (one outside continuous batching).
     pub(crate) fn record(&mut self, index: usize, ms: f64, rows: usize) {
@@ -238,6 +274,7 @@ impl Tuner {
             self.verify_samples.insert(0, Vec::new());
             self.start += 1;
             self.chosen = None;
+            self.unconstrained = None;
             self.report = None;
             self.reported = false;
         }
@@ -264,12 +301,24 @@ impl Tuner {
         let rank_medians: Vec<f64> = ranking.iter().map(|s| median(s)).collect();
         let report_medians: Vec<f64> = step_samples.iter().map(|s| median(s)).collect();
         let best = rank_medians.iter().copied().fold(f64::INFINITY, f64::min);
+        let unconstrained = rank_medians
+            .iter()
+            .position(|&ms| ms <= best * (1.0 + TOLERANCE))
+            .unwrap_or_else(|| {
+                rank_medians
+                    .iter()
+                    .enumerate()
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap()
+                    .0
+            });
         let allowed = &rank_medians[..=self.allowed()];
         let index = allowed
             .iter()
             .position(|&ms| ms <= best * (1.0 + TOLERANCE))
             .unwrap_or_else(|| allowed.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).unwrap().0);
         self.chosen = Some(index);
+        self.unconstrained = Some(unconstrained);
         self.report = Some(TuneReport {
             candidates: self.sizes.clone(),
             median_ms: report_medians,
@@ -653,5 +702,38 @@ mod tests {
         assert_eq!(report.chosen, 12);
         assert_eq!(report.median_ms, vec![14.0, 11.1, 11.0]);
         assert_eq!(report.verify_median_ms, vec![Some(14.0), Some(11.1), Some(11.0)]);
+    }
+
+    #[test]
+    fn pipeline_decode_cap_scales_across_core_counts_and_batches() {
+        assert_eq!(pipeline_decode_cap(8, 1, 4), None);
+        assert_eq!(pipeline_decode_cap(8, 2, 4), None);
+        assert_eq!(pipeline_decode_cap(16, 16, 1), pipeline_half(16));
+        assert_eq!(pipeline_decode_cap(16, 32, 1), pipeline_half(32));
+        // Non-SMT hosts (`threads <= physical_cores`) reserve only `1/(B+1)` threads for prefill.
+        assert_eq!(pipeline_decode_cap(8, 8, 2), Some(6));
+        assert_eq!(pipeline_decode_cap(16, 16, 3), Some(12));
+        assert_eq!(pipeline_decode_cap(16, 16, 4), Some(13));
+        // SMT hosts (`threads > physical_cores`) cap active-prefill spin-barrier decode at
+        // `physical_cores` while keeping larger candidates for tail reclaim (`unconstrained_best`).
+        assert_eq!(pipeline_decode_cap(8, 16, 4), Some(8));
+        assert_eq!(pipeline_decode_cap(16, 32, 4), Some(16));
+        assert_eq!(pipeline_decode_cap(32, 64, 4), Some(32));
+    }
+
+    #[test]
+    fn unconstrained_best_recovers_fastest_candidate_despite_limit() {
+        let cost = |size: usize| match size {
+            8 => 16.0,
+            12 => 15.0,
+            16 => 14.0,
+            _ => 12.0,
+        };
+        let mut tuner = Tuner::new(vec![8, 12, 16, 24], 2);
+        assert_eq!(tuner.limit(16), Some(16));
+        assert_eq!(tuner.unconstrained_best(), None);
+        tune(&mut tuner, cost);
+        assert_eq!(tuner.chosen(), Some(16));
+        assert_eq!(tuner.unconstrained_best(), Some(24));
     }
 }

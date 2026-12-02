@@ -98,8 +98,7 @@ pub(crate) enum Screened {
         token: u32,
         /// Number of surviving screen candidates.
         candidates: usize,
-        /// Exact `L_top1 - L_top2` margin (or conservative lower bound if >64 rows
-        /// exceed `tau2`), `None` when margin probing was not requested.
+        /// Exact `L_top1 - L_top2` margin, `None` when margin probing was not requested.
         margin: Option<f32>,
     },
     /// Outside the proof's assumptions; evaluate the full FP32 head instead.
@@ -511,41 +510,58 @@ impl ScreenedHead {
 
         let mut extra = [0_u32; MARGIN_PROBE_LIMIT];
         let mut extra_len = 0_usize;
-        let mut max_excess_upper = f32::NEG_INFINITY;
         let mut overflow = false;
+        let mut l2 = second_cand_val;
         for (v, &hi) in scratch.upper.iter().enumerate() {
-            if hi <= second_cand_val {
+            if hi <= l2 {
                 continue;
             }
             let v_u32 = v as u32;
             if v_u32 == best_token || v_u32 == u_row || scratch.candidates.binary_search(&v_u32).is_ok() {
                 continue;
             }
-            max_excess_upper = max_excess_upper.max(hi);
             if extra_len < MARGIN_PROBE_LIMIT {
                 extra[extra_len] = v_u32;
                 extra_len += 1;
             } else {
-                overflow = true;
+                if !overflow {
+                    overflow = true;
+                    for &row in &extra[..extra_len] {
+                        if scratch.upper[row as usize] <= l2 {
+                            continue;
+                        }
+                        let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                        if !val.is_finite() {
+                            return fallback;
+                        }
+                        l2 = l2.max(val);
+                    }
+                }
+                if hi > l2 {
+                    let val = Self::verify_dot(x, weights, v_u32, dim, dot, &mut scratch.row_buf);
+                    if !val.is_finite() {
+                        return fallback;
+                    }
+                    l2 = l2.max(val);
+                }
             }
         }
-        let l_top2 = if overflow {
-            second_cand_val.max(max_excess_upper)
-        } else {
-            let mut l2 = second_cand_val;
+        if !overflow {
             for &row in &extra[..extra_len] {
+                if scratch.upper[row as usize] <= l2 {
+                    continue;
+                }
                 let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
                 if !val.is_finite() {
                     return fallback;
                 }
                 l2 = l2.max(val);
             }
-            l2
-        };
+        }
         Screened::Token {
             token: best_token,
             candidates: scratch.candidates.len(),
-            margin: Some((best_val - l_top2).max(0.0)),
+            margin: Some((best_val - l2).max(0.0)),
         }
     }
 
@@ -839,8 +855,8 @@ unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
     (qs, totals)
 }
 
-/// [`screen_block`] for `R` inputs: each screen row's INT8 codes are decoded
-/// once for all `R` inputs.
+/// [`screen_block`] for `R` inputs on a vocab sub-range `rows`:
+/// each screen row's INT8 codes are decoded once for all `R` inputs.
 #[inline(always)]
 unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
     inputs: &[&[f32]],
@@ -848,14 +864,15 @@ unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
     codes: &[i8],
     scales: &[f32],
     kappa: f32,
+    rows: std::ops::Range<usize>,
     upper: &mut [&mut [f32]],
-) -> [f32; MAX_ROWS] {
+    lower_max: &mut [f32],
+) {
     let dim = inputs[0].len();
     let groups = dim / GROUP;
-    let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
-    for i in 0..upper[0].len() {
-        let row_codes = &codes[i * dim..(i + 1) * dim];
-        let row_scales = &scales[i * groups..(i + 1) * groups];
+    for (local_i, i) in rows.enumerate() {
+        let row_codes = &codes[local_i * dim..(local_i + 1) * dim];
+        let row_scales = &scales[local_i * groups..(local_i + 1) * groups];
         let (qs, ss) = unsafe { screen_row_multi::<S, R>(inputs, row_codes, row_scales, norms) };
         for r in 0..R {
             let bound = kappa.mul_add(ss[r], ETA);
@@ -863,12 +880,12 @@ unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
             lower_max[r] = lower_max[r].max(qs[r] - bound);
         }
     }
-    lower_max
 }
 
-/// [`screen_block`] for several inputs: each screen row is decoded once per
-/// chunk of up to `MAX_CHUNK` inputs (4 on 16-register AVX2, 8 on 32-register
-/// AVX-512VL/NEON).
+/// [`screen_block`] for several inputs: tiles vocab rows in L1-hot strips
+/// (`VOCAB_TILE = 4`, ~3 KB) so each vocab row's INT8 codes stream from DRAM
+/// once across all `1..=12` query rows (`MAX_CHUNK = 4` on 16-register AVX2
+/// and NEON).
 #[inline(always)]
 unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
     inputs: &[&[f32]],
@@ -878,87 +895,114 @@ unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
+    const VOCAB_TILE: usize = 4;
     let n = inputs.len();
+    let dim = inputs[0].len();
+    let groups = dim / GROUP;
+    let vocab_len = upper[0].len();
     let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
-    let mut r = 0;
-    while r < n {
-        let rem = (n - r).min(MAX_CHUNK);
-        let chunk_lower = unsafe {
-            match rem {
-                1 => screen_block_n::<S, 1>(
-                    &inputs[r..r + 1],
-                    &norms[r..r + 1],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 1],
-                ),
-                2 => screen_block_n::<S, 2>(
-                    &inputs[r..r + 2],
-                    &norms[r..r + 2],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 2],
-                ),
-                3 => screen_block_n::<S, 3>(
-                    &inputs[r..r + 3],
-                    &norms[r..r + 3],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 3],
-                ),
-                4 => screen_block_n::<S, 4>(
-                    &inputs[r..r + 4],
-                    &norms[r..r + 4],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 4],
-                ),
-                5 => screen_block_n::<S, 5>(
-                    &inputs[r..r + 5],
-                    &norms[r..r + 5],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 5],
-                ),
-                6 => screen_block_n::<S, 6>(
-                    &inputs[r..r + 6],
-                    &norms[r..r + 6],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 6],
-                ),
-                7 => screen_block_n::<S, 7>(
-                    &inputs[r..r + 7],
-                    &norms[r..r + 7],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 7],
-                ),
-                _ => screen_block_n::<S, 8>(
-                    &inputs[r..r + 8],
-                    &norms[r..r + 8],
-                    codes,
-                    scales,
-                    kappa,
-                    &mut upper[r..r + 8],
-                ),
+    let mut i0 = 0;
+    while i0 < vocab_len {
+        let tile_len = (vocab_len - i0).min(VOCAB_TILE);
+        let tile_codes = &codes[i0 * dim..(i0 + tile_len) * dim];
+        let tile_scales = &scales[i0 * groups..(i0 + tile_len) * groups];
+        let mut r = 0;
+        while r < n {
+            let rem = (n - r).min(MAX_CHUNK);
+            let rows = i0..i0 + tile_len;
+            unsafe {
+                match rem {
+                    1 => screen_block_n::<S, 1>(
+                        &inputs[r..r + 1],
+                        &norms[r..r + 1],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 1],
+                        &mut lower_max[r..r + 1],
+                    ),
+                    2 => screen_block_n::<S, 2>(
+                        &inputs[r..r + 2],
+                        &norms[r..r + 2],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 2],
+                        &mut lower_max[r..r + 2],
+                    ),
+                    3 => screen_block_n::<S, 3>(
+                        &inputs[r..r + 3],
+                        &norms[r..r + 3],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 3],
+                        &mut lower_max[r..r + 3],
+                    ),
+                    4 => screen_block_n::<S, 4>(
+                        &inputs[r..r + 4],
+                        &norms[r..r + 4],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 4],
+                        &mut lower_max[r..r + 4],
+                    ),
+                    5 => screen_block_n::<S, 5>(
+                        &inputs[r..r + 5],
+                        &norms[r..r + 5],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 5],
+                        &mut lower_max[r..r + 5],
+                    ),
+                    6 => screen_block_n::<S, 6>(
+                        &inputs[r..r + 6],
+                        &norms[r..r + 6],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 6],
+                        &mut lower_max[r..r + 6],
+                    ),
+                    7 => screen_block_n::<S, 7>(
+                        &inputs[r..r + 7],
+                        &norms[r..r + 7],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 7],
+                        &mut lower_max[r..r + 7],
+                    ),
+                    _ => screen_block_n::<S, 8>(
+                        &inputs[r..r + 8],
+                        &norms[r..r + 8],
+                        tile_codes,
+                        tile_scales,
+                        kappa,
+                        rows,
+                        &mut upper[r..r + 8],
+                        &mut lower_max[r..r + 8],
+                    ),
+                }
             }
-        };
-        lower_max[r..r + rem].copy_from_slice(&chunk_lower[..rem]);
-        r += rem;
+            r += rem;
+        }
+        i0 += tile_len;
     }
     lower_max
 }
 
-/// 16-lane AVX-512F one-pass screen for `R` in `1..=8`: decodes each 16-code
-/// chunk once and feeds all `R` rows in lockstep using `R <= 8` ZMM
+/// 16-lane AVX-512F one-pass screen for `R` in `1..=12`: decodes each 16-code
+/// chunk once and feeds all `R` rows in lockstep using `R <= 12` ZMM
 /// accumulators (zero spills). Per row, the FMA sequence is identical for all
 /// `R`, so `select_rows` matches single-row `select` bit for bit.
 #[cfg(target_arch = "x86_64")]
@@ -1022,7 +1066,7 @@ unsafe fn screen_block_rows_avx512(
     let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
     let mut r = 0;
     while r < n {
-        let chunk = (n - r).min(8);
+        let chunk = (n - r).min(MAX_ROWS);
         let chunk_lower = unsafe {
             match chunk {
                 1 => screen_block_avx512_n::<1>(
@@ -1081,13 +1125,45 @@ unsafe fn screen_block_rows_avx512(
                     kappa,
                     &mut upper[r..r + 7],
                 ),
-                _ => screen_block_avx512_n::<8>(
+                8 => screen_block_avx512_n::<8>(
                     &inputs[r..r + 8],
                     &norms[r..r + 8],
                     codes,
                     scales,
                     kappa,
                     &mut upper[r..r + 8],
+                ),
+                9 => screen_block_avx512_n::<9>(
+                    &inputs[r..r + 9],
+                    &norms[r..r + 9],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 9],
+                ),
+                10 => screen_block_avx512_n::<10>(
+                    &inputs[r..r + 10],
+                    &norms[r..r + 10],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 10],
+                ),
+                11 => screen_block_avx512_n::<11>(
+                    &inputs[r..r + 11],
+                    &norms[r..r + 11],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 11],
+                ),
+                _ => screen_block_avx512_n::<12>(
+                    &inputs[r..r + 12],
+                    &norms[r..r + 12],
+                    codes,
+                    scales,
+                    kappa,
+                    &mut upper[r..r + 12],
                 ),
             }
         };
@@ -1690,5 +1766,110 @@ mod tests {
                 .install(|| ScreenedHead::build_bf16(&bad_bf16, vocab, dim))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
+        // Construct a head where row 0 is the unique candidate, row 200 has the
+        // highest non-candidate upper bound u_star, and >64 rows (2..150) exceed
+        // L_{u_star} in upper bound, with row 100 holding the true L_top2.
+        let (vocab, dim) = (300usize, 256usize);
+        let mut head = vec![0.0_f32; vocab * dim];
+        head[0..dim].fill(1.0); // L_0 = 256.0
+        for row in 2..150usize {
+            let r = &mut head[row * dim..(row + 1) * dim];
+            r[0] = 20.0;
+            r[1] = -20.0;
+            r[2..dim].fill(if row == 100 { 233.5 / 254.0 } else { 229.0 / 254.0 });
+        }
+        head[200 * dim..201 * dim].fill(232.0 / 256.0);
+        head[200 * dim] = 24.0;
+        head[200 * dim + 1] = -24.0 + 2.0 * (232.0 / 256.0);
+
+        let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
+        let x = vec![1.0_f32; dim];
+        let xs: Vec<f32> = (0..MAX_ROWS).flat_map(|_| x.iter().copied()).collect();
+
+        let mut isas = backends();
+        #[cfg(target_arch = "x86_64")]
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("avx512f")
+        {
+            isas.push(Simd::Auto);
+        }
+
+        for simd in isas {
+            let dot = dot_kernel(simd.resolved());
+            let (exp_tok, exp_margin) = full_top2_margin(&x, &head, dim, dot);
+            assert_eq!(exp_tok, 0);
+
+            let mut scratch = HeadScratch::default();
+            scratch.reserve(&screened);
+            assert!(screened.prepare(&x, &mut scratch));
+            let isa = ScreenIsa::for_simd(simd);
+            let lower = unsafe {
+                screen_block_dispatch(
+                    isa,
+                    &x,
+                    &screened.codes,
+                    &screened.scales,
+                    &scratch.norms,
+                    screened.kappa,
+                    &mut scratch.upper,
+                )
+            };
+            scratch.lower_max[0] = lower;
+            // Confirm this fixture triggers >64 non-candidate margin probes above L_200.
+            let tau = lower;
+            let cand_count = scratch.upper.iter().filter(|&&hi| hi >= tau).count();
+            assert_eq!(cand_count, 1, "expected unique candidate for {simd:?}");
+            let u_val = dot(&x, &head[200 * dim..201 * dim]);
+            let excess = scratch.upper.iter().skip(1).filter(|&&hi| hi > u_val).count();
+            assert!(excess > 64, "expected >64 excess rows, got {excess}");
+
+            match screened.select_probed(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
+                Screened::Token {
+                    token,
+                    candidates,
+                    margin,
+                } => {
+                    assert_eq!(token, 0);
+                    assert_eq!(candidates, 1);
+                    assert_eq!(
+                        margin.expect("probed margin").to_bits(),
+                        exp_margin.to_bits(),
+                        "select_probed overflow margin mismatch for {simd:?}"
+                    );
+                }
+                Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?}"),
+            }
+
+            let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
+            let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+            screened.select_rows_probed(
+                &xs,
+                MAX_ROWS,
+                (1u16 << MAX_ROWS) - 1,
+                HeadWeights::F32(&head),
+                simd,
+                dot,
+                &mut batch_scratch,
+                &mut out,
+            );
+            for (r, res) in out.iter().enumerate() {
+                match *res {
+                    Screened::Token { token, margin, .. } => {
+                        assert_eq!(token, 0);
+                        assert_eq!(
+                            margin.unwrap().to_bits(),
+                            exp_margin.to_bits(),
+                            "select_rows_probed row {r} margin mismatch for {simd:?}"
+                        );
+                    }
+                    Screened::Fallback { .. } => panic!("unexpected batch fallback {simd:?} row {r}"),
+                }
+            }
+        }
     }
 }

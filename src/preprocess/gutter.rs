@@ -186,6 +186,52 @@ pub fn plan_gutter_zones(image: &RgbImage, line_height_px_at_cap: f64, config: &
     Vec::new()
 }
 
+/// Return `true` when a dense, multi-column full page has tiny text that
+/// benefits from sub-page column tiling.
+///
+/// Triggers when `width >= 900`, `height >= 900`, `col_gutter_valleys >= 2.0`,
+/// `0.0 < line_height_px < 12.5`, and `ink_ratio >= 0.055`.
+pub fn should_tile_multicol_page(
+    width: u32,
+    height: u32,
+    col_gutter_valleys: f64,
+    line_height_px: f64,
+    ink_ratio: f64,
+) -> bool {
+    width >= 900
+        && height >= 900
+        && col_gutter_valleys.is_finite()
+        && col_gutter_valleys >= 2.0
+        && line_height_px.is_finite()
+        && line_height_px > 0.0
+        && line_height_px < 12.5
+        && ink_ratio.is_finite()
+        && ink_ratio >= 0.055
+}
+
+/// Conservative lower bound on expected non-whitespace characters for dense
+/// multi-line text pages so silent early-`Eos` column or half-page drops can
+/// be flagged without false positives on slides, diagrams, or sparse pages.
+///
+/// Returns `0` unless `lines >= 28.0`, `row_coverage >= 0.42`,
+/// `ink_ratio >= 0.055`, and `width.min(height) >= 700`.
+pub fn expected_min_non_ws_chars(width: u32, height: u32, ink_ratio: f64, lines: f64, row_coverage: f64) -> usize {
+    if !ink_ratio.is_finite() || !lines.is_finite() || !row_coverage.is_finite() {
+        return 0;
+    }
+    if !(lines >= 28.0 && row_coverage >= 0.42 && ink_ratio >= 0.055 && width.min(height) >= 700) {
+        return 0;
+    }
+    let eff_ink = ink_ratio.min(0.115);
+    let ink_pixels = (width as f64) * (height as f64) * eff_ink;
+    let line_factor = ((lines - 28.0) / 27.0).clamp(0.0, 1.35);
+    let cov_factor = ((row_coverage - 0.42) / 0.23).clamp(0.0, 1.25);
+    let ink_factor = ((ink_ratio - 0.055) / 0.045).clamp(0.0, 1.25);
+    let dense_score = (line_factor * cov_factor * ink_factor).clamp(0.0, 1.05);
+    let chars_per_ink_px = 0.006 + 0.034 * dense_score;
+    (ink_pixels * chars_per_ink_px).floor() as usize
+}
+
 /// Materialize sub-page [`RgbImage`] tiles for a planned slice of [`Crop`] rectangles.
 pub fn crop_tiles(image: &RgbImage, tiles: &[Crop]) -> Vec<RgbImage> {
     let (img_w, img_h) = image.dimensions();
@@ -814,5 +860,47 @@ mod tests {
 
         let tiny = RgbImage::from_pixel(400, 800, image::Rgb([250, 250, 250]));
         assert!(plan_gutter_tiles(&tiny, 7.5, &cfg).is_empty());
+    }
+
+    #[test]
+    fn should_tile_multicol_page_gates_on_size_gutters_line_height_and_ink() {
+        assert!(should_tile_multicol_page(1200, 1500, 2.0, 9.0, 0.06));
+        assert!(should_tile_multicol_page(900, 900, 3.5, 12.4, 0.055));
+        // Reject too small, too few gutters, legible/non-positive line height, sparse ink, or NaN.
+        assert!(!should_tile_multicol_page(899, 1500, 2.5, 9.0, 0.08));
+        assert!(!should_tile_multicol_page(1200, 899, 2.5, 9.0, 0.08));
+        assert!(!should_tile_multicol_page(1200, 1500, 1.9, 9.0, 0.08));
+        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 12.5, 0.08));
+        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 0.0, 0.08));
+        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 9.0, 0.054));
+        assert!(!should_tile_multicol_page(1200, 1500, f64::NAN, 9.0, 0.08));
+        assert!(!should_tile_multicol_page(1200, 1500, 2.5, f64::INFINITY, 0.08));
+    }
+
+    #[test]
+    fn expected_min_non_ws_chars_separates_sparse_prose_and_dense_multicol() {
+        // Sparse / short / small / non-finite pages must return 0.
+        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.08, 27.9, 0.55), 0);
+        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.08, 40.0, 0.41), 0);
+        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.054, 40.0, 0.55), 0);
+        assert_eq!(expected_min_non_ws_chars(699, 1200, 0.10, 55.0, 0.65), 0);
+        assert_eq!(expected_min_non_ws_chars(1200, 1536, f64::NAN, 55.0, 0.65), 0);
+
+        // Normal 1-page ~3,200-char prose stays <= 1,400 (< 45% of true chars).
+        let prose_portrait = expected_min_non_ws_chars(1085, 1536, 0.07, 38.0, 0.55);
+        let prose_square = expected_min_non_ws_chars(1536, 1536, 0.07, 38.0, 0.55);
+        assert!(
+            prose_portrait > 0 && prose_portrait <= 1400,
+            "prose_portrait={prose_portrait}"
+        );
+        assert!(prose_square <= 1400, "prose_square={prose_square}");
+
+        // 6-column ~13,692-char newspaper yields >= 5,500 while staying well below 13,692.
+        let news_min = expected_min_non_ws_chars(1000, 1400, 0.10, 55.0, 0.65);
+        let news_std = expected_min_non_ws_chars(1100, 1536, 0.10, 55.0, 0.65);
+        let news_heavy = expected_min_non_ws_chars(1200, 1536, 0.14, 75.0, 0.78);
+        assert!((5500..13_692).contains(&news_min), "news_min={news_min}");
+        assert!((5500..13_692).contains(&news_std), "news_std={news_std}");
+        assert!((5500..11_000).contains(&news_heavy), "news_heavy={news_heavy}");
     }
 }

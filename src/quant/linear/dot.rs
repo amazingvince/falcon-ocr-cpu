@@ -4,16 +4,16 @@
 use std::sync::OnceLock;
 
 type DotQ<C> = fn(&[f32], &[C], &[f32]) -> f32;
-/// `out[r] = dot(x[r * stride..], codes, scales)` for `rows <= 8`, bitwise
+/// `out[r] = dot(x[r * stride..], codes, scales)` for `rows <= 12`, bitwise
 /// the single-row [`DotQ`] per row, decoding the weights once.
-type DotRowsQ<C> = fn(&[f32], usize, usize, &[C], &[f32], &mut [f32; 8]);
+type DotRowsQ<C> = fn(&[f32], usize, usize, &[C], &[f32], &mut [f32]);
 /// Single-row dot product for 4-bit asymmetric group-32 packed weights
 /// (`packed`: `in_dim / 2` bytes, `sz`: `in_dim / 32` interleaved BF16
 /// `(scale_low16, zero_high16)` words).
 type DotU4G32 = fn(&[f32], &[u8], &[u32]) -> f32;
-/// Multi-row dot product (`rows <= 8`) for 4-bit asymmetric group-32 weights,
+/// Multi-row dot product (`rows <= 12`) for 4-bit asymmetric group-32 weights,
 /// decoding each 32-weight block once across all rows.
-type DotRowsU4G32 = fn(&[f32], usize, usize, &[u8], &[u32], &mut [f32; 8]);
+type DotRowsU4G32 = fn(&[f32], usize, usize, &[u8], &[u32], &mut [f32]);
 
 /// A multi-row dot kernel, where the backend has one.
 #[derive(Clone, Copy)]
@@ -209,7 +209,7 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
     match QuantIsa::for_simd(simd) {
         #[cfg(target_arch = "x86_64")]
         // Under `Auto` with AVX-512F, 16-lane ZMM ops decode each 32-element
-        // weight block in two loads and fit all 1..=8 rows in 2..=16 ZMM
+        // weight block in two loads and fit all 1..=12 rows in 2..=24 ZMM
         // accumulators, bitwise identical to `dot_rows_avx2`.
         QuantIsa::Avx512 => Some(match group {
             // SAFETY (all): `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
@@ -238,7 +238,9 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
     }
 }
 
-/// Rows in groups of up to three (12 accumulators fit AVX2's registers).
+/// Single-pass `1..=12` rows: `1..=4` keep weights and accumulators in
+/// registers; `5..=12` buffer unpacked weights in L1 and accumulate in
+/// zero-spill row blocks.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
@@ -247,28 +249,18 @@ unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
     rows: usize,
     codes: &[C],
     scales: &[f32],
-    out: &mut [f32; 8],
+    out: &mut [f32],
 ) {
-    use crate::simd::dot_q_rows;
-    debug_assert!(rows <= 8);
-    let mut r = 0;
+    use crate::simd::{dot_q_rows, dot_q_rows_buffered};
+    debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
+    debug_assert!(out.len() >= rows);
     unsafe {
-        while r < rows {
-            let x = &x[r * stride..];
-            match rows - r {
-                1 => {
-                    out[r] = dot_q_rows::<S, C, G, 1>(x, stride, codes, scales)[0];
-                    r += 1;
-                }
-                2 => {
-                    out[r..r + 2].copy_from_slice(&dot_q_rows::<S, C, G, 2>(x, stride, codes, scales));
-                    r += 2;
-                }
-                _ => {
-                    out[r..r + 3].copy_from_slice(&dot_q_rows::<S, C, G, 3>(x, stride, codes, scales));
-                    r += 3;
-                }
-            }
+        match rows {
+            1 => out[0] = dot_q_rows::<S, C, G, 1>(x, stride, codes, scales)[0],
+            2 => out[..2].copy_from_slice(&dot_q_rows::<S, C, G, 2>(x, stride, codes, scales)),
+            3 => out[..3].copy_from_slice(&dot_q_rows::<S, C, G, 3>(x, stride, codes, scales)),
+            4 => out[..4].copy_from_slice(&dot_q_rows::<S, C, G, 4>(x, stride, codes, scales)),
+            _ => dot_q_rows_buffered::<S, C, G>(x, stride, rows, codes, scales, out),
         }
     }
 }
@@ -281,13 +273,13 @@ unsafe fn dot_rows_avx2<C: crate::simd::QCode, const G: usize>(
     rows: usize,
     codes: &[C],
     scales: &[f32],
-    out: &mut [f32; 8],
+    out: &mut [f32],
 ) {
     unsafe { dot_rows::<crate::simd::Avx2, C, G>(x, stride, rows, codes, scales, out) }
 }
 
-/// All `1..=8` rows in a single weight pass using 16-lane AVX-512F (at most
-/// 16 accumulator ZMMs + 2 weight ZMMs + scale), bitwise identical to
+/// All `1..=12` rows in a single weight pass using 16-lane AVX-512F (at most
+/// 24 accumulator ZMMs + 2 weight ZMMs + scale), bitwise identical to
 /// `dot_rows_avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
@@ -297,10 +289,11 @@ unsafe fn dot_rows_avx512<C: crate::simd::QCode, const G: usize>(
     rows: usize,
     codes: &[C],
     scales: &[f32],
-    out: &mut [f32; 8],
+    out: &mut [f32],
 ) {
     use crate::simd::dot_q_rows_avx512;
-    debug_assert!((1..=8).contains(&rows));
+    debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
+    debug_assert!(out.len() >= rows);
     unsafe {
         match rows {
             1 => out[0] = dot_q_rows_avx512::<C, G, 1>(x, stride, codes, scales)[0],
@@ -310,7 +303,11 @@ unsafe fn dot_rows_avx512<C: crate::simd::QCode, const G: usize>(
             5 => out[..5].copy_from_slice(&dot_q_rows_avx512::<C, G, 5>(x, stride, codes, scales)),
             6 => out[..6].copy_from_slice(&dot_q_rows_avx512::<C, G, 6>(x, stride, codes, scales)),
             7 => out[..7].copy_from_slice(&dot_q_rows_avx512::<C, G, 7>(x, stride, codes, scales)),
-            _ => out.copy_from_slice(&dot_q_rows_avx512::<C, G, 8>(x, stride, codes, scales)),
+            8 => out[..8].copy_from_slice(&dot_q_rows_avx512::<C, G, 8>(x, stride, codes, scales)),
+            9 => out[..9].copy_from_slice(&dot_q_rows_avx512::<C, G, 9>(x, stride, codes, scales)),
+            10 => out[..10].copy_from_slice(&dot_q_rows_avx512::<C, G, 10>(x, stride, codes, scales)),
+            11 => out[..11].copy_from_slice(&dot_q_rows_avx512::<C, G, 11>(x, stride, codes, scales)),
+            _ => out[..12].copy_from_slice(&dot_q_rows_avx512::<C, G, 12>(x, stride, codes, scales)),
         }
     }
 }
@@ -528,28 +525,18 @@ unsafe fn dot_rows_u4g32<S: crate::simd::Simd>(
     rows: usize,
     packed: &[u8],
     sz: &[u32],
-    out: &mut [f32; 8],
+    out: &mut [f32],
 ) {
-    use crate::simd::dot_u4g32_rows;
-    debug_assert!((1..=8).contains(&rows));
-    let mut r = 0;
+    use crate::simd::{dot_u4g32_rows, dot_u4g32_rows_buffered};
+    debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
+    debug_assert!(out.len() >= rows);
     unsafe {
-        while r < rows {
-            let xr = &x[r * stride..];
-            match rows - r {
-                1 => {
-                    out[r] = dot_u4g32_rows::<S, 1>(xr, stride, packed, sz)[0];
-                    r += 1;
-                }
-                2 => {
-                    out[r..r + 2].copy_from_slice(&dot_u4g32_rows::<S, 2>(xr, stride, packed, sz));
-                    r += 2;
-                }
-                _ => {
-                    out[r..r + 3].copy_from_slice(&dot_u4g32_rows::<S, 3>(xr, stride, packed, sz));
-                    r += 3;
-                }
-            }
+        match rows {
+            1 => out[0] = dot_u4g32_rows::<S, 1>(x, stride, packed, sz)[0],
+            2 => out[..2].copy_from_slice(&dot_u4g32_rows::<S, 2>(x, stride, packed, sz)),
+            3 => out[..3].copy_from_slice(&dot_u4g32_rows::<S, 3>(x, stride, packed, sz)),
+            4 => out[..4].copy_from_slice(&dot_u4g32_rows::<S, 4>(x, stride, packed, sz)),
+            _ => dot_u4g32_rows_buffered::<S>(x, stride, rows, packed, sz, out),
         }
     }
 }
@@ -562,7 +549,7 @@ unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
+unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32]) {
     unsafe { dot_rows_u4g32::<crate::simd::Avx2>(x, stride, rows, packed, sz, out) }
 }
 
@@ -574,9 +561,10 @@ unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
-unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32; 8]) {
+unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32]) {
     use crate::simd::dot_u4g32_rows_avx512;
-    debug_assert!((1..=8).contains(&rows));
+    debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
+    debug_assert!(out.len() >= rows);
     unsafe {
         match rows {
             1 => out[0] = dot_u4g32_rows_avx512::<1>(x, stride, packed, sz)[0],
@@ -586,7 +574,215 @@ unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &
             5 => out[..5].copy_from_slice(&dot_u4g32_rows_avx512::<5>(x, stride, packed, sz)),
             6 => out[..6].copy_from_slice(&dot_u4g32_rows_avx512::<6>(x, stride, packed, sz)),
             7 => out[..7].copy_from_slice(&dot_u4g32_rows_avx512::<7>(x, stride, packed, sz)),
-            _ => out.copy_from_slice(&dot_u4g32_rows_avx512::<8>(x, stride, packed, sz)),
+            8 => out[..8].copy_from_slice(&dot_u4g32_rows_avx512::<8>(x, stride, packed, sz)),
+            9 => out[..9].copy_from_slice(&dot_u4g32_rows_avx512::<9>(x, stride, packed, sz)),
+            10 => out[..10].copy_from_slice(&dot_u4g32_rows_avx512::<10>(x, stride, packed, sz)),
+            11 => out[..11].copy_from_slice(&dot_u4g32_rows_avx512::<11>(x, stride, packed, sz)),
+            _ => out[..12].copy_from_slice(&dot_u4g32_rows_avx512::<12>(x, stride, packed, sz)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::quant::linear::{QuantLinear, Scratch};
+
+    #[test]
+    fn dot_rows_1_to_12_bitwise_parity_u4g32_and_i8_all_backends() {
+        let mut backends = vec![
+            crate::kernels::Simd::Scalar,
+            crate::kernels::Simd::Avx2,
+            crate::kernels::Simd::Neon,
+            crate::kernels::Simd::Auto,
+        ];
+        backends.retain(|s| s.validate().is_ok());
+
+        for in_dim in [64usize, 768] {
+            let out_dim = 16usize;
+            let weights: Vec<f32> = (0..out_dim * in_dim)
+                .map(|i| (((i * 4099 + 17) % 1999) as f32 - 999.0) / 1024.0)
+                .collect();
+            let q4 = QuantLinear::quantize_w4g32_asym(&weights, out_dim, in_dim).unwrap();
+            let q8 = QuantLinear::quantize_bits(&weights, out_dim, in_dim, 64, 8).unwrap();
+            let q16 = QuantLinear::quantize_bits(&weights, out_dim, in_dim, 64, 16).unwrap();
+
+            let x: Vec<f32> = (0..12 * in_dim)
+                .map(|i| (((i * 257 + 13) % 997) as f32 - 498.0) / 389.0)
+                .collect();
+
+            // Direct Portable buffered kernel parity against 1-row calls.
+            if let super::super::Codes::U4G32Asym { packed, sz } = &q4.codes {
+                let mut p_buf = [0.0_f32; 12];
+                for rows in 1..=12 {
+                    unsafe {
+                        crate::simd::dot_u4g32_rows_buffered::<crate::simd::Portable>(
+                            &x[..rows * in_dim],
+                            in_dim,
+                            rows,
+                            &packed[..in_dim / 2],
+                            &sz[..in_dim / 32],
+                            &mut p_buf,
+                        );
+                    }
+                    for r in 0..rows {
+                        let single = unsafe {
+                            crate::simd::dot_u4g32_rows::<crate::simd::Portable, 1>(
+                                &x[r * in_dim..(r + 1) * in_dim],
+                                0,
+                                &packed[..in_dim / 2],
+                                &sz[..in_dim / 32],
+                            )[0]
+                        };
+                        assert_eq!(p_buf[r].to_bits(), single.to_bits(), "portable u4g32 rows={rows} r={r}");
+                    }
+                }
+            }
+            if let super::super::Codes::I8(codes) = &q8.codes {
+                let mut p_buf = [0.0_f32; 12];
+                for rows in 1..=12 {
+                    unsafe {
+                        crate::simd::dot_q_rows_buffered::<crate::simd::Portable, i8, 64>(
+                            &x[..rows * in_dim],
+                            in_dim,
+                            rows,
+                            &codes[..in_dim],
+                            &q8.scales[..in_dim / 64],
+                            &mut p_buf,
+                        );
+                    }
+                    for r in 0..rows {
+                        let single = unsafe {
+                            crate::simd::dot_q::<crate::simd::Portable, i8, 64>(
+                                &x[r * in_dim..(r + 1) * in_dim],
+                                &codes[..in_dim],
+                                &q8.scales[..in_dim / 64],
+                            )
+                        };
+                        assert_eq!(p_buf[r].to_bits(), single.to_bits(), "portable i8 rows={rows} r={r}");
+                    }
+                }
+            }
+
+            let mut scratch = Scratch::default();
+            for (label, q) in [("u4g32", &q4), ("i8g64", &q8), ("i16g64", &q16)] {
+                for &backend in &backends {
+                    let mut singles = vec![0.0_f32; 12 * out_dim];
+                    for r in 0..12 {
+                        q.linear(
+                            &x[r * in_dim..(r + 1) * in_dim],
+                            1,
+                            &mut singles[r * out_dim..(r + 1) * out_dim],
+                            &mut scratch,
+                            backend,
+                        )
+                        .unwrap();
+                    }
+                    for rows in 1..=12 {
+                        let mut multi = vec![0.0_f32; rows * out_dim];
+                        q.linear(&x[..rows * in_dim], rows, &mut multi, &mut scratch, backend)
+                            .unwrap();
+                        for (idx, (&a, &b)) in multi.iter().zip(&singles[..rows * out_dim]).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{label} {backend:?} in_dim={in_dim} rows={rows} idx={idx}"
+                            );
+                        }
+
+                        let mut glu = vec![0.0_f32; rows * (out_dim / 2)];
+                        assert!(
+                            q.linear_glu(&x[..rows * in_dim], rows, &mut glu, &mut scratch, backend)
+                                .unwrap()
+                        );
+                        for r in 0..rows {
+                            for c in 0..out_dim / 2 {
+                                let expected = crate::kernels::squared_relu_glu(
+                                    singles[r * out_dim + 2 * c],
+                                    singles[r * out_dim + 2 * c + 1],
+                                );
+                                assert_eq!(glu[r * (out_dim / 2) + c].to_bits(), expected.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tail-bearing odd length (non-multiple of 32) for I8 G=64 buffered dot.
+        let (out_dim, in_dim) = (4usize, 77usize);
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| ((i * 31 % 89) as f32 - 44.0) / 29.0)
+            .collect();
+        let q8_odd = QuantLinear::quantize_bits(&weights, out_dim, in_dim, 64, 8).unwrap();
+        let x_odd: Vec<f32> = (0..12 * in_dim).map(|i| ((i * 53 % 71) as f32 - 35.0) / 19.0).collect();
+        let mut scratch = Scratch::default();
+        for &backend in &backends {
+            let mut singles = vec![0.0_f32; 12 * out_dim];
+            for r in 0..12 {
+                q8_odd
+                    .linear(
+                        &x_odd[r * in_dim..(r + 1) * in_dim],
+                        1,
+                        &mut singles[r * out_dim..(r + 1) * out_dim],
+                        &mut scratch,
+                        backend,
+                    )
+                    .unwrap();
+            }
+            for rows in [5usize, 9, 12] {
+                let mut multi = vec![0.0_f32; rows * out_dim];
+                q8_odd
+                    .linear(&x_odd[..rows * in_dim], rows, &mut multi, &mut scratch, backend)
+                    .unwrap();
+                for (a, b) in multi.iter().zip(&singles[..rows * out_dim]) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "odd i8 {backend:?} rows={rows}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn cached_i16_panels_reuse_matches_fresh_prefill() {
+        use crate::kernels::{PrefillProjection, Simd, panel_gemm::Epilogue};
+        let (out_dim, in_dim, rows) = (32usize, 256usize, 16usize);
+        let weights: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| (((i * 97 + 3) % 251) as f32 - 125.0) / 128.0)
+            .collect();
+        let mut zeroed = weights.clone();
+        let mut exc_vals = Vec::with_capacity(out_dim);
+        for r in 0..out_dim {
+            exc_vals.push(weights[r * in_dim + 7]);
+            zeroed[r * in_dim + 7] = 0.0;
+        }
+        let q8 = QuantLinear::quantize_bits(&zeroed, out_dim, in_dim, 64, 8)
+            .unwrap()
+            .with_exceptions(vec![7], exc_vals)
+            .unwrap();
+        let q4 = QuantLinear::quantize_w4g32_asym(&weights, out_dim, in_dim).unwrap();
+        let kernel =
+            crate::kernels::prefill_plan(Some(8), false, Simd::Auto, &crate::config::Tuning::default()).projection;
+        if !matches!(
+            kernel,
+            PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2
+        ) {
+            return;
+        }
+        let x: Vec<f32> = (0..rows * in_dim)
+            .map(|i| (((i * 29 + 7) % 197) as f32 - 98.0) / 64.0)
+            .collect();
+        for q in [&q8, &q4] {
+            assert!(q.cached_i16_panels.get().is_none());
+            let mut out1 = vec![0.0_f32; rows * out_dim];
+            let mut out2 = vec![0.0_f32; rows * out_dim];
+            let mut scratch = Scratch::default();
+            q.prefill(&x, rows, None, Epilogue::Store(&mut out1), &mut scratch, kernel);
+            assert!(q.cached_i16_panels.get().is_some());
+            q.prefill(&x, rows, None, Epilogue::Store(&mut out2), &mut scratch, kernel);
+            assert_eq!(
+                out1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            );
         }
     }
 }

@@ -185,18 +185,43 @@ def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int
     return CAP
 
 
+def is_tabular_or_multicol_py(feats: list[float]) -> bool:
+    """Match Rust `router::is_tabular_or_multicol` exactly."""
+    non_inverted_bg = feats[4] >= 120.0
+    return (
+        (non_inverted_bg and feats[27] >= 0.030 and feats[28] >= 0.008)
+        or feats[26] >= 3.0
+        or (non_inverted_bg and feats[29] >= 8.5)
+    )
+
+
+def default_halo_prune_py(feats: list[float]) -> str | None:
+    """Match Rust `router::default_halo_prune` (`'safe'`, `'scan-safe'`, or `None`)."""
+    gray_mean = feats[4]
+    slide_like = feats[2] > 1.15 and feats[8] > 15.0
+    tabular = is_tabular_or_multicol_py(feats)
+    if gray_mean < 90.0:
+        return None
+    if slide_like:
+        return "scan-safe" if not tabular else None
+    if gray_mean >= 200.0:
+        return "safe"
+    return "scan-safe"
+
+
 def _extract_one_page(task: tuple[str, str, str, str]) -> dict[str, Any]:
-    """Worker: compute 30 LAYOUT_FEATURES on capped (1536) RGB page + optional 24px margin crop."""
+    """Worker: compute 30 LAYOUT_FEATURES on capped (1536) RGB page + optional 24px adaptive margin crop."""
     pid, img_path_str, cache_key, crop_dir_str = task
     from PIL import Image
-    from research.qat.crop_views import margin_box
+    from research.qat.crop_views import margin_box, margin_box_adaptive
     from router_features import capped_page, extract_layout
 
     capped_rgb = capped_page(img_path_str)
-    feats = extract_layout(capped_rgb)
+    feats = [float(v) for v in extract_layout(capped_rgb)]
     h, w = capped_rgb.shape[:2]
     pil_capped = Image.fromarray(capped_rgb, mode="RGB")
-    box = margin_box(pil_capped, pad=24)
+    legacy_box = margin_box(pil_capped, pad=24)
+    box = margin_box_adaptive(pil_capped, pad=24)
     crop_path_str: str | None = None
     crop_dims: list[int] | None = None
     if box is not None:
@@ -214,9 +239,11 @@ def _extract_one_page(task: tuple[str, str, str, str]) -> dict[str, Any]:
         "cache_key": cache_key,
         "capped_dims": [int(w), int(h)],
         "crop_box": list(box) if box is not None else None,
+        "legacy_crop_box": list(legacy_box) if legacy_box is not None else None,
+        "halo_prune": default_halo_prune_py(feats),
         "crop_dims": crop_dims,
         "crop_path": crop_path_str,
-        "features": [float(v) for v in feats],
+        "features": feats,
     }
 
 
@@ -225,7 +252,7 @@ def step_a_feature_cache(
     work_dir: pathlib.Path,
     workers: int,
 ) -> dict[str, dict[str, Any]]:
-    """Step A: resumable 30-feature extraction + 1536 margin-crop PNG cache."""
+    """Step A: resumable 30-feature extraction + 1536 adaptive margin-crop PNG cache."""
     import numpy as np
     from router_features import LAYOUT_FEATURES
 
@@ -233,8 +260,8 @@ def step_a_feature_cache(
         f"router_features.LAYOUT_FEATURES mismatch: {LAYOUT_FEATURES}"
     )
 
-    cache_jsonl = work_dir / "features_v5.jsonl"
-    crop_dir = work_dir / "cropped_cache"
+    cache_jsonl = work_dir / "features_v52.jsonl"
+    crop_dir = work_dir / "cropped_cache_v52"
     crop_dir.mkdir(parents=True, exist_ok=True)
 
     cached: dict[str, dict[str, Any]] = {}
@@ -247,7 +274,7 @@ def step_a_feature_cache(
             except json.JSONDecodeError:
                 continue
             feats = rec.get("features")
-            if isinstance(feats, list) and len(feats) == 30 and np.isfinite(feats).all():
+            if isinstance(feats, list) and len(feats) == 30 and "halo_prune" in rec and np.isfinite(feats).all():
                 if rec.get("crop_box") is not None:
                     cp = rec.get("crop_path")
                     if not cp or not pathlib.Path(cp).exists():
@@ -377,6 +404,7 @@ def step_b_rust_sweep(
     resume_sweeps: bool,
     relabel_all: bool,
     sweep_batch_pages: int,
+    resweep_truncated: bool = False,
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], bool]:
     """Step B: incremental, resume-safe `falcon-ocr --mode w4` sweep across all 7 adaptive views."""
     tiers_dir = work_dir / "tiers"
@@ -392,9 +420,53 @@ def step_b_rust_sweep(
             labels_out.unlink()
 
     preloaded_by_id: dict[str, dict[str, Any]] = {}
+    partial_views_kept = 0
     needs_compaction = False
     if resume_sweeps and not relabel_all:
-        preloaded_by_id, needs_compaction = load_completed_label_records(labels_out)
+        raw_preloaded, needs_compaction = load_completed_label_records(labels_out)
+        if resweep_truncated and raw_preloaded:
+            invalidated_pages = 0
+            for pid, rec in raw_preloaded.items():
+                fc = feat_cache.get(pid)
+                if fc is None:
+                    continue
+                crop_changed = fc.get("crop_box") != fc.get("legacy_crop_box")
+                halo_prune = fc.get("halo_prune", "safe")
+                kept_for_page: dict[str, dict[str, Any]] = {}
+                for vn, _dim, crop_first, prune_mode in ALL_VIEWS:
+                    v_rec = rec["views"][vn]
+                    hit_len = v_rec.get("finish_reason") == "length"
+                    if not crop_first and prune_mode is None:
+                        valid = not hit_len
+                    elif prune_mode == "aggressive":
+                        valid = (not hit_len) and (not crop_changed)
+                    else:
+                        valid = (not hit_len) and (not crop_changed) and (halo_prune == "safe")
+                    if valid:
+                        kept_for_page[vn] = v_rec
+                if len(kept_for_page) == len(ALL_VIEWS):
+                    preloaded_by_id[pid] = rec
+                else:
+                    invalidated_pages += 1
+                    needs_compaction = True
+                    partial_views_kept += len(kept_for_page)
+                    rec["_partial_views"] = kept_for_page
+            # Store partial views temporarily on `raw_preloaded` for seeding `all_records` below.
+            partial_seed = {
+                pid: rec["_partial_views"]
+                for pid, rec in raw_preloaded.items()
+                if "_partial_views" in rec
+            }
+            print(
+                f"[step-b] --resweep-truncated: {len(preloaded_by_id)} pages 100% clean, "
+                f"{invalidated_pages} pages partially invalidated ({partial_views_kept} unchanged view records reused)",
+                flush=True,
+            )
+        else:
+            preloaded_by_id = raw_preloaded
+            partial_seed = {}
+    else:
+        partial_seed = {}
 
     # Map both original paths and cached crop paths back to page IDs.
     input_path_to_pid: dict[str, str] = {}
@@ -414,6 +486,9 @@ def step_b_rust_sweep(
         if rec is not None:
             for vn, _, _, _ in ALL_VIEWS:
                 all_records[vn][pid] = rec["views"][vn]
+        elif pid in partial_seed:
+            for vn, v_rec in partial_seed[pid].items():
+                all_records[vn][pid] = v_rec
 
     remaining_pages = [
         p for p in pages
@@ -444,7 +519,9 @@ def step_b_rust_sweep(
             )
             todo_pages = [
                 p for p in batch_pages
-                if p["id"] not in done_by_pid and p["id"] in feat_cache
+                if p["id"] not in all_records[view_name]
+                and p["id"] not in done_by_pid
+                and p["id"] in feat_cache
             ]
             print(
                 f"[step-b] view={view_name:11s} batch={len(batch_pages)} "
@@ -460,11 +537,12 @@ def step_b_rust_sweep(
 
                 # Group todo pages by exact effective Rust flags so every page matches
                 # `RoutePolicy::Adaptive` (`plan_route` + `recognize_first_with_crop`) bit-for-bit.
-                groups: dict[tuple[int, int, bool], list[str]] = defaultdict(list)
+                groups: dict[tuple[int, int, bool, str | None], list[str]] = defaultdict(list)
                 for p in todo_pages:
                     fc = feat_cache[p["id"]]
+                    eff_prune = fc.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
                     if not crop_first:
-                        groups[(dim, 64, False)].append(str(p["path"]))
+                        groups[(dim, 64, False, eff_prune)].append(str(p["path"]))
                         continue
 
                     crop_path = fc.get("crop_path")
@@ -474,22 +552,25 @@ def step_b_rust_sweep(
                         # `plan_route` skips `first_resize_rgb` when `max(cw, ch) <= eff_dim`;
                         # passing `--min-dimension 16` prevents upscaling narrow cropped strips.
                         min_dim = 16 if (max(cw, ch) <= eff_dim and min(cw, ch) < 64) else 64
-                        groups[(eff_dim, min_dim, False)].append(str(crop_path))
+                        groups[(eff_dim, min_dim, False, eff_prune)].append(str(crop_path))
                     else:
                         cap_w, cap_h = fc["capped_dims"]
                         eff_dim = promote_tier_for_min_patch_side(dim, cap_w, cap_h)
-                        groups[(eff_dim, 64, True)].append(str(p["path"]))
+                        groups[(eff_dim, 64, True, eff_prune)].append(str(p["path"]))
 
                 # Primary subgroup writes directly to `<view_name>.jsonl`; auxiliary subgroups
-                # (uncropped fallback or promoted dimensions) write to `<view_name>.<tag>.jsonl`
+                # (uncropped fallback, ScanSafe, or promoted dimensions) write to `<view_name>.<tag>.jsonl`
                 # so `--resume` never sees mismatched flag warnings.
-                primary_key = (dim, 64, False)
-                for (eff_dim, min_dim, use_crop_flag), group_paths in sorted(groups.items()):
-                    if (eff_dim, min_dim, use_crop_flag) == primary_key:
+                primary_key = (dim, 64, False, prune_mode)
+                for (eff_dim, min_dim, use_crop_flag, eff_prune), group_paths in sorted(
+                    groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3] or "")
+                ):
+                    if (eff_dim, min_dim, use_crop_flag, eff_prune) == primary_key:
                         out_jsonl = tiers_dir / f"{view_name}.jsonl"
                         list_file = lists_dir / f"{view_name}_todo.txt"
                     else:
-                        tag = f"d{eff_dim}_m{min_dim}_{'crop24' if use_crop_flag else 'precrop'}"
+                        ptag = eff_prune.replace("-", "") if eff_prune else "dense"
+                        tag = f"d{eff_dim}_m{min_dim}_{'crop24' if use_crop_flag else 'precrop'}_{ptag}"
                         out_jsonl = tiers_dir / f"{view_name}.{tag}.jsonl"
                         list_file = lists_dir / f"{view_name}_{tag}_todo.txt"
 
@@ -514,8 +595,8 @@ def step_b_rust_sweep(
                     ]
                     if use_crop_flag:
                         cmd.append("--crop-margins=24")
-                    if prune_mode is not None:
-                        cmd.extend(["--prune-patches", prune_mode])
+                    if eff_prune is not None:
+                        cmd.extend(["--prune-patches", eff_prune])
 
                     print(f"[step-b] running {view_name} ({len(group_paths)} pages): {' '.join(cmd)}", flush=True)
                     proc = subprocess.run(cmd, check=False)
@@ -612,7 +693,7 @@ def evaluate_page_tiers(
     if len(dense_text) < 10 and int(d_rec.get("output_tokens", 0)) < 5:
         return None
     dense_finish = str(d_rec.get("finish_reason", ""))
-    ref_loop = dense_finish == "repetition"
+    ref_loop = dense_finish in ("repetition", "length")
     dense_nums = NUM_PAT.findall(dense_text)
 
     gt_path = pathlib.Path(page_path).with_name("ground-truth.txt")
@@ -651,8 +732,8 @@ def evaluate_page_tiers(
 
         tier_text = _norm_ws(str(t_rec["text"]))
         tier_finish = str(t_rec.get("finish_reason", ""))
-        cand_loop = tier_finish == "repetition"
-        stop_ok = (not cand_loop) or ref_loop
+        cand_loop = tier_finish in ("repetition", "length")
+        stop_ok = (not cand_loop) or (ref_loop and tier_finish == dense_finish)
 
         if gt_text is not None and dense_gt_cer is not None:
             cand_dist = _levenshtein(tier_text, gt_text)
@@ -734,6 +815,7 @@ def fit_and_export_models(
     num_tol: float,
     regret_scale: float,
     seed: int,
+    neg_prior_scale: float = 1.6,
 ) -> dict[str, Any]:
     """Step C (part 2): fit 6 cost-sensitive GBDTs on 30 `LAYOUT_FEATURES`, verify raw_score parity, export v4 JSON."""
     import numpy as np
@@ -790,13 +872,23 @@ def fit_and_export_models(
             )
             if name == "1536_safe":
                 # Preserve the unweighted class prior on `1536_safe` so `24px` margin
-                # crop + safe blank-patch pruning at `CAP = 1536` is not suppressed
+                # crop + safe/scan-safe blank-patch pruning at `CAP = 1536` is not suppressed
                 # into uncropped `1536_dense`, while still concentrating negative
                 # weights on high-regret / looping pages within `y == 0`.
                 sample_weight = np.ones(len(ids), dtype=np.float64)
                 neg_mask = y == 0
                 if bool(neg_mask.any()):
                     sample_weight[neg_mask] = raw_w[neg_mask] / max(1e-9, float(raw_w[neg_mask].mean()))
+            elif neg_prior_scale > 0.0:
+                # Calibrated prior-preserving regret weighting on `< 1536` heads:
+                # keeps exact proportional edit/loop penalties inside `y == 0` while
+                # capping aggregate negative class prior inflation to `neg_prior_scale`.
+                sample_weight = np.ones(len(ids), dtype=np.float64)
+                neg_mask = y == 0
+                if bool(neg_mask.any()):
+                    sample_weight[neg_mask] = (
+                        raw_w[neg_mask] / max(1e-9, float(raw_w[neg_mask].mean())) * neg_prior_scale
+                    )
             else:
                 sample_weight = raw_w
         else:
@@ -930,7 +1022,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output path for the exported version-4 W4 router JSON",
     )
     ap.add_argument("--max-pages", type=int, default=0, help="Optional stratified cap on total pages (0 = all)")
-    ap.add_argument("--max-new-tokens", type=int, default=1536, help="Output token budget per tier sweep")
+    ap.add_argument("--max-new-tokens", type=int, default=6144, help="Output token budget per tier sweep (default: 6144)")
+    ap.add_argument(
+        "--resweep-truncated",
+        action="store_true",
+        help="Invalidate cached label records that hit `length` or whose ScanSafe/adaptive-crop view changed",
+    )
     ap.add_argument("--cer-tol", type=float, default=0.015, help="Max allowed CER increase vs 1536_dense / GT")
     ap.add_argument("--num-tol", type=float, default=0.015, help="Max allowed numeric-token Levenshtein error vs 1536_dense")
     ap.add_argument(
@@ -938,6 +1035,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=160.0,
         help="Edit-distance divisor for cost-sensitive regret sample weighting (0 = uniform, default: 160.0)",
+    )
+    ap.add_argument(
+        "--neg-prior-scale",
+        type=float,
+        default=1.6,
+        help="Target mean weight of y==0 samples on <1536 heads when > 0 (0 = unnormalized raw_w, default: 1.6)",
     )
     ap.add_argument(
         "--sweep-batch-pages",
@@ -1014,6 +1117,7 @@ def main() -> None:
         resume_sweeps=resume_sweeps,
         relabel_all=args.relabel_all,
         sweep_batch_pages=args.sweep_batch_pages,
+        resweep_truncated=args.resweep_truncated,
     )
     ids, labels = compute_tier_labels(
         pages=pages,
@@ -1034,6 +1138,7 @@ def main() -> None:
         num_tol=args.num_tol,
         regret_scale=args.regret_scale,
         seed=args.seed,
+        neg_prior_scale=args.neg_prior_scale,
     )
 
 

@@ -11,14 +11,13 @@ use falcon_ocr::{
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
     model::WeightsSource,
+    preprocess::BlankPatchPrune,
     quant::Kv,
-    runner::{
-        ControlFlow,
-        escalate::{self, Escalation},
-    },
+    runner::{ControlFlow, escalate},
     trace::TensorTrace,
 };
 use std::{
+    collections::BTreeMap,
     fs::File,
     path::{Path, PathBuf},
     sync::Arc,
@@ -281,6 +280,7 @@ fn main() -> Result<()> {
         request.mode
     };
     let mut config = with_default_draft_head_for_mode(config, &model_files_dir(&request), draft_mode, explicit);
+    apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
     if let Command::Doctor { text, load, probe } = &cli.command {
         if cli.runner.batch_size == Some(BatchSize::Auto) {
             let doc_mode = draft_mode.or(Some(Mode::NearExact));
@@ -307,22 +307,13 @@ fn main() -> Result<()> {
     if auto_batch {
         let host = HostInfo::detect();
         let raw_ram = falcon_ocr::cpu::available_memory_bytes();
-        // Reserve ~1.8 GiB headroom when `--escalate` may lazily load NearExact
-        // alongside the primary batch sessions so 8 GiB hosts do not swap.
-        let avail_ram = raw_ram.map(|b| {
-            if job.as_ref().is_some_and(|j| j.escalate) {
-                b.saturating_sub(1800 * 1024 * 1024)
-            } else {
-                b
-            }
-        });
         let pages = job.as_ref().map(|j| j.todo_count.max(1));
         let chosen = recommend_batch_size(
             host,
             config.threads,
             plan.mode,
             config.speculation.is_some(),
-            avail_ram,
+            raw_ram,
             pages,
         );
         config.batch_size = chosen;
@@ -373,19 +364,20 @@ fn main() -> Result<()> {
     let tokenizer_dir = plan.source.tokenizer_dir(&cli.model);
     let runner = Runner::new(model, &tokenizer_dir, config.clone())?;
     let escalation = escalation_plan.map(|(fast, near_exact)| {
-        escalation(
+        deferred_escalation(
             fast,
             near_exact,
             &config,
             &cli.model,
             cli.verify_model_file,
             runner.shared_draft_head(),
+            cli.runner.draft_confidence.is_none(),
         )
     });
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
         let output = job.open_output()?;
-        return job.run(&runner, output, escalation);
+        return job.run(runner, output, escalation);
     }
     match cli.command {
         Command::Trace {
@@ -439,6 +431,14 @@ fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
         }
     }
     Ok(config)
+}
+
+/// Apply mode-specific defaults after the default draft head has been chosen:
+/// `Mode::W4` uses `draft_confidence = 0.45` unless `--draft-confidence` was passed.
+fn apply_mode_defaults(config: &mut RunnerConfig, mode: Option<Mode>, default_confidence: bool) {
+    if mode == Some(Mode::W4) && default_confidence {
+        config.draft_confidence = 0.45;
+    }
 }
 
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
@@ -679,15 +679,84 @@ impl RunJob {
         }
         Ok(Some((file, existing)))
     }
+}
 
+/// Slot state in `RunJob::run` when `--escalate` defers escalation until Pass 1
+/// finishes and drops the primary runner.
+enum PageSlot {
+    Ready(OcrResult),
+    NeedsEscalation(OcrResult),
+    Error(anyhow::Error),
+}
+
+/// Write one completed or failed page to `sink`, update `summary`, and emit any
+/// escalation warning or `--progress` line.
+#[allow(clippy::too_many_arguments)]
+fn emit_result(
+    sink: &mut Sink<std::io::StdoutLock<'_>>,
+    summary: &mut Summary,
+    path: &Path,
+    page: usize,
+    total_pages: usize,
+    started: Instant,
+    progress: bool,
+    result: Result<OcrResult>,
+) -> Result<()> {
+    match result {
+        Ok(result) => {
+            if let Some(error) = &result.escalation_error {
+                let kept_label = result.mode.map_or("primary", Mode::label);
+                note!(
+                    "warning: page {page} ({}): kept the {kept_label}-mode result: {error}",
+                    path.display()
+                );
+            }
+            match sink.page(path, page, &result) {
+                Ok(()) => {
+                    summary.done += 1;
+                    if progress {
+                        let elapsed = started.elapsed().as_secs_f64();
+                        let rate = if elapsed > 0.0 {
+                            summary.done as f64 * 3600.0 / elapsed
+                        } else {
+                            0.0
+                        };
+                        note!(
+                            "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
+                            summary.done + summary.failed,
+                            total_pages,
+                            path.display(),
+                            result.output_tokens,
+                            result.timings.total_ms / 1000.0,
+                            rate
+                        );
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    summary.failed += 1;
+                    Err(error)
+                }
+            }
+        }
+        Err(error) => {
+            summary.failed += 1;
+            note!("page {page} ({}) failed: {error:#}", path.display());
+            sink.error(path, page, &error)
+        }
+    }
+}
+
+impl RunJob {
     /// Recognize the inputs that still need it, writing each page as soon
-    /// as it is done, then print the summary. Fails at the end when a page
-    /// failed.
+    /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
+    /// Pass 1 finishes and drops the primary runner), then print the summary.
+    /// Fails at the end when a page failed.
     fn run(
         self,
-        runner: &Runner,
+        runner: Runner,
         output: Option<(File, Existing)>,
-        mut escalation: Option<Escalation<'_>>,
+        escalation: Option<DeferredEscalation>,
     ) -> Result<()> {
         let (file, existing) = output.map_or((None, None), |(file, existing)| (Some(file), Some(existing)));
         let done = existing.as_ref().filter(|_| self.resume).map(|existing| &existing.done);
@@ -726,94 +795,135 @@ impl RunJob {
         let mut failure = None;
         let options = &self.options;
         let started = Instant::now();
-        let on_page = |index: usize, result: Result<OcrResult>| {
-            let (page, path) = todo[index];
-            let result = result.map(|result| {
-                print_tuning(&result);
-                let Some(escalation) = escalation.as_mut().filter(|esc| esc.needs_escalation(&result)) else {
-                    return result;
-                };
-                let mode_label = result.mode.map_or("primary", Mode::label);
-                if result.finish_reason == falcon_ocr::FinishReason::Repetition {
-                    note!(
-                        "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; rereading it via escalation",
-                        path.display(),
-                        result.output_tokens
-                    );
-                } else {
-                    note!(
-                        "page {page} ({}): {} low-margin digits in {mode_label} tabular output after {} tokens; rereading it via escalation",
-                        path.display(),
-                        result.low_margin_digits.unwrap_or(0),
-                        result.output_tokens
-                    );
-                }
-                let result = escalation.escalate(path, options, result);
-                match &result.escalation_error {
-                    Some(error) => {
-                        let kept_label = result.mode.map_or(mode_label, Mode::label);
-                        note!(
-                            "warning: page {page} ({}): kept the {kept_label}-mode result: {error}",
-                            path.display()
-                        );
-                    }
-                    None => print_tuning(&result),
-                }
-                result
-            });
-            let written = match result {
-                // Done once its record is written; a page that ran but could
-                // not be written failed.
-                Ok(result) => {
-                    let written = sink.page(path, page, &result);
-                    match written {
-                        Ok(()) => {
-                            summary.done += 1;
-                            if self.progress {
-                                let elapsed = started.elapsed().as_secs_f64();
-                                let rate = if elapsed > 0.0 {
-                                    summary.done as f64 * 3600.0 / elapsed
-                                } else {
-                                    0.0
-                                };
+        let mut slots: Vec<Option<PageSlot>> = if escalation.is_some() {
+            (0..todo.len()).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        let mut next_emit = 0_usize;
+        let mut pending_esc: Vec<usize> = Vec::new();
+        {
+            let on_page = |index: usize, result: Result<OcrResult>| {
+                let (page, path) = todo[index];
+                match result {
+                    Ok(result) => {
+                        print_tuning(&result);
+                        if escalation.as_ref().is_some_and(|esc| esc.needs_escalation(&result)) {
+                            let mode_label = result.mode.map_or("primary", Mode::label);
+                            if result.finish_reason == falcon_ocr::FinishReason::Repetition {
                                 note!(
-                                    "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
-                                    summary.done + summary.failed,
-                                    todo.len(),
+                                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; queuing for escalation",
                                     path.display(),
-                                    result.output_tokens,
-                                    result.timings.total_ms / 1000.0,
-                                    rate
+                                    result.output_tokens
+                                );
+                            } else if let Some(digits) = result.low_margin_digits.filter(|&d| d > 0) {
+                                note!(
+                                    "page {page} ({}): {digits} low-margin digits in {mode_label} output after {} tokens; queuing for escalation",
+                                    path.display(),
+                                    result.output_tokens
+                                );
+                            } else {
+                                note!(
+                                    "page {page} ({}): premature EOS coverage in {mode_label} output after {} tokens; queuing for escalation",
+                                    path.display(),
+                                    result.output_tokens
                                 );
                             }
+                            slots[index] = Some(PageSlot::NeedsEscalation(result));
+                            pending_esc.push(index);
+                            return ControlFlow::Continue(());
                         }
-                        Err(_) => summary.failed += 1,
+                        if next_emit == index {
+                            if let Err(error) = emit_result(
+                                &mut sink,
+                                &mut summary,
+                                path,
+                                page,
+                                todo.len(),
+                                started,
+                                self.progress,
+                                Ok(result),
+                            ) {
+                                failure = Some(error.context("write the output"));
+                                return ControlFlow::Break(());
+                            }
+                            next_emit += 1;
+                        } else {
+                            slots[index] = Some(PageSlot::Ready(result));
+                        }
+                        ControlFlow::Continue(())
                     }
-                    written
-                }
-                Err(error) if self.keep_going => {
-                    summary.failed += 1;
-                    note!("page {page} ({}) failed: {error:#}", path.display());
-                    sink.error(path, page, &error)
-                }
-                Err(error) => {
-                    summary.failed += 1;
-                    failure = Some(error.context(format!("recognize {}", path.display())));
-                    return ControlFlow::Break(());
+                    Err(error) if self.keep_going => {
+                        if next_emit == index {
+                            if let Err(write_err) = emit_result(
+                                &mut sink,
+                                &mut summary,
+                                path,
+                                page,
+                                todo.len(),
+                                started,
+                                self.progress,
+                                Err(error),
+                            ) {
+                                failure = Some(write_err.context("write the output"));
+                                return ControlFlow::Break(());
+                            }
+                            next_emit += 1;
+                        } else {
+                            slots[index] = Some(PageSlot::Error(error));
+                        }
+                        ControlFlow::Continue(())
+                    }
+                    Err(error) => {
+                        summary.failed += 1;
+                        failure = Some(error.context(format!("recognize {}", path.display())));
+                        ControlFlow::Break(())
+                    }
                 }
             };
-            written.map_or_else(
-                |error| {
+            match (&self.adaptive, &self.pipeline) {
+                (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page)?,
+                (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page)?,
+                (None, None) => runner.recognize_files_streaming(&paths, options, on_page)?,
+            }
+        }
+        if failure.is_none()
+            && !pending_esc.is_empty()
+            && let Some(esc) = escalation
+        {
+            // Free primary model weights, sessions, and spin teams before loading Rung 1 / Rung 2.
+            drop(runner);
+            let esc_pipeline = self
+                .pipeline
+                .or_else(|| self.adaptive.map(|a| a.pipeline))
+                .unwrap_or_default();
+            esc.run_batched(&todo, options, &esc_pipeline, &mut slots, &pending_esc);
+        }
+        if failure.is_none() {
+            for (idx, slot) in slots.iter_mut().enumerate().skip(next_emit) {
+                let Some(entry) = slot.take() else {
+                    break;
+                };
+                let (page, path) = todo[idx];
+                let res = match entry {
+                    PageSlot::Ready(result) => Ok(result),
+                    PageSlot::Error(error) => Err(error),
+                    PageSlot::NeedsEscalation(_) => unreachable!("every pending escalation was resolved"),
+                };
+                if let Err(error) = emit_result(
+                    &mut sink,
+                    &mut summary,
+                    path,
+                    page,
+                    todo.len(),
+                    started,
+                    self.progress,
+                    res,
+                ) {
                     failure = Some(error.context("write the output"));
-                    ControlFlow::Break(())
-                },
-                ControlFlow::Continue,
-            )
-        };
-        match (&self.adaptive, &self.pipeline) {
-            (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page)?,
-            (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page)?,
-            (None, None) => runner.recognize_files_streaming(&paths, options, on_page)?,
+                    break;
+                }
+            }
         }
         summary.seconds = started.elapsed().as_secs_f64();
         summary.not_run = todo.len() - summary.done - summary.failed;
@@ -858,48 +968,253 @@ fn escalation_plans(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<(O
     Ok((fast, near_exact))
 }
 
-/// `run --escalate` in fast or w4 mode: the escalation runner(s) load lazily
-/// when a page first needs them, sharing the primary runner's loaded draft head
-/// when present.
-fn escalation(
+/// Two-phase deferred escalation plan (`--escalate`), which drops the primary
+/// runner after Pass 1 and runs Rung 1 (`Fast`) and Rung 2 (`NearExact`) as
+/// batched pipelined passes sequentially in RAM.
+struct DeferredEscalation {
+    fast: Option<WeightsPlan>,
+    near_exact: WeightsPlan,
+    config: RunnerConfig,
+    model_dir: PathBuf,
+    verify: bool,
+    draft_head: Option<falcon_ocr::runner::SharedDraftHead>,
+    strict_digits: Option<u32>,
+    default_draft_confidence: bool,
+}
+
+type RerunKey = (u32, Option<u32>, Option<BlankPatchPrune>);
+type Rung2Item = (usize, OcrResult, Option<OcrResult>);
+type Rung2Groups = BTreeMap<RerunKey, (GenerationOptions, Vec<Rung2Item>)>;
+
+impl DeferredEscalation {
+    /// Whether `result` needs escalation under this run's tuning.
+    fn needs_escalation(&self, result: &OcrResult) -> bool {
+        escalate::needs_escalation_with_tuning(result, self.strict_digits)
+    }
+
+    /// Load a single escalation rung (`Fast` or `NearExact`) with an
+    /// auto-sized continuous batch `batch_size`.
+    fn load_runner(&self, weights: &WeightsPlan, batch_size: usize) -> Result<Runner> {
+        let started = Instant::now();
+        let model = Arc::new(load_model(weights, self.verify)?);
+        let mut config = self.config.clone();
+        config.batch_size = batch_size;
+        if self.default_draft_confidence {
+            config.draft_confidence = RunnerConfig::default().draft_confidence;
+        }
+        let runner = Runner::new_with_draft_head(
+            model,
+            weights.source.tokenizer_dir(&self.model_dir),
+            config,
+            self.draft_head.clone(),
+        )?;
+        note!(
+            "escalation: {} | loaded in {:.0} ms (batch_size={batch_size})",
+            runner.resolved(),
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        Ok(runner)
+    }
+
+    /// Execute batched Rung 1 (`Fast`) and Rung 2 (`NearExact`) over `pending`
+    /// indices, writing resolved `PageSlot::Ready` entries back into `slots`.
+    fn run_batched(
+        &self,
+        todo: &[(usize, &PathBuf)],
+        options: &GenerationOptions,
+        pipeline: &Pipeline,
+        slots: &mut [Option<PageSlot>],
+        pending: &[usize],
+    ) {
+        let mut need_r1 = Vec::new();
+        let mut pending_r2: Vec<Rung2Item> = Vec::new();
+        for &slot_idx in pending {
+            let Some(PageSlot::NeedsEscalation(primary)) = slots[slot_idx].take() else {
+                unreachable!("pending slot must hold NeedsEscalation");
+            };
+            if self.fast.is_some() && primary.mode == Some(Mode::W4) {
+                need_r1.push((slot_idx, primary));
+            } else {
+                pending_r2.push((slot_idx, primary, None));
+            }
+        }
+
+        if !need_r1.is_empty()
+            && let Some(fast_plan) = &self.fast
+        {
+            let batch_size = recommend_batch_size(
+                HostInfo::detect(),
+                self.config.threads,
+                Some(Mode::Fast),
+                self.config.speculation.is_some(),
+                falcon_ocr::cpu::available_memory_bytes(),
+                Some(need_r1.len()),
+            );
+            match self.load_runner(fast_plan, batch_size) {
+                Ok(fast_runner) => {
+                    let mut groups: BTreeMap<RerunKey, (GenerationOptions, Vec<(usize, OcrResult)>)> = BTreeMap::new();
+                    for (slot_idx, primary) in need_r1 {
+                        let opts = escalate::rerun_options(options, &primary);
+                        let key = (opts.max_dimension, opts.crop_margins, opts.prune_patches);
+                        groups
+                            .entry(key)
+                            .or_insert_with(|| (opts, Vec::new()))
+                            .1
+                            .push((slot_idx, primary));
+                    }
+                    for (_, (group_opts, items)) in groups {
+                        let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _)| todo[idx].1).collect();
+                        let mut r1_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
+                        let _ = fast_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
+                            if let Ok(r) = &res {
+                                print_tuning(r);
+                            }
+                            r1_results[i] = Some(res);
+                            ControlFlow::Continue(())
+                        });
+                        for (res_opt, (slot_idx, primary)) in r1_results.into_iter().zip(items) {
+                            match res_opt {
+                                Some(Ok(r1_res)) => {
+                                    if !escalate::needs_rung2_for_attempt(&primary, &r1_res) {
+                                        slots[slot_idx] = Some(PageSlot::Ready(escalate::escalated(primary, r1_res)));
+                                    } else {
+                                        pending_r2.push((slot_idx, primary, Some(r1_res)));
+                                    }
+                                }
+                                Some(Err(_)) | None => pending_r2.push((slot_idx, primary, None)),
+                            }
+                        }
+                    }
+                    drop(fast_runner);
+                }
+                Err(error) => {
+                    note!("warning: escalation: could not load fast model ({error:#}); falling back to near-exact");
+                    for (slot_idx, primary) in need_r1 {
+                        pending_r2.push((slot_idx, primary, None));
+                    }
+                }
+            }
+        }
+
+        if pending_r2.is_empty() {
+            return;
+        }
+        let batch_size = recommend_batch_size(
+            HostInfo::detect(),
+            self.config.threads,
+            Some(Mode::NearExact),
+            self.config.speculation.is_some(),
+            falcon_ocr::cpu::available_memory_bytes(),
+            Some(pending_r2.len()),
+        );
+        match self.load_runner(&self.near_exact, batch_size) {
+            Ok(near_runner) => {
+                let mut groups: Rung2Groups = BTreeMap::new();
+                for (slot_idx, primary, fast_fallback) in pending_r2 {
+                    let opts = escalate::rerun_options(options, &primary);
+                    let key = (opts.max_dimension, opts.crop_margins, opts.prune_patches);
+                    groups
+                        .entry(key)
+                        .or_insert_with(|| (opts, Vec::new()))
+                        .1
+                        .push((slot_idx, primary, fast_fallback));
+                }
+                for (_, (group_opts, items)) in groups {
+                    let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _, _)| todo[idx].1).collect();
+                    let mut r2_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
+                    let run_res =
+                        near_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
+                            if let Ok(r) = &res {
+                                print_tuning(r);
+                            }
+                            r2_results[i] = Some(res);
+                            ControlFlow::Continue(())
+                        });
+                    let group_err = run_res.err().map(|e| format!("{e:#}"));
+                    for (res_opt, (slot_idx, mut primary, fast_fallback)) in r2_results.into_iter().zip(items) {
+                        let resolved = match res_opt {
+                            Some(Ok(r2_res)) => {
+                                let fast_ms = fast_fallback.as_ref().map_or(0.0, |r| r.timings.total_ms);
+                                let mut combined = escalate::escalated(primary, r2_res);
+                                combined.timings.total_ms += fast_ms;
+                                combined
+                            }
+                            Some(Err(err)) => {
+                                let msg = format!("reread the page in near-exact mode: {err:#}");
+                                match fast_fallback {
+                                    Some(fast_rerun) => {
+                                        let mut kept = escalate::escalated(primary, fast_rerun);
+                                        kept.escalation_error = Some(msg);
+                                        kept
+                                    }
+                                    None => {
+                                        primary.escalation_error = Some(msg);
+                                        primary
+                                    }
+                                }
+                            }
+                            None => {
+                                let msg = group_err
+                                    .clone()
+                                    .unwrap_or_else(|| "reread the page in near-exact mode failed".to_owned());
+                                match fast_fallback {
+                                    Some(fast_rerun) => {
+                                        let mut kept = escalate::escalated(primary, fast_rerun);
+                                        kept.escalation_error = Some(msg);
+                                        kept
+                                    }
+                                    None => {
+                                        primary.escalation_error = Some(msg);
+                                        primary
+                                    }
+                                }
+                            }
+                        };
+                        slots[slot_idx] = Some(PageSlot::Ready(resolved));
+                    }
+                }
+            }
+            Err(error) => {
+                let msg = format!("load the near-exact model: {error:#}");
+                for (slot_idx, mut primary, fast_fallback) in pending_r2 {
+                    let kept = match fast_fallback {
+                        Some(fast_rerun) => {
+                            let mut kept = escalate::escalated(primary, fast_rerun);
+                            kept.escalation_error = Some(msg.clone());
+                            kept
+                        }
+                        None => {
+                            primary.escalation_error = Some(msg.clone());
+                            primary
+                        }
+                    };
+                    slots[slot_idx] = Some(PageSlot::Ready(kept));
+                }
+            }
+        }
+    }
+}
+
+/// Build the deferred two-rung escalation plan for `run --escalate`.
+fn deferred_escalation(
     fast: Option<WeightsPlan>,
     near_exact: WeightsPlan,
     config: &RunnerConfig,
     model_dir: &Path,
     verify: bool,
     draft_head: Option<falcon_ocr::runner::SharedDraftHead>,
-) -> Escalation<'static> {
-    let config = RunnerConfig {
-        batch_size: 1,
-        ..config.clone()
-    };
-    let model_dir = model_dir.to_path_buf();
-    let make_loader = |weights: WeightsPlan| {
-        let config = config.clone();
-        let model_dir = model_dir.clone();
-        let draft_head = draft_head.clone();
-        move || {
-            let started = Instant::now();
-            let model = Arc::new(load_model(&weights, verify)?);
-            let runner = Runner::new_with_draft_head(
-                model,
-                weights.source.tokenizer_dir(&model_dir),
-                config.clone(),
-                draft_head.clone(),
-            )?;
-            note!(
-                "escalation: {} | loaded in {:.0} ms",
-                runner.resolved(),
-                started.elapsed().as_secs_f64() * 1000.
-            );
-            Ok(runner)
-        }
-    };
-    let escalation = match fast {
-        Some(fast_plan) => Escalation::with_fast_ladder(make_loader(fast_plan), make_loader(near_exact)),
-        None => Escalation::new(make_loader(near_exact)),
-    };
-    escalation.with_strict_digits(config.tuning.strict_digits)
+    default_draft_confidence: bool,
+) -> DeferredEscalation {
+    DeferredEscalation {
+        fast,
+        near_exact,
+        config: config.clone(),
+        model_dir: model_dir.to_path_buf(),
+        verify,
+        draft_head,
+        strict_digits: config.tuning.strict_digits,
+        default_draft_confidence,
+    }
 }
 
 #[cfg(test)]
@@ -1106,5 +1421,31 @@ mod tests {
             .strict_digits,
             Some(0)
         );
+    }
+
+    #[test]
+    fn w4_mode_defaults_draft_confidence_to_point_four_five() {
+        let cli_w4 = parse(&["--mode", "w4", "run", "page.png"]);
+        let mut cfg_w4 = runner_config(&cli_w4).unwrap();
+        apply_mode_defaults(&mut cfg_w4, Some(Mode::W4), cli_w4.runner.draft_confidence.is_none());
+        assert!((cfg_w4.draft_confidence - 0.45).abs() < 1e-6);
+
+        let cli_explicit = parse(&["--mode", "w4", "--draft-confidence", "0.30", "run", "page.png"]);
+        let mut cfg_explicit = runner_config(&cli_explicit).unwrap();
+        apply_mode_defaults(
+            &mut cfg_explicit,
+            Some(Mode::W4),
+            cli_explicit.runner.draft_confidence.is_none(),
+        );
+        assert!((cfg_explicit.draft_confidence - 0.30).abs() < 1e-6);
+
+        let cli_fast = parse(&["--mode", "fast", "run", "page.png"]);
+        let mut cfg_fast = runner_config(&cli_fast).unwrap();
+        apply_mode_defaults(
+            &mut cfg_fast,
+            Some(Mode::Fast),
+            cli_fast.runner.draft_confidence.is_none(),
+        );
+        assert!((cfg_fast.draft_confidence - 0.35).abs() < 1e-6);
     }
 }

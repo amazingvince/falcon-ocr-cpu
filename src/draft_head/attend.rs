@@ -165,15 +165,24 @@ fn quantize_row(x: &[f32], codes: &mut Vec<i8>, scales: &mut Vec<f32>) {
     scales.push(max / 127.0);
 }
 
+/// Compute `(sinks, tail_start, n_verified)` for `bases` verified KV rows
+/// under sliding `window` and `sink_tokens`.
+#[inline]
+fn window_span(bases: usize, window: usize, sink_tokens: usize) -> (usize, usize, usize) {
+    if window == 0 || bases <= window {
+        (0, 0, bases)
+    } else {
+        let sinks = sink_tokens.min(window / 2);
+        let tail_start = bases - (window - sinks);
+        (sinks, tail_start, window)
+    }
+}
+
 /// Attention of the current query (`buf.qkv` queries) over the first `bases`
-/// verified keys (only the newest `options.window` of them when set) and the
-/// chain keys, into `buf.attn`.
+/// verified keys (pinned `sink_tokens` plus the newest `window - sinks` when
+/// `options.window` is active) and the chain keys, into `buf.attn`.
 pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
-    let start = match st.options.window {
-        0 => 0,
-        window => bases.saturating_sub(window),
-    };
-    let n = bases - start;
+    let (sinks, tail_start, n) = window_span(bases, st.options.window, st.sink_tokens);
     let b = &mut st.buf;
     let total = n + b.chain_keys.len() / KV_WIDTH;
     b.attn.clear();
@@ -190,20 +199,24 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
             let scale = (HEAD_DIM as f32).sqrt().recip();
             crate::team::for_each(KV_HEADS, |g| {
                 let key = |t: usize| {
-                    let (src, row) = if t < n {
-                        (&keys[..], start + t)
+                    let (src, idx) = if t < sinks {
+                        (&keys[..], t)
+                    } else if t < n {
+                        (&keys[..], tail_start + (t - sinks))
                     } else {
                         (chain_keys, t - n)
                     };
-                    &src[row * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
+                    &src[idx * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
                 };
                 let value = |t: usize| {
-                    let (src, row) = if t < n {
-                        (&values[..], start + t)
+                    let (src, idx) = if t < sinks {
+                        (&values[..], t)
+                    } else if t < n {
+                        (&values[..], tail_start + (t - sinks))
                     } else {
                         (chain_values, t - n)
                     };
-                    &src[row * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
+                    &src[idx * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
                 };
                 for h in [2 * g, 2 * g + 1] {
                     let (s, o) = unsafe { (scores.slice(h * total, total), out.slice(h * HEAD_DIM, HEAD_DIM)) };
@@ -228,13 +241,18 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
         Kv::Q8(kv) => {
             let kernel = q8_group_kernel(simd);
             crate::team::for_each(KV_HEADS, |g| {
-                let rows = start * HEAD_DIM..bases * HEAD_DIM;
+                let sink_rows = 0..sinks * HEAD_DIM;
+                let tail_rows = tail_start * HEAD_DIM..bases * HEAD_DIM;
                 let job = GroupJob {
                     q: &q[2 * g * HEAD_DIM..(2 * g + 2) * HEAD_DIM],
-                    keys: &kv.keys[g][rows.clone()],
-                    key_scales: &kv.key_scales[g][start..bases],
-                    values: &kv.values[g][rows],
-                    value_scales: &kv.value_scales[g][start..bases],
+                    sink_keys: &kv.keys[g][sink_rows.clone()],
+                    sink_key_scales: &kv.key_scales[g][..sinks],
+                    sink_values: &kv.values[g][sink_rows],
+                    sink_value_scales: &kv.value_scales[g][..sinks],
+                    keys: &kv.keys[g][tail_rows.clone()],
+                    key_scales: &kv.key_scales[g][tail_start..bases],
+                    values: &kv.values[g][tail_rows],
+                    value_scales: &kv.value_scales[g][tail_start..bases],
                     chain_keys,
                     chain_values,
                     group: g,
@@ -256,18 +274,15 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
 pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: Simd) {
     let pages = states.len();
     debug_assert!(pages <= crate::head_screen::MAX_ROWS);
+    let mut sinks_arr = [0_usize; crate::head_screen::MAX_ROWS];
     let mut starts = [0_usize; crate::head_screen::MAX_ROWS];
     let mut totals = [0_usize; crate::head_screen::MAX_ROWS];
     let mut score_off = [0_usize; crate::head_screen::MAX_ROWS];
     let mut total_scores = 0_usize;
     for (p, st) in states.iter().enumerate() {
-        let bases = st.len;
-        let start = match st.options.window {
-            0 => 0,
-            window => bases.saturating_sub(window),
-        };
-        let n = bases - start;
-        starts[p] = start;
+        let (sinks, tail_start, n) = window_span(st.len, st.options.window, st.sink_tokens);
+        sinks_arr[p] = sinks;
+        starts[p] = tail_start;
         totals[p] = n;
         score_off[p] = total_scores;
         total_scores += HEADS * n;
@@ -284,7 +299,8 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
     crate::team::for_each(pages * KV_HEADS, |task| {
         let (p, g) = (task / KV_HEADS, task % KV_HEADS);
         let st = &states[p];
-        let start = starts[p];
+        let sinks = sinks_arr[p];
+        let tail_start = starts[p];
         let bases = st.len;
         let n = totals[p];
         let q = &st.query[..HEADS * HEAD_DIM];
@@ -292,6 +308,7 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
         let sc_base = score_off[p];
         match &st.kv {
             Kv::F32 { keys, values } => {
+                let row_idx = |t: usize| if t < sinks { t } else { tail_start + (t - sinks) };
                 for h in [2 * g, 2 * g + 1] {
                     let (s, o) = unsafe {
                         (
@@ -302,7 +319,7 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
                     let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
                     let mut max = f32::NEG_INFINITY;
                     for (t, s) in s.iter_mut().enumerate() {
-                        let k = &keys[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        let k = &keys[row_idx(t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
                         *s = dot(qh, k) * scale;
                         max = max.max(*s);
                     }
@@ -313,19 +330,24 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
                         sum += *s;
                     }
                     for (t, &prob) in s.iter().enumerate() {
-                        let v = &values[(start + t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
+                        let v = &values[row_idx(t) * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM];
                         axpy(prob / sum, v, o);
                     }
                 }
             }
             Kv::Q8(kv) => {
-                let rows = start * HEAD_DIM..bases * HEAD_DIM;
+                let sink_rows = 0..sinks * HEAD_DIM;
+                let tail_rows = tail_start * HEAD_DIM..bases * HEAD_DIM;
                 let job = GroupJob {
                     q: &q[2 * g * HEAD_DIM..(2 * g + 2) * HEAD_DIM],
-                    keys: &kv.keys[g][rows.clone()],
-                    key_scales: &kv.key_scales[g][start..bases],
-                    values: &kv.values[g][rows],
-                    value_scales: &kv.value_scales[g][start..bases],
+                    sink_keys: &kv.keys[g][sink_rows.clone()],
+                    sink_key_scales: &kv.key_scales[g][..sinks],
+                    sink_values: &kv.values[g][sink_rows],
+                    sink_value_scales: &kv.value_scales[g][..sinks],
+                    keys: &kv.keys[g][tail_rows.clone()],
+                    key_scales: &kv.key_scales[g][tail_start..bases],
+                    values: &kv.values[g][tail_rows],
+                    value_scales: &kv.value_scales[g][tail_start..bases],
                     chain_keys: &[],
                     chain_values: &[],
                     group: g,
@@ -344,6 +366,10 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
 
 struct GroupJob<'a> {
     q: &'a [f32],
+    sink_keys: &'a [i8],
+    sink_key_scales: &'a [f32],
+    sink_values: &'a [i8],
+    sink_value_scales: &'a [f32],
     keys: &'a [i8],
     key_scales: &'a [f32],
     values: &'a [i8],
@@ -404,23 +430,34 @@ unsafe fn pv2<S: crate::simd::Simd>(
 
 #[inline(always)]
 unsafe fn group_q8<S: crate::simd::Simd>(job: &GroupJob<'_>, scores: &mut [f32], out: &mut [f32]) {
-    let bases = job.key_scales.len();
+    let sinks = job.sink_key_scales.len();
+    let tail = job.key_scales.len();
+    let bases = sinks + tail;
     let chain = job.chain_keys.len() / KV_WIDTH;
     let n = bases + chain;
     assert!(scores.len() == 2 * n && out.len() == 2 * HEAD_DIM && job.q.len() == 2 * HEAD_DIM);
-    assert!(job.keys.len() == bases * HEAD_DIM && job.values.len() == bases * HEAD_DIM);
-    assert!(job.value_scales.len() == bases && job.chain_values.len() == job.chain_keys.len());
+    assert!(job.sink_keys.len() == sinks * HEAD_DIM && job.sink_values.len() == sinks * HEAD_DIM);
+    assert!(job.sink_value_scales.len() == sinks);
+    assert!(job.keys.len() == tail * HEAD_DIM && job.values.len() == tail * HEAD_DIM);
+    assert!(job.value_scales.len() == tail && job.chain_values.len() == job.chain_keys.len());
     assert!(chain == 0 || (job.group + 1) * HEAD_DIM <= KV_WIDTH);
     let scale = (HEAD_DIM as f32).sqrt().recip();
     let (s0, s1) = scores.split_at_mut(n);
     unsafe {
         let (q0, q1) = (job.q.as_ptr(), job.q.as_ptr().add(HEAD_DIM));
-        for t in 0..bases {
+        for t in 0..sinks {
+            let k = job.sink_keys.as_ptr().add(t * HEAD_DIM);
+            let (d0, d1) = dot2::<S>(q0, q1, |c| S::load_i8(k.add(c)));
+            let f = job.sink_key_scales[t] * scale;
+            s0[t] = d0 * f;
+            s1[t] = d1 * f;
+        }
+        for t in 0..tail {
             let k = job.keys.as_ptr().add(t * HEAD_DIM);
             let (d0, d1) = dot2::<S>(q0, q1, |c| S::load_i8(k.add(c)));
             let f = job.key_scales[t] * scale;
-            s0[t] = d0 * f;
-            s1[t] = d1 * f;
+            s0[sinks + t] = d0 * f;
+            s1[sinks + t] = d1 * f;
         }
         for r in 0..chain {
             let k = job.chain_keys.as_ptr().add(r * KV_WIDTH + job.group * HEAD_DIM);
@@ -436,10 +473,15 @@ unsafe fn group_q8<S: crate::simd::Simd>(job: &GroupJob<'_>, scores: &mut [f32],
         S::exp_shifted(s1, sh1);
         let (sum0, sum1): (f32, f32) = (s0.iter().sum(), s1.iter().sum());
         let mut o = [[S::zero(); HEAD_DIM / 8]; 2];
-        for t in 0..bases {
+        for t in 0..sinks {
+            let v = job.sink_values.as_ptr().add(t * HEAD_DIM);
+            let f = job.sink_value_scales[t];
+            pv2::<S>(&mut o, s0[t] * f, s1[t] * f, |c| S::load_i8(v.add(c)));
+        }
+        for t in 0..tail {
             let v = job.values.as_ptr().add(t * HEAD_DIM);
             let f = job.value_scales[t];
-            pv2::<S>(&mut o, s0[t] * f, s1[t] * f, |c| S::load_i8(v.add(c)));
+            pv2::<S>(&mut o, s0[sinks + t] * f, s1[sinks + t] * f, |c| S::load_i8(v.add(c)));
         }
         for r in 0..chain {
             let v = job.chain_values.as_ptr().add(r * KV_WIDTH + job.group * HEAD_DIM);

@@ -21,6 +21,9 @@ pub(super) trait Feed {
     type Item;
     /// Whether `page`'s prefill is done; may start it.
     fn ready(&mut self, page: usize) -> bool;
+    /// Whether any page still remains to prefill or has an in-flight
+    /// background prefill running on the side pool.
+    fn has_pending_prefill(&self) -> bool;
     /// `page` prefilled, waiting for its prefill if it runs elsewhere.
     fn take(&mut self, page: usize) -> Result<Self::Item>;
     /// `page`, which runs alone: prepared, or prefilled when its prefill has
@@ -48,6 +51,9 @@ impl<P: AsRef<Path>> Feed for Inline<'_, P> {
     type Item = Started;
     fn ready(&mut self, _: usize) -> bool {
         true
+    }
+    fn has_pending_prefill(&self) -> bool {
+        false
     }
     fn take(&mut self, page: usize) -> Result<Started> {
         let prepared = self.runner.prepare_path(self.paths[page].as_ref(), self.options)?;
@@ -84,6 +90,8 @@ pub(super) struct Ahead<'scope, 'env, T, S> {
     /// The second pool, when there is one (`Runner::side_pool`).
     side: &'env dyn Fn() -> Option<&'env ThreadPool>,
     pages: usize,
+    /// Next page index not yet taken from the feed.
+    next: usize,
     /// The queue while no side prefill holds it.
     queue: Option<Queue<T>>,
     /// The page prefilling on the second pool.
@@ -106,6 +114,7 @@ impl<'scope, 'env, T: Send + 'env, S: Send + 'env> Ahead<'scope, 'env, T, S> {
             main,
             side,
             pages,
+            next: 0,
             queue: Some(queue),
             running: None,
         }
@@ -156,6 +165,10 @@ impl<'scope, 'env, T: Send + 'env, S: Send + 'env> Feed for Ahead<'scope, 'env, 
         }
     }
 
+    fn has_pending_prefill(&self) -> bool {
+        self.next < self.pages || self.running.as_ref().is_some_and(|(_, handle)| !handle.is_finished())
+    }
+
     fn take(&mut self, page: usize) -> Result<S> {
         let prefilled = match self.running.take() {
             Some((running, handle)) => {
@@ -171,6 +184,7 @@ impl<'scope, 'env, T: Send + 'env, S: Send + 'env> Feed for Ahead<'scope, 'env, 
                 .receive(page)
                 .and_then(|prepared| self.main.install(|| (self.prefill)(prepared))),
         };
+        self.next = self.next.max(page + 1);
         // Prefill the next page while this one decodes.
         self.spawn(page + 1);
         prefilled
@@ -180,7 +194,9 @@ impl<'scope, 'env, T: Send + 'env, S: Send + 'env> Feed for Ahead<'scope, 'env, 
         if self.running.is_some() {
             return self.take(page).map(Alone::Prefilled);
         }
-        self.receive(page).map(Alone::Prepared)
+        let prepared = self.receive(page)?;
+        self.next = self.next.max(page + 1);
+        Ok(Alone::Prepared(prepared))
     }
 }
 
@@ -243,9 +259,11 @@ mod tests {
                     main: &main,
                     side: &side,
                     pages,
+                    next: 0,
                     queue: Some(queue),
                     running: None,
                 };
+                assert!(feed.has_pending_prefill());
                 let mut seen = Vec::new();
                 for page in 0..pages - 1 {
                     // As `drive` asks while other rows decode: until ready.
@@ -253,6 +271,7 @@ mod tests {
                         std::thread::yield_now();
                     }
                     seen.push(feed.take(page).map_err(|error| error.to_string()));
+                    assert!(feed.has_pending_prefill());
                 }
                 // Started alone, as `drive` starts it: without asking.
                 let ahead = feed.running.is_some();
@@ -260,6 +279,7 @@ mod tests {
                     Alone::Prepared(page) => format!("prepared {page}"),
                     Alone::Prefilled(page) => format!("prefilled {page}"),
                 };
+                assert!(!feed.has_pending_prefill());
                 (seen, ahead, lone)
             });
             let expected: Vec<Result<usize, String>> = vec![

@@ -113,6 +113,8 @@ pub(crate) struct DraftHead {
     inv_freq: [f32; HEAD_DIM / 2],
     /// Default verified-KV sliding-window size from metadata (`0` = unlimited).
     draft_window: usize,
+    /// Default number of initial verified positions pinned under sliding-window attention (`0` = disabled).
+    draft_sink_tokens: usize,
 }
 
 /// How a page's head drafts (`RunnerConfig::draft_confidence`, `Tuning`).
@@ -167,6 +169,8 @@ impl Head {
 #[derive(Default)]
 pub(crate) struct DraftState {
     options: DraftOptions,
+    /// Number of initial verified positions pinned when sliding-window attention is active (`0` = disabled).
+    pub(crate) sink_tokens: usize,
     kv: Kv,
     len: usize,
     hidden: Vec<f32>,
@@ -185,6 +189,7 @@ impl DraftState {
     pub(crate) fn new(options: DraftOptions) -> Self {
         Self {
             options,
+            sink_tokens: 0,
             kv: Kv::new(options.kv),
             len: 0,
             hidden: vec![0.0; DIM],
@@ -195,6 +200,13 @@ impl DraftState {
             scratch: Scratch::default(),
             buf: Buffers::default(),
         }
+    }
+
+    /// Set the number of initial verified positions pinned under sliding-window attention.
+    #[cfg(test)]
+    pub(crate) fn with_sink_tokens(mut self, sink_tokens: usize) -> Self {
+        self.sink_tokens = sink_tokens;
+        self
     }
 
     /// Consumes one backoff skip when active and reports whether this state
@@ -357,6 +369,10 @@ impl DraftHead {
             .map(|s| s.parse::<usize>().context("invalid draft head draft_window"))
             .transpose()?
             .unwrap_or(0);
+        let draft_sink_tokens = meta("draft_sink_tokens")
+            .map(|s| s.parse::<usize>().context("invalid draft head draft_sink_tokens"))
+            .transpose()?
+            .unwrap_or(0);
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {
@@ -423,6 +439,7 @@ impl DraftHead {
             vocab,
             inv_freq: std::array::from_fn(|i| theta.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
             draft_window,
+            draft_sink_tokens,
         })
     }
 
@@ -462,6 +479,12 @@ impl DraftHead {
     #[cfg(test)]
     pub(crate) fn draft_window(&self) -> usize {
         self.draft_window
+    }
+
+    /// Default pinned sink-token count from the head's metadata (`0` = disabled).
+    #[cfg(test)]
+    pub(crate) fn draft_sink_tokens(&self) -> usize {
+        self.draft_sink_tokens
     }
 
     /// Resolve the effective verified-KV window: `--tune draft-window` overrides
@@ -790,6 +813,7 @@ impl DraftHead {
         );
         DraftState {
             options,
+            sink_tokens: self.draft_sink_tokens,
             kv: Kv::with_capacity(options.kv, max_positions),
             len: 0,
             hidden: vec![0.0; DIM],

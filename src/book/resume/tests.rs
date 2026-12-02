@@ -460,6 +460,8 @@ fn a_resume_with_other_options_warns() {
         prune_patches: None,
         safety_net: None,
         margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
     });
     let routed_text = record_line(Path::new("r.png"), 0, Ok(&routed_page), Some(&std_routed)).unwrap() + "\n";
     let routed_existing = scan_output(&routed_text);

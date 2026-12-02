@@ -328,6 +328,7 @@ fn draft_head_validation_rejects_bad_vocab_and_layers() {
             vocab,
             inv_freq: [1.0; HEAD_DIM / 2],
             draft_window: 0,
+            draft_sink_tokens: 0,
         }
     };
     let cfg: crate::config::ModelConfig =
@@ -391,6 +392,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         draft_window: 0,
+        draft_sink_tokens: 0,
     };
     let mut opt = options(DraftKv::Q8, 0);
     opt.confidence = 0.0;
@@ -489,6 +491,7 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         draft_window: 0,
+        draft_sink_tokens: 0,
     };
     let mut opt = options(DraftKv::Q8, 0);
     opt.confidence = 0.0;
@@ -569,6 +572,7 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
             vocab: (200..224).collect(),
             inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
             draft_window: 0,
+            draft_sink_tokens: 0,
         };
         let row_counts = [1_usize, 3, 2, 5];
         let feats: Vec<Vec<f32>> = row_counts
@@ -738,18 +742,30 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
     assert_eq!(loaded_v1.fc.bits(), 8, "FP32 draft head must stay INT8 group-64");
     assert_eq!(loaded_v1.fc.group_size(), 64);
     assert_eq!(loaded_v1.draft_window(), 0);
+    assert_eq!(loaded_v1.draft_sink_tokens(), 0);
     assert_eq!(loaded_v1.resolve_window(None), 0);
     assert_eq!(loaded_v1.resolve_window(Some(128)), 128);
 
-    // Metadata `draft_window` loads and can be overridden (or disabled via Some(0)).
+    // Metadata `draft_window` and `draft_sink_tokens` load and can be overridden.
     let v2_win = write_fp32_head(
         "v2_win.safetensors",
         FORMAT_V2,
         "2,11,19",
-        &[("n_feat_layers", "3"), ("draft_window", "512")],
+        &[
+            ("n_feat_layers", "3"),
+            ("draft_window", "512"),
+            ("draft_sink_tokens", "4"),
+        ],
     );
     let loaded_win = DraftHead::load(&v2_win).unwrap();
     assert_eq!(loaded_win.draft_window(), 512);
+    assert_eq!(loaded_win.draft_sink_tokens(), 4);
+    assert_eq!(
+        loaded_win
+            .new_state(options(DraftKv::Q8, loaded_win.resolve_window(None)), 64)
+            .sink_tokens,
+        4
+    );
     assert_eq!(loaded_win.resolve_window(None), 512);
     assert_eq!(loaded_win.resolve_window(Some(0)), 0);
     assert_eq!(loaded_win.resolve_window(Some(64)), 64);
@@ -762,6 +778,16 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
     assert!(
         DraftHead::load(&v2_bad_win).is_err(),
         "non-numeric draft_window must fail"
+    );
+    let v2_bad_sink = write_fp32_head(
+        "v2_bad_sink.safetensors",
+        FORMAT_V2,
+        "2,11,19",
+        &[("n_feat_layers", "3"), ("draft_sink_tokens", "nope")],
+    );
+    assert!(
+        DraftHead::load(&v2_bad_sink).is_err(),
+        "non-numeric draft_sink_tokens must fail"
     );
 
     // 2. v1 rejects != 3 layers and duplicate layers.
@@ -914,6 +940,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         draft_window: 0,
+        draft_sink_tokens: 0,
     };
     let mut opt = options(DraftKv::Q8, 8);
     opt.confidence = 0.0;
@@ -990,6 +1017,7 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         draft_window: 0,
+        draft_sink_tokens: 0,
     };
     let mut opt = options(DraftKv::Q8, 8);
     opt.confidence = 0.05;
@@ -1084,6 +1112,7 @@ fn draft_window_caps_base_kv_while_keeping_tree_ancestors() {
         vocab: (100..116).collect(),
         inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
         draft_window: 4,
+        draft_sink_tokens: 0,
     };
     let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
     let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
@@ -1122,4 +1151,226 @@ fn draft_window_caps_base_kv_while_keeping_tree_ancestors() {
     let mut opt_unlim = options(DraftKv::Q8, head.resolve_window(Some(0)));
     opt_unlim.confidence = 0.0;
     assert_eq!(opt_unlim.window, 0);
+}
+
+#[test]
+fn sink_pinned_window_attends_over_sinks_and_tail_on_single_and_tree_steps() {
+    let bases = 24;
+    let window = 16;
+    let sink_tokens = 4;
+    let chain = 2;
+
+    // 1. Direct attention parity (`attend` + `attend_roots_batch`) over [0..4] + [12..24].
+    let x = |i: usize| ((i * 7919 % 1009) as f32 - 504.0) / 250.0;
+    let keys: Vec<f32> = (0..bases * KV_WIDTH).map(|i| x(3 * i + 1)).collect();
+    let values: Vec<f32> = (0..bases * KV_WIDTH).map(|i| x(5 * i + 2)).collect();
+    let q: Vec<f32> = (0..QKV).map(|i| x(7 * i + 3)).collect();
+    let chain_keys: Vec<f32> = (0..chain * KV_WIDTH).map(|i| x(11 * i + 4)).collect();
+    let chain_values: Vec<f32> = (0..chain * KV_WIDTH).map(|i| x(13 * i + 5)).collect();
+
+    let expected_positions: Vec<usize> = (0..4).chain(12..24).collect();
+    let ref_attend = |with_chain: bool| {
+        let mut out = vec![0.0_f32; HEADS * HEAD_DIM];
+        let mut pos = expected_positions.clone();
+        if with_chain {
+            pos.extend(bases..bases + chain);
+        }
+        for h in 0..HEADS {
+            let g = h / 2;
+            let row = |t: usize| -> (&[f32], &[f32]) {
+                let (k, v, r) = if t < bases {
+                    (&keys, &values, t)
+                } else {
+                    (&chain_keys, &chain_values, t - bases)
+                };
+                let at = r * KV_WIDTH + g * HEAD_DIM..r * KV_WIDTH + (g + 1) * HEAD_DIM;
+                (&k[at.clone()], &v[at])
+            };
+            let scores: Vec<f64> = pos
+                .iter()
+                .map(|&t| {
+                    let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
+                    qh.iter()
+                        .zip(row(t).0)
+                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                        .sum::<f64>()
+                        / 8.0
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|s| (s - max).exp()).collect();
+            let sum: f64 = weights.iter().sum();
+            for (w, &t) in weights.iter().zip(&pos) {
+                for (o, v) in out[h * HEAD_DIM..(h + 1) * HEAD_DIM].iter_mut().zip(row(t).1) {
+                    *o += (w / sum * f64::from(*v)) as f32;
+                }
+            }
+        }
+        out
+    };
+    let expected_chain = ref_attend(true);
+    let expected_root = ref_attend(false);
+    let max_err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(u, v)| (u - v).abs()).fold(0.0_f32, f32::max);
+
+    for kv in [DraftKv::F32, DraftKv::Q8] {
+        for simd in [Simd::Scalar, Simd::Auto] {
+            let mut st = DraftState::new(options(kv, window)).with_sink_tokens(sink_tokens);
+            for t in 0..bases {
+                let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
+                st.kv.push(&keys[at.clone()], &values[at]);
+            }
+            st.len = bases;
+            st.query.copy_from_slice(&q[..HEADS * HEAD_DIM]);
+            st.buf.qkv = q.clone();
+            st.buf.chain_keys = chain_keys.clone();
+            st.buf.chain_values = chain_values.clone();
+            attend(&mut st, bases, simd);
+            let tol = if matches!(kv, DraftKv::F32) { 1e-4 } else { 0.03 };
+            let err = max_err(&st.buf.attn, &expected_chain);
+            assert!(err < tol, "sink attend ({kv:?} {simd:?}): err={err}");
+
+            // Root batch attention matches single-page root attention bitwise and matches reference.
+            st.buf.chain_keys.clear();
+            st.buf.chain_values.clear();
+            attend(&mut st, bases, simd);
+            let single_root = st.buf.attn.clone();
+            let mut work_buf = super::Buffers::default();
+            work_buf.scores.reserve(HEADS * window);
+            super::attend::attend_roots_batch(&[st], &mut work_buf, simd);
+            assert_eq!(
+                work_buf.attn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                single_root.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "batch root sink attention must match single-page bitwise ({kv:?} {simd:?})"
+            );
+            let root_err = max_err(&work_buf.attn, &expected_root);
+            assert!(root_err < tol, "sink batch root ({kv:?} {simd:?}): err={root_err}");
+        }
+    }
+
+    // 2. End-to-end single chain + single tree + batch tree with sink_tokens = 4, window = 16, bases = 24.
+    let q_lin = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q_lin(DIM, 3 * DIM, 1),
+        qkv: q_lin(QKV, 2 * DIM, 2),
+        o: q_lin(DIM, HEADS * HEAD_DIM, 3),
+        w13: q_lin(2 * FFN, DIM, 4),
+        w2: q_lin(DIM, FFN, 5),
+        head: Head::Dense(q_lin(16, DIM, 6)),
+        norm: vec![1.0; DIM],
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: window,
+        draft_sink_tokens: sink_tokens,
+    };
+    let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
+    let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
+    let make_feat = |seed: usize| -> Vec<f32> {
+        (0..3 * DIM)
+            .map(|i| ((i * 13 + seed * 7) % 31) as f32 * 0.03 - 0.4)
+            .collect()
+    };
+
+    for kv in [DraftKv::F32, DraftKv::Q8] {
+        let mut opt = options(kv, head.resolve_window(None));
+        opt.confidence = 0.0;
+        let mut st_a = head.new_state(opt, 32);
+        let mut st_mid_changed = head.new_state(opt, 32);
+        let mut st_sink_changed = head.new_state(opt, 32);
+        for pos in 0..bases {
+            let fa = make_feat(pos);
+            let f_mid = if (4..12).contains(&pos) {
+                make_feat(pos + 200)
+            } else {
+                fa.clone()
+            };
+            let f_sink = if pos < 4 { make_feat(pos + 400) } else { fa.clone() };
+            let tok = 100 + (pos % 16) as u32;
+            head.push_rows(&mut st_a, &[tok], |_| &fa, &copy_emb, Simd::Auto)
+                .unwrap();
+            head.push_rows(&mut st_mid_changed, &[tok], |_| &f_mid, &copy_emb, Simd::Auto)
+                .unwrap();
+            head.push_rows(&mut st_sink_changed, &[tok], |_| &f_sink, &copy_emb, Simd::Auto)
+                .unwrap();
+        }
+
+        // Single-chain steps: evicted middle [4..12] has zero effect; pinned sinks [0..4] are attended.
+        let mut chain_a = Vec::new();
+        let mut chain_mid = Vec::new();
+        head.draft(&mut st_a, 4, &copy_emb, &mut chain_a, Simd::Auto).unwrap();
+        head.draft(&mut st_mid_changed, 4, &copy_emb, &mut chain_mid, Simd::Auto)
+            .unwrap();
+        assert_eq!(chain_a.len(), 4);
+        assert_eq!(chain_a, chain_mid, "middle [4..12] must be evicted ({kv:?})");
+
+        // Verify pinned sinks actually enter attention scores/outputs on both single and tree steps.
+        st_a.buf.qkv.resize(QKV, 0.0);
+        st_a.buf.qkv[..HEADS * HEAD_DIM].copy_from_slice(&st_a.query);
+        st_a.buf.chain_keys.clear();
+        st_a.buf.chain_values.clear();
+        attend(&mut st_a, bases, Simd::Auto);
+
+        st_sink_changed.buf.qkv.resize(QKV, 0.0);
+        st_sink_changed.buf.qkv[..HEADS * HEAD_DIM].copy_from_slice(&st_sink_changed.query);
+        st_sink_changed.buf.chain_keys.clear();
+        st_sink_changed.buf.chain_values.clear();
+        attend(&mut st_sink_changed, bases, Simd::Auto);
+
+        assert_ne!(
+            st_a.buf.attn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            st_sink_changed.buf.attn.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "pinned sink tokens [0..4] must influence attention ({kv:?})"
+        );
+
+        // Tree steps: single-page draft_tree and batched draft_roots_batch + draft_trees_global_batch agree.
+        let mut tree_a = DraftTree::default();
+        let mut tree_mid = DraftTree::default();
+        head.draft_tree(&mut st_a, 7, 4, &copy_emb, &mut tree_a, Simd::Auto)
+            .unwrap();
+        head.draft_tree(&mut st_mid_changed, 7, 4, &copy_emb, &mut tree_mid, Simd::Auto)
+            .unwrap();
+        assert_eq!(tree_a.len, 8);
+        assert_eq!(tree_a.tokens[1..tree_a.len], tree_mid.tokens[1..tree_mid.len]);
+        assert_eq!(tree_a.mask[..tree_a.len], tree_mid.mask[..tree_mid.len]);
+
+        let mut work = BatchDraftScratch::default();
+        head.reserve_batch_scratch(&mut work, 2, 32);
+        let mut bat_states = [st_a, st_mid_changed];
+        head.draft_roots_batch(&bat_states, &mut work, Simd::Auto).unwrap();
+        let (r0_h, r0_lg) = head.batch_root_outputs(&work, 0);
+        let (r1_h, r1_lg) = head.batch_root_outputs(&work, 1);
+        assert_eq!(r0_h, r1_h, "batch root hidden must match when [4..12] differs ({kv:?})");
+        assert_eq!(
+            r0_lg, r1_lg,
+            "batch root logits must match when [4..12] differs ({kv:?})"
+        );
+
+        let mut bat_trees = [DraftTree::default(), DraftTree::default()];
+        head.draft_trees_global_batch(
+            &mut bat_states,
+            &mut work,
+            &[3, 3],
+            &[3, 3],
+            6,
+            &copy_emb,
+            &mut bat_trees,
+            Simd::Auto,
+        )
+        .unwrap();
+        assert!(bat_trees[0].len > 1);
+        assert_eq!(
+            bat_trees[0].tokens[1..bat_trees[0].len],
+            bat_trees[1].tokens[1..bat_trees[1].len]
+        );
+        assert_eq!(
+            bat_trees[0].mask[..bat_trees[0].len],
+            bat_trees[1].mask[..bat_trees[1].len]
+        );
+        assert_eq!(bat_trees[0].tokens[1], tree_a.tokens[1]);
+    }
 }

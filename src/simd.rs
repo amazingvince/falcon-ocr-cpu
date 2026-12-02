@@ -1163,6 +1163,128 @@ pub(crate) unsafe fn dot_q_rows<S: Simd, C: QCode, const G: usize, const R: usiz
     }
 }
 
+/// 32-byte aligned stack tile holding `T` unpacked 32-weight groups in L1.
+#[repr(C, align(32))]
+struct AlignedWeightTile<const T: usize>([[f32; 32]; T]);
+
+/// Accumulates `tile` unpacked 32-weight groups from `w_buf` (`tile * 32`
+/// floats) into `BR` rows of 4-phase accumulators starting at `xp`
+/// (`r * stride + k_base`).
+#[inline(always)]
+unsafe fn accumulate_weight_tile<S: Simd, const BR: usize>(
+    xp: *const f32,
+    stride: usize,
+    k_base: usize,
+    tile: usize,
+    w_buf: *const f32,
+    acc: &mut [[S::V; 4]],
+) {
+    debug_assert_eq!(acc.len(), BR);
+    unsafe {
+        let mut local = [[S::zero(); 4]; BR];
+        local.copy_from_slice(acc);
+        for t in 0..tile {
+            let wp = w_buf.add(t * 32);
+            let k_off = k_base + t * 32;
+            for j in 0..4 {
+                let wj = S::load(wp.add(8 * j));
+                for (r, ar) in local.iter_mut().enumerate() {
+                    let xr = xp.add(r * stride + k_off + 8 * j);
+                    ar[j] = S::fma(S::load(xr), wj, ar[j]);
+                }
+            }
+        }
+        acc.copy_from_slice(&local);
+    }
+}
+
+/// [`dot_q_rows`] for `1..=12` rows in a single weight stream using a small
+/// L1-resident stack weight buffer so 16-register vector ISAs (`Avx2`, `Neon`)
+/// decode each weight chunk once and accumulate without spilling. Per row, the
+/// FMA sequence and reduction tree match [`dot_q`] bit-for-bit.
+///
+/// # Safety
+/// The calling function must enable the features required by `S`. `rows` must
+/// lie in `1..=12`, `out.len() >= rows`, each strided input row must contain
+/// `codes.len()` elements, `G` must be a nonzero multiple of 32, and `scales`
+/// must cover each group.
+#[inline(always)]
+pub(crate) unsafe fn dot_q_rows_buffered<S: Simd, C: QCode, const G: usize>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    codes: &[C],
+    scales: &[f32],
+    out: &mut [f32],
+) {
+    const TILE_GROUPS: usize = 8;
+    const MAX_CHUNK: usize = 12;
+    let len = codes.len();
+    debug_assert!((1..=MAX_CHUNK).contains(&rows));
+    debug_assert!(x.len() >= (rows - 1) * stride + len);
+    debug_assert_eq!(G % 32, 0);
+    debug_assert!(out.len() >= rows);
+    unsafe {
+        let (xp, cp) = (x.as_ptr(), codes.as_ptr());
+        let mut w_buf = AlignedWeightTile::<TILE_GROUPS>([[0.0; 32]; TILE_GROUPS]);
+        let mut acc4 = [[S::zero(); 4]; MAX_CHUNK];
+        let mut i = 0;
+        while i + 32 <= len {
+            let tile = ((len - i) / 32).min(TILE_GROUPS);
+            for t in 0..tile {
+                let k = i + t * 32;
+                let s = S::splat(*scales.get_unchecked(k / G));
+                let dst = w_buf.0[t].as_mut_ptr();
+                for j in 0..4 {
+                    S::store(dst.add(8 * j), S::mul(C::load8::<S>(cp.add(k + 8 * j)), s));
+                }
+            }
+            let w_ptr = w_buf.0.as_ptr().cast::<f32>();
+            let mut r = 0;
+            while r < rows {
+                let rxp = xp.add(r * stride);
+                match rows - r {
+                    1 => {
+                        accumulate_weight_tile::<S, 1>(rxp, stride, i, tile, w_ptr, &mut acc4[r..r + 1]);
+                        r += 1;
+                    }
+                    2 => {
+                        accumulate_weight_tile::<S, 2>(rxp, stride, i, tile, w_ptr, &mut acc4[r..r + 2]);
+                        r += 2;
+                    }
+                    _ => {
+                        accumulate_weight_tile::<S, 3>(rxp, stride, i, tile, w_ptr, &mut acc4[r..r + 3]);
+                        r += 3;
+                    }
+                }
+            }
+            i += tile * 32;
+        }
+        let mut acc = [S::zero(); MAX_CHUNK];
+        for (acc, a) in acc[..rows].iter_mut().zip(&acc4[..rows]) {
+            *acc = S::add(S::add(a[0], a[1]), S::add(a[2], a[3]));
+        }
+        while i + 8 <= len {
+            let s = S::splat(*scales.get_unchecked(i / G));
+            let weight = S::mul(C::load8::<S>(cp.add(i)), s);
+            for (r, acc) in acc[..rows].iter_mut().enumerate() {
+                *acc = S::fma(S::load(xp.add(r * stride + i)), weight, *acc);
+            }
+            i += 8;
+        }
+        for (r, dst) in out[..rows].iter_mut().enumerate() {
+            *dst = S::sum(acc[r]);
+        }
+        while i < len {
+            let weight = codes[i].to_f32() * scales[i / G];
+            for (r, dst) in out[..rows].iter_mut().enumerate() {
+                *dst += x[r * stride + i] * weight;
+            }
+            i += 1;
+        }
+    }
+}
+
 /// 16-lane AVX-512F [`dot_q_rows`]: two `__m512` accumulators per row hold the
 /// four 8-lane phase accumulators `([a0 | a1], [a2 | a3])` with the exact same
 /// per-lane FMA chains, reduction `(a0 + a1) + (a2 + a3)`, and vector/scalar
@@ -1280,6 +1402,81 @@ pub(crate) unsafe fn dot_u4g32_rows<S: Simd, const R: usize>(
             *total = S::sum(S::add(S::add(ar[0], ar[1]), S::add(ar[2], ar[3])));
         }
         total
+    }
+}
+
+/// [`dot_u4g32_rows`] for `1..=12` rows in a single weight stream using a
+/// small L1-resident stack weight buffer so 16-register vector ISAs (`Avx2`,
+/// `Neon`) unpack each 32-weight nibble block once and accumulate without
+/// spilling. Every output float is bitwise identical to
+/// `dot_u4g32_rows::<S, 1>`.
+///
+/// # Safety
+/// The calling function must enable the features required by `S`. `rows` must
+/// lie in `1..=12`, `out.len() >= rows`, `packed.len() == sz.len() * 16`, and
+/// each strided input row must contain `sz.len() * 32` elements.
+#[inline(always)]
+pub(crate) unsafe fn dot_u4g32_rows_buffered<S: Simd>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    packed: &[u8],
+    sz: &[u32],
+    out: &mut [f32],
+) {
+    const TILE_GROUPS: usize = 8;
+    const MAX_CHUNK: usize = 12;
+    let groups = sz.len();
+    let len = groups * 32;
+    debug_assert!((1..=MAX_CHUNK).contains(&rows));
+    debug_assert_eq!(packed.len(), groups * 16);
+    debug_assert!(x.len() >= (rows - 1) * stride + len);
+    debug_assert!(out.len() >= rows);
+    unsafe {
+        let (xp, pp) = (x.as_ptr(), packed.as_ptr());
+        let mut w_buf = AlignedWeightTile::<TILE_GROUPS>([[0.0; 32]; TILE_GROUPS]);
+        let mut acc = [[S::zero(); 4]; MAX_CHUNK];
+        let mut g0 = 0;
+        while g0 < groups {
+            let tile = (groups - g0).min(TILE_GROUPS);
+            for t in 0..tile {
+                let g = g0 + t;
+                let word = *sz.get_unchecked(g);
+                let scale = f32::from_bits((word & 0xFFFF) << 16);
+                let zero = f32::from_bits(word & 0xFFFF_0000);
+                let sv = S::splat(scale);
+                let zv = S::splat(zero);
+                let q = S::load_u4x32(pp.add(g * 16));
+                let dst = w_buf.0[t].as_mut_ptr();
+                for (j, qv) in q.into_iter().enumerate() {
+                    S::store(dst.add(8 * j), S::fma(qv, sv, zv));
+                }
+            }
+            let k_base = g0 * 32;
+            let w_ptr = w_buf.0.as_ptr().cast::<f32>();
+            let mut r = 0;
+            while r < rows {
+                let rxp = xp.add(r * stride);
+                match rows - r {
+                    1 => {
+                        accumulate_weight_tile::<S, 1>(rxp, stride, k_base, tile, w_ptr, &mut acc[r..r + 1]);
+                        r += 1;
+                    }
+                    2 => {
+                        accumulate_weight_tile::<S, 2>(rxp, stride, k_base, tile, w_ptr, &mut acc[r..r + 2]);
+                        r += 2;
+                    }
+                    _ => {
+                        accumulate_weight_tile::<S, 3>(rxp, stride, k_base, tile, w_ptr, &mut acc[r..r + 3]);
+                        r += 3;
+                    }
+                }
+            }
+            g0 += tile;
+        }
+        for (dst, ar) in out[..rows].iter_mut().zip(&acc[..rows]) {
+            *dst = S::sum(S::add(S::add(ar[0], ar[1]), S::add(ar[2], ar[3])));
+        }
     }
 }
 

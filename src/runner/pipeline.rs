@@ -189,7 +189,7 @@ impl Runner {
             "the page pipeline's prefill threads must be 1..={threads}, the runner's threads"
         );
         if pipeline.prefill_threads.is_none() {
-            self.leave_half_to_prefill(threads);
+            self.leave_half_to_prefill(threads, self.config.batch_size);
         }
         let mut emit = Emitter::new(&mut on_page);
         if self.config.batch_size > 1 {
@@ -269,15 +269,17 @@ impl Runner {
         }
     }
 
-    /// Let an automatic decode team take at most half of the runner's
-    /// `threads` ([`crate::tune::pipeline_half`]), so that the second pool
-    /// keeps at least the other half (see the module notes); below three
-    /// threads the team keeps them all. The limit stays for the runner's
-    /// later calls; it is reported once, when it drops a candidate.
-    fn leave_half_to_prefill(&self, threads: usize) {
+    /// Let an automatic decode team take at most [`crate::tune::pipeline_decode_cap`]
+    /// of the runner's `threads`, so that the second pool keeps the remaining
+    /// prefill share (half for single-page runs, `1/(B+1)` clamped to
+    /// `2..=threads/3` for `batch_size >= 2`); below three threads the team
+    /// keeps them all. The limit stays for the runner's later calls; it is
+    /// reported once, when it drops a candidate.
+    fn leave_half_to_prefill(&self, threads: usize, batch_size: usize) {
+        let physical = crate::auto::HostInfo::detect().physical_cores;
         if let Decode::Auto(auto) = &self.decode
-            && let Some(half) = crate::tune::pipeline_half(threads)
-            && let Some(largest) = auto.tuner.lock().unwrap().limit(half)
+            && let Some(cap) = crate::tune::pipeline_decode_cap(physical, threads, batch_size)
+            && let Some(largest) = auto.tuner.lock().unwrap().limit(cap)
         {
             crate::note!(
                 "pipeline: the automatic decode team uses at most {largest} of {threads} threads, so the next \

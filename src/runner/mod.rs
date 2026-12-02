@@ -3,8 +3,8 @@ use crate::{
     config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
     preprocess::{
-        Crop, PreparedImage, decode_file, first_resize_rgb, margin_crop, prepare_file_timed,
-        prepare_first_cropped_pruned, prepare_resized_rgb_pruned,
+        BlankPatchPrune, Crop, PreparedImage, decode_file, first_resize_rgb, margin_crop_adaptive, prepare_file_timed,
+        prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive, prepare_resized_rgb_pruned,
     },
     router::{self, Route, RoutePolicy, RoutedAttempt},
     tokenizer::OcrTokenizer,
@@ -224,6 +224,9 @@ struct DecodeTeam<'a> {
     index: usize,
     /// Its size; candidates are inserted below it ([`crate::tune::Tuner::limit`]).
     size: usize,
+    /// Explicit team-size override used after the pipeline prefill queue drains
+    /// to reclaim all remaining cores for tail decode steps.
+    override_size: Option<usize>,
     entered: Option<crate::team::Entered<'a>>,
 }
 impl<'a> DecodeTeam<'a> {
@@ -232,6 +235,19 @@ impl<'a> DecodeTeam<'a> {
             runner,
             index: usize::MAX,
             size: 0,
+            override_size: None,
+            entered: None,
+        };
+        team.select();
+        team
+    }
+    /// Enter a specific team `size` (such as [`crate::tune::Tuner::unconstrained_best`]).
+    fn with_size(runner: &'a Runner, size: usize) -> Self {
+        let mut team = Self {
+            runner,
+            index: usize::MAX,
+            size: 0,
+            override_size: Some(size),
             entered: None,
         };
         team.select();
@@ -239,13 +255,14 @@ impl<'a> DecodeTeam<'a> {
     }
     /// Enter the team for the next step (a no-op unless the tuner switches).
     fn select(&mut self) {
-        let (index, team) = match &self.runner.decode {
-            Decode::Auto(auto) => {
+        let (index, team) = match (&self.runner.decode, self.override_size) {
+            (Decode::Auto(auto), Some(size)) => (0, auto.team(size)),
+            (Decode::Auto(auto), None) => {
                 let tuner = auto.tuner.lock().unwrap();
                 let index = tuner.current();
                 (index, auto.team(tuner.size(index)))
             }
-            Decode::Fixed(team) => (0, team),
+            (Decode::Fixed(team), _) => (0, team),
         };
         self.index = index;
         if team.size() != self.size {
@@ -384,6 +401,12 @@ impl Runner {
     pub(super) fn probes_digits(&self) -> bool {
         self.resolved.mode == Some(crate::auto::Mode::W4) && self.config.tuning.strict_digits.is_some_and(|n| n > 0)
     }
+    /// Saturation cap on low-margin digit probes when [`Self::probes_digits`]
+    /// is active (`None` when disabled).
+    pub(super) fn digit_probe_cap(&self) -> Option<u32> {
+        self.probes_digits()
+            .then(|| self.config.tuning.strict_digits.unwrap_or(0).saturating_add(4).max(16))
+    }
     fn document_history(&self) -> Option<std::sync::MutexGuard<'_, crate::draft::DocumentHistory>> {
         self.document
             .as_ref()
@@ -426,6 +449,14 @@ impl Runner {
         match &self.decode {
             Decode::Fixed(team) => Some(team.size()),
             Decode::Auto(_) => self.decode_threads_chosen(),
+        }
+    }
+    /// Fastest measured decode team size without any pipeline ceiling, once
+    /// tuning has finished.
+    fn unconstrained_decode_best(&self) -> Option<usize> {
+        match &self.decode {
+            Decode::Auto(auto) => auto.tuner.lock().unwrap().unconstrained_best(),
+            Decode::Fixed(_) => None,
         }
     }
     /// `fp32` for the exact profiles, else the profile label
@@ -570,7 +601,7 @@ impl Runner {
     ) -> Result<(RgbImage, Route, Option<RgbImage>, Option<Crop>)> {
         let capped = first_at(router::CAP)?;
         let pre_crop = (options.route_policy == RoutePolicy::Adaptive)
-            .then(|| options.crop_margins.and_then(|pad| margin_crop(&capped, pad)))
+            .then(|| options.crop_margins.and_then(|pad| margin_crop_adaptive(&capped, pad)))
             .flatten();
         // A caller already on a pool routes there: the page reader of a
         // pipelined run on its own one-thread pool (`read_pages`), away from
@@ -607,8 +638,10 @@ impl Runner {
         }
         route.max_dimension =
             router::promote_tier_for_min_patch_side(route.max_dimension, capped.width(), capped.height());
-        let keep_capped =
-            route.max_dimension != router::CAP || route.prune_patches.is_some() || options.prune_patches.is_some();
+        let keep_capped = route.max_dimension != router::CAP
+            || route.prune_patches.is_some()
+            || options.prune_patches.is_some()
+            || (options.route_policy == RoutePolicy::Adaptive && route.multicol_tile);
         if route.max_dimension == router::CAP {
             let fallback = keep_capped.then(|| capped.clone());
             return Ok((capped, route, fallback, None));
@@ -617,9 +650,9 @@ impl Runner {
     }
 
     /// Rerun a routed or pruned page at the cap (dense) when it stopped by
-    /// repetition, length, low confidence, or broken adaptive table structure;
-    /// the rerun's `total_ms` includes the routed attempt, and its tensors are
-    /// traced under `rerun.`, apart from the attempt's.
+    /// repetition, length, low confidence, broken adaptive table structure, or
+    /// optical premature `Eos`; if a dense multi-column page still truncates or
+    /// loops at `CAP`, fall back to sub-page gutter tiling.
     fn safety_net(
         &self,
         routed: OcrResult,
@@ -635,9 +668,17 @@ impl Runner {
             routed.finish_reason,
             &routed.text,
         );
-        let Some(capped) = capped.filter(|_| should_rerun) else {
+        if !should_rerun {
+            return match capped {
+                Some(capped) => self.try_multicol_gutter_rescue(&capped, routed, route, options, trace),
+                None => Ok(routed),
+            };
+        }
+        let Some(capped) = capped else {
             return Ok(routed);
         };
+        let gutter_capped =
+            (options.route_policy == RoutePolicy::Adaptive && route.multicol_tile).then(|| capped.clone());
         route.safety_net = Some(RoutedAttempt {
             max_dimension: route.max_dimension,
             finish_reason: routed.finish_reason,
@@ -660,7 +701,102 @@ impl Runner {
         let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
         rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
         rerun.timings.total_ms += routed.timings.total_ms;
-        Ok(rerun)
+        match gutter_capped {
+            Some(capped) => self.try_multicol_gutter_rescue(&capped, rerun, route, options, trace),
+            None => Ok(rerun),
+        }
+    }
+
+    /// When an adaptive run on a dense multi-column page (`route.multicol_tile`)
+    /// still ends at `Repetition` or premature `Eos` (`has_premature_eos`) even
+    /// after reaching `CAP`, split `capped` along clean interior gutters via
+    /// [`crate::preprocess::plan_gutter_zones`] and recognize the sub-page tiles
+    /// in reading order.
+    pub(super) fn try_multicol_gutter_rescue(
+        &self,
+        capped: &RgbImage,
+        mut base: OcrResult,
+        route: &Route,
+        options: &GenerationOptions,
+        trace: &mut dyn Trace,
+    ) -> Result<OcrResult> {
+        if options.route_policy != RoutePolicy::Adaptive
+            || trace.enabled()
+            || !route.multicol_tile
+            || !(base.finish_reason == FinishReason::Repetition
+                || (base.finish_reason == FinishReason::Eos && has_premature_eos(route, &base.text)))
+        {
+            return Ok(base);
+        }
+        let split_cfg = crate::preprocess::GutterSplitConfig {
+            max_line_height_px: 12.5,
+            max_tiles: 4,
+            pad_px: 16,
+        };
+        let zones = crate::preprocess::plan_gutter_zones(capped, route.line_height_px, &split_cfg);
+        if zones.len() < 2 {
+            return Ok(base);
+        }
+        let crops: Vec<Crop> = zones.iter().map(|z| z.crop).collect();
+        let sub_images = crate::preprocess::crop_tiles(capped, &crops);
+        let tile_opts = GenerationOptions {
+            min_dimension: 16,
+            crop_margins: None,
+            prune_patches: Some(BlankPatchPrune::ScanSafe),
+            ..options.dense_cap()
+        };
+        let mut texts = Vec::with_capacity(sub_images.len());
+        let mut token_ids = Vec::new();
+        let mut input_tokens = 0_usize;
+        let mut output_tokens = 0_usize;
+        let mut prefill_ms = 0.0_f64;
+        let mut decode_ms = 0.0_f64;
+        let mut tiles_total_ms = 0.0_f64;
+        let mut any_loop = false;
+        let mut low_digits_sum = 0_u32;
+        let mut has_low_digits = false;
+        for sub_img in sub_images {
+            let tile_res = self.recognize_first(sub_img, 0.0, &tile_opts, &mut NoTrace, Instant::now())?;
+            if tile_res.finish_reason == FinishReason::Repetition {
+                any_loop = true;
+            }
+            let trimmed = tile_res.text.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_owned());
+            }
+            token_ids.extend_from_slice(&tile_res.token_ids);
+            input_tokens += tile_res.input_tokens;
+            output_tokens += tile_res.output_tokens;
+            prefill_ms += tile_res.timings.prefill_ms;
+            decode_ms += tile_res.timings.decode_ms;
+            tiles_total_ms += tile_res.timings.total_ms;
+            if let Some(d) = tile_res.low_margin_digits {
+                has_low_digits = true;
+                low_digits_sum = low_digits_sum.saturating_add(d);
+            }
+        }
+        base.timings.total_ms += tiles_total_ms;
+        let joined = texts.join("\n\n");
+        let base_chars = count_non_ws_chars(&base.text);
+        let joined_chars = count_non_ws_chars(&joined);
+        let rescues_loop = base.finish_reason == FinishReason::Repetition && !any_loop && joined_chars > 0;
+        let rescues_truncation = joined_chars * 100 > base_chars * 115;
+        if !(rescues_loop || rescues_truncation) {
+            return Ok(base);
+        }
+        base.text = joined;
+        base.token_ids = token_ids;
+        base.input_tokens = input_tokens;
+        base.output_tokens = output_tokens;
+        base.finish_reason = if any_loop {
+            FinishReason::Repetition
+        } else {
+            FinishReason::Eos
+        };
+        base.low_margin_digits = has_low_digits.then_some(low_digits_sum);
+        base.timings.prefill_ms += prefill_ms;
+        base.timings.decode_ms += decode_ms;
+        Ok(base)
     }
 
     /// Prepare (with the margin crop `options` asks for) and run a
@@ -698,7 +834,7 @@ impl Runner {
                 crop: Some(crop),
                 ..prepare_resized_rgb_pruned(&first, options.prune_patches)?
             },
-            None => prepare_first_cropped_pruned(&first, options.crop_margins, options.prune_patches)?,
+            None => prepare_first_for_options(&first, options)?,
         };
         drop(first);
         validate_prepared_bounds(&prepared, options)?;
@@ -917,11 +1053,15 @@ impl Runner {
         let score = trace.scores_teacher();
         let stops = self.tokenizer.stop_ids();
         let stop_loops = self.repetition_stop && teacher_tokens.is_empty();
-        let probe_digits = self.probes_digits() && teacher_tokens.is_empty() && !trace.enabled();
+        let digit_cap = if teacher_tokens.is_empty() && !trace.enabled() {
+            self.digit_probe_cap()
+        } else {
+            None
+        };
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
         generation.set_early_routed_stop(early_routed_stop && stop_loops);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
-        generation.set_probe_digits(probe_digits);
+        generation.set_probe_digits_limit(digit_cap);
         let mut team = DecodeTeam::new(self);
         trace.decode_start();
         let speculate = self
@@ -1140,6 +1280,30 @@ pub(super) fn has_broken_structure(text: &str) -> bool {
         .any(|&(open, close)| text.contains(open) && text.matches(open).count() > text.matches(close).count())
 }
 
+/// Prepare `first` with bezel-aware adaptive cropping whenever `options` runs
+/// under [`RoutePolicy::Adaptive`] or [`BlankPatchPrune::ScanSafe`], falling
+/// back to standard [`prepare_first_cropped_pruned`] otherwise.
+pub(super) fn prepare_first_for_options(first: &RgbImage, options: &GenerationOptions) -> Result<PreparedImage> {
+    if options.route_policy == RoutePolicy::Adaptive || options.prune_patches == Some(BlankPatchPrune::ScanSafe) {
+        prepare_first_cropped_pruned_adaptive(first, options.crop_margins, options.prune_patches)
+    } else {
+        prepare_first_cropped_pruned(first, options.crop_margins, options.prune_patches)
+    }
+}
+
+/// Count non-whitespace Unicode scalar values in `text`.
+pub(super) fn count_non_ws_chars(text: &str) -> usize {
+    text.chars().filter(|c| !c.is_whitespace()).count()
+}
+
+/// Whether `text` ended at `Eos` strictly below the optical lower bound
+/// [`Route::expected_min_chars`] for a dense multi-line page.
+pub(super) fn has_premature_eos(route: &Route, text: &str) -> bool {
+    route
+        .expected_min_chars
+        .is_some_and(|min_c| count_non_ws_chars(text) < min_c)
+}
+
 /// Shared predicate deciding whether a routed, cropped, or pruned attempt
 /// triggers a dense `router::CAP` safety-net rerun.
 pub(super) fn needs_safety_net_rerun(
@@ -1163,7 +1327,7 @@ pub(super) fn needs_safety_net_rerun(
             || route.prune_patches.is_some()
             || options.prune_patches.is_some()
             || was_cropped)
-        && has_broken_structure(text)
+        && (has_broken_structure(text) || has_premature_eos(route, text))
 }
 
 /// Runs compared with a reference of the whole page (tensor traces, teacher
@@ -1385,6 +1549,8 @@ mod tests {
             prune_patches,
             safety_net: None,
             margin64: None,
+            expected_min_chars: None,
+            multicol_tile: false,
         };
         let adaptive = GenerationOptions {
             route: true,
@@ -1488,6 +1654,27 @@ mod tests {
             false,
             FinishReason::Length,
             closed
+        ));
+
+        // Optical premature-EOS coverage guard triggers adaptive safety net when
+        // non-whitespace character count falls below `expected_min_chars`.
+        let mut dense_newspaper = r1280_safe;
+        dense_newspaper.expected_min_chars = Some(4000);
+        dense_newspaper.multicol_tile = true;
+        assert!(needs_safety_net_rerun(
+            &dense_newspaper,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            "Only column one read before early EOS."
+        ));
+        let full_cols = "a".repeat(4200);
+        assert!(!needs_safety_net_rerun(
+            &dense_newspaper,
+            &adaptive,
+            false,
+            FinishReason::Eos,
+            &full_cols
         ));
     }
 }

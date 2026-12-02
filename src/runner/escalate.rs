@@ -84,7 +84,7 @@ fn unique_non_ws_chars(text: &str) -> usize {
 /// (`Mode::NearExact`): either `Fast` hit `Repetition`, or it stopped at `Eos`
 /// with an unclosed HTML table or severe premature truncation relative to the
 /// deduplicated `W4` attempt.
-fn needs_rung2_after_fast(w4_attempt_text: &str, r1_res: &OcrResult) -> bool {
+pub fn needs_rung2_after_fast(w4_attempt_text: &str, r1_res: &OcrResult) -> bool {
     if r1_res.finish_reason == FinishReason::Repetition {
         return true;
     }
@@ -97,6 +97,21 @@ fn needs_rung2_after_fast(w4_attempt_text: &str, r1_res: &OcrResult) -> bool {
     let w4_unique_non_ws_chars = unique_non_ws_chars(w4_attempt_text);
     let r1_non_ws_chars = non_ws_chars(&r1_res.text);
     w4_unique_non_ws_chars >= 2000 && r1_non_ws_chars * 100 < w4_unique_non_ws_chars * 65
+}
+
+/// [`needs_rung2_after_fast`] extended with the primary route's optical
+/// [`crate::router::Route::expected_min_chars`] lower bound so Rung 1 (`Fast`)
+/// also promotes to Rung 2 (`NearExact`) if it truncates below expected coverage.
+pub fn needs_rung2_for_attempt(primary: &OcrResult, r1_res: &OcrResult) -> bool {
+    if needs_rung2_after_fast(&primary.text, r1_res) {
+        return true;
+    }
+    r1_res.finish_reason == FinishReason::Eos
+        && primary
+            .route
+            .as_ref()
+            .and_then(|r| r.expected_min_chars)
+            .is_some_and(|min_c| non_ws_chars(&r1_res.text) < min_c)
 }
 
 /// Whether `result` is reread in near-exact mode: a fast-mode or W4-mode page
@@ -126,42 +141,72 @@ fn is_tabular_output(result: &OcrResult) -> bool {
 /// Whether `result` should be reread via escalation under `strict_digits`:
 /// either it satisfies [`needs_escalation`] (repetition stop), or it is a
 /// `Mode::W4` page ending at `FinishReason::Eos` with tabular output whose
-/// probed `low_margin_digits` meets or exceeds `strict_digits` (`> 0`).
+/// probed `low_margin_digits` meets or exceeds `strict_digits` (`> 0`), or
+/// (when `strict_digits >= 8`) with low-margin (`< 7.0` early `margin64`)
+/// formula/table output whose `low_margin_digits` meets or exceeds
+/// `strict_digits - 2`.
 pub fn needs_escalation_with_tuning(result: &OcrResult, strict_digits: Option<u32>) -> bool {
     if needs_escalation(result) {
+        return true;
+    }
+    if result.mode != Some(Mode::W4) || result.finish_reason != FinishReason::Eos {
+        return false;
+    }
+    if result
+        .route
+        .as_ref()
+        .and_then(|r| r.expected_min_chars)
+        .is_some_and(|min_c| non_ws_chars(&result.text) < min_c)
+    {
         return true;
     }
     let Some(threshold) = strict_digits.filter(|&n| n > 0) else {
         return false;
     };
-    result.mode == Some(Mode::W4)
-        && result.finish_reason == FinishReason::Eos
-        && is_tabular_output(result)
-        && result.low_margin_digits.is_some_and(|digits| digits >= threshold)
+    let Some(digits) = result.low_margin_digits else {
+        return false;
+    };
+    let tabular = is_tabular_output(result);
+    if tabular && digits >= threshold {
+        return true;
+    }
+    threshold >= 8
+        && digits >= threshold.saturating_sub(2).max(1)
+        && result.route.as_ref().and_then(|r| r.margin64).is_some_and(|m| m < 7.0)
+        && (tabular || result.text.contains("$$") || result.text.contains("\\frac") || result.text.contains("\\sum"))
 }
 
 /// The options that reread `fast`'s page: `options` at the size `fast` was
-/// read at (or full dense `router::CAP` for W4 / safety-net pages), without
-/// routing or interior blank-patch pruning.
+/// read at (or full `router::CAP` for W4 / safety-net pages), preserving
+/// outer `crop_margins` for adaptive `Mode::W4` escalations while keeping
+/// `prune_patches: None` because stock `Mode::Fast` and `Mode::NearExact`
+/// weights were trained on contiguous 2D patch grids without interior holes.
 pub fn rerun_options(options: &GenerationOptions, fast: &OcrResult) -> GenerationOptions {
-    let mut rerun = if fast.mode == Some(Mode::W4) {
-        GenerationOptions {
+    if fast.mode == Some(Mode::W4) {
+        if options.route_policy == crate::router::RoutePolicy::Adaptive {
+            return GenerationOptions {
+                crop_margins: options.crop_margins,
+                prune_patches: None,
+                ..options.dense_cap()
+            };
+        }
+        return GenerationOptions {
             crop_margins: None,
+            prune_patches: None,
             ..options.dense_cap()
-        }
-    } else {
-        match &fast.route {
-            Some(route) if route.safety_net.is_some() => GenerationOptions {
-                crop_margins: if options.route_policy == crate::router::RoutePolicy::Adaptive {
-                    None
-                } else {
-                    options.crop_margins
-                },
-                ..options.at(crate::router::CAP)
+        };
+    }
+    let mut rerun = match &fast.route {
+        Some(route) if route.safety_net.is_some() => GenerationOptions {
+            crop_margins: if options.route_policy == crate::router::RoutePolicy::Adaptive {
+                None
+            } else {
+                options.crop_margins
             },
-            Some(route) => options.at(route.max_dimension),
-            None => options.clone(),
-        }
+            ..options.at(crate::router::CAP)
+        },
+        Some(route) => options.at(route.max_dimension),
+        None => options.clone(),
     };
     rerun.prune_patches = None;
     rerun
@@ -320,7 +365,7 @@ impl<'a, R> EscalationLadder<'a, R> {
             && let Some(fast) = &mut self.fast
             && let Ok(fast_rerun) = fast.run(path, &rerun_opts, &mut recognize)
         {
-            if !needs_rung2_after_fast(&primary.text, &fast_rerun) {
+            if !needs_rung2_for_attempt(&primary, &fast_rerun) {
                 return escalated(primary, fast_rerun);
             }
             return match self.near_exact.run(path, &rerun_opts, &mut recognize) {
@@ -431,6 +476,8 @@ mod tests {
                 total_ms: 5.0,
             }),
             margin64: None,
+            expected_min_chars: None,
+            multicol_tile: false,
         }
     }
 
@@ -976,5 +1023,63 @@ mod tests {
         w4_table.low_margin_digits = Some(12);
         assert!(!needs_escalation_with_tuning(&w4_table, None));
         assert!(!needs_escalation_with_tuning(&w4_table, Some(0)));
+    }
+
+    #[test]
+    fn w4_adaptive_escalation_preserves_crop_without_interior_pruning() {
+        let adaptive_opts = GenerationOptions {
+            route: true,
+            route_policy: crate::router::RoutePolicy::Adaptive,
+            crop_margins: Some(24),
+            prune_patches: Some(crate::preprocess::BlankPatchPrune::Aggressive),
+            ..GenerationOptions::default()
+        };
+        let w4 = w4_loop_result(100.0);
+        let rerun = rerun_options(&adaptive_opts, &w4);
+        assert!(!rerun.route);
+        assert_eq!(rerun.max_dimension, crate::router::CAP);
+        assert_eq!(rerun.crop_margins, Some(24));
+        assert_eq!(rerun.prune_patches, None);
+    }
+
+    #[test]
+    fn strict_digits_escalates_low_margin_formula_and_table_drift() {
+        let mut formula = w4_loop_result(90.0);
+        formula.finish_reason = FinishReason::Eos;
+        formula.text = "$$\\frac{a}{b} = 1.23$$".to_owned();
+        formula.low_margin_digits = Some(8);
+        formula.route.as_mut().unwrap().margin64 = Some(6.56);
+        assert!(needs_escalation_with_tuning(&formula, Some(10)));
+
+        let mut low_margin_table = w4_loop_result(90.0);
+        low_margin_table.finish_reason = FinishReason::Eos;
+        low_margin_table.text = "<table><tr><td>42.5</td></tr></table>".to_owned();
+        low_margin_table.low_margin_digits = Some(8);
+        low_margin_table.route.as_mut().unwrap().margin64 = Some(3.73);
+        assert!(needs_escalation_with_tuning(&low_margin_table, Some(10)));
+
+        // Clean high-margin financial table (`m64 >= 7.0`) must NOT escalate when `lmd == 8 < 10`.
+        let mut clean_table = low_margin_table.clone();
+        clean_table.route.as_mut().unwrap().margin64 = Some(9.2);
+        assert!(!needs_escalation_with_tuning(&clean_table, Some(10)));
+
+        // Non-formula/non-table prose must NOT escalate even with low `m64`.
+        let mut prose = formula.clone();
+        prose.text = "Plain narrative text with 2024 date.".to_owned();
+        assert!(!needs_escalation_with_tuning(&prose, Some(10)));
+
+        // Optical premature EOS (`non_ws_chars < expected_min_chars`) escalates W4
+        // and promotes Rung 1 `Fast` to Rung 2 `NearExact` if `Fast` also truncates.
+        let mut truncated_newspaper = w4_loop_result(95.0);
+        truncated_newspaper.finish_reason = FinishReason::Eos;
+        truncated_newspaper.text = "Column 1 only".to_owned();
+        truncated_newspaper.route.as_mut().unwrap().expected_min_chars = Some(5000);
+        assert!(needs_escalation_with_tuning(&truncated_newspaper, Some(10)));
+        let mut fast_still_short = result(Some(Mode::Fast), FinishReason::Eos, 120.0);
+        fast_still_short.text = "Still only column 1".to_owned();
+        assert!(needs_rung2_for_attempt(&truncated_newspaper, &fast_still_short));
+        let mut fast_recovered = fast_still_short;
+        fast_recovered.text = "x".repeat(5200);
+        assert!(!needs_rung2_for_attempt(&truncated_newspaper, &fast_recovered));
     }
 }

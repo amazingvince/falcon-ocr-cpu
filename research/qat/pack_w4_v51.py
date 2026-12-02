@@ -247,6 +247,12 @@ def main() -> None:
             "and screen_kappa (~53.5 MB smaller; rebuilt lazily on startup)"
         ),
     )
+    parser.add_argument(
+        "--kv-q8-layers",
+        type=str,
+        default=None,
+        help="Optional comma-separated Q8 KV layer indices overriding overlay metadata",
+    )
     args = parser.parse_args()
 
     config_path = args.model_dir / "config.json"
@@ -405,7 +411,11 @@ def main() -> None:
         metadata["screen_kappa"] = f32_to_hex(kappa)
     metadata["w4_artifact_sha256"] = overlay_sha256
     metadata["tensors_sha256"] = packed_digest((name, data) for name, _, _, data in ordered_tensors)
-    kv_q8_layers = ov_meta.get("kv_q8_layers", "").strip()
+    kv_q8_layers = (
+        args.kv_q8_layers.strip()
+        if args.kv_q8_layers is not None
+        else ov_meta.get("kv_q8_layers", "").strip()
+    )
     if kv_q8_layers:
         metadata["kv_q8_layers"] = kv_q8_layers
 

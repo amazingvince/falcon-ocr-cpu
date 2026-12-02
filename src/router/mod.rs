@@ -15,7 +15,10 @@
 
 use crate::{
     auto::Mode,
-    preprocess::{BlankPatchPrune, Filter, luma, margin_crop, resize_gray},
+    preprocess::{
+        BlankPatchPrune, Filter, expected_min_non_ws_chars, luma, margin_crop_adaptive, resize_gray,
+        should_tile_multicol_page,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
@@ -111,7 +114,10 @@ pub const LAYOUT_FEATURES: [&str; 30] = [
 ];
 const ASPECT: usize = 2;
 const GRAY_MEAN: usize = 4;
+const INK_RATIO: usize = 6;
 const SATURATION: usize = 8;
+const ROW_COVERAGE: usize = 10;
+const LINES: usize = 11;
 const LINE_HEIGHT_P10: usize = 13;
 const LINE_HEIGHT_PX: usize = 15;
 const SMALL_BLOBS: usize = 19;
@@ -683,6 +689,14 @@ pub struct Route {
     /// routed attempt, recorded for confidence-floor calibration and gating.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub margin64: Option<f32>,
+    /// Conservative lower bound on expected non-whitespace characters for dense
+    /// multi-line pages (`None` when sparse or non-prose).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_min_chars: Option<usize>,
+    /// Whether optical layout indicates a dense multi-column page eligible for
+    /// sub-page gutter tiling if full-page `CAP` still truncates early at `Eos`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multicol_tile: bool,
 }
 
 /// The routed run that the safety net replaced.
@@ -719,6 +733,8 @@ pub fn route(page: &RgbImage) -> Route {
         prune_patches: None,
         safety_net: None,
         margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
     }
 }
 
@@ -763,12 +779,12 @@ pub fn route_adaptive(
     crop_margins: Option<u32>,
     explicit_prune: Option<BlankPatchPrune>,
 ) -> Route {
-    let crop = crop_margins.and_then(|pad| margin_crop(page, pad));
+    let crop = crop_margins.and_then(|pad| margin_crop_adaptive(page, pad));
     route_adaptive_with_crop(page, mode, crop, explicit_prune)
 }
 
 /// [`route_adaptive`] reusing a precomputed `CAP`-space [`crate::preprocess::Crop`]
-/// so `Runner::plan_route` does not compute `margin_crop` twice per page.
+/// so `Runner::plan_route` does not compute `margin_crop_adaptive` twice per page.
 pub(crate) fn route_adaptive_with_crop(
     page: &RgbImage,
     mode: Option<Mode>,
@@ -791,6 +807,17 @@ pub(crate) fn route_adaptive_with_crop(
         (dim, prune, scores[0], scores[1])
     };
     let prune_patches = explicit_prune.or(adaptive_prune);
+    let (pw, ph) = page.dimensions();
+    let multicol_tile = should_tile_multicol_page(pw, ph, stats[COL_GUTTER_VALLEYS], line, stats[INK_RATIO]);
+    let raw_min_chars = expected_min_non_ws_chars(pw, ph, stats[INK_RATIO], stats[LINES], stats[ROW_COVERAGE]);
+    let adj_min_chars = if multicol_tile {
+        raw_min_chars
+    } else if line > 0.0 && line <= 12.5 {
+        raw_min_chars * 60 / 100
+    } else {
+        0
+    };
+    let expected_min_chars = (adj_min_chars >= 2200).then_some(adj_min_chars);
     Route {
         max_dimension,
         score_768,
@@ -800,6 +827,8 @@ pub(crate) fn route_adaptive_with_crop(
         prune_patches,
         safety_net: None,
         margin64: None,
+        expected_min_chars,
+        multicol_tile,
     }
 }
 
@@ -808,10 +837,10 @@ pub(crate) fn route_adaptive_with_crop(
 /// empirical 440-page layout percentiles so prose word-gaps and single
 /// header underlines do not trigger table floors).
 fn is_tabular_or_multicol(x: &LayoutStatistics) -> bool {
-    let light_bg = x[GRAY_MEAN] >= 180.0;
-    (light_bg && x[H_RULE_RATIO] >= 0.030 && x[V_RULE_RATIO] >= 0.008)
+    let non_inverted_bg = x[GRAY_MEAN] >= 120.0;
+    (non_inverted_bg && x[H_RULE_RATIO] >= 0.030 && x[V_RULE_RATIO] >= 0.008)
         || x[COL_GUTTER_VALLEYS] >= 3.0
-        || (light_bg && x[ROW_CELL_GAPS] >= 8.5)
+        || (non_inverted_bg && x[ROW_CELL_GAPS] >= 8.5)
 }
 
 /// Minimum allowed resolution tier under the optical table/multi-column guard.
@@ -835,6 +864,25 @@ fn guard_tabular_prune(tabular: bool, prune: Option<BlankPatchPrune>) -> Option<
     }
 }
 
+/// Select the default 16-px-halo blank-patch pruning mode for `x`:
+/// - `Safe` on bright white paper (`GRAY_MEAN >= 200`, non-slide),
+/// - `ScanSafe` on gray/shaded/noisy scans (`90 <= GRAY_MEAN < 200`) and
+///   non-tabular colorful slides (`slide_like && !tabular`),
+/// - `None` on inverted/dark backgrounds (`GRAY_MEAN < 90`) or colored slide tables.
+fn default_halo_prune(x: &LayoutStatistics, tabular: bool) -> Option<BlankPatchPrune> {
+    let gray_mean = x[GRAY_MEAN];
+    let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
+    if gray_mean < 90.0 {
+        None
+    } else if slide_like {
+        (!tabular).then_some(BlankPatchPrune::ScanSafe)
+    } else if gray_mean >= 200.0 {
+        Some(BlankPatchPrune::Safe)
+    } else {
+        Some(BlankPatchPrune::ScanSafe)
+    }
+}
+
 /// Ensemble adaptive router for `Mode::W4` combining the W4-native 6-head GBDT
 /// (`trees_w4.json`, trained on W4 decode-flip + numeric-flip outcomes) with
 /// the free-running multi-resolution GBDTs (`trees.json`) and optical
@@ -845,6 +893,9 @@ fn choose_w4_adaptive(
     std_scores: &[f64],
     content_long: f64,
 ) -> (u32, Option<BlankPatchPrune>) {
+    if x[GRAY_MEAN] < 90.0 {
+        return (CAP, None);
+    }
     let pw = w4_scores.map(sigmoid);
     let p768_std = sigmoid(std_scores[0]);
     let p1024_std = sigmoid(std_scores[1]);
@@ -853,27 +904,28 @@ fn choose_w4_adaptive(
     let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
     let dense_or_math =
         x[SMALL_BLOBS] >= 1.1 || x[LOSS_1024] >= 45.0 || x[LINE_HEIGHT_P10] < 0.0035 || x[GRAY_MEAN] < 190.0;
-    let light_bg = x[GRAY_MEAN] >= 180.0;
     let clean_prose = !dense_or_math && !slide_like && x[SATURATION] < 12.0 && x[GRAY_MEAN] >= 200.0;
     let tabular = is_tabular_or_multicol(x);
     let min_dim = tabular_min_dimension(x);
+    let halo_prune = default_halo_prune(x, tabular);
 
     if min_dim <= 768 && pw[0] >= 0.52 && p768_std >= 0.50 && eff_line(768) >= 9.0 && !slide_like && !dense_or_math {
-        return (768, light_bg.then_some(BlankPatchPrune::Safe));
+        return (768, halo_prune);
     }
     if min_dim <= 1024 && pw[1] >= 0.56 && p1024_std >= 0.55 && eff_line(1024) >= LINE_FLOOR_PX && clean_prose {
         return (1024, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
     }
     if min_dim <= 1024 && pw[2] >= 0.30 && p1024_std >= 0.48 && eff_line(1024) >= LINE_FLOOR_PX {
-        return (1024, (!slide_like && light_bg).then_some(BlankPatchPrune::Safe));
+        return (1024, halo_prune);
     }
     if pw[3] >= 0.50 && p1024_std >= 0.38 && eff_line(1280) >= LINE_FLOOR_PX && clean_prose {
         return (1280, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
     }
     if pw[4] >= 0.26 && p1024_std >= 0.30 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
-        return (1280, light_bg.then_some(BlankPatchPrune::Safe));
+        return (1280, halo_prune);
     }
-    let prune = (pw[5] >= 0.24 && !slide_like && light_bg).then_some(BlankPatchPrune::Safe);
+    let allow_cap_prune = pw[5] >= 0.24 || (!tabular && (slide_like || x[GRAY_MEAN] < 200.0));
+    let prune = allow_cap_prune.then_some(halo_prune).flatten();
     (CAP, prune)
 }
 
@@ -885,6 +937,9 @@ fn sigmoid(logit: f64) -> f64 {
 /// policy for FP32 / W16 / W8 modes, calibrated on `router-dev` (389 English
 /// OmniDocBench pages).
 fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (u32, Option<BlankPatchPrune>) {
+    if x[GRAY_MEAN] < 90.0 {
+        return (CAP, None);
+    }
     let p768 = sigmoid(scores[0]);
     let p1024 = sigmoid(scores[1]);
     let line = x[LINE_HEIGHT_PX];
@@ -897,32 +952,26 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
     let small_blobs = x[SMALL_BLOBS];
     let loss_1024 = x[LOSS_1024];
 
-    // Landscape colorful slides/charts degrade disproportionately at 1280 and
-    // under interior patch pruning; keep them at 1024 (when confident) or 1536.
+    // Landscape colorful slides/charts degrade disproportionately at 1280;
+    // keep them at 1024 (when confident) or 1536 with chroma-guarded ScanSafe.
     let slide_like = aspect > 1.15 && saturation > 15.0;
     // Dense formulas, tiny subscripts/footnotes, tight tables, or dark/low-contrast
     // scans avoid aggressive (no-halo) pruning and keep higher pixel resolution.
     let dense_or_math = small_blobs >= 1.1 || loss_1024 >= 45.0 || line_p10 < 0.0035 || gray_mean < 190.0;
-    // Safe pruning keeps every ink patch plus a 16-px halo and stride-4 anchors,
-    // so it safely trims uniform blank paper on light-background pages while
-    // skipping dark, low-contrast, or colorful slide backgrounds.
-    let safe_paper = !slide_like && gray_mean >= 180.0;
     let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
     let tabular = is_tabular_or_multicol(x);
     let min_dim = tabular_min_dimension(x);
+    let halo_prune = default_halo_prune(x, tabular);
 
     if min_dim <= 768 && p768 >= 0.55 && eff_line(768) >= LINE_FLOOR_PX && !slide_like {
-        let prune = safe_paper.then_some(BlankPatchPrune::Safe);
-        return (768, prune);
+        return (768, halo_prune);
     }
 
     if min_dim <= 1024 && p1024 >= 0.60 && eff_line(1024) >= LINE_FLOOR_PX {
         let prune = if clean_prose {
             guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
-        } else if safe_paper {
-            Some(BlankPatchPrune::Safe)
         } else {
-            None
+            halo_prune
         };
         return (1024, prune);
     }
@@ -930,18 +979,13 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
     if p1024 >= 0.40 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
         let prune = if clean_prose && gray_mean >= 210.0 {
             guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
-        } else if safe_paper {
-            Some(BlankPatchPrune::Safe)
         } else {
-            None
+            halo_prune
         };
         return (1280, prune);
     }
 
-    // Hard pages keep full CAP (1536) resolution; light-background pages still
-    // trim empty paper via Safe halo pruning, while dark/slide pages stay dense.
-    let prune = safe_paper.then_some(BlankPatchPrune::Safe);
-    (CAP, prune)
+    (CAP, halo_prune)
 }
 
 /// The smallest size whose model says routable (score >= 0, i.e. p >= 0.5)
@@ -1095,7 +1139,10 @@ mod tests {
         assert_eq!(&LAYOUT_FEATURES[..FEATURES.len()], &FEATURES);
         assert_eq!(FEATURES[ASPECT], "aspect");
         assert_eq!(FEATURES[GRAY_MEAN], "gray_mean");
+        assert_eq!(FEATURES[INK_RATIO], "ink");
         assert_eq!(FEATURES[SATURATION], "saturation");
+        assert_eq!(FEATURES[ROW_COVERAGE], "row_coverage");
+        assert_eq!(FEATURES[LINES], "lines");
         assert_eq!(FEATURES[LINE_HEIGHT_P10], "line_height_p10");
         assert_eq!(FEATURES[LINE_HEIGHT_PX], "line_height_px");
         assert_eq!(FEATURES[SMALL_BLOBS], "small_blobs");
@@ -1134,13 +1181,16 @@ mod tests {
             choose_adaptive(&clean, &[-1.0, 0.0], 1536.0),
             (1280, Some(BlankPatchPrune::Aggressive))
         );
-        // Landscape colorful slide skips 1280 and stays at 1536 Dense.
+        // Landscape colorful non-tabular slide skips 1280 and uses chroma-guarded ScanSafe at CAP.
         let mut slide = clean;
         slide[ASPECT] = 1.33;
         slide[SATURATION] = 24.0;
-        assert_eq!(choose_adaptive(&slide, &[-1.0, 0.0], 1536.0), (CAP, None));
+        assert_eq!(
+            choose_adaptive(&slide, &[-1.0, 0.0], 1536.0),
+            (CAP, Some(BlankPatchPrune::ScanSafe))
+        );
         // Dense light-background formula/tiny-blob page keeps Safe halo pruning (never Aggressive),
-        // while dark/low-contrast scans stay 100% Dense.
+        // medium-gray scans use ScanSafe, and inverted dark pages stay 100% Dense.
         let mut math = clean;
         math[SMALL_BLOBS] = 1.4;
         math[LOSS_1024] = 52.0;
@@ -1152,9 +1202,15 @@ mod tests {
             choose_adaptive(&math, &[-2.0, -1.0], 1536.0),
             (CAP, Some(BlankPatchPrune::Safe))
         );
-        let mut dark = math;
-        dark[GRAY_MEAN] = 150.0;
-        assert_eq!(choose_adaptive(&dark, &[-2.0, -1.0], 1536.0), (CAP, None));
+        let mut gray_scan = math;
+        gray_scan[GRAY_MEAN] = 150.0;
+        assert_eq!(
+            choose_adaptive(&gray_scan, &[-2.0, -1.0], 1536.0),
+            (CAP, Some(BlankPatchPrune::ScanSafe))
+        );
+        let mut inverted = math;
+        inverted[GRAY_MEAN] = 60.0;
+        assert_eq!(choose_adaptive(&inverted, &[-2.0, -1.0], 1536.0), (CAP, None));
         // Safety net triggers even at CAP when adaptive pruning was applied.
         let pruned_cap = Route {
             max_dimension: CAP,
@@ -1165,6 +1221,8 @@ mod tests {
             prune_patches: Some(BlankPatchPrune::Safe),
             safety_net: None,
             margin64: None,
+            expected_min_chars: None,
+            multicol_tile: false,
         };
         assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::Repetition));
         assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::LowConfidence));
@@ -1211,17 +1269,33 @@ mod tests {
             choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, 2.0, 2.0, 2.0], &[-1.0, -0.4], 1536.0),
             (1280, Some(BlankPatchPrune::Safe))
         );
-        // 6. 1536_safe vs 1536 dense fallback.
+        // 6. 1536_safe vs 1536 dense fallback vs ScanSafe on gray scans & non-tabular slides.
         assert_eq!(
             choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, -2.0, -2.0, 1.0], &[-2.0, -2.0], 1536.0),
             (CAP, Some(BlankPatchPrune::Safe))
+        );
+        assert_eq!(
+            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, -2.0, -2.0, -2.0], &[-2.0, -2.0], 1536.0),
+            (CAP, None)
+        );
+        let mut gray_scan = math;
+        gray_scan[GRAY_MEAN] = 155.0;
+        assert_eq!(
+            choose_w4_adaptive(&gray_scan, &[-2.0, -2.0, -2.0, -2.0, -2.0, -2.0], &[-2.0, -2.0], 1536.0),
+            (CAP, Some(BlankPatchPrune::ScanSafe))
+        );
+        let mut inverted = math;
+        inverted[GRAY_MEAN] = 55.0;
+        assert_eq!(
+            choose_w4_adaptive(&inverted, &[2.0; 6], &[2.0, 2.0], 1536.0),
+            (CAP, None)
         );
         let mut slide = clean;
         slide[ASPECT] = 1.35;
         slide[SATURATION] = 25.0;
         assert_eq!(
             choose_w4_adaptive(&slide, &[2.0, 2.0, -2.0, 2.0, 2.0, 2.0], &[1.0, -2.0], 1536.0),
-            (CAP, None)
+            (CAP, Some(BlankPatchPrune::ScanSafe))
         );
     }
 

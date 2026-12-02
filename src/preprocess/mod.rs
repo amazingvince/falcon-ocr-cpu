@@ -16,8 +16,14 @@ use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub use crop::{Crop, margin_crop, prepare_first_cropped, prepare_first_cropped_pruned};
-pub use gutter::{GutterSplitConfig, PlannedTile, ZoneKind, crop_tiles, plan_gutter_tiles, plan_gutter_zones};
+pub use crop::{
+    Crop, margin_crop, margin_crop_adaptive, prepare_first_cropped, prepare_first_cropped_pruned,
+    prepare_first_cropped_pruned_adaptive,
+};
+pub use gutter::{
+    GutterSplitConfig, PlannedTile, ZoneKind, crop_tiles, expected_min_non_ws_chars, plan_gutter_tiles,
+    plan_gutter_zones, should_tile_multicol_page,
+};
 pub(crate) use resample::{Filter, resize_gray};
 use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
 
@@ -32,11 +38,13 @@ pub enum BlankPatchPrune {
     /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`)
     /// plus a stride-3 spatial anchor grid (no halo).
     Aggressive,
-    /// Noise-tolerant pruning for gray-tinted or vignetted scans: classifies a
-    /// 16x16 patch as blank when its 90th-to-10th percentile luma spread is
-    /// `<= 16` and its 2x2-smoothed local gradient is `<= 18` (after suppressing
-    /// isolated 1-pixel dust impulses), keeping an 8-connected 1-patch safety
-    /// halo and a stride-4 spatial anchor grid.
+    /// Noise- and chroma-tolerant pruning for gray-tinted, colored-slide, or
+    /// vignetted scans (median luma `>= 85`): classifies a 16x16 patch as blank
+    /// when its 90th-to-10th percentile luma spread is `<= 16`, its
+    /// 2x2-smoothed local luma gradient is `<= 18` (after suppressing isolated
+    /// 1-pixel dust impulses), and its 2x2 opponent chroma gradients (`R - G`,
+    /// `B - G`) stay flat, keeping an 8-connected 1-patch safety halo and a
+    /// stride-4 spatial anchor grid.
     ScanSafe,
 }
 
@@ -388,17 +396,40 @@ const SCAN_SAFE_MAX_SPREAD: u8 = 16;
 const SCAN_SAFE_MAX_GRAD: u8 = 18;
 /// Four times [`SCAN_SAFE_MAX_GRAD`] so 2x2 box sums avoid integer rounding loss.
 const SCAN_SAFE_MAX_GRAD_X4: i32 = SCAN_SAFE_MAX_GRAD as i32 * 4;
+/// Minimum median (50th-percentile) luma required by [`BlankPatchPrune::ScanSafe`].
+/// Allows medium-gray forms and colored slide backgrounds while rejecting dark/inverted pages.
+const SCAN_SAFE_MIN_MEDIAN_LUMA: u8 = 85;
+/// Four times the maximum 2x2 opponent-chroma (`R - G`, `B - G`) box-sum step
+/// allowed inside a blank [`BlankPatchPrune::ScanSafe`] patch.
+const SCAN_SAFE_MAX_CHROMA_X4: i32 = 96;
 
-/// Read the ITU-R 601-2 luma at pixel `(x, y)` in row-major RGB buffer `raw`.
+/// Return `true` if any `dx=1, dy=1, dx=2, dy=2` difference in a 15x15 grid of 2x2 box sums exceeds `limit`.
 #[inline]
-fn luma_at(raw: &[u8], width: usize, x: usize, y: usize) -> u8 {
-    let off = (y * width + x) * 3;
-    luma(&raw[off..off + 3])
+fn has_box2_step(grid: &[[i32; PATCH_SIZE - 1]; PATCH_SIZE - 1], limit: i32) -> bool {
+    for y in 0..(PATCH_SIZE - 1) {
+        for x in 0..(PATCH_SIZE - 1) {
+            let cur = grid[y][x];
+            if x + 1 < PATCH_SIZE - 1 && (grid[y][x + 1] - cur).abs() > limit {
+                return true;
+            }
+            if y + 1 < PATCH_SIZE - 1 && (grid[y + 1][x] - cur).abs() > limit {
+                return true;
+            }
+            if x + 2 < PATCH_SIZE - 1 && (grid[y][x + 2] - cur).abs() > limit {
+                return true;
+            }
+            if y + 2 < PATCH_SIZE - 1 && (grid[y + 2][x] - cur).abs() > limit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Classify a single 16x16 patch at grid `(px, py)` as ink (`true`) or blank
-/// (`false`) for [`BlankPatchPrune::ScanSafe`].
-fn is_scan_safe_ink_patch(raw: &[u8], width: usize, height: usize, px: usize, py: usize) -> bool {
+/// (`false`) for [`BlankPatchPrune::ScanSafe`] using a precomputed linear `luma_buf`
+/// and a chroma guard over `raw`.
+fn is_scan_safe_ink_patch(raw: &[u8], luma_buf: &[u8], width: usize, height: usize, px: usize, py: usize) -> bool {
     let mut clean = [[0u8; PATCH_SIZE]; PATCH_SIZE];
     let mut hist = [0u16; 256];
     let x_base = px * PATCH_SIZE;
@@ -408,9 +439,10 @@ fn is_scan_safe_ink_patch(raw: &[u8], width: usize, height: usize, px: usize, py
         let gy = y_base + y;
         let ny0 = gy.saturating_sub(1);
         let ny1 = (gy + 1).min(height - 1);
+        let row_off = gy * width;
         for (x, slot) in row.iter_mut().enumerate() {
             let gx = x_base + x;
-            let center = luma_at(raw, width, gx, gy);
+            let center = luma_buf[row_off + gx];
             let nx0 = gx.saturating_sub(1);
             let nx1 = (gx + 1).min(width - 1);
 
@@ -419,11 +451,11 @@ fn is_scan_safe_ink_patch(raw: &[u8], width: usize, height: usize, px: usize, py
             let mut nbr_sum = 0u32;
             let mut nbr_count = 0u32;
             for ny in ny0..=ny1 {
-                for nx in nx0..=nx1 {
-                    if nx == gx && ny == gy {
+                let n_row = &luma_buf[ny * width..];
+                for (dx, &v) in n_row[nx0..=nx1].iter().enumerate() {
+                    if nx0 + dx == gx && ny == gy {
                         continue;
                     }
-                    let v = luma_at(raw, width, nx, ny);
                     nbr_min = nbr_min.min(v);
                     nbr_max = nbr_max.max(v);
                     nbr_sum += v as u32;
@@ -474,25 +506,32 @@ fn is_scan_safe_ink_patch(raw: &[u8], width: usize, height: usize, px: usize, py
                 clean[y][x] as i32 + clean[y][x + 1] as i32 + clean[y + 1][x] as i32 + clean[y + 1][x + 1] as i32;
         }
     }
+    if has_box2_step(&sum2, SCAN_SAFE_MAX_GRAD_X4) {
+        return true;
+    }
 
-    for y in 0..(PATCH_SIZE - 1) {
-        for x in 0..(PATCH_SIZE - 1) {
-            let cur = sum2[y][x];
-            if x + 1 < PATCH_SIZE - 1 && (sum2[y][x + 1] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
-                return true;
-            }
-            if y + 1 < PATCH_SIZE - 1 && (sum2[y + 1][x] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
-                return true;
-            }
-            if x + 2 < PATCH_SIZE - 1 && (sum2[y][x + 2] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
-                return true;
-            }
-            if y + 2 < PATCH_SIZE - 1 && (sum2[y + 2][x] - cur).abs() > SCAN_SAFE_MAX_GRAD_X4 {
-                return true;
-            }
+    // Chroma guard: protect isoluminant colored rules/text (e.g. red/blue lines on gray)
+    // via 2x2 box-sum steps on opponent chroma channels (R - G, B - G).
+    let mut rg = [[0i16; PATCH_SIZE]; PATCH_SIZE];
+    let mut bg = [[0i16; PATCH_SIZE]; PATCH_SIZE];
+    for y in 0..PATCH_SIZE {
+        let row_off = ((y_base + y) * width + x_base) * 3;
+        let row_rgb = &raw[row_off..row_off + PATCH_SIZE * 3];
+        for (x, pixel) in row_rgb.chunks_exact(3).enumerate() {
+            let g = pixel[1] as i16;
+            rg[y][x] = pixel[0] as i16 - g;
+            bg[y][x] = pixel[2] as i16 - g;
         }
     }
-    false
+    let mut rg2 = [[0i32; PATCH_SIZE - 1]; PATCH_SIZE - 1];
+    let mut bg2 = [[0i32; PATCH_SIZE - 1]; PATCH_SIZE - 1];
+    for y in 0..(PATCH_SIZE - 1) {
+        for x in 0..(PATCH_SIZE - 1) {
+            rg2[y][x] = rg[y][x] as i32 + rg[y][x + 1] as i32 + rg[y + 1][x] as i32 + rg[y + 1][x + 1] as i32;
+            bg2[y][x] = bg[y][x] as i32 + bg[y][x + 1] as i32 + bg[y + 1][x] as i32 + bg[y + 1][x + 1] as i32;
+        }
+    }
+    has_box2_step(&rg2, SCAN_SAFE_MAX_CHROMA_X4) || has_box2_step(&bg2, SCAN_SAFE_MAX_CHROMA_X4)
 }
 
 /// Compute the noise-tolerant [`BlankPatchPrune::ScanSafe`] patch keep mask
@@ -511,29 +550,47 @@ fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPat
     if n_patches == 0 {
         return None;
     }
-    let mut histogram = [0u64; 256];
-    for pixel in raw.chunks_exact(3) {
-        histogram[luma(pixel) as usize] += 1;
-    }
-    let rank = (width as u64 * height as u64) * 9 / 10;
-    let mut below = 0u64;
-    let bg = histogram.iter().position(|&c| {
-        below += c;
-        below > rank
-    })? as u8;
-    if bg < 160 {
-        return None;
-    }
     let mut ink = vec![false; n_patches];
     if mode == BlankPatchPrune::ScanSafe {
+        let pixel_count = width.checked_mul(height)?;
+        let rgb = raw.get(..pixel_count.checked_mul(3)?)?;
+        let mut histogram = [0u64; 256];
+        let mut luma_buf = Vec::with_capacity(pixel_count);
+        for pixel in rgb.chunks_exact(3) {
+            let y = luma(pixel);
+            histogram[y as usize] += 1;
+            luma_buf.push(y);
+        }
+        let rank_50 = (pixel_count as u64) / 2;
+        let mut below = 0u64;
+        let p50 = histogram.iter().position(|&c| {
+            below += c;
+            below > rank_50
+        })? as u8;
+        if p50 < SCAN_SAFE_MIN_MEDIAN_LUMA {
+            return None;
+        }
         for py in 0..gh {
             for px in 0..gw {
-                if is_scan_safe_ink_patch(raw, width, height, px, py) {
+                if is_scan_safe_ink_patch(rgb, &luma_buf, width, height, px, py) {
                     ink[py * gw + px] = true;
                 }
             }
         }
     } else {
+        let mut histogram = [0u64; 256];
+        for pixel in raw.chunks_exact(3) {
+            histogram[luma(pixel) as usize] += 1;
+        }
+        let rank = (width as u64 * height as u64) * 9 / 10;
+        let mut below = 0u64;
+        let bg = histogram.iter().position(|&c| {
+            below += c;
+            below > rank
+        })? as u8;
+        if bg < 160 {
+            return None;
+        }
         const DELTA: u8 = 24;
         let dark_thresh = bg.saturating_sub(DELTA);
         for py in 0..gh {
@@ -1245,5 +1302,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scan_safe_prunes_medium_gray_shaded_scan_with_dust_and_keeps_text_halo() {
+        // Medium-gray shaded scan (luma ~ 135 < 160) with 1-px salt-and-pepper dust
+        // specks and a small dark text block at patches (6..10, 6..8).
+        let mut img = RgbImage::from_fn(256, 256, |x, y| {
+            let shade = ((x.abs_diff(128) + y.abs_diff(128)) / 16) as u8;
+            let v = 140u8.saturating_sub(shade);
+            image::Rgb([v, v, v])
+        });
+        for py in 0..16u32 {
+            for px in 0..16u32 {
+                let speck = if (px + py) % 2 == 0 { 15 } else { 245 };
+                img.put_pixel(px * 16 + 7, py * 16 + 7, image::Rgb([speck, speck, speck]));
+            }
+        }
+        for y in 98..126u32 {
+            if y % 5 < 3 {
+                for x in 100..156u32 {
+                    if x % 4 != 0 {
+                        img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+                    }
+                }
+            }
+        }
+        // Legacy Safe must leave bg < 160 untouched.
+        assert!(blank_patch_keep_mask(img.as_raw(), 256, 256, BlankPatchPrune::Safe).is_none());
+
+        let mask = blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256)
+            .expect("ScanSafe should prune medium-gray shaded scan with p50 >= 85");
+        let pruned = mask.iter().filter(|&&k| !k).count();
+        assert!(
+            pruned * 100 > 256 * 50,
+            "ScanSafe should prune >50% of blank medium-gray patches, pruned {pruned}/256"
+        );
+        // Every text patch (px=6..=9, py=6..=7) plus 1-patch halo must be kept.
+        for py in 5..=8usize {
+            for px in 5..=10usize {
+                assert!(mask[py * 16 + px], "text/halo patch ({px}, {py}) must be kept");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_safe_prunes_solid_colored_slide_and_keeps_text_patches() {
+        // Solid blue slide background RGB(45, 95, 165) -> luma ~ 88 >= 85.
+        let mut img = RgbImage::from_pixel(256, 256, image::Rgb([45, 95, 165]));
+        // White text block inside patches (5..10, 6..8).
+        for y in 100..124u32 {
+            if y % 6 < 3 {
+                for x in 84..156u32 {
+                    if x % 4 != 0 {
+                        img.put_pixel(x, y, image::Rgb([245, 245, 245]));
+                    }
+                }
+            }
+        }
+        let mask = blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256)
+            .expect("ScanSafe should prune solid colored slide background with luma >= 85");
+        let pruned = mask.iter().filter(|&&k| !k).count();
+        assert!(
+            pruned * 100 > 256 * 50,
+            "expected >50% blank slide patches pruned, pruned {pruned}/256"
+        );
+        for py in 5..=8usize {
+            for px in 4..=10usize {
+                assert!(mask[py * 16 + px], "slide text/halo patch ({px}, {py}) must be kept");
+            }
+        }
+    }
+
+    #[test]
+    fn scan_safe_chroma_guard_keeps_isoluminant_colored_rules() {
+        // Neutral gray background RGB(140, 140, 140) with an isoluminant red horizontal
+        // rule RGB(185, 110, 110) (luma ~ 132 vs 140) across patch row py=7.
+        let mut img = RgbImage::from_pixel(256, 256, image::Rgb([140, 140, 140]));
+        for x in 64..192u32 {
+            img.put_pixel(x, 118, image::Rgb([185, 110, 110]));
+        }
+        let mask = blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256)
+            .expect("ScanSafe should prune blank background while keeping isoluminant colored line");
+        for px in 4..12usize {
+            assert!(
+                mask[7 * 16 + px],
+                "isoluminant red rule patch ({px}, 7) must be kept by chroma guard"
+            );
+        }
+        let pruned = mask.iter().filter(|&&k| !k).count();
+        assert!(pruned > 100, "blank gray patches outside rule halo must be pruned");
+    }
+
+    #[test]
+    fn scan_safe_rejects_inverted_dark_terminal_page() {
+        // Dark terminal RGB(25, 25, 25) with sparse white text -> median luma p50 < 85 -> None.
+        let mut img = RgbImage::from_pixel(256, 256, image::Rgb([25, 25, 25]));
+        for y in 40..80u32 {
+            if y % 6 < 3 {
+                for x in 32..160u32 {
+                    if x % 4 != 0 {
+                        img.put_pixel(x, y, image::Rgb([235, 235, 235]));
+                    }
+                }
+            }
+        }
+        assert!(blank_patch_keep_mask_scan_safe(img.as_raw(), 256, 256).is_none());
     }
 }

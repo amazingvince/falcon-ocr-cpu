@@ -413,4 +413,27 @@ Full end-to-end benchmark tables and diagnostics are in [research/adaptive-pipel
    - `falcon-ocr-v1.5-int4-qat-g32-bf16emb-slim323m.safetensors` (**`322.56 MB`**, `--omit-screen-cache`, **100% decode-lossless** vs `376.04 MB` via `~8 ms` `rayon`-parallel `ScreenedHead::build_bf16`, `20.6 ms` total load).
    - `falcon-ocr-v1.5-int4-qat-g32-slim274m.safetensors` (**`273.81 MB`**, `i8g64` emb + `--omit-screen-cache` for RAM-constrained deployments).
 
+---
+
+## 11. V5.2 22-Layer `kv_q8_layers` Sensitivity Sweep, Anti-EOS `qat-v52` Ablation, and Sink-Pinned Refreshed-Vocab EAGLE-3 v5.2 (2026-12-02)
+
+Full end-to-end benchmark tables (`dev40`, `tune86`, `english-gate-118`, `v3_stress_30`, `v5_holdout_150`, `long_val_36`, plus `--backend avx2` portability runs) are recorded in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md) (`§4`). Key quantization, QAT, and speculative-drafter outcomes (`E:\falcon-ocr-qat\v5.2-cpu-agnostic\`):
+
+1. **22-Layer `Q4Rot -> Q8` KV Cache Sensitivity Sweep ([train_qat_v52.py](train_qat_v52.py), `E:\falcon-ocr-qat\v5.2-cpu-agnostic\qat-v52\kv_q8_sensitivity.json`):**
+   - Evaluated promoting each of the 22 transformer layers' KV cache from `Q4Rot` to `Q8` across `16` long (`4k–8k` token) pages (`68,194` decode tokens, `19,058` `>3,072` tail tokens at `1536px` on RTX 5090), followed by joint 3-layer combination probes:
+     - All-`Q4Rot` baseline: `long_kl = 0.126454`, `long_df = 4.445%`, `tail_3k_df = 5.074%`.
+     - Single-layer `[16]` alone: `long_kl = 0.123320`, `long_df = 4.289%`, `tail_3k_df = 4.990%`.
+     - **`kv_q8_layers = "13,14,16"` (`selected_top3`):** **`long_kl = 0.122271`**, **`long_df = 4.270%`**, **`tail_3k_df = 4.959%`** (lowest KL and lowest decode flip rate across all tested triples, adding `< 6%` KV bytes — `3 / 22` layers — with zero weight-size increase).
+   - Added `--kv-q8-layers` override support to [pack_w4_v51.py](pack_w4_v51.py) so standalone packed W4 files record `kv_q8_layers = "13,14,16"`. On `v5_holdout_150`, promoting layers `13, 14, 16` to `Q8` KV eliminated V5.1's premature column-break EOS on `1a726164d4edd20f` (`1,589 -> 4,621` tokens, `9,360 -> 1,161` edits, `-8,199` character edits).
+2. **Controlled Negative Result — Anti-Premature-EOS Unlikelihood (`qat-v52`, `--prem-stop-w 0.15`):**
+   - Trained `qat-v52` (`800` steps on RTX 5090 with `ScanSafe` v2 + adaptive bezel-crop views, `kv_q8_layers = "13,14,16"`, and `--prem-stop-w 0.15` penalizing `P_S(<|end_of_query|>)` on non-final positions).
+   - While teacher-forced `score_std` dipped (`5.691 -> 5.650`), head-to-head free-running Rust calibration on `dev40` and `tune86` showed penalizing `<|end_of_query|>` (`263`) across every interior token globally depressed page-end stopping on 2 clean `dev40` pages (`ecef28ac`, `2c27e77d`), regressing `dev40` by `+2,113` edits (`+14.5 s`) and `tune86` by `+5,841` edits (`+10.3 s`) relative to **`qat-v51 + kv_q8_layers="13,14,16"`**.
+   - **Decision:** Kept `qat-v51` weights + `kv_q8_layers="13,14,16"` (which beat V5.1 on `tune86` by `-1,505` edits / `30.46%` vs `31.02%` CER before router re-sweep) and handled premature multi-column truncation cleanly in Rust via optical `expected_min_chars` + 3-zone gutter tiling.
+3. **Attention-Sink-Pinned (`[0..4]`) Refreshed-Vocab EAGLE-3 v5.2 ([train_eagle_v52.py](train_eagle_v52.py), [pack_draft_head.py](pack_draft_head.py), `src/draft_head.rs`):**
+   - Extended the `W = 1,024` sliding-window draft KV cache to permanently pin the first `draft_sink_tokens = 4` verified prefix positions alongside the trailing `W - S` window (`total <= 1,024` scanned KV positions) across Python training and Rust `DraftHead` (`prepacked_head_matches_w4_quantization_of_fp32_head` verified bit-exact).
+   - Refreshed the `16,384`-token draft shortlist frequency table over `v51_longctx_index.jsonl` (raising `val_32` token coverage from `97.18% -> 97.87%`, warm-starting shared token rows and initializing newly added table/LaTeX/punctuation tokens from target `output.weight`) and trained `600` steps (`4,800` pages) against `qat-v51 + kv_q8_layers="13,14,16"` on RTX 5090:
+     - `long_ver@0.45 = 1.4649`, `tail_2k_ver@0.45 = 1.3979` (`+6.0%` over Step 0), `14.82 MB` packed (`falcon-ocr-v1.5-draft-head-w4.safetensors`), `100%` lossless target token parity.
+4. **Stock Escalation Contiguous-Grid Invariant (`src/runner/escalate.rs`):**
+   - Verified on `cba00f9f87e3bd18` that stock `Mode::Fast` (`W8`) and `Mode::NearExact` (`W16`) tolerate outer border cropping (`--crop-margins=24`, `-25%` input tokens, `0` loops, `23,206` edits) because the remaining 2D patch grid stays contiguous, whereas passing interior `ScanSafe` holes zero-shot to un-retrained stock `NearExact` induced a repetition loop at `3,034` tokens (`29,519` edits). Setting `crop_margins: options.crop_margins, prune_patches: None` in `escalate::rerun_options` cut `dev40 --escalate` CER from `30.70% -> 28.91%` (`0` loops) and `v5_holdout_150 --escalate` CER from `20.91% -> 18.61%`.
+
 

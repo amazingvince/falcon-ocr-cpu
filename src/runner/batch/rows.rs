@@ -410,7 +410,20 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         let all_split = self.indices.iter().all(|&index| self.sessions[index].is_split());
         let can_use_persistent_team = pages.len() <= crate::head_screen::MAX_ROWS && all_split;
         if can_use_persistent_team {
-            let team = self.team.get_or_insert_with(|| DecodeTeam::new(runner));
+            let tail_best = (!self.feed.has_pending_prefill())
+                .then(|| runner.unconstrained_decode_best())
+                .flatten()
+                .filter(|&best| best > runner.decode_threads_used().unwrap_or(0));
+            if let Some(best) = tail_best
+                && let Some(team) = self.team.as_ref()
+                && team.override_size != Some(best)
+            {
+                self.team = None;
+            }
+            let team = self.team.get_or_insert_with(|| match tail_best {
+                Some(best) => DecodeTeam::with_size(runner, best),
+                None => DecodeTeam::new(runner),
+            });
             team.select();
             if !team.is_entered() {
                 self.team = None;
@@ -606,7 +619,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 self.team
                     .as_ref()
                     .unwrap()
-                    .record(started.elapsed().as_secs_f64() * 1000.0, total_rows);
+                    .record_verify(started.elapsed().as_secs_f64() * 1000.0, total_rows);
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                 let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
                 for r in 0..total_rows {
@@ -754,6 +767,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         let reason = row.generation.reason;
         let needs_rerun = if let Some((route, capped)) = row.route.as_ref()
             && capped.is_some()
+            && route.safety_net.is_none()
         {
             if self.options.route_policy == RoutePolicy::Adaptive && reason == FinishReason::Eos {
                 let text = self.runner.tokenizer.decode(&row.generation.tokens)?;
@@ -789,6 +803,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             };
             // Drop the decode spin team only for the brief prefill of `capped`.
             self.team = None;
+            let keep_for_gutter =
+                (self.options.route_policy == RoutePolicy::Adaptive && route.multicol_tile).then(|| capped.clone());
             let prep_start = Instant::now();
             let prepared = prepare_first_cropped_pruned(&capped, rerun_opts.crop_margins, rerun_opts.prune_patches)?;
             drop(capped);
@@ -802,8 +818,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     image_decode_ms: row.timings.image_decode_ms,
                     preprocessing_ms,
                 },
-                // `capped = None` prevents any second safety-net trigger.
-                route: Some((route, None)),
+                // `route.safety_net.is_some()` prevents any second safety-net trigger;
+                // `keep_for_gutter` stays `Some` only when `route.multicol_tile` is set.
+                route: Some((route, keep_for_gutter)),
             };
             let started = self
                 .runner
@@ -812,12 +829,37 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             if self.install_started(page, started) {
                 return Ok(FinishOutcome::Rerun);
             }
-            let finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
+            let mut finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
             self.sessions[finished_rerun.session].retire_cache();
-            return Ok(FinishOutcome::Done(self.finalize_row(finished_rerun)?));
+            let gutter_capped = finished_rerun.route.as_mut().and_then(|(_, capped)| capped.take());
+            let result = self.finalize_row(finished_rerun)?;
+            let result = match (gutter_capped, result.route.clone()) {
+                (Some(capped), Some(route)) => {
+                    self.runner
+                        .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
+                }
+                _ => result,
+            };
+            return Ok(FinishOutcome::Done(result));
         }
 
-        Ok(FinishOutcome::Done(self.finalize_row(row)?))
+        let gutter_capped = row.route.as_mut().and_then(|(_, capped)| capped.take());
+        let result = self.finalize_row(row)?;
+        let result = match (gutter_capped, result.route.clone()) {
+            (Some(capped), Some(route))
+                if self.options.route_policy == RoutePolicy::Adaptive
+                    && route.multicol_tile
+                    && (result.finish_reason == FinishReason::Repetition
+                        || (result.finish_reason == FinishReason::Eos
+                            && super::super::has_premature_eos(&route, &result.text))) =>
+            {
+                self.team = None;
+                self.runner
+                    .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
+            }
+            _ => result,
+        };
+        Ok(FinishOutcome::Done(result))
     }
 
     fn abandon(&mut self, page: usize) {
@@ -871,7 +913,7 @@ impl Runner {
         // under the adaptive policy when a dense 1536 fallback is ready.
         generation.set_early_routed_stop(early_routed && self.repetition_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
-        generation.set_probe_digits(self.probes_digits());
+        generation.set_probe_digits_limit(self.digit_probe_cap());
         let finished = generation.push_with_margin(next_token, next_margin, &self.tokenizer.stop_ids());
         if finished {
             session.retire_cache();

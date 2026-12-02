@@ -26,6 +26,9 @@ def pack(source, out):
         if "draft_window" in meta:
             if int(meta["draft_window"]) < 0:
                 raise ValueError(f"invalid draft_window metadata: {meta['draft_window']}")
+        if "draft_sink_tokens" in meta:
+            if int(meta["draft_sink_tokens"]) < 0:
+                raise ValueError(f"invalid draft_sink_tokens metadata: {meta['draft_sink_tokens']}")
         for name in f.keys():
             w = f.get_tensor(name)
             dst_name = name.removeprefix("blocks.0.") if fmt == "falcon-ocr-draft-head-v2" else name

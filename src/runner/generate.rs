@@ -39,6 +39,9 @@ pub(super) struct Generation {
     low_confidence_floor: f32,
     /// Probe `L_top1 - L_top2` logit margins across the entire page for digit tracking.
     probe_digits: bool,
+    /// Saturation cap on `low_margin_digits` beyond which full-page digit
+    /// margin probing short-circuits (`u32::MAX` when unbounded).
+    digit_probe_cap: u32,
     /// Count of non-stop digit tokens generated with a finite probed margin.
     digit_tokens: u32,
     /// Count of non-stop digit tokens whose finite probed margin fell below `1.25`.
@@ -59,6 +62,7 @@ impl Generation {
             margin64_count: 0,
             low_confidence_floor: 0.0,
             probe_digits: false,
+            digit_probe_cap: u32::MAX,
             digit_tokens: 0,
             low_margin_digits: 0,
             max_new_tokens,
@@ -76,6 +80,21 @@ impl Generation {
     /// Enable full-page logit-margin probing for digit confidence tracking.
     pub(super) fn set_probe_digits(&mut self, enabled: bool) {
         self.probe_digits = enabled;
+        self.digit_probe_cap = u32::MAX;
+    }
+    /// Enable full-page logit-margin probing for digit confidence tracking,
+    /// short-circuiting once `low_margin_digits` reaches `cap`.
+    pub(super) fn set_probe_digits_limit(&mut self, limit: Option<u32>) {
+        match limit.filter(|&n| n > 0) {
+            Some(cap) => {
+                self.probe_digits = true;
+                self.digit_probe_cap = cap;
+            }
+            None => {
+                self.probe_digits = false;
+                self.digit_probe_cap = u32::MAX;
+            }
+        }
     }
     /// Whether the next generated token still sits in the 64-token margin probe window.
     pub(super) fn probes_margin64(&self) -> bool {
@@ -83,7 +102,7 @@ impl Generation {
     }
     /// Whether the next generated step requires a top-2 logit margin probe.
     pub(super) fn probes_margin(&self) -> bool {
-        self.probes_margin64() || self.probe_digits
+        self.probes_margin64() || (self.probe_digits && self.low_margin_digits < self.digit_probe_cap)
     }
     /// Mean `L_top1 - L_top2` logit margin across up to the first 64 probed tokens.
     pub(super) fn mean_margin64(&self) -> Option<f32> {
@@ -375,5 +394,27 @@ mod tests {
         generation.set_probe_digits(true);
         assert!(generation.probes_margin());
         assert_eq!(generation.recorded_low_margin_digits(), Some(2));
+    }
+
+    #[test]
+    fn digit_probe_limit_short_circuits_after_saturation() {
+        let mut generation = Generation::new(256, true);
+        generation.set_early_routed_stop(true);
+        generation.set_probe_digits_limit(Some(3));
+        assert!(generation.probes_margin());
+        for _ in 0..3 {
+            assert!(!generation.push_with_margin(DIGIT_ZERO, Some(0.5), &[11]));
+        }
+        // Within first 64 tokens, margin64 still keeps `probes_margin` true.
+        assert!(generation.probes_margin64());
+        assert!(generation.probes_margin());
+        assert_eq!(generation.recorded_low_margin_digits(), Some(3));
+        // Advance past token 64 with non-digit tokens; probing stops once past 64.
+        for _ in 3..64 {
+            assert!(!generation.push_with_margin(1000, Some(5.0), &[11]));
+        }
+        assert!(!generation.probes_margin64());
+        assert!(!generation.probes_margin());
+        assert_eq!(generation.recorded_low_margin_digits(), Some(3));
     }
 }

@@ -26,11 +26,14 @@ use dot::{
 /// on x86 only).
 const I16_PANEL_ROWS: usize = 32;
 /// Largest row count handled by the streaming quantized decode kernels
-/// (`small_m` / `linear_glu`, chunked in L1-hot 8-row slices) before switching
+/// (`small_m` / `linear_glu`, chunked in L1-hot 12-row slices) before switching
 /// to dense FP32 panel packing. Covers speculative continuous batching
 /// (e.g. `batch_size = 4` x `5..8` tree tokens = `20..32` rows) without
 /// dequantizing and repacking the entire body on every decode step.
 const SMALL_M_MAX_ROWS: usize = 32;
+/// Maximum query rows processed in a single pass over the weight matrix by
+/// [`QuantLinear::small_m`] and [`QuantLinear::linear_glu`].
+const MAX_SMALL_M_CHUNK: usize = crate::head_screen::MAX_ROWS;
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(crate::kernels::panel_i16::NR == I16_PANEL_ROWS);
 
@@ -163,7 +166,11 @@ pub struct QuantLinear {
     group_size: usize,
     codes: Codes,
     scales: crate::buf::Buf<f32>,
-    exceptions: Option<Exceptions>,
+    exceptions: Option<Box<Exceptions>>,
+    /// Lazily populated immutable INT16 prefill panels (`in_dim >= 256`) so
+    /// multi-page prefill never repacks static weights per page.
+    #[cfg(target_arch = "x86_64")]
+    cached_i16_panels: std::sync::OnceLock<Box<crate::kernels::panel_i16::Panels>>,
 }
 
 impl QuantLinear {
@@ -259,6 +266,8 @@ impl QuantLinear {
             codes,
             scales: crate::buf::Buf::Owned(scales),
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -329,6 +338,8 @@ impl QuantLinear {
             },
             scales: crate::buf::Buf::Owned(Vec::new()),
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -363,7 +374,7 @@ impl QuantLinear {
     /// Bytes of the exception columns' indices and FP32 weights (zero
     /// without any); decode reads them on top of the codes.
     pub fn exception_bytes(&self) -> usize {
-        self.exceptions.as_ref().map_or(0, Exceptions::bytes)
+        self.exceptions.as_deref().map_or(0, Exceptions::bytes)
     }
     /// Tensor payload only (codes, scales and exception columns), excluding
     /// headers/alignment/allocator overhead.
@@ -464,7 +475,7 @@ impl QuantLinear {
     }
 }
 
-/// Large-M expansion target; decode (1..=8 rows) writes outputs directly.
+/// Large-M expansion target; decode (1..=32 rows) writes outputs directly.
 #[derive(Default)]
 pub(crate) struct Scratch {
     pub dense: Vec<f32>,
@@ -512,6 +523,8 @@ impl QuantLinear {
             codes: Codes::I8(crate::buf::Buf::Owned(codes)),
             scales: crate::buf::Buf::Owned(scales),
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -545,6 +558,8 @@ impl QuantLinear {
             },
             scales: crate::buf::Buf::Owned(Vec::new()),
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -568,10 +583,14 @@ impl QuantLinear {
             };
             ensure!(zero, "nonzero code in exception column {column}");
         }
-        self.exceptions = Some(Exceptions::new(
+        self.exceptions = Some(Box::new(Exceptions::new(
             crate::buf::Buf::Owned(columns),
             crate::buf::Buf::Owned(values),
-        ));
+        )));
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.cached_i16_panels = std::sync::OnceLock::new();
+        }
         Ok(self)
     }
 
@@ -593,7 +612,11 @@ impl QuantLinear {
         // `count <= in_dim` now, so the product fits like the codes' size.
         let values = crate::buf::Buf::<f32>::mapped(map, values, self.out_dim * count)?;
         ensure!(values.iter().all(|v| v.is_finite()), "nonfinite exception value");
-        self.exceptions = Some(Exceptions::new(columns, values));
+        self.exceptions = Some(Box::new(Exceptions::new(columns, values)));
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.cached_i16_panels = std::sync::OnceLock::new();
+        }
         Ok(self)
     }
 
@@ -648,6 +671,8 @@ impl QuantLinear {
             codes,
             scales,
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -680,6 +705,8 @@ impl QuantLinear {
             codes: Codes::U4G32Asym { packed, sz },
             scales: crate::buf::Buf::Owned(Vec::new()),
             exceptions: None,
+            #[cfg(target_arch = "x86_64")]
+            cached_i16_panels: std::sync::OnceLock::new(),
         })
     }
 
@@ -781,7 +808,7 @@ impl QuantLinear {
         Ok(())
     }
 
-    /// Fused W13 projection and squared-ReLU gate for 1..=8 rows on the
+    /// Fused W13 projection and squared-ReLU gate for 1..=32 rows on the
     /// interleaved `[gate_i, up_i]` layout: `gated[row][i]` uses the same two
     /// dot products (exception columns included) and gate expression as
     /// `linear` followed by `kernels::squared_relu_gate`, bit for bit.
@@ -838,12 +865,12 @@ impl QuantLinear {
         let block = ffn.div_ceil(tasks);
         crate::team::for_each(ffn.div_ceil(block), |b| {
             let out = out.get();
-            let (mut gates, mut ups) = ([0.0_f32; 8], [0.0_f32; 8]);
+            let (mut gates, mut ups) = ([0.0_f32; MAX_SMALL_M_CHUNK], [0.0_f32; MAX_SMALL_M_CHUNK]);
             for i in b * block..((b + 1) * block).min(ffn) {
                 let (gate_row, up_row) = (2 * i, 2 * i + 1);
                 let mut row0 = 0;
                 while row0 < rows {
-                    let chunk = (rows - row0).min(8);
+                    let chunk = (rows - row0).min(MAX_SMALL_M_CHUNK);
                     let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
                     if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates) {
                         self.rows_dot(dot_rows, x_chunk, chunk, up_row, &mut ups);
@@ -907,43 +934,45 @@ impl QuantLinear {
                     self.bits(),
                     self.group_size,
                 );
-                match &self.codes {
-                    Codes::I8(codes) => {
-                        // Exact INT32 group sums of INT16 activations and 8-bit
-                        // codes; only the activations round (see `panel_i16`).
-                        panel_i16::pack::<{ panel_i16::NR }>(
+                let build_panels = |out: &mut panel_i16::Panels| {
+                    match &self.codes {
+                        Codes::I8(codes) => {
+                            // Exact INT32 group sums of INT16 activations and 8-bit
+                            // codes; only the activations round (see `panel_i16`).
+                            panel_i16::pack::<{ panel_i16::NR }>(self.out_dim, self.in_dim, codes, &self.scales, out);
+                        }
+                        Codes::U4G32Asym { packed, sz } => {
+                            panel_i16::pack_u4g32::<{ panel_i16::NR }>(self.out_dim, self.in_dim, packed, sz, out);
+                        }
+                        Codes::I16(_) => unreachable!("fits_i16_panels checked the code width"),
+                    }
+                    if let Some(exceptions) = &self.exceptions {
+                        panel_i16::pack_exceptions::<{ panel_i16::NR }>(
                             self.out_dim,
-                            self.in_dim,
-                            codes,
-                            &self.scales,
-                            &mut scratch.i16,
+                            &exceptions.columns,
+                            &exceptions.values,
+                            out,
                         );
                     }
-                    Codes::U4G32Asym { packed, sz } => {
-                        panel_i16::pack_u4g32::<{ panel_i16::NR }>(
-                            self.out_dim,
-                            self.in_dim,
-                            packed,
-                            sz,
-                            &mut scratch.i16,
-                        );
-                    }
-                    Codes::I16(_) => unreachable!("fits_i16_panels checked the code width"),
-                }
-                if let Some(exceptions) = &self.exceptions {
-                    panel_i16::pack_exceptions::<{ panel_i16::NR }>(
-                        self.out_dim,
-                        &exceptions.columns,
-                        &exceptions.values,
-                        &mut scratch.i16,
-                    );
-                }
+                };
+                let panels = if self.in_dim >= 256 {
+                    self.cached_i16_panels
+                        .get_or_init(|| {
+                            let mut panels = Box::new(panel_i16::Panels::default());
+                            build_panels(&mut panels);
+                            panels
+                        })
+                        .as_ref()
+                } else {
+                    build_panels(&mut scratch.i16);
+                    &scratch.i16
+                };
                 panel_i16::gemm::<{ panel_i16::NR }>(
                     isa,
                     input,
                     rows,
                     self.in_dim,
-                    &scratch.i16,
+                    panels,
                     self.out_dim,
                     row_scale,
                     epilogue,
@@ -1016,10 +1045,10 @@ impl QuantLinear {
         }
     }
 
-    /// `row_dot` of every row of `input` (`rows <= 8`) with output row
+    /// `row_dot` of every row of `input` (`rows <= 12`) with output row
     /// `channel` into `out`, bitwise per row; false if `dot` is `None`.
     #[inline(always)]
-    fn rows_dot(&self, dot: DotRows, input: &[f32], rows: usize, channel: usize, out: &mut [f32; 8]) -> bool {
+    fn rows_dot(&self, dot: DotRows, input: &[f32], rows: usize, channel: usize, out: &mut [f32]) -> bool {
         let (in_dim, groups) = (self.in_dim, self.in_dim.div_ceil(self.group_size));
         match (dot, &self.codes) {
             (DotRows::I8(f), Codes::I8(codes)) => {
@@ -1077,8 +1106,8 @@ impl QuantLinear {
         }
     }
 
-    /// Every (channel, row) output of a 1..=8-row product, in balanced
-    /// channel blocks; a task reuses a channel's codes across rows.
+    /// Every (channel, row) output of a 1..=32-row product, in balanced
+    /// 1..=12-row chunks per channel; a task reuses a channel's codes across rows.
     fn small_m(
         &self,
         input: &[f32],
@@ -1096,11 +1125,11 @@ impl QuantLinear {
         };
         let block = out_dim.div_ceil(balanced_tasks(out_dim));
         crate::team::for_each(out_dim.div_ceil(block), |b| {
-            let mut values = [0.0_f32; 8];
+            let mut values = [0.0_f32; MAX_SMALL_M_CHUNK];
             for channel in b * block..((b + 1) * block).min(out_dim) {
                 let mut row0 = 0;
                 while row0 < rows {
-                    let chunk = (rows - row0).min(8);
+                    let chunk = (rows - row0).min(MAX_SMALL_M_CHUNK);
                     let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
                     if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, channel, &mut values) {
                         for (r, &value) in values[..chunk].iter().enumerate() {
