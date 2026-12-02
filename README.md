@@ -134,7 +134,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
 | `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([docs/MODES.md](docs/MODES.md#margin-cropping)) |
-| `run --prune-patches safe\|aggressive` | Experimental: drop uniform blank 16×16 patches while keeping 2D coordinates; changes model input and output ([docs/MODES.md](docs/MODES.md#blank-patch-pruning-experimental)) |
+| `run --prune-patches safe\|scan-safe\|aggressive` | Experimental: drop uniform blank or flat-scan 16×16 patches while keeping 2D coordinates; changes model input and output ([docs/MODES.md](docs/MODES.md#blank-patch-pruning-experimental)) |
 | `run --progress` | Print live page throughput and elapsed time to stderr during multi-page runs |
 | `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |

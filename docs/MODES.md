@@ -794,23 +794,29 @@ pages on a book before choosing this option.
 `run --adaptive` (which also enables `--crop-margins=24`, `--pipeline` and
 `--batch-size auto`; pass `--no-crop-margins` to keep full margins) select an
 experimental 4-tier `{768, 1024, 1280, 1536}` router paired with per-page
-[`safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
+[`safe`/`scan-safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
 
-- **Crop-first scale awareness:** when margin cropping is active, margins are
-  trimmed on the `1536`-capped page before downscaling to the chosen tier so
-  wide white borders do not consume the target pixel budget. If downscaling a
-  narrow cropped strip would shrink its shorter side below 16 pixels, the tier
-  is promoted automatically so patch alignment never fails.
-- **Early routed loop abort & non-blocking safety net:** adaptive attempts
-  carrying a dense `1536` fallback use a 128-token exact-cycle repetition
-  window (periods `<= 64`) uniformly across single-page, pipelined, cohort and
-  batched runs, then retry the uncropped, unpruned `1536` page (re-queued into
-  the active batch slot without blocking remaining slots).
-- **Experimental provenance:** in `--mode w4`, `route_adaptive` ensembles
-  `src/router/trees_w4.json` with `src/router/trees.json` and optical
-  slide/math/dark-background guards; see
+- **Bezel-peeling & crop-first scale awareness:** when margin cropping is
+  active, dark scanner bezels (`<= 12%` per side, `mean_luma < 85`) and blank
+  margins are trimmed on the `1536`-capped page before downscaling to the
+  chosen tier so wide borders do not consume the target pixel budget. If
+  downscaling a narrow cropped strip would shrink its shorter side below 16
+  pixels, the tier is promoted automatically so patch alignment never fails.
+- **Early routed loop abort, structural/optical safety net & gutter rescue:**
+  adaptive attempts carrying a dense `1536` fallback use a 128-token
+  exact-cycle repetition window (periods `<= 64`) plus unclosed-table and
+  optical premature-`Eos` checks uniformly across single-page, pipelined,
+  cohort and batched runs, retrying at `1536` dense (and 3-zone multi-column
+  gutter tiling when needed) without blocking remaining batch slots. Under
+  `run --adaptive --escalate`, queued pages escalate in two auto-batched phases
+  (`Mode::Fast` -> `Mode::NearExact`) after the primary `w4` pass.
+- **Experimental provenance:** in `--mode w4`, `route_adaptive` evaluates the
+  832-page QAT-disjoint regret GBDT (`src/router/trees_w4.json`) with optical
+  slide/table/math/dark-background guards; see
   [Adaptive Pipeline Results](../research/adaptive-pipeline/RESULTS.md) for
-  post-selection caveats and QAT training-overlap disclosures.
+  full V4 -> V5 -> V5.2 benchmarks (`13.53%` CER at `1,283.8 p/h` on
+  `english-gate-118`, `1,004.2 p/h` on `--backend avx2`, and `20.40%` / `18.61%`
+  `--escalate` on `v5_holdout_150`).
 
 ## Experimental 4-bit QAT mode
 
@@ -861,28 +867,29 @@ when throughput or footprint outweighs higher CER and loop rates.
 
 ## Blank-patch pruning (experimental)
 
-`run --prune-patches safe|aggressive` (`GenerationOptions::prune_patches`, off
-by default) drops uniform light-background 16 × 16 image patches after the
-second resize while preserving each surviving patch's exact 2D spatial RoPE
-`[h, w]` coordinates (`preprocess::prepare_resized_rgb_pruned`). Like
-`--crop-margins` and `--max-dimension auto`, it **changes model input and
-output**, is refused for tensor traces and teacher scoring, and records
-`pruned_patches` on each `OcrResult` (`null` when disabled, `0` when the page
-has a dark background `bg < 160` or every patch carries ink, and the dropped
-patch count otherwise) plus `prune_patches` in `--resume` option checks.
+`run --prune-patches safe|scan-safe|aggressive`
+(`GenerationOptions::prune_patches`, off by default) drops uniform
+light-background or flat-scan 16 × 16 image patches after the second resize
+while preserving each surviving patch's exact 2D spatial RoPE `[h, w]`
+coordinates (`preprocess::prepare_resized_rgb_pruned`). Like `--crop-margins`
+and `--max-dimension auto`, it **changes model input and output**, is refused
+for tensor traces and teacher scoring, and records `pruned_patches` on each
+`OcrResult` (`null` when disabled, `0` when the page has a dark background or
+every patch carries ink, and the dropped patch count otherwise) plus
+`prune_patches` in `--resume` option checks.
 
-Using the 256-bin BT.601 luma histogram's 90th percentile `bg` (`bg >= 160`),
-a patch is marked as ink when `min_luma <= bg - 24` or
-`max_luma - min_luma >= 24`:
-
-- `safe` keeps a 1-patch Chebyshev halo around every ink patch plus a regular
-  `stride = 4` spatial anchor grid (~25% fewer image patches on typical book
-  pages). Note that edge blank patches outside the halo and off the stride-4
-  anchor grid can be pruned as well as interior blank regions.
+- `safe` (`bg = p90 >= 160`, ink when `min_luma <= bg - 24` or
+  `max_luma - min_luma >= 24`) keeps a 1-patch Chebyshev halo around every ink
+  patch plus a regular `stride = 4` spatial anchor grid (~25% fewer image
+  patches on typical book pages).
+- `scan-safe` (`p50 >= 85`, `2 × 2` box-summed luminance and opponent-chroma
+  `R - G` / `B - G` gradients plus IQR spread bounds) prunes noisy gray or
+  tinted scan margins while keeping a 1-patch halo and `stride = 4` spatial
+  anchors over text and colored table cells.
 - `aggressive` keeps ink patches with zero halo plus a `stride = 3` spatial
   anchor grid (~42% fewer patches); stock unpruned checkpoints degrade
-  substantially under `aggressive`, so pair `aggressive` only with sparse-QAT
-  weights (`research/qat/train_qat_v3_sparse.py`).
+  substantially under interior patch pruning, so pair pruning only with
+  sparse-QAT weights (`research/qat/`).
 
 ## Loops and the repetition stop
 
@@ -987,14 +994,17 @@ storage, independently of the mode names and KV cache choices above:
 | `falcon-ocr-v1.5-fp32.safetensors` | `exact` | 1,133 MB |
 | `falcon-ocr-v1.5-int16-g64.safetensors` | `near-exact` | 806 MB |
 | `falcon-ocr-v1.5-int8-gptq-g64.safetensors` | `fast` | 638 MB |
-| `falcon-ocr-v1.5-int4-qat-g32.safetensors` | `w4` (experimental) | ~505 MB |
+| `falcon-ocr-v1.5-int4-qat-g32.safetensors` | `w4` (experimental) | 323 MB |
 | `falcon-ocr-v1.5-draft-head.safetensors` | Shared draft head (`exact`, `near-exact`, `fast`) | 94 MB |
 | `falcon-ocr-v1.5-draft-head-w4.safetensors` | Prepacked W4 draft head (`w4`) | 15 MB |
 
 INT16 means scaled integer codes, not FP16 or BF16. GPTQ INT8 describes
-this runner's group-64 quantizer, not a GGUF encoding. All models retain
-FP32 embeddings, vocabulary head, norms, projector and sinks, plus the INT8
-head screen and its bounds. These are runner-specific model files, not
+this runner's group-64 quantizer, not a GGUF encoding. The `exact`,
+`near-exact` and `fast` files retain FP32 embeddings, vocabulary head, norms,
+projector and sinks, plus the precomputed INT8 head screen and its bounds; the
+published `323 MB` `w4` file stores zero-copy `BF16` embeddings and vocabulary
+head (`kv_q8_layers = "13,14,16"`) and rebuilds its exact INT8 head screen in
+parallel at load (~8 ms). These are runner-specific model files, not
 Transformers checkpoints.
 
 FP32 body tensors use `falcon-ocr-kernel-fp32-v1`, with `weight_bits=32`
