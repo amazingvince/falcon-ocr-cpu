@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-11-30.
+Status: current as of 2026-12-03.
 
 ## Toolchain
 
