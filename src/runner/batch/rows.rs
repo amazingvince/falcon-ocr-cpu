@@ -18,7 +18,7 @@ use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session},
     preprocess::Crop,
-    trace::NoTrace,
+    trace::{NoTrace, Trace},
 };
 
 /// A page prefilled for a row (`Runner::prefill_row`).
@@ -97,6 +97,7 @@ pub(super) struct Rows<'r, F> {
     /// updates and root drafting.
     draft_batch: crate::draft_head::BatchDraftScratch,
     draft_profile: Option<DraftProfile>,
+    trace: &'r mut dyn Trace,
 }
 
 #[derive(Default)]
@@ -129,7 +130,13 @@ impl Drop for DraftProfile {
 impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     /// Rows for `pages` pages from `feed`, as many as the runner's batch size,
     /// with the joint step's workspace reserved.
-    pub(super) fn new(runner: &'r Runner, options: &'r GenerationOptions, pages: usize, feed: F) -> Self {
+    pub(super) fn new(
+        runner: &'r Runner,
+        options: &'r GenerationOptions,
+        pages: usize,
+        feed: F,
+        trace: &'r mut dyn Trace,
+    ) -> Self {
         let rows = if runner.speculation.is_some() {
             runner.config.batch_size.max(crate::head_screen::MAX_ROWS)
         } else {
@@ -163,6 +170,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             team: None,
             draft_batch,
             draft_profile: runner.config.tuning.phases.then(DraftProfile::default),
+            trace,
         }
     }
 
@@ -341,6 +349,55 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
     }
 
     fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()> {
+        self.trace.decode_start();
+        let res = self.step_inner(pages, finished);
+        if let Ok((rows, ms)) = res {
+            self.trace.decode_step(rows, ms, 0);
+        }
+        self.trace.decode_end();
+        res.map(|_| ())
+    }
+
+    fn finish(&mut self, page: usize) -> Result<OcrResult> {
+        if let Some((_, result)) = self.alone.take_if(|(alone, _)| *alone == page) {
+            return Ok(result);
+        }
+        let row = self.rows[page].take().context("a finished page has a row")?;
+        self.sessions[row.session].retire_cache();
+        let mut timings = row.timings;
+        timings.decode_ms = row
+            .decoding
+            .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
+        timings.time_to_first_token_ms = timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
+        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        let result = self.runner.finish_result(Page {
+            tokens: row.generation.tokens,
+            reason: row.generation.reason,
+            width: row.width,
+            height: row.height,
+            crop: row.crop,
+            pruned_patches: row.pruned_patches,
+            input_tokens: row.input_tokens,
+            teacher_forced: false,
+            budget_clamped: row.budget_clamped,
+            timings,
+        })?;
+        // Release the decode team before `finish_batch_page` in case escalation
+        // runs a single-page decode.
+        self.team = None;
+        self.runner
+            .finish_batch_page(result, row.route, self.options, &mut NoTrace)
+    }
+
+    fn abandon(&mut self, page: usize) {
+        if let Some(row) = self.rows[page].take() {
+            self.sessions[row.session].retire_cache();
+        }
+    }
+}
+
+impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
+    fn step_inner(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<(usize, f64)> {
         let now = Instant::now();
         self.tokens.clear();
         self.indices.clear();
@@ -535,10 +592,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     runner.config.weight_layout,
                     self.screen,
                 )?;
-                self.team
-                    .as_ref()
-                    .unwrap()
-                    .record(started.elapsed().as_secs_f64() * 1000.0, total_rows);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.team.as_ref().unwrap().record(ms, total_rows);
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                 for (r, slot) in predicted[..total_rows].iter_mut().enumerate() {
                     *slot = select(&next, r, runner.model.config.vocab_size)?;
@@ -592,11 +647,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     }
                     row_off += n;
                 }
-                return Ok(());
+                return Ok((total_rows, ms));
             }
         }
 
-        let next = if let Some(team) = self.team.as_ref() {
+        let (next, ms) = if let Some(team) = self.team.as_ref() {
             let started = Instant::now();
             let next = runner.model.decode_batch_next(
                 &self.tokens,
@@ -608,8 +663,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 "",
                 self.screen,
             )?;
-            team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
-            next
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            team.record(ms, self.tokens.len());
+            (next, ms)
         } else {
             runner.pool.install(|| {
                 let team = DecodeTeam::new(runner);
@@ -624,12 +680,14 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     "",
                     self.screen,
                 )?;
-                team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
-                Ok::<_, anyhow::Error>(next)
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                team.record(ms, self.tokens.len());
+                Ok::<_, anyhow::Error>((next, ms))
             })?
         };
+        let step_rows = self.tokens.len();
         self.selected.clear();
-        for row in 0..self.tokens.len() {
+        for row in 0..step_rows {
             self.selected.push(select(&next, row, runner.model.config.vocab_size)?);
         }
         for (&page, &token) in pages.iter().zip(&self.selected) {
@@ -643,44 +701,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 spec.fed_rows.push(0);
             }
         }
-        Ok(())
-    }
-
-    fn finish(&mut self, page: usize) -> Result<OcrResult> {
-        if let Some((_, result)) = self.alone.take_if(|(alone, _)| *alone == page) {
-            return Ok(result);
-        }
-        let row = self.rows[page].take().context("a finished page has a row")?;
-        self.sessions[row.session].retire_cache();
-        let mut timings = row.timings;
-        timings.decode_ms = row
-            .decoding
-            .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
-        timings.time_to_first_token_ms = timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
-        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
-        let result = self.runner.finish_result(Page {
-            tokens: row.generation.tokens,
-            reason: row.generation.reason,
-            width: row.width,
-            height: row.height,
-            crop: row.crop,
-            pruned_patches: row.pruned_patches,
-            input_tokens: row.input_tokens,
-            teacher_forced: false,
-            budget_clamped: row.budget_clamped,
-            timings,
-        })?;
-        // Release the decode team before `finish_batch_page` in case escalation
-        // runs a single-page decode.
-        self.team = None;
-        self.runner
-            .finish_batch_page(result, row.route, self.options, &mut NoTrace)
-    }
-
-    fn abandon(&mut self, page: usize) {
-        if let Some(row) = self.rows[page].take() {
-            self.sessions[row.session].retire_cache();
-        }
+        Ok((step_rows, ms))
     }
 }
 

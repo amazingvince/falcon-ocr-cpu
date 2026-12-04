@@ -183,32 +183,83 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             "single-page speculative decode allocated per step ({calls_short_single} vs {calls_long_single})"
         );
 
-        // Compare two batched streaming runs that emit the exact same 17 EOS tokens
-        // (identical 1-thread prefill + post-decode tokenization) while taking different
-        // numbers of `Rows::step()` iterations (`draft_confidence = 0.99` takes ~17
-        // steps vs `draft_confidence = 0.25` taking ~5 tree-verify steps).
-        let fast_batch_runner = make_spec_runner(0.25, 1);
-        let strict_batch_runner = make_spec_runner(0.99, 1);
+        // Test multi-worker continuous batching (`threads = 4`, 2-worker `DecodeTeam`)
+        // directly around `Rows::step()`: `draft_confidence = 0.25` proposes speculative
+        // trees (`verifies > 0`), whereas `draft_confidence = 1.0` sets both tree node
+        // floors to `1.0` so the head never drafts (`verifies == 0`, 16 one-token steps)
+        // while `draft_roots_batch` and `flush_pending_draft_feeds` still run every step.
+        #[derive(Default)]
+        struct BatchStepProbe {
+            steps: usize,
+            verifies: usize,
+        }
+        impl Trace for BatchStepProbe {
+            fn enabled(&self) -> bool {
+                false
+            }
+            fn tensor(&mut self, _: &str, _: &[usize], _: &[f32]) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn decode_start(&mut self) {
+                ACTIVE.store(true, Ordering::SeqCst);
+            }
+            fn decode_step(&mut self, rows: usize, _: f64, _: usize) {
+                self.steps += 1;
+                self.verifies += usize::from(rows > 2);
+            }
+            fn decode_end(&mut self) {
+                ACTIVE.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let fast_batch_runner = make_spec_runner(0.25, 4);
+        let strict_batch_runner = make_spec_runner(1.0, 4);
+        // Warm up runner/decode-worker thread-local pools on both paths.
         fast_batch_runner
             .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
             .unwrap();
         strict_batch_runner
             .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
             .unwrap();
-        let measure_batch_streaming = |runner: &Runner| {
+        let measure_batch_streaming = |runner: &Runner| -> (usize, usize, usize, usize) {
+            let mut probe = BatchStepProbe::default();
             CALLS.store(0, Ordering::SeqCst);
             BYTES.store(0, Ordering::SeqCst);
-            ACTIVE.store(true, Ordering::SeqCst);
-            let r = runner.recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()));
+            let r = runner.recognize_files_streaming_step_trace(&[&p0, &p1], &options, &mut probe, |_, res| {
+                assert_eq!(res.unwrap().output_tokens, 17);
+                std::ops::ControlFlow::Continue(())
+            });
             ACTIVE.store(false, Ordering::SeqCst);
             r.unwrap();
-            CALLS.load(Ordering::SeqCst)
+            (
+                CALLS.load(Ordering::SeqCst),
+                BYTES.load(Ordering::SeqCst),
+                probe.steps,
+                probe.verifies,
+            )
         };
-        let calls_few_steps = measure_batch_streaming(&fast_batch_runner);
-        let calls_many_steps = measure_batch_streaming(&strict_batch_runner);
+        let (calls_fast, bytes_fast, steps_fast, verifies_fast) = measure_batch_streaming(&fast_batch_runner);
+        let (calls_strict, bytes_strict, steps_strict, verifies_strict) = measure_batch_streaming(&strict_batch_runner);
+        assert!(
+            verifies_fast > 0,
+            "permissive batch runner must propose speculative trees (steps={steps_fast})"
+        );
         assert_eq!(
-            calls_many_steps, calls_few_steps,
-            "batched speculative decode allocated per step ({calls_few_steps} vs {calls_many_steps})"
+            (steps_strict, verifies_strict),
+            (16, 0),
+            "confidence=1.0 batch runner must take 16 plain steps without drafting"
+        );
+        assert!(
+            steps_strict > steps_fast,
+            "strict runner must take more decode steps ({steps_strict} vs {steps_fast})"
+        );
+        assert_eq!(
+            calls_fast, 0,
+            "multi-worker batched tree decode allocated {bytes_fast} bytes across {calls_fast} calls ({steps_fast} steps)"
+        );
+        assert_eq!(
+            calls_strict, 0,
+            "multi-worker batched root-draft + plain decode allocated {bytes_strict} bytes across {calls_strict} calls ({steps_strict} steps)"
         );
     }
 }

@@ -910,6 +910,9 @@ mod tests {
         {
             if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
                 result.push(Simd::Avx2);
+                if std::is_x86_feature_detected!("avx512f") {
+                    result.push(Simd::Auto);
+                }
             }
         }
         result
@@ -951,7 +954,7 @@ mod tests {
         let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
         let mut scratch = HeadScratch::default();
         for simd in backends() {
-            let dot = dot_kernel(simd);
+            let dot = dot_kernel(simd.resolved());
             for trial in 0..60 {
                 let mut x: Vec<f32> = (0..dim).map(|_| rng.next() * 3.0).collect();
                 if trial % 3 == 0 {
@@ -984,7 +987,7 @@ mod tests {
         }
         let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
         for simd in backends() {
-            let dot = dot_kernel(simd);
+            let dot = dot_kernel(simd.resolved());
             for rows in 1..=MAX_ROWS {
                 let mut xs: Vec<f32> = (0..rows * dim).map(|_| rng.next() * 3.0).collect();
                 // Aim one input at a duplicated row (a tie), make one nonfinite.
@@ -1034,6 +1037,23 @@ mod tests {
                 let bound = f64::from(screened.kappa) * f64::from(s);
                 assert!((exact - f64::from(q)).abs() <= bound, "row {row}");
             }
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2")
+                && std::is_x86_feature_detected!("fma")
+                && std::is_x86_feature_detected!("avx512f")
+            {
+                let mut upper = [0.0_f32; 1];
+                let mut up = [&mut upper[..]];
+                // SAFETY: `avx2`, `fma`, and `avx512f` were detected above, and the single-row
+                // slices have exact lengths `dim`, `groups`, `dim`, `groups`, and `1`.
+                let lower =
+                    unsafe { screen_block_avx512_n::<1>(&[&x], &[&norms], codes, scales, screened.kappa, &mut up)[0] };
+                assert!(
+                    f64::from(lower) <= exact && exact <= f64::from(upper[0]),
+                    "avx512 row {row}: lower={lower} exact={exact} upper={}",
+                    upper[0]
+                );
+            }
         }
     }
 
@@ -1076,7 +1096,7 @@ mod tests {
         x[64] = 2.2e-23;
         let mut scratch = HeadScratch::default();
         for simd in backends() {
-            let dot = dot_kernel(simd);
+            let dot = dot_kernel(simd.resolved());
             let expected = full_argmax(&x, &head, dim, dot);
             assert_eq!(expected, 1);
             match screened.select(&x, &head, simd, dot, &mut scratch) {

@@ -45,7 +45,10 @@ use super::{
     pipeline::{PREFETCH, Pipeline, SidePool},
     stream::Emitter,
 };
-use crate::config::GenerationOptions;
+use crate::{
+    config::GenerationOptions,
+    trace::{NoTrace, Trace},
+};
 use feed::{Ahead, Inline};
 use rows::Rows;
 use schedule::drive;
@@ -56,11 +59,12 @@ mod schedule;
 
 impl Runner {
     /// Continuous batching of `paths`, each page read and prefilled as it
-    /// starts.
+    /// starts, reporting joint decode steps to `trace`.
     pub(super) fn stream_rows<P: AsRef<Path>>(
         &self,
         paths: &[P],
         options: &GenerationOptions,
+        trace: &mut dyn Trace,
         emit: &mut Emitter<'_, Result<OcrResult>>,
     ) {
         // Each call is one document for cross-page drafts.
@@ -73,7 +77,7 @@ impl Runner {
             options,
         };
         let _ = drive(
-            &mut Rows::new(self, options, paths.len(), feed),
+            &mut Rows::new(self, options, paths.len(), feed, trace),
             self.config.batch_size,
             paths.len(),
             emit,
@@ -97,6 +101,7 @@ impl Runner {
         let side_pool = SidePool::new();
         let side = || self.side_pool(&side_pool, pipeline);
         let prefill = |prepared| self.prefill_row(prepared, options);
+        let mut no_trace = NoTrace;
         std::thread::scope(|scope| {
             let (sender, queue) = mpsc::sync_channel(PREFETCH);
             scope.spawn(move || self.read_pages(paths, options, sender));
@@ -105,7 +110,7 @@ impl Runner {
             // thread even when the run stopped early.
             let feed = Ahead::new(scope, &prefill, &self.pool, &side, paths.len(), queue);
             let _ = drive(
-                &mut Rows::new(self, options, paths.len(), feed),
+                &mut Rows::new(self, options, paths.len(), feed, &mut no_trace),
                 self.config.batch_size,
                 paths.len(),
                 emit,

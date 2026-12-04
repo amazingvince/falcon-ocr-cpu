@@ -1840,3 +1840,88 @@ pub(super) unsafe fn pair_tree_tail_entry<R: RecordStore, T: RecordStore>(
         }
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod portable_oracle {
+    use super::*;
+    use crate::simd::Portable;
+
+    fn bits(p: &Partial) -> Vec<u32> {
+        p.out
+            .iter()
+            .flatten()
+            .chain(&p.max)
+            .chain(&p.denominator)
+            .map(|x| x.to_bits())
+            .collect()
+    }
+
+    #[test]
+    fn fast_exp_q8_kernels_match_portable_bitwise() {
+        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        const P: usize = 300;
+        const G: usize = 9;
+        let codes: Vec<i8> = (0..P * 160).map(|i| ((i * 37 + 11) % 255) as u8 as i8).collect();
+        let scales: Vec<u16> = (0..P * 5).map(|i| 0x3C00 + (i % 7) as u16 * 0x10).collect();
+        let tcodes: Vec<i8> = (0..G * 128).map(|i| ((i * 53 + 5) % 251) as u8 as i8).collect();
+        let tscales: Vec<u16> = (0..G * 4).map(|i| 0x3C00 + (i % 5) as u16 * 0x10).collect();
+        let store = Q8Rec::<160> {
+            codes: &codes,
+            scales: &scales,
+        };
+        let tail = Q8Rec::<128> {
+            codes: &tcodes,
+            scales: &tscales,
+        };
+        let q: Vec<f32> = (0..128).map(|i| ((i * 7 + 3) % 61) as f32 / 21.0 - 1.4).collect();
+        let (q0, q1) = (&q[..64], &q[64..]);
+        let span = move |start: usize, end: usize| Span {
+            prefix_len: P,
+            group: 0,
+            tail_base: 0,
+            start,
+            end,
+            q0,
+            q1,
+        };
+        let wide = std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vl");
+        for (start, end) in [(0, 1), (0, 127), (0, P), (128, P + G), (0, P + G), (256, P + 5)] {
+            let s = span(start, end);
+            let (mut want, mut got) = (Partial::EMPTY, Partial::EMPTY);
+            // SAFETY: Portable needs no features, AVX2 and FMA were detected, and the span lies inside both stores.
+            unsafe {
+                pair::<Portable, _, _>(&store, &tail, &s, &mut want);
+                pair_native_fast(&store, &tail, &s, &mut got);
+            }
+            assert_eq!(bits(&got), bits(&want), "avx2 fast {start}..{end}");
+            if wide {
+                let mut w = Partial::EMPTY;
+                // SAFETY: AVX-512F and VL were detected.
+                unsafe { pair_wide_fast(&store, &tail, &s, &mut w) };
+                assert_eq!(bits(&w), bits(&want), "wide fast {start}..{end}");
+            }
+        }
+        let mut ancestors = [0_u8; MAX_ROWS];
+        ancestors[..3].copy_from_slice(&[0, 2, 5]);
+        let tree = TreeTailSpan {
+            span: span(256, P + 6),
+            base: P + 3,
+            ancestors,
+        };
+        let (mut want, mut got) = (Partial::EMPTY, Partial::EMPTY);
+        // SAFETY: as above; the mapped keys stay below tail record G.
+        unsafe {
+            pair_tree_tail::<Portable, _, _>(&store, &tail, &tree, &mut want);
+            pair_tree_tail_native_fast(&store, &tail, &tree, &mut got);
+        }
+        assert_eq!(bits(&got), bits(&want), "avx2 fast tree tail");
+        if wide {
+            let mut w = Partial::EMPTY;
+            // SAFETY: AVX-512F and VL were detected.
+            unsafe { pair_tree_tail_wide_fast(&store, &tail, &tree, &mut w) };
+            assert_eq!(bits(&w), bits(&want), "wide fast tree tail");
+        }
+    }
+}

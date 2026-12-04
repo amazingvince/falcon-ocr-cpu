@@ -400,39 +400,125 @@ fn pack_u4g32_agrees_bitwise_across_isas_and_bounds_error() {
         }
     }
 
-    // Check numerical closeness to exact dequantized FP64 products (repacked 8-bit
-    // per-64-group introduces <= 0.5/127 weight step + <= 0.5/32767 activation step).
+    // Check numerical closeness to exact dequantized FP64 products (repacked 10-bit
+    // per-64-group introduces <= 0.5/1020 weight step + <= 0.5/32767 activation step).
     let mut deq = vec![0.0_f32; n * k];
     for c in 0..n {
         q.dequantize_row(c, &mut deq[c * k..(c + 1) * k]);
     }
+    let groups = k / GROUP;
     for r in 0..m {
         let rs = row_scale[r] as f64;
         for c in 0..n {
             let mut exact = 0.0_f64;
+            let mut mag = 0.0_f64;
             let mut bound = 0.0_f64;
-            for g in 0..(k / GROUP) {
+            for g in 0..groups {
                 let x_slice = &a[r * k + g * GROUP..r * k + (g + 1) * GROUP];
                 let w_slice = &deq[c * k + g * GROUP..c * k + (g + 1) * GROUP];
                 let x_absmax = x_slice.iter().fold(0.0_f64, |mx, v| mx.max(v.abs() as f64));
                 let w_absmax = w_slice.iter().fold(0.0_f64, |mx, v| mx.max(v.abs() as f64));
                 let mut x_l1 = 0.0_f64;
                 for (&xv, &wv) in x_slice.iter().zip(w_slice) {
-                    exact += xv as f64 * rs * wv as f64;
+                    let prod = xv as f64 * rs * wv as f64;
+                    exact += prod;
+                    mag += prod.abs();
                     x_l1 += (xv as f64 * rs).abs();
                 }
-                // Weight 8-bit repack step is `w_absmax / 127` (half-step error per element)
+                // Weight 10-bit repack step is `w_absmax / 1020` (half-step error per element)
                 // plus activation INT16 step `x_absmax * rs / 32767`.
                 bound +=
-                    x_l1 * (0.52 * w_absmax / 127.0) + (GROUP as f64 * w_absmax) * (0.52 * x_absmax * rs / 32767.0);
+                    x_l1 * (0.52 * w_absmax / 1020.0) + (GROUP as f64 * w_absmax) * (0.52 * x_absmax * rs / 32767.0);
             }
+            let total_bound = bound + 4.0 * (groups + 1) as f64 * 2.0_f64.powi(-24) * mag + 1e-30;
             let got = oracle32[0][r * n + c] as f64;
             assert!(
-                (got - exact).abs() <= bound + 1e-4,
-                "u4g32 ({r},{c}): got {got} vs exact {exact} (bound {bound})"
+                (got - exact).abs() <= total_bound,
+                "u4g32 ({r},{c}): got {got} vs exact {exact} (bound {total_bound})"
             );
         }
     }
+}
+
+#[test]
+fn pack_u4g32_pins_10bit_codes_scales_and_interleaved_layout() {
+    let (n, k) = (64, 128);
+    let mut w: Vec<f32> = (0..n * k).map(|i| noise(i, 91) * 4.0).collect();
+    // Row 5 first 64-group is all zero; row 7 has subnormal weights.
+    w[5 * k..5 * k + GROUP].fill(0.0);
+    let q = crate::quant::linear::QuantLinear::quantize_w4g32_asym(&w, n, k).unwrap();
+    let (raw_packed, raw_sz) = q.raw_parts();
+    let mut sz: Vec<u32> = raw_sz
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    // Force row 5's first two 32-groups to exact zero scale + zero offset.
+    sz[5 * (k / 32)] = 0;
+    sz[5 * (k / 32) + 1] = 0;
+    let mut packed = raw_packed.to_vec();
+    packed[5 * (k / 2)..5 * (k / 2) + 32].fill(0);
+
+    fn check_layout<const NR: usize>(n: usize, k: usize, packed: &[u8], sz: &[u32]) {
+        let mut panels = Panels::default();
+        pack_u4g32::<NR>(n, k, packed, sz, &mut panels);
+        assert_eq!(panels.nr, NR);
+        assert_eq!(panels.codes.len(), n * k);
+        assert_eq!(panels.scales.len(), n * (k / GROUP));
+        // Must genuinely emit 10-bit codes up to ±1020 (an 8-bit 127-level fallback fails).
+        assert!(panels.codes.iter().any(|&c| c.abs() > 127));
+        assert!(panels.codes.iter().any(|&c| c.abs() == 1020));
+
+        let groups32 = k / 32;
+        let groups64 = k / GROUP;
+        let row_bytes = k / 2;
+        for panel in 0..(n / NR) {
+            let p_codes = &panels.codes[panel * NR * k..(panel + 1) * NR * k];
+            let p_scales = &panels.scales[panel * NR * groups64..(panel + 1) * NR * groups64];
+            for col in 0..NR {
+                let row = panel * NR + col;
+                let row_p = &packed[row * row_bytes..(row + 1) * row_bytes];
+                let row_sz = &sz[row * groups32..(row + 1) * groups32];
+                for g64 in 0..groups64 {
+                    let mut deq = [0.0_f32; GROUP];
+                    for half in 0..2 {
+                        let g32 = g64 * 2 + half;
+                        let word = row_sz[g32];
+                        let scale = f32::from_bits((word & 0xFFFF) << 16);
+                        let zero = f32::from_bits(word & 0xFFFF_0000);
+                        let bytes = &row_p[g32 * 16..(g32 + 1) * 16];
+                        for j in 0..16 {
+                            let b = bytes[j];
+                            deq[half * 32 + j] = ((b & 0x0F) as f32).mul_add(scale, zero);
+                            deq[half * 32 + 16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
+                        }
+                    }
+                    let absmax = deq.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+                    let want_scale = if absmax == 0.0 {
+                        0.0
+                    } else {
+                        (absmax / 1020.0).max(f32::from_bits(1))
+                    };
+                    assert_eq!(
+                        p_scales[g64 * NR + col].to_bits(),
+                        want_scale.to_bits(),
+                        "NR={NR} row={row} g64={g64} scale"
+                    );
+                    let inv = if want_scale > 0.0 { 1.0 / want_scale } else { 0.0 };
+                    for p in 0..PAIRS {
+                        let kp = g64 * PAIRS + p;
+                        let off = kp * (2 * NR) + col * 2;
+                        let c0 = (deq[2 * p] * inv).round_ties_even().clamp(-1020.0, 1020.0) as i16;
+                        let c1 = (deq[2 * p + 1] * inv).round_ties_even().clamp(-1020.0, 1020.0) as i16;
+                        assert_eq!(p_codes[off], c0, "NR={NR} row={row} kp={kp} lo");
+                        assert_eq!(p_codes[off + 1], c1, "NR={NR} row={row} kp={kp} hi");
+                    }
+                }
+            }
+        }
+    }
+
+    check_layout::<32>(n, k, &packed, &sz);
+    check_layout::<16>(n, k, &packed, &sz);
 }
 
 #[test]
