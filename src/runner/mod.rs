@@ -693,10 +693,7 @@ impl Runner {
                 ..options.dense_cap()
             }
         } else {
-            GenerationOptions {
-                prune_patches: None,
-                ..options.at(router::CAP)
-            }
+            options.at(router::CAP)
         };
         let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
         rerun.timings.image_decode_ms = routed.timings.image_decode_ms;

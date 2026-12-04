@@ -248,6 +248,7 @@ impl Model {
                 rtn: false,
             },
             weights_sha256: hash,
+            unverified_weights: !verified,
         })
     }
 

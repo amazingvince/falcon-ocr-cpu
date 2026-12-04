@@ -305,8 +305,9 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
 /// The same guarantee in the configuration `falcon-ocr run` uses, with the
 /// published packed near-exact and fast files: the automatic configuration
 /// (screened head, speculation with the published draft head, the decode
-/// tuner), where rows decode without drafts and a page that runs alone
-/// drafts. Continuous batching (rows of 3), the page pipeline (one page at a
+/// tuner), where active rows below `MAX_ROWS` verify speculative trees jointly
+/// (`DraftHead` trees or n-gram chains) and a page that runs alone drafts
+/// with the full row budget. Continuous batching (rows of 3), the page pipeline (one page at a
 /// time and over rows of 3, with a fixed decode team so the next page
 /// prefills beside it) and the router's safety net must give each page the
 /// tokens of a sequential run.
@@ -348,6 +349,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                     ..RunnerConfig::default()
                 },
                 packed,
+                Some(mode),
                 false,
             )
         };
@@ -391,58 +393,6 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                 assert_same_pages(&format!("{mode}, pipelined, batch {size}"), &actual, expected);
             }
         }
-        // Regression test for 7 -> 8 -> 7 active-page transitions with speculative
-        // draft acceptance + `DraftHead` feature capture under `--batch-size 8`
-        // (both inline streaming and `--pipeline`).
-        let mut cross_pages: Vec<PathBuf> = (0..7).map(|_| pages[1].clone()).collect();
-        cross_pages.extend([
-            pages[0].clone(),
-            pages[2].clone(),
-            pages[0].clone(),
-            pages[3].clone(),
-            pages[0].clone(),
-        ]);
-        let cross_opts = GenerationOptions {
-            max_dimension: 256,
-            max_new_tokens: 32,
-            ..Default::default()
-        };
-        let sequential = Runner::new(model.clone(), packed, config(1)).unwrap();
-        let cross_expected: Vec<OcrResult> = cross_pages
-            .iter()
-            .map(|p| sequential.recognize_file(p, &cross_opts).unwrap())
-            .collect();
-        drop(sequential);
-        let batch8 = Runner::new(
-            model.clone(),
-            packed,
-            RunnerConfig {
-                threads: 8,
-                decode_threads: DecodeThreads::Fixed(4),
-                ..config(8)
-            },
-        )
-        .unwrap();
-        let actual_stream = collect(|on_page| {
-            batch8
-                .recognize_files_streaming(&cross_pages, &cross_opts, on_page)
-                .unwrap()
-        });
-        assert_same_pages(
-            &format!("{mode}, streaming, batch 8 (7->8->7)"),
-            &actual_stream,
-            &cross_expected,
-        );
-        let actual_pipe = collect(|on_page| {
-            batch8
-                .recognize_files_pipelined(&cross_pages, &cross_opts, &Pipeline::default(), on_page)
-                .unwrap()
-        });
-        assert_same_pages(
-            &format!("{mode}, pipelined, batch 8 (7->8->7)"),
-            &actual_pipe,
-            &cross_expected,
-        );
 
         // Adaptive pipeline + non-blocking safety-net re-queue + narrow post-crop
         // strip (<16 px downscale tier promotion) parity across b=1, cohort, and
@@ -513,4 +463,68 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
             &adp_expected,
         );
     }
+}
+
+/// `--batch-size 8 --pipeline` over seven long pages while short and medium
+/// pages join and leave the eighth row: the active count crosses the
+/// batched-draft threshold in both directions while the long pages speculate,
+/// so feature rows a tree step recorded must be consumed before the next
+/// plain step's forward.
+#[test]
+#[ignore = "requires the published packed files in artifacts/packed and corpus v3 pages"]
+fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
+    let packed = Path::new("artifacts/packed");
+    let corpus = |id: &str| PathBuf::from(format!("artifacts/corpus/v3/{id}/canonical-rgb.png"));
+    let smoke = PathBuf::from("artifacts/reference/smoke-fp32/canonical-rgb.png");
+    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 7];
+    for id in [
+        "539f9422d3c1a563",
+        "696f39cdc7378704",
+        "204617788e13cc1f",
+        "92fe997f26aa2304",
+    ] {
+        paths.push(smoke.clone());
+        paths.push(corpus(id));
+    }
+    let options = GenerationOptions {
+        max_new_tokens: 2048,
+        ..Default::default()
+    };
+    let model = Arc::new(
+        Model::load_packed(
+            packed.join(falcon_ocr::Mode::NearExact.packed_file_name().unwrap()),
+            false,
+        )
+        .unwrap(),
+    );
+    let config = |batch_size: usize| {
+        falcon_ocr::auto::with_default_draft_head(
+            RunnerConfig {
+                batch_size,
+                ..RunnerConfig::default()
+            },
+            packed,
+            Some(falcon_ocr::Mode::NearExact),
+            false,
+        )
+    };
+    let sequential = Runner::new(model.clone(), packed, config(1)).unwrap();
+    let mut alone = std::collections::HashMap::<PathBuf, OcrResult>::new();
+    let expected: Vec<OcrResult> = paths
+        .iter()
+        .map(|p| {
+            alone
+                .entry(p.clone())
+                .or_insert_with(|| sequential.recognize_file(p, &options).unwrap())
+                .clone()
+        })
+        .collect();
+    drop(sequential);
+    let batched = Runner::new(model, packed, config(8)).unwrap();
+    let actual = collect(|on_page| {
+        batched
+            .recognize_files_pipelined(&paths, &options, &Pipeline::default(), on_page)
+            .unwrap()
+    });
+    assert_same_pages("near-exact, pipelined, batch 8 across 7<->8 rows", &actual, &expected);
 }

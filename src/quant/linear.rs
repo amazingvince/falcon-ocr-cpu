@@ -698,6 +698,10 @@ impl QuantLinear {
             .ok_or_else(|| anyhow::anyhow!("mapped W4G32 sz shape overflow"))?;
         let packed = crate::buf::Buf::mapped(map, packed, packed_len)?;
         let sz = crate::buf::Buf::mapped(map, sz, sz_len)?;
+        for &word in &sz[..] {
+            let (s, z) = unpack_bf16_sz(word);
+            ensure!(s.is_finite() && s >= 0.0 && z.is_finite(), "nonfinite W4G32 scale/zero");
+        }
         Ok(Self {
             out_dim,
             in_dim,
@@ -1019,9 +1023,11 @@ impl QuantLinear {
         self.out_dim.is_multiple_of(crate::kernels::panel_gemm::NR)
     }
     /// Whether the INT16 prefill panels (`kernels::panel_i16`) hold this
-    /// matrix: 8-bit codes in groups of 64, with optional FP32 exception
-    /// columns, an output dimension that fills whole 32-row panels and an
-    /// input dimension of whole groups.
+    /// matrix: 8-bit codes in groups of 64 (with optional FP32 exception
+    /// columns) or 4-bit asymmetric codes in groups of 32 (re-quantized into
+    /// 10-bit `W10_QMAX = 1020` panel codes per 64 inputs), an output
+    /// dimension that fills whole 32-row panels and an input dimension that
+    /// is a multiple of 64.
     pub(crate) fn fits_i16_panels(&self) -> bool {
         fits_i16_panels(self.bits(), self.group_size, self.out_dim, self.in_dim)
     }

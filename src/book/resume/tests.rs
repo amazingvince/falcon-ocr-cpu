@@ -911,6 +911,8 @@ fn a_resume_with_other_runner_choices_warns() {
         config: serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap(),
         body_bits: Some(8),
         qat_overlay: None,
+        weights_sha256: None,
+        unverified_weights: false,
         overlay_sha256: None,
         exception_bytes: 0,
         i16_misfit: false,
@@ -1037,4 +1039,29 @@ fn a_resume_with_other_runner_choices_warns() {
         let warning = resume_warning(&existing, &current(&changed)).expect("changed Q8 layers must warn");
         assert!(warning.contains("--tune kv-layers="), "{warning}");
     }
+
+    // Resuming a pinned-checkpoint book on a different source checkpoint warns.
+    let pinned_near = crate::auto::ModelFacts {
+        weights_sha256: Some(crate::config::WEIGHTS_SHA256.to_owned()),
+        ..near_exact.clone()
+    };
+    let pinned_plan = crate::Resolved::new(crate::HostInfo::detect(), &config, &pinned_near, Path::new("model"));
+    let pinned_record = serde_json::json!({
+        "path": "pinned.png", "text": "t", "mode": "near-exact",
+        "precision": "w16-body-kv-q16", "plan": pinned_plan
+    });
+    let existing = scan_output(&line(&pinned_record.to_string(), &fixed));
+    let same_weights = this_run(
+        Some(Mode::NearExact),
+        "w16-body-kv-q16",
+        None,
+        &fixed,
+        Kernels::of(&pinned_plan),
+        false,
+    )
+    .with_weights_sha256(Some(crate::config::WEIGHTS_SHA256));
+    assert_eq!(resume_warning(&existing, &same_weights), None);
+    let other_weights = same_weights.with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
+    let warning = resume_warning(&existing, &other_weights).expect("different weights_sha256 must warn");
+    assert!(warning.contains("weights deadbeefcafe"), "{warning}");
 }

@@ -43,6 +43,7 @@ def pack(source, out):
     with source.open("rb") as stream:
         meta["source_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     layers = [x for x in meta.get("layers", "").split(",") if x.strip()]
+    meta["n_feat_layers"] = str(len(layers))
     meta["format"] = "falcon-ocr-draft-head-w4g32-v1" if len(layers) == 3 else "falcon-ocr-draft-head-w4g32-v2"
     out.parent.mkdir(parents=True, exist_ok=True)
     temp = out.with_suffix(".partial")

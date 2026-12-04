@@ -197,7 +197,7 @@ fn main() -> anyhow::Result<()> {
 `Model::load_mode` finds the packed file or the checkpoint; `Model::load_packed`
 and `Model::load` are the explicit loaders. `RunnerConfig::default()` selects
 automatic tuning and n-gram drafts. To discover the published draft head as
-the CLI does, pass the config and model directory to
+the CLI does, pass the config, model directory and `Option<Mode>` to
 [`auto::with_default_draft_head`](src/auto/mod.rs) with `explicit` set to
 `false`. Alternatively, set `draft_head` and `drafter` explicitly.
 

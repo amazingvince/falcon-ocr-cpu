@@ -19,7 +19,7 @@ use crate::{
     model::{BatchWorkspace, Session},
     preprocess::{Crop, prepare_first_cropped_pruned},
     router::{self, RoutePolicy, RoutedAttempt},
-    trace::NoTrace,
+    trace::{NoTrace, Trace},
 };
 
 /// A page prefilled for a row (`Runner::prefill_row`).
@@ -101,6 +101,7 @@ pub(super) struct Rows<'r, F> {
     /// updates and root drafting.
     draft_batch: crate::draft_head::BatchDraftScratch,
     draft_profile: Option<DraftProfile>,
+    trace: &'r mut dyn Trace,
 }
 
 #[derive(Default)]
@@ -133,7 +134,13 @@ impl Drop for DraftProfile {
 impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     /// Rows for `pages` pages from `feed`, as many as the runner's batch size,
     /// with the joint step's workspace reserved.
-    pub(super) fn new(runner: &'r Runner, options: &'r GenerationOptions, pages: usize, feed: F) -> Self {
+    pub(super) fn new(
+        runner: &'r Runner,
+        options: &'r GenerationOptions,
+        pages: usize,
+        feed: F,
+        trace: &'r mut dyn Trace,
+    ) -> Self {
         let rows = if runner.speculation.is_some() {
             runner.config.batch_size.max(crate::head_screen::MAX_ROWS)
         } else {
@@ -169,6 +176,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             team: None,
             draft_batch,
             draft_profile: runner.config.tuning.phases.then(DraftProfile::default),
+            trace,
         }
     }
 
@@ -397,6 +405,135 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
     }
 
     fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()> {
+        self.trace.decode_start();
+        let res = self.step_inner(pages, finished);
+        if let Ok((rows, ms)) = res {
+            self.trace.decode_step(rows, ms, 0);
+        }
+        self.trace.decode_end();
+        res.map(|_| ())
+    }
+
+    fn finish(&mut self, page: usize) -> Result<FinishOutcome<OcrResult>> {
+        if let Some((_, result)) = self.alone.take_if(|(alone, _)| *alone == page) {
+            return Ok(FinishOutcome::Done(result));
+        }
+        let mut row = self.rows[page].take().context("a finished page has a row")?;
+        self.sessions[row.session].retire_cache();
+        if let Some((route, _)) = row.route.as_mut()
+            && let Some(m) = row.generation.mean_margin64()
+        {
+            route.margin64 = Some(m);
+        }
+        // Non-blocking safety-net re-queue: when a routed, adaptively pruned,
+        // or cropped page ends on Repetition, Length, LowConfidence, or an
+        // adaptive structural EOS truncation, prefill its uncropped dense `CAP`
+        // image and install it back into the active batch slot so it decodes
+        // jointly alongside the remaining pages instead of stalling at b=1.
+        let reason = row.generation.reason;
+        let needs_rerun = if let Some((route, capped)) = row.route.as_ref()
+            && capped.is_some()
+            && route.safety_net.is_none()
+        {
+            if self.options.route_policy == RoutePolicy::Adaptive && reason == FinishReason::Eos {
+                let text = self.runner.tokenizer.decode(&row.generation.tokens)?;
+                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, &text)
+            } else {
+                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, "")
+            }
+        } else {
+            false
+        };
+        if needs_rerun && let Some((mut route, Some(capped))) = row.route.take() {
+            let decode_ms = row
+                .decoding
+                .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
+            let attempt_total_ms =
+                row.timings.image_decode_ms + row.timings.preprocessing_ms + row.timings.prefill_ms + decode_ms;
+            route.safety_net = Some(RoutedAttempt {
+                max_dimension: route.max_dimension,
+                finish_reason: reason,
+                output_tokens: row.generation.len(),
+                total_ms: attempt_total_ms,
+            });
+            let rerun_opts = if self.options.route_policy == RoutePolicy::Adaptive {
+                GenerationOptions {
+                    crop_margins: None,
+                    ..self.options.dense_cap()
+                }
+            } else {
+                self.options.at(router::CAP)
+            };
+            // Drop the decode spin team only for the brief prefill of `capped`.
+            self.team = None;
+            let keep_for_gutter =
+                (self.options.route_policy == RoutePolicy::Adaptive && route.multicol_tile).then(|| capped.clone());
+            let prep_start = Instant::now();
+            let prepared = prepare_first_cropped_pruned(&capped, rerun_opts.crop_margins, rerun_opts.prune_patches)?;
+            drop(capped);
+            validate_prepared_bounds(&prepared, &rerun_opts)?;
+            let tokens = self.runner.tokenizer.prompt(prepared.positions_hw.len())?;
+            let preprocessing_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
+            let rerun_page = PreparedPage {
+                input: BatchInput {
+                    prepared,
+                    tokens,
+                    image_decode_ms: row.timings.image_decode_ms,
+                    preprocessing_ms,
+                },
+                // `route.safety_net.is_some()` prevents any second safety-net trigger;
+                // `keep_for_gutter` stays `Some` only when `route.multicol_tile` is set.
+                route: Some((route, keep_for_gutter)),
+            };
+            let started = self
+                .runner
+                .pool
+                .install(|| self.runner.prefill_row(rerun_page, &rerun_opts))?;
+            if self.install_started(page, started) {
+                return Ok(FinishOutcome::Rerun);
+            }
+            let mut finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
+            self.sessions[finished_rerun.session].retire_cache();
+            let gutter_capped = finished_rerun.route.as_mut().and_then(|(_, capped)| capped.take());
+            let result = self.finalize_row(finished_rerun)?;
+            let result = match (gutter_capped, result.route.clone()) {
+                (Some(capped), Some(route)) => {
+                    self.runner
+                        .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
+                }
+                _ => result,
+            };
+            return Ok(FinishOutcome::Done(result));
+        }
+
+        let gutter_capped = row.route.as_mut().and_then(|(_, capped)| capped.take());
+        let result = self.finalize_row(row)?;
+        let result = match (gutter_capped, result.route.clone()) {
+            (Some(capped), Some(route))
+                if self.options.route_policy == RoutePolicy::Adaptive
+                    && route.multicol_tile
+                    && (result.finish_reason == FinishReason::Repetition
+                        || (result.finish_reason == FinishReason::Eos
+                            && super::super::has_premature_eos(&route, &result.text))) =>
+            {
+                self.team = None;
+                self.runner
+                    .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
+            }
+            _ => result,
+        };
+        Ok(FinishOutcome::Done(result))
+    }
+
+    fn abandon(&mut self, page: usize) {
+        if let Some(row) = self.rows[page].take() {
+            self.sessions[row.session].retire_cache();
+        }
+    }
+}
+
+impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
+    fn step_inner(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<(usize, f64)> {
         let now = Instant::now();
         self.tokens.clear();
         self.indices.clear();
@@ -616,10 +753,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     self.screen,
                     pack_probe_mask,
                 )?;
-                self.team
-                    .as_ref()
-                    .unwrap()
-                    .record_verify(started.elapsed().as_secs_f64() * 1000.0, total_rows);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.team.as_ref().unwrap().record_verify(ms, total_rows);
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                 let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
                 for r in 0..total_rows {
@@ -679,7 +814,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     }
                     row_off += n;
                 }
-                return Ok(());
+                return Ok((total_rows, ms));
             }
         }
 
@@ -693,7 +828,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         }
         let probe_slice = if any_probe { self.probe_rows.as_slice() } else { &[] };
 
-        let next = if let Some(team) = self.team.as_ref() {
+        let (next, ms) = if let Some(team) = self.team.as_ref() {
             let started = Instant::now();
             let next = runner.model.decode_batch_next(
                 &self.tokens,
@@ -706,8 +841,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 self.screen,
                 probe_slice,
             )?;
-            team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
-            next
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            team.record(ms, self.tokens.len());
+            (next, ms)
         } else {
             runner.pool.install(|| {
                 let team = DecodeTeam::new(runner);
@@ -723,13 +859,15 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                     self.screen,
                     probe_slice,
                 )?;
-                team.record(started.elapsed().as_secs_f64() * 1000.0, self.tokens.len());
-                Ok::<_, anyhow::Error>(next)
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                team.record(ms, self.tokens.len());
+                Ok::<_, anyhow::Error>((next, ms))
             })?
         };
+        let step_rows = self.tokens.len();
         self.selected.clear();
         self.margins.clear();
-        for row in 0..self.tokens.len() {
+        for row in 0..step_rows {
             let (tok, margin) = select_with_margin(&next, row, runner.model.config.vocab_size, self.probe_rows[row])?;
             self.selected.push(tok);
             self.margins.push(margin);
@@ -745,127 +883,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 spec.fed_rows.push(0);
             }
         }
-        Ok(())
-    }
-
-    fn finish(&mut self, page: usize) -> Result<FinishOutcome<OcrResult>> {
-        if let Some((_, result)) = self.alone.take_if(|(alone, _)| *alone == page) {
-            return Ok(FinishOutcome::Done(result));
-        }
-        let mut row = self.rows[page].take().context("a finished page has a row")?;
-        self.sessions[row.session].retire_cache();
-        if let Some((route, _)) = row.route.as_mut()
-            && let Some(m) = row.generation.mean_margin64()
-        {
-            route.margin64 = Some(m);
-        }
-        // Non-blocking safety-net re-queue: when a routed, adaptively pruned,
-        // or cropped page ends on Repetition, Length, LowConfidence, or an
-        // adaptive structural EOS truncation, prefill its uncropped dense `CAP`
-        // image and install it back into the active batch slot so it decodes
-        // jointly alongside the remaining pages instead of stalling at b=1.
-        let reason = row.generation.reason;
-        let needs_rerun = if let Some((route, capped)) = row.route.as_ref()
-            && capped.is_some()
-            && route.safety_net.is_none()
-        {
-            if self.options.route_policy == RoutePolicy::Adaptive && reason == FinishReason::Eos {
-                let text = self.runner.tokenizer.decode(&row.generation.tokens)?;
-                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, &text)
-            } else {
-                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, "")
-            }
-        } else {
-            false
-        };
-        if needs_rerun && let Some((mut route, Some(capped))) = row.route.take() {
-            let decode_ms = row
-                .decoding
-                .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
-            let attempt_total_ms =
-                row.timings.image_decode_ms + row.timings.preprocessing_ms + row.timings.prefill_ms + decode_ms;
-            route.safety_net = Some(RoutedAttempt {
-                max_dimension: route.max_dimension,
-                finish_reason: reason,
-                output_tokens: row.generation.len(),
-                total_ms: attempt_total_ms,
-            });
-            let rerun_opts = if self.options.route_policy == RoutePolicy::Adaptive {
-                GenerationOptions {
-                    crop_margins: None,
-                    ..self.options.dense_cap()
-                }
-            } else {
-                GenerationOptions {
-                    prune_patches: None,
-                    ..self.options.at(router::CAP)
-                }
-            };
-            // Drop the decode spin team only for the brief prefill of `capped`.
-            self.team = None;
-            let keep_for_gutter =
-                (self.options.route_policy == RoutePolicy::Adaptive && route.multicol_tile).then(|| capped.clone());
-            let prep_start = Instant::now();
-            let prepared = prepare_first_cropped_pruned(&capped, rerun_opts.crop_margins, rerun_opts.prune_patches)?;
-            drop(capped);
-            validate_prepared_bounds(&prepared, &rerun_opts)?;
-            let tokens = self.runner.tokenizer.prompt(prepared.positions_hw.len())?;
-            let preprocessing_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
-            let rerun_page = PreparedPage {
-                input: BatchInput {
-                    prepared,
-                    tokens,
-                    image_decode_ms: row.timings.image_decode_ms,
-                    preprocessing_ms,
-                },
-                // `route.safety_net.is_some()` prevents any second safety-net trigger;
-                // `keep_for_gutter` stays `Some` only when `route.multicol_tile` is set.
-                route: Some((route, keep_for_gutter)),
-            };
-            let started = self
-                .runner
-                .pool
-                .install(|| self.runner.prefill_row(rerun_page, &rerun_opts))?;
-            if self.install_started(page, started) {
-                return Ok(FinishOutcome::Rerun);
-            }
-            let mut finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
-            self.sessions[finished_rerun.session].retire_cache();
-            let gutter_capped = finished_rerun.route.as_mut().and_then(|(_, capped)| capped.take());
-            let result = self.finalize_row(finished_rerun)?;
-            let result = match (gutter_capped, result.route.clone()) {
-                (Some(capped), Some(route)) => {
-                    self.runner
-                        .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
-                }
-                _ => result,
-            };
-            return Ok(FinishOutcome::Done(result));
-        }
-
-        let gutter_capped = row.route.as_mut().and_then(|(_, capped)| capped.take());
-        let result = self.finalize_row(row)?;
-        let result = match (gutter_capped, result.route.clone()) {
-            (Some(capped), Some(route))
-                if self.options.route_policy == RoutePolicy::Adaptive
-                    && route.multicol_tile
-                    && (result.finish_reason == FinishReason::Repetition
-                        || (result.finish_reason == FinishReason::Eos
-                            && super::super::has_premature_eos(&route, &result.text))) =>
-            {
-                self.team = None;
-                self.runner
-                    .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
-            }
-            _ => result,
-        };
-        Ok(FinishOutcome::Done(result))
-    }
-
-    fn abandon(&mut self, page: usize) {
-        if let Some(row) = self.rows[page].take() {
-            self.sessions[row.session].retire_cache();
-        }
+        Ok((step_rows, ms))
     }
 }
 

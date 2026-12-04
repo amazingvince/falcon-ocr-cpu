@@ -1,18 +1,21 @@
-//! INT16-activation prefill projections for 8-bit weights.
+//! INT16-activation prefill projections for 8-bit and 4-bit weights.
 //!
 //! Every row of `A` is quantized per 64-input group to INT16 codes with one
 //! FP32 step, `absmax / 32767` (round to nearest, ties to even; the RMS-norm
-//! row factor multiplies the step, not the values). The 8-bit weight codes
-//! are sign-extended into INT16 panels, so a group's dot product is an exact
-//! INT32 sum (`64 * 32767 * 127 < 2^31`). Per group and output that sum
+//! row factor multiplies the step, not the values). 8-bit group-64 weight codes
+//! are sign-extended into INT16 panels (`64 * 32767 * 127 < 2^31`), and
+//! asymmetric 4-bit group-32 weights are dequantized and repacked per 64-input
+//! group as signed 10-bit codes in `[-1020, 1020]` (`64 * 32767 * 1020 < 2^31`),
+//! so a group's dot product is an exact INT32 sum. Per group and output that sum
 //! converts to FP32 and adds `sum * (s_w * s_a)` with one FMA, in ascending
 //! group order. The integer part is exact, so the AVX512-VNNI (`vpdpwssd`),
 //! AVX2 (`vpmaddwd`) and scalar kernels agree bit for bit.
 //!
-//! Only activation rounding separates this from the FP32 panels. With a
-//! normal FP32 step, the maximum error is about half a step, 1/65534 of the
+//! Only activation rounding (plus `< 5e-4` 10-bit weight repack rounding on
+//! `W4G32-Asym` rows) separates this from the FP32 panels. With a
+//! normal FP32 step, the maximum activation error is about half a step, 1/65534 of the
 //! group's absmax, against BF16's 2^-8 of every value. INT16 activations are
-//! the default for 8-bit models (`Tuning::prefill_projections`).
+//! the default for 8-bit and 4-bit models (`Tuning::prefill_projections`).
 //! FP32 exception columns are zeroed before activation quantization and add
 //! one FMA per column, in ascending order, after the integer groups.
 use rayon::prelude::*;

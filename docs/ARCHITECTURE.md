@@ -339,10 +339,12 @@ rows keep the online softmax, and so does every plan with BF16 attention,
 including its calls that fall back to the FP32 tiles.
 
 `prefill_plan` gives the INT16 projections to an 8-bit or 4-bit body whose
-every matrix the panels hold (`QuantLinear::fits_i16_panels`: 8-bit codes
-in groups of 64 or asymmetric 4-bit codes in groups of 32, with or without
-exception columns, whole 32-row panels and whole input groups), and keeps the
-FP32 panels (`panel-avx512`, `panel-avx2`, `panel-neon`) otherwise.
+every matrix the panels hold (`QuantLinear::fits_i16_panels`: 8-bit codes in
+groups of 64 or asymmetric 4-bit codes in groups of 32 repacked into signed
+10-bit `[-1020, 1020]` codes per 64-input group, with or without exception
+columns, whole 32-row panels and whole input groups), and keeps the FP32 panels
+(`panel-avx512`, or `panel-avx2`, which covers both x86 AVX2 and aarch64 NEON
+FP32 tiles) otherwise.
 `Model::i16_misfit` asks that of a loaded body; the plan `doctor` builds from
 file headers (`ModelFacts::from_plan`) uses the same code-width, group-size
 and dimension predicate with the configuration and overlay or packed metadata.
@@ -385,9 +387,10 @@ each head's output, `o = 2^-5 D H o'`, so both formats share `q8`'s kernels.
 `q8r` streams 170 bytes per record. Its 32-point transforms run four times
 per head, row and layer (two query halves and two output halves), four per
 group for each appended position and five per record when sealing the
-prefix. `q4r` takes 90 bytes per record and unpacks sign-extended nibbles directly in
-vector registers (`load_i4` / `QCode`). The kernels are bitwise tested on
-every instruction set.
+prefix. `q4r` takes 90 bytes per record and unpacks sign-extended nibbles via
+512-bit vector shifts (`load32_wide` in `quant/kv/decode.rs`) on AVX-512 and
+byte-nibble unpack to the 8-bit loads (`load8` / `load32`) on 8-lane paths. The
+kernels are bitwise tested on every instruction set.
 
 With one position chunk (`--tune split-chunks=1`), output is bitwise the
 compact kernel over the dequantized rotated records and rotated query,

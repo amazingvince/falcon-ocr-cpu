@@ -156,6 +156,7 @@ pub struct Model {
     pub(crate) qat_overlay: Option<QatOverlayFacts>,
     source: WeightsSource,
     pub(crate) weights_sha256: String,
+    pub(crate) unverified_weights: bool,
 }
 
 impl Model {

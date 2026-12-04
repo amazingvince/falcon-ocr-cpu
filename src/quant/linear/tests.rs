@@ -357,3 +357,44 @@ fn wide_16row_decode_matches_single_row_for_u4g32_and_i8() {
         }
     }
 }
+
+#[test]
+fn u4g32_scalar_preserves_negative_zero_and_mapped_loader_rejects_bad_sz() {
+    let w = vec![-1.0f32; 32];
+    let q = super::QuantLinear::quantize_w4g32_asym(&w, 1, 32).unwrap();
+    let x = vec![0.0f32; 32];
+    let mut deq = vec![0.0f32; 32];
+    q.dequantize_row_with_simd(0, &mut deq, crate::kernels::Simd::Scalar);
+    let mut want = [0.0f32; 1];
+    crate::kernels::linear_with_simd(&x, 1, 32, &deq, 1, &mut want, crate::kernels::Simd::Scalar);
+    let mut got = [0.0f32; 1];
+    q.linear(
+        &x,
+        1,
+        &mut got,
+        &mut super::Scratch::default(),
+        crate::kernels::Simd::Scalar,
+    )
+    .unwrap();
+    assert_eq!(got[0].to_bits(), want[0].to_bits(), "expected -0.0 bit parity");
+    assert!(got[0].is_sign_negative());
+
+    // Mapped constructor must reject non-finite or negative BF16 scale/zero words.
+    for bad_word in [
+        0x7FC0_u32,         // NaN scale
+        0xFF80_u32,         // -inf / negative scale (0xFF80 -> -inf)
+        0xBF80_u32,         // -1.0 negative scale
+        (0x7FC0_u32) << 16, // NaN zero
+        (0x7F80_u32) << 16, // +inf zero
+    ] {
+        let mut raw = vec![0u8; 16 + 4];
+        raw[16..20].copy_from_slice(&bad_word.to_le_bytes());
+        let mut anon = memmap2::MmapMut::map_anon(raw.len()).unwrap();
+        anon.copy_from_slice(&raw);
+        let map = std::sync::Arc::new(anon.make_read_only().unwrap());
+        assert!(
+            super::QuantLinear::from_mapped_u4g32(1, 32, &map, 0..16, 16..20).is_err(),
+            "bad sz word {bad_word:#010x} must be rejected at load"
+        );
+    }
+}

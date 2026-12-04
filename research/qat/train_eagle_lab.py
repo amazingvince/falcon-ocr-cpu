@@ -736,6 +736,7 @@ def export_lab_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_me
     meta = {
         "format": fmt,
         "layers": ",".join(map(str, draft.feature_layers)),
+        "n_feat_layers": str(len(draft.feature_layers)),
         "num_layers": str(draft.num_layers),
         "vis_mode": draft.vis_mode,
         "vis_tokens": str(draft.vis_tokens),

@@ -65,10 +65,15 @@ impl Model {
                 exceptions: self.exception_bytes() > 0,
             }
         };
-        let prepared_screen = self
-            .screened
-            .get()
-            .context("prepare the screened head before packing")?;
+        let prepared_screen = if format == PackedFormat::MixedW4 {
+            self.screened.get()
+        } else {
+            Some(
+                self.screened
+                    .get()
+                    .context("prepare the screened head before packing")?,
+            )
+        };
         let c = &self.config;
         let fp32 = |w: &Weight| -> &[u8] { &self.map.bytes()[w.range.clone()] };
         let to_bf16 = |w: &Weight| -> Vec<u16> {
@@ -131,18 +136,20 @@ impl Model {
                 fp32(&self.output)
             } else {
                 out_bf16_storage = to_bf16(&self.output);
-                bf16_screen = Some(crate::head_screen::ScreenedHead::build_bf16(
-                    &out_bf16_storage,
-                    c.vocab_size,
-                    c.dim,
-                )?);
+                if prepared_screen.is_some() {
+                    bf16_screen = Some(crate::head_screen::ScreenedHead::build_bf16(
+                        &out_bf16_storage,
+                        c.vocab_size,
+                        c.dim,
+                    )?);
+                }
                 bytemuck::cast_slice(&out_bf16_storage)
             };
             (Dtype::BF16, bytes)
         } else {
             (Dtype::F32, fp32(&self.output))
         };
-        let screen = bf16_screen.as_ref().unwrap_or(prepared_screen);
+        let screen = bf16_screen.as_ref().or(prepared_screen);
         tensors.extend([
             (
                 "img_projector.weight".into(),
@@ -202,19 +209,24 @@ impl Model {
                 tensors.extend(matrix_tensors(&format!("layers.{i}.{name}"), q));
             }
         }
-        let (screen_codes, screen_scales, weight_abs_max, kappa) = screen.raw_parts();
-        tensors.push((
-            "output.__screen_codes".into(),
-            Dtype::I8,
-            vec![c.vocab_size, c.dim],
-            screen_codes,
-        ));
-        tensors.push((
-            "output.__screen_scales".into(),
-            Dtype::F32,
-            vec![c.vocab_size, c.dim / 64],
-            screen_scales,
-        ));
+        let screen_constants = if let Some(screen) = screen {
+            let (screen_codes, screen_scales, weight_abs_max, kappa) = screen.raw_parts();
+            tensors.push((
+                "output.__screen_codes".into(),
+                Dtype::I8,
+                vec![c.vocab_size, c.dim],
+                screen_codes,
+            ));
+            tensors.push((
+                "output.__screen_scales".into(),
+                Dtype::F32,
+                vec![c.vocab_size, c.dim / 64],
+                screen_scales,
+            ));
+            Some((weight_abs_max, kappa))
+        } else {
+            None
+        };
         let mut metadata = HashMap::new();
         metadata.insert("format".to_owned(), format.tag().to_owned());
         metadata.insert("profile".to_owned(), profile.label().to_owned());
@@ -243,11 +255,13 @@ impl Model {
         metadata.insert("source_sha256".to_owned(), self.weights_sha256.clone());
         metadata.insert("model_revision".to_owned(), crate::config::MODEL_REVISION.to_owned());
         metadata.insert("config".to_owned(), serde_json::to_string(&self.config)?);
-        metadata.insert(
-            "screen_weight_abs_max".to_owned(),
-            format!("{:08x}", weight_abs_max.to_bits()),
-        );
-        metadata.insert("screen_kappa".to_owned(), format!("{:08x}", kappa.to_bits()));
+        if let Some((weight_abs_max, kappa)) = screen_constants {
+            metadata.insert(
+                "screen_weight_abs_max".to_owned(),
+                format!("{:08x}", weight_abs_max.to_bits()),
+            );
+            metadata.insert("screen_kappa".to_owned(), format!("{:08x}", kappa.to_bits()));
+        }
         if let Some(sha) = &self.overlay_sha256 {
             let key = if format == PackedFormat::MixedW4 {
                 "w4_artifact_sha256"
@@ -479,11 +493,12 @@ impl Model {
             profile,
             quantize_ms: started.elapsed().as_secs_f64() * 1000.0,
             qat_overlay,
-            overlay_sha256: overlay_digest(meta),
+            overlay_sha256: overlay_digest(meta, Some(format)),
             source: super::WeightsSource::Packed {
                 path: path.to_path_buf(),
             },
             weights_sha256: source_sha256.to_owned(),
+            unverified_weights: !check_source_digest,
         })
     }
 }
@@ -820,8 +835,10 @@ fn map_matrix(
 /// Header metadata extracted from a kernel-ready SafeTensors file without
 /// mapping or reading its tensor payload.
 pub(crate) struct PackedHeaderFacts {
-    ///Validated model configuration embedded in the header.
+    /// Validated model configuration embedded in the header.
     pub config: ModelConfig,
+    /// Optional SHA-256 digest of the source checkpoint.
+    pub weights_sha256: Option<String>,
     /// Optional SHA-256 digest of the source W4 or W8 overlay.
     pub overlay_sha256: Option<String>,
     /// Total byte size of FP32 exception-column tensors, if any.
@@ -834,10 +851,11 @@ pub(crate) struct PackedHeaderFacts {
     pub qat_overlay: Option<super::QatOverlayFacts>,
 }
 
-fn overlay_digest(meta: &HashMap<String, String>) -> Option<String> {
-    meta.get("w4_artifact_sha256")
-        .or_else(|| meta.get("w8_artifact_sha256"))
-        .cloned()
+fn overlay_digest(meta: &HashMap<String, String>, format: Option<PackedFormat>) -> Option<String> {
+    match format {
+        Some(PackedFormat::MixedW4) => meta.get("w4_artifact_sha256").cloned(),
+        _ => meta.get("w8_artifact_sha256").cloned(),
+    }
 }
 
 /// The model config, overlay digest, exception-column bytes and W4/mixed-QAT
@@ -847,9 +865,9 @@ pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     let meta = metadata(&header)?;
     let config: ModelConfig = serde_json::from_str(meta.get("config").context("packed metadata config missing")?)?;
     config.validate()?;
+    let format = packed_format(&meta);
     let exception_bytes = tensor_bytes_with_suffix(&header, &EXCEPTION_SUFFIXES);
     let groups_of_32 = meta.get("group_size").map(String::as_str) == Some("32");
-    let format = packed_format(&meta);
     let output_bf16 = format == Some(PackedFormat::MixedW4)
         && header
             .get("output.weight")
@@ -915,7 +933,8 @@ pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     };
     Ok(PackedHeaderFacts {
         config,
-        overlay_sha256: overlay_digest(&meta),
+        weights_sha256: meta.get("source_sha256").cloned(),
+        overlay_sha256: overlay_digest(&meta, format),
         exception_bytes,
         groups_of_32,
         output_bf16,
@@ -1546,6 +1565,7 @@ mod tests {
                 rtn: false,
             },
             weights_sha256: WEIGHTS_SHA256.to_owned(),
+            unverified_weights: false,
         };
         model.prepare_screened_head().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1719,6 +1739,7 @@ mod tests {
                 path: bf16_path.clone(),
             },
             weights_sha256: WEIGHTS_SHA256.to_owned(),
+            unverified_weights: false,
         };
         assert!(model_bf16.output_bf16());
         let report = model_bf16.memory_report();
@@ -2019,6 +2040,7 @@ mod tests {
                     rtn: false,
                 },
                 weights_sha256: WEIGHTS_SHA256.to_owned(),
+                unverified_weights: false,
             };
             model.prepare_screened_head().unwrap();
             let dir = tempfile::tempdir().unwrap();
@@ -2149,6 +2171,7 @@ mod tests {
                 overlay_sha256: None,
                 source: super::super::WeightsSource::Packed { path: out_path },
                 weights_sha256: WEIGHTS_SHA256.to_owned(),
+                unverified_weights: false,
             };
 
             let mut scratch = [0.0_f32; 768];
@@ -2279,6 +2302,7 @@ mod tests {
                 rtn: false,
             },
             weights_sha256: WEIGHTS_SHA256.to_owned(),
+            unverified_weights: false,
         };
         model.prepare_screened_head().unwrap();
 

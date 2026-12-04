@@ -420,6 +420,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
             rtn: true,
         },
         weights_sha256: String::new(),
+        unverified_weights: false,
     };
     for (mode, mask) in [(Kv::F32Split, 0), (Kv::Q16, 0), (Kv::Q16, 0b010), (Kv::Q8, 0)] {
         model.profile.kv = mode;
@@ -589,6 +590,7 @@ fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
                 rtn: false,
             },
             weights_sha256: String::new(),
+            unverified_weights: false,
         }
     };
 

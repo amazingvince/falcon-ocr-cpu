@@ -1,6 +1,6 @@
 # Falcon-OCR CPU Speed & Mixed-Precision QAT Experiment Log (`feat/qat-w4-q4r`)
 
-Complete record of every quantization, distillation, speculative-decoding, and CPU-kernel experiment conducted on branch `feat/qat-w4-q4r` (stacked cleanly off PR #19 `perf/soundness-and-speedups` at `cf8c6d2`), including **verified wins**, **reverted negative results**, **exact idle-CPU benchmarks**, **artifact paths**, and **next-step recipes**.
+Complete record of every quantization, distillation, speculative-decoding, and CPU-kernel experiment conducted on branch `feat/qat-w4-q4r` (stacked cleanly off PR #19 `perf/soundness-and-speedups` at `cf8c6d2`), including **measured outcomes**, **reverted negative results**, **exact idle-CPU benchmarks**, **artifact paths**, and **next-step recipes**.
 
 ---
 
@@ -9,8 +9,8 @@ Complete record of every quantization, distillation, speculative-decoding, and C
 - **Experimental `--mode w4` Target Model (Mixed W4/W8 + Q4Rot):**
   - Layers `5, 6, 7, 8` (visual-to-language bridge): `W8G64` symmetric int8.
   - Remaining 18 layers (`0–4, 9–21`): analytical `W4G32-Asym` uint4 `[0, 15]` with BF16 `(scale, zero)` in `split16` packing.
-  - KV cache: `Q4Rot` (32-dim FWHT rotation + symmetric int4), honoring per-layer `kv_q8_layers` metadata when present in an overlay or packed W4 file (e.g., `0,21` in `step_6000_w4_mixed.safetensors`; all 22 layers `q4r` in V2).
-  - Loaded from standalone packed `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`falcon-ocr-kernel-w4-v1`) or via `--mode w4 --w4-artifact <overlay.safetensors>` on top of the FP32 checkpoint.
+  - KV cache: `Q4Rot` (32-dim FWHT rotation + symmetric int4), honoring per-layer `kv_q8_layers` metadata when present in an overlay or packed W4 file (`13,14,16` in the published `323 MB` Hugging Face `falcon-ocr-v1.5-int4-qat-g32.safetensors`, `0,21` in `step_6000_w4_mixed.safetensors`, and all 22 layers `q4r` in historical V2).
+  - Loaded from standalone packed `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`falcon-ocr-kernel-w4-v1`, `323 MB` with `BF16` embeddings/head and `w4_artifact_sha256`) or via `--mode w4 --w4-artifact <overlay.safetensors>` on top of the FP32 checkpoint.
   - **Qualification status:** Experimental QAT-retrained tier; its text differs from `exact`, `near-exact`, and `fast`, and no untouched pre-registered held-out gate qualifies it.
 - **Speculative Draft Heads (Mode-Aware Selection):**
   - Stock modes (`exact`, `near-exact`, `fast`) continue to load the unpacked FP32 `falcon-ocr-v1.5-draft-head.safetensors` quantized at load to `INT8 G=64` (`src/draft_head.rs`), preserving stock drafter acceptance and memory tradeoffs.
@@ -26,6 +26,8 @@ Complete record of every quantization, distillation, speculative-decoding, and C
 
 ## 2. Idle-CPU Benchmarks
 
+> **Historical commit note:** All tables in §2–§8 record measurements up to commit `c86e132` (`2026-11-29` / `2026-11-30`), prior to `3335dc9` aligning AVX-512 `W4G32-Asym` decode-dot rounding bit-for-bit with `Avx2`/`Portable` and prior to the `323 MB` (`kv_q8_layers = "13,14,16"`) Hugging Face repack.
+
 ### 2.1 Full Held-Out `english-gate-v1` (118 pages, `b=4`, `--pipeline --draft-confidence 0.45`)
 
 | Config | Process Time | Throughput | Loops | Human GT Mean / Med | vs `near-exact` Mean / Med |
@@ -36,7 +38,7 @@ Complete record of every quantization, distillation, speculative-decoding, and C
 | **V2 Mixed W4/W8 (`1536px`, `b=4`)** | **`571.8 s`** | **`742.9 p/h`** | **`1`** | **`80.32%` / `89.35%`** | **`93.62%` / `98.71%`** |
 | **V2 + `W4` DraftHead + `--max-dimension auto` (`b=4`)** | **`398.8 s`** | **`1,065.2 p/h`** | **`1`** | **`77.89%` / `86.82%`** | **`89.78%` / `97.64%`** |
 
-- V2 at `1536px` is **`+20.5%` faster than stock `fast`** and **`2.02×` faster than `near-exact`**, beating both on human-GT median (`89.35%` vs `89.07%` / `89.27%`).
+- V2 at `1536px` is **`+20.5%` faster than stock `fast`** and **`2.02×` faster than `near-exact`**; its human-GT median is slightly higher (`89.35%` vs `89.07%` / `89.27%`) while its human-GT mean is slightly lower (`80.32%` vs `80.89%` / `80.93%`).
 - V2 + `W4` DraftHead + `--max-dimension auto` hits **`1,065.2 p/h`** (**`+73%` vs `fast`, `2.89×` vs `near-exact`**).
 - **Per-resolution bucket breakdown on `english-gate-v1` (`{768: 23, 1024: 54, 1536: 41}`):**
   - `1536px` (`n=41`): GT `72.62% → 72.62%` (**`+0.00%`** — exact match with `INT8` DraftHead!).
@@ -201,7 +203,7 @@ Keep the V2 target and advance the retrained drafter to repeated timing and cros
 
 ## 5. QAT Training Curves & Datasets on `E:\falcon-ocr-qat\`
 
-### 5.1 V2 Pure-1536px Mixed-Precision QAT (Completed — Best Model)
+### 5.1 V2 Pure-1536px Mixed-Precision QAT (Completed — Selected V2 Checkpoint)
 - **Script:** [research/qat/train_qat_v2.py](train_qat_v2.py)
 - **Dataset:** `E:\falcon-ocr-qat\v2_mixed_index.jsonl` (`49,707` blocklist-decontaminated pages across 17 domains: 46,175 Stage-3 + 3,532 HF extra; `9,718` tables, `3,709` math).
 - **Config:** `--w8-layers 5,6,7,8`, analytical `W4G32-Asym`, `Q4Rot` KV, 4-layer feature MSE (`2, 11, 19, 21`, weight `0.05`), `--lr 3e-5`, `5,000` steps (`40,000` full `1536px` pages @ `4.0 pages/s` on RTX 5090).
@@ -344,18 +346,18 @@ All drafters were trained and evaluated on `step_6000_w4_mixed.safetensors` with
 
 > **Qualification & provenance note:** Both `english-gate-118` (`english-gate-v1`) and `v3_stress_30` were evaluated repeatedly across ~15 iterative QAT, drafter, resolution, and patch-pruning checkpoints during development (`V1`, `V2`, matrix-mix swaps, `1280` cap, `step_500`, `step_12500`, `Full-6000`). The numbers below are therefore **post-selection development benchmarks**, not a single-shot pre-registered held-out gate. `--mode w4` and `--prune-patches` remain experimental and unqualified.
 
-| Suite | Mode / Checkpoint / Input Policy | Wall Time | Throughput | Corpus CER | Mean Page CER | Median CER | Loops | `match/ps` (`acc`) |
-|---|---|---:|---:|---:|---:|---:|---:|---|
-| `english-gate-118` | Stock `near-exact` (`1536px`, `b=4`, §2.1) | `1,154.0 s` | `368.1 p/h` | `13.56%` (fig-masked) | — | — | `0` | — |
-| `english-gate-118` | Stock `fast` (`1536px`, `b=4`, §2.1) | `689.0 s` | `616.6 p/h` | `13.45%` (fig-masked) | — | — | `0` | — |
-| `english-gate-118` | W4 `V2` + `D0_old` (`1536px`, uncropped, §2.2) | `635.6 s` | `668.3 p/h` | `14.18%` | — | — | `1` | `0.680` |
-| `english-gate-118` | W4 `V2` + `D0_old` `dense` (`1280+crop`) | `367.11 s` | `1,157.1 p/h` | `14.86%` | `19.00%` | `6.80%` | `1` | — |
-| `english-gate-118` | W4 `V2` + `D0_old` `aggr` (`1280+crop`, zero-shot) | `292.67 s` | `1,451.5 p/h` | `25.75%` | — | — | `7` | — |
-| `english-gate-118` | W4 `Full-6000` + `C1_v1` `dense` (`1280+crop`) | `369.22 s` | `1,150.5 p/h` | `14.38%` | `17.65%` | `6.99%` | `4` | `0.838` (`85.0%`) |
-| `english-gate-118` | W4 `Full-6000` + `C1_v1` `safe` (`1280+crop`) | `329.67 s` | `1,288.6 p/h` | `15.06%` | `19.02%` | `7.16%` | `4` | `0.836` (`85.6%`) |
-| `english-gate-118` | W4 `Full-6000` + `C1_v1` `aggr` (`1280+crop`, `-42%` patches) | `283.33 s` (`284.18 s` clean) | `1,499.3 p/h` | `14.39%` | `18.61%` | `7.90%` | `3` | `0.834` (`85.6%`) |
-| `v3_stress_30` | Stock `near-exact` (`1536px`, `b=4`, §2.2) | `310.4 s` | `348.0 p/h` | — | — | — | `5` | — |
-| `v3_stress_30` | Stock `fast` W8 GPTQ (`1536px`, `b=4`, §2.2) | `167.7 s` | `644.1 p/h` | **`36.53%`** | **`28.64%`** | — | **`5`** | — |
+| Suite | Mode / Checkpoint / Input Policy (`c86e132`, `2026-11-30`) | Wall Time | Throughput | Corpus CER (scorer) | Mean Page CER | Median CER | Loops | `match/ps` (`acc`) |
+|---|---|---:|---:|---|---:|---:|---:|---|
+| `english-gate-118` | Stock `near-exact` (`1536px`, uncropped, §2.1) | `1,154.0 s` | `368.1 p/h` | `13.36%` unmasked / `12.58%` fig-masked (`check_heldout.py` EOS) | — | — | `0` | — |
+| `english-gate-118` | Stock `fast` (`1536px`, uncropped, §2.1) | `689.0 s` | `616.6 p/h` | `13.37%` unmasked (ordinary Fail) / `12.47%` fig-masked (`check_heldout.py` EOS) | — | — | `0` | — |
+| `english-gate-118` | W4 `V2` + `D0_old` (`1536px`, uncropped) | `635.6 s` | `668.3 p/h` | `14.18%` (unmasked all-page) | — | — | `1` | `0.680` |
+| `english-gate-118` | W4 `V2` + `D0_old` `dense` (`1280+crop`) | `367.11 s` | `1,157.1 p/h` | `14.86%` (unmasked all-page) | `19.00%` | `6.80%` | `1` | — |
+| `english-gate-118` | W4 `V2` + `D0_old` `aggr` (`1280+crop`, zero-shot) | `292.67 s` | `1,451.5 p/h` | `25.75%` (unmasked all-page) | — | — | `7` | — |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `dense` (`1280+crop`) | `369.22 s` | `1,150.5 p/h` | `14.38%` (unmasked all-page) | `17.65%` | `6.99%` | `4` | `0.838` (`85.0%`) |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `safe` (`1280+crop`) | `329.67 s` | `1,288.6 p/h` | `15.06%` (unmasked all-page) | `19.02%` | `7.16%` | `4` | `0.836` (`85.6%`) |
+| `english-gate-118` | W4 `Full-6000` + `C1_v1` `aggr` (`1280+crop`, `-42%` patches) | `283.33 s` (`284.18 s` clean) | `1,499.3 p/h` | `14.39%` (unmasked all-page) | `18.61%` | `7.90%` | `3` | `0.834` (`85.6%`) |
+| `v3_stress_30` | Stock `near-exact` (`1536px`, uncropped, §2.2) | `310.4 s` | `348.0 p/h` | — | — | — | `5` | — |
+| `v3_stress_30` | Stock `fast` W8 GPTQ (`1536px`, uncropped, §2.2) | `167.7 s` | `644.1 p/h` | **`36.53%`** | **`28.64%`** | — | **`5`** | — |
 | `v3_stress_30` | W4 `V2` + `D0_old` (`1536px`, uncropped, §2.2) | `128.9 s` | `838.1 p/h` | `46.95%` | `35.42%` | — | `9` | — |
 | `v3_stress_30` | W4 `V2` + `D0_old` `dense` (`1280+crop`, rollover) | `96.58 s` | `1,118.3 p/h` | `39.36%` | `30.94%` | `18.45%` | `8` | `0.750` (`84.7%`) |
 | `v3_stress_30` | W4 `Full-6000` + `C1_v1` `dense` (`1280+crop`) | `103.66 s` | `1,041.8 p/h` | `44.73%` | `29.79%` | `21.55%` | `6` | `0.692` (`83.0%`) |
@@ -363,7 +365,7 @@ All drafters were trained and evaluated on `step_6000_w4_mixed.safetensors` with
 | `v3_stress_30` | W4 `Full-6000` + `C1_v1` `aggr` (`1280+crop`) | `83.14 s` | `1,298.9 p/h` | `43.71%` | `37.41%` | `18.58%` | `7` | `0.770` (`83.6%`) |
 
 - **Interpretation & statistical uncertainty:**
-  1. **Against stock `fast`:** On multi-domain `v3_stress_30` (which includes Chinese handwriting, dense tables, and degraded scans), stock `fast` (`36.53%` corpus CER, `5` repetition stops at `1536px`) retains substantially lower CER and fewer loops than every 4-bit configuration (`39.36%` for `V2` `1280+crop` with `8` stops; `43.71%–45.74%` for `Full-6000` with `6–7` stops; `46.95%` for `V2` at `1536px`). On English print (`english-gate-118`), stock `fast` has `0` repetition stops against `1` (`V2`) to `3–4` (`Full-6000`), while W4 trades higher CER/loop risk for `1.9×–2.4×` higher throughput when paired with `1280+crop` and blank-patch pruning.
+  1. **Against stock `fast`:** On multi-domain `v3_stress_30` (which includes Chinese handwriting, dense tables, and degraded scans), stock `fast` (`36.53%` corpus CER, `5` repetition stops at `1536px`) retains substantially lower CER and fewer loops than every 4-bit configuration (`39.36%` for `V2` `1280+crop` with `8` stops; `43.71%–45.74%` for `Full-6000` with `6–7` stops; `46.95%` for `V2` at `1536px`). On English print (`english-gate-118`), stock `fast` has `0` repetition stops against `1` (`V2`) to `3–4` (`Full-6000`); at equal `1536px` uncropped input, `V2` is ~8–20% faster than `fast` (`668.3`–`742.9` vs `616.6 p/h`), while the larger `1.9×–2.4×` throughput ratios combine W4 weights with input-reduction policies (`1280+crop` and blank-patch pruning) that were not applied to the stock `1536px` rows.
   2. **`Full-6000` vs `V2`:** Sparse multi-view QAT (`Full-6000`) fixes `V2`'s zero-shot collapse under `--prune-patches aggressive` (`25.75% -> 14.39%` corpus CER, `7 -> 3` stops on `english-gate-118`). However, on unpruned `dense` `1280+crop`, the `-0.48` pt corpus CER shift (`14.86% -> 14.38%`) sits well inside the paired page-bootstrap 95% CI (`-3.98` to `+2.36` pt), median page CER rises slightly (`6.80% -> 6.99%`), repetition stops rise (`1 -> 4`), and `v3_stress_30` corpus CER regresses (`39.36% -> 44.73%`).
   3. **`safe` vs `aggressive` pruning:** `Full-6000` `safe` (`15.06%`, `4` stops) vs `aggressive` (`14.39%`, `3` stops) is within single-page loop variance rather than a monotonic accuracy ordering: `aggressive` drops ~42% of patches with zero halo (`stride=3`), whereas `safe` drops ~25% of patches with a 1-patch halo (`stride=4`) to protect thin punctuation and subscripts.
 

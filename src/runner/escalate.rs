@@ -48,6 +48,8 @@ pub struct EscalatedAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub precision: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_sha256: Option<String>,
     /// The fast attempt's prefill kernels (its plan's `prefill`), which
     /// `--resume` compares too: the rerun's plan names near-exact's. Absent
@@ -221,6 +223,7 @@ pub fn escalated(fast: OcrResult, mut rerun: OcrResult) -> OcrResult {
         output_tokens: fast.output_tokens,
         total_ms: fast.timings.total_ms,
         precision: Some(fast.precision.clone()),
+        weights_sha256: fast.plan.as_ref().and_then(|plan| plan.weights_sha256.clone()),
         overlay_sha256: fast.plan.as_ref().and_then(|plan| plan.overlay_sha256.clone()),
         prefill: fast.plan.as_ref().map(|plan| plan.prefill),
     });
@@ -565,6 +568,7 @@ mod tests {
                 // result carries no plan, so there is no overlay digest and
                 // no prefill.
                 precision: Some("w8-body-kv-q8".to_owned()),
+                weights_sha256: None,
                 overlay_sha256: None,
                 prefill: None,
             })
@@ -634,7 +638,9 @@ mod tests {
             config: serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap(),
             body_bits: Some(4),
             qat_overlay: None,
+            weights_sha256: Some(crate::config::WEIGHTS_SHA256.to_owned()),
             overlay_sha256: Some("w4overlay123".to_owned()),
+            unverified_weights: false,
             exception_bytes: 0,
             i16_misfit: false,
             output_bf16: false,

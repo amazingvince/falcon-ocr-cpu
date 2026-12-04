@@ -163,6 +163,10 @@ pub(super) fn attention_gemm(q: &[f32], kv: &CompactKv<'_>, geometry: Geometry, 
         for row in 0..queries {
             // SAFETY: within this task's disjoint row/head slice.
             let out_row = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(row * query_width), head_dim) };
+            if denominators[row] == 0.0 {
+                out_row.fill(0.0);
+                continue;
+            }
             let logsumexp = maxima[row] + denominators[row].ln();
             let sink_scale = 1.0 / (1.0 + (sinks[head] - logsumexp).exp());
             for value in out_row {

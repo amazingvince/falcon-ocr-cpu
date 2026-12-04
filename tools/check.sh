@@ -6,6 +6,8 @@ cd "$(dirname "$0")/.."
 cargo fmt --all -- --check
 if command -v rustdoc-checker >/dev/null 2>&1; then
   rustdoc-checker src --strict --mode docs
+else
+  echo "skipping rustdoc-checker (not installed)" >&2
 fi
 cargo clippy --release --all-targets --locked -- -D warnings
 cargo test --release --tests --locked

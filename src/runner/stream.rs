@@ -124,7 +124,27 @@ impl Runner {
             return self.recognize_files_streaming_with_trace(paths, options, &mut NoTrace, on_page);
         }
         options.validate()?;
-        self.stream_rows(paths, options, &mut Emitter::new(&mut on_page));
+        self.stream_rows(paths, options, &mut NoTrace, &mut Emitter::new(&mut on_page));
+        Ok(())
+    }
+
+    /// [`Runner::recognize_files_streaming`] with per-step phase callbacks
+    /// (`decode_start`, `decode_step`, `decode_end`) around each continuous-batching
+    /// `Rows::step` while keeping tree speculation active (`!trace.enabled()`).
+    #[doc(hidden)]
+    pub fn recognize_files_streaming_step_trace<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        trace: &mut dyn Trace,
+        mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !trace.enabled(),
+            "continuous batching step trace requires !trace.enabled()"
+        );
+        options.validate()?;
+        self.stream_rows(paths, options, trace, &mut Emitter::new(&mut on_page));
         Ok(())
     }
 

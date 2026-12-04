@@ -83,6 +83,24 @@ fn fixture_kernel_mismatches_require_an_explicit_skip() {
     assert!(!compare_fixture_kernels("different", &fp32, &bf16, true));
 }
 
+#[test]
+fn mode_fixtures_parse_and_cover_near_exact_fast_and_w4() {
+    for (name, expected_mode, expected_profile) in [
+        ("near-exact-journal-300", Mode::NearExact, Profile::W16_BODY_KV_Q16),
+        ("fast-journal-300", Mode::Fast, Profile::W8_BODY_KV_Q8),
+        ("w4-journal-300", Mode::W4, Profile::W4_BODY_KV_Q4R),
+    ] {
+        let f = fixture(name);
+        assert_eq!(f.mode, expected_mode, "{name}");
+        assert_eq!(f.profile, expected_profile, "{name}");
+        assert_eq!(f.page, JOURNAL, "{name}");
+        assert_eq!(f.max_new_tokens, 300, "{name}");
+        assert_eq!(f.token_ids.len(), 300, "{name}");
+    }
+    let w4 = fixture("w4-journal-300");
+    assert!(w4.overlay_sha256.as_deref().is_some_and(|s| s.len() == 64));
+}
+
 fn fixture(name: &str) -> Fixture {
     let text = std::fs::read_to_string(format!("tests/fixtures/modes/{name}.json")).unwrap();
     serde_json::from_str(&text).unwrap()
@@ -225,6 +243,96 @@ fn near_exact_and_fast_reproduce_the_recorded_journal_tokens() {
     }
 }
 
+#[test]
+#[ignore = "needs artifacts/packed with falcon-ocr-v1.5-int4-qat-g32.safetensors, W4 draft head, and corpus"]
+fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
+    let allow_skip = std::env::var("FALCON_OCR_ALLOW_FIXTURE_KERNEL_SKIP").as_deref() == Ok("1");
+    let fixture = fixture("w4-journal-300");
+    let published = Path::new(PACKED_DIR).join(Mode::W4.packed_file_name().unwrap());
+    let plan = resolve_weights(&ModelRequest {
+        model_dir: Path::new(PACKED_DIR),
+        mode: Some(Mode::W4),
+        ..ModelRequest::default()
+    })
+    .unwrap();
+    let model = Arc::new(load_model(&plan, true).unwrap());
+    assert_eq!(model.profile(), fixture.profile);
+    assert_eq!(model.overlay_sha256(), fixture.overlay_sha256.as_deref());
+
+    // Verify `write_packed` on a freshly loaded slim W4 file (before `Runner::new`
+    // builds its lazy screen) reproduces the published W4 header and tensor SHA-256 bit-for-bit.
+    let dir = tempfile::tempdir().unwrap();
+    let repacked = dir.path().join(Mode::W4.packed_file_name().unwrap());
+    model.write_packed(&repacked).unwrap();
+    let (ours, theirs) = (safetensors_metadata(&repacked), safetensors_metadata(&published));
+    for key in [
+        "format",
+        "profile",
+        "weight_bits",
+        "tensors_sha256",
+        "source_sha256",
+        "w4_artifact_sha256",
+        "kv_q8_layers",
+    ] {
+        assert_eq!(ours[key], theirs[key], "w4 packed metadata {key}");
+    }
+    let reloaded = Arc::new(Model::load_packed(&repacked, true).unwrap());
+
+    let head_cfg = with_default_draft_head(RunnerConfig::default(), Path::new(PACKED_DIR), Some(Mode::W4), false);
+    assert_eq!(head_cfg.drafter, Drafter::Head);
+    assert_eq!(
+        head_cfg
+            .draft_head
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("falcon-ocr-v1.5-draft-head-w4.safetensors")
+    );
+    let spec_runner = runner(model.clone(), PACKED_DIR, head_cfg);
+    assert_eq!(spec_runner.resolved().mode, Some(Mode::W4));
+    assert!(spec_runner.resolved().experimental);
+    assert!(!spec_runner.resolved().unverified_weights);
+    assert_eq!(
+        spec_runner.resolved().tuning.kv_q8_layers,
+        (1 << 13) | (1 << 14) | (1 << 16)
+    );
+
+    let planned = serde_json::to_value(spec_runner.resolved().prefill).unwrap();
+    let planned_kinds = prefill_kinds(&spec_runner, &planned);
+    let recorded_kinds = prefill_kinds(&spec_runner, &fixture.prefill);
+    if !compare_fixture_kernels("w4-journal-300", &planned_kinds, &recorded_kinds, allow_skip) {
+        return;
+    }
+
+    let gen_opts = GenerationOptions {
+        max_new_tokens: fixture.max_new_tokens,
+        min_dimension: fixture.min_dimension,
+        max_dimension: fixture.max_dimension,
+        ..Default::default()
+    };
+    let image = image::open(&fixture.page).unwrap().to_rgb8();
+    let mut probe = SpeculationProbe::default();
+    let result = spec_runner.recognize_with_trace(&image, &gen_opts, &mut probe).unwrap();
+    assert_eq!(result.token_ids, fixture.token_ids, "w4 speculative tokens");
+    assert_eq!(result.precision, fixture.profile.label());
+    assert!(probe.verifies > 0, "w4 draft head must propose trees: {probe:?}");
+    assert!(
+        result.output_tokens > probe.steps + 1,
+        "w4 draft head must accept tokens: {probe:?}"
+    );
+
+    let plain_runner = runner(
+        reloaded,
+        PACKED_DIR,
+        RunnerConfig {
+            speculation: None,
+            ..RunnerConfig::default()
+        },
+    );
+    let plain = plain_runner.recognize(&image, &gen_opts).unwrap();
+    assert_eq!(plain.token_ids, fixture.token_ids, "w4 repacked non-speculative parity");
+}
+
 /// HILLCLIMB T12: a kernel-ready file holds what the checkpoint loader
 /// computes. The gate compares selected metadata fields and generated tokens
 /// with the published files, not metadata key order or whole-file bytes.
@@ -353,7 +461,7 @@ fn speculative_drafters_verify_accept_and_preserve_tokens_in_every_mode() {
         }),
         ..RunnerConfig::default()
     };
-    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), false);
+    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), None, false);
     assert_eq!(head.drafter, Drafter::Head, "the published head must be discovered");
     assert!(head.draft_head.is_some());
     for mode in [Mode::Exact, Mode::NearExact, Mode::Fast] {

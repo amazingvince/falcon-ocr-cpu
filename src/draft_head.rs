@@ -349,14 +349,13 @@ impl DraftHead {
             .collect::<std::result::Result<_, _>>()?;
         if v2 {
             ensure!(!layers.is_empty(), "draft head needs at least one feature layer");
-            if let Some(declared) = meta("n_feat_layers") {
-                let expected: usize = declared.parse().context("invalid draft head n_feat_layers")?;
-                ensure!(
-                    layers.len() == expected,
-                    "draft head header n_feat_layers ({expected}) disagrees with layers ({})",
-                    layers.len()
-                );
-            }
+            let declared = meta("n_feat_layers").context("v2 draft head n_feat_layers missing")?;
+            let expected: usize = declared.parse().context("invalid draft head n_feat_layers")?;
+            ensure!(
+                layers.len() == expected,
+                "draft head header n_feat_layers ({expected}) disagrees with layers ({})",
+                layers.len()
+            );
         } else {
             ensure!(
                 layers.len() == 3,
@@ -383,6 +382,9 @@ impl DraftHead {
             }
         };
         let block_matrix = |name: &str, rows, cols| {
+            if !v2 {
+                return matrix(name, rows, cols);
+            }
             let b0 = format!("blocks.0.{name}");
             let probe = if packed {
                 format!("{}.qweight", b0.strip_suffix(".weight").unwrap_or(&b0))
