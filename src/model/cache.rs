@@ -338,14 +338,18 @@ impl Session {
             !keep.is_empty() && keep.len() <= appended,
             "invalid tree compaction length"
         );
-        for layer in &mut self.layers {
+        for layer in &self.layers {
             match layer {
                 LayerCache::Split(cache) => {
                     ensure!(cache.tail_len() >= appended, "compaction past the prefix");
-                    let base_tail = cache.tail_len() - appended;
-                    cache.compact_tail(base_tail, keep);
                 }
                 _ => anyhow::bail!("speculative decoding needs the split cache"),
+            }
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::Split(cache) = layer {
+                let base_tail = cache.tail_len() - appended;
+                cache.compact_tail(base_tail, keep);
             }
         }
         self.len = base_len + keep.len();
@@ -562,5 +566,47 @@ impl Workspace {
         sized(&mut self.projected, rows * c.dim);
         sized(&mut self.ffn_packed, rows * 2 * c.ffn_dim);
         sized(&mut self.gated, rows * c.ffn_dim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{Kv, kv::SplitPrefix};
+
+    #[test]
+    fn compact_validates_every_layer_before_mutating_any() {
+        let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        let pk = vec![0.0f32; c.query_dim()];
+        let pv = vec![0.0f32; c.kv_dim()];
+        let mut l0 = SplitPrefix::from_compact(&pk, &pv, 1, 16, &c, Kv::F32Split, None).unwrap();
+        let mut l1 = SplitPrefix::from_compact(&pk, &pv, 1, 16, &c, Kv::F32Split, None).unwrap();
+        let row = vec![0.25f32; c.query_dim()];
+        for _ in 0..3 {
+            l0.append(&row, &row);
+        }
+        // Layer 1 has only 1 tail position, fewer than `appended = 3`.
+        l1.append(&row, &row);
+
+        let mut session = Session {
+            layers: vec![LayerCache::Split(l0), LayerCache::Split(l1)],
+            workspace: Workspace::default(),
+            len: 4,
+            next_position: 4,
+            capacity: 16,
+            seal: false,
+            image_start: 0,
+            image_end: 1,
+            simd: kernels::Simd::Scalar,
+            exp: ExpMode::Fast,
+            tuning: Tuning::default(),
+            features: None,
+        };
+        assert!(session.compact(1, 1, &[0, 2]).is_err());
+        let LayerCache::Split(after_l0) = &session.layers[0] else {
+            unreachable!()
+        };
+        assert_eq!(after_l0.tail_len(), 3, "layer 0 must stay untouched when layer 1 fails");
+        assert_eq!((session.len, session.next_position), (4, 4));
     }
 }

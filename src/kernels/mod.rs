@@ -181,23 +181,25 @@ impl std::fmt::Display for PrefillAttention {
 
 /// The prefill kernels for a body of `body_bits` (`Model::body_bits`: `None`
 /// for FP32), with or without matrices the INT16 panels cannot hold
-/// (`i16_misfit`, `Model::i16_misfit`: codes other than W8 in groups of 64,
-/// outputs not divisible by 32, or inputs not divisible by the group size),
+/// (`i16_misfit`, `Model::i16_misfit`: codes other than W8 in groups of 64 or
+/// W4 asymmetric in groups of 32 unpacked to 10-bit `W10_QMAX = 1020` codes,
+/// outputs not divisible by 32, or inputs not divisible by 64),
 /// on this CPU with the `simd` backend and the `tuning` knobs
 /// `prefill_bf16`, `prefill_projections`, `prefill_softmax` and
 /// `prefill_softmax_fp32`: the single predicate set behind
-/// `Model::forward_layers` and `auto::Resolved`. By default an 8-bit body
-/// that the INT16 panels hold takes the INT16 projections on x86 CPUs with
+/// `Model::forward_layers` and `auto::Resolved`. By default a 4-bit or 8-bit
+/// body that the INT16 panels hold takes the INT16 projections on x86 CPUs with
 /// AVX2 (VNNI under the `auto` backend where the CPU has it), and its BF16
 /// attention takes the static-shift softmax where the CPU also has
 /// AVX512BW; 16-bit and FP32 bodies never take either. The FP32 tiles of a
 /// 16-bit body take the static-shift softmax (`avx2-static`,
 /// `avx512-wide-static`) on x86 unless `prefill_softmax_fp32` asks for the
-/// online one; those of an 8-bit body (where it has no BF16 attention) only
-/// when it asks for the static one, and those of an FP32 body never. Only
+/// online one; those of a 4-bit or 8-bit body (where it has no BF16 attention)
+/// only when it asks for the static one, and those of an FP32 body never. Only
 /// the `auto` backend takes the AVX-512 paths (wide FP32 tiles, and BF16
-/// attention and VNNI for 8-bit bodies). `avx2` selects the narrower attention
-/// tiles and AVX2 panels. FP32 GEMM dispatches inside the `gemm` crate.
+/// attention and VNNI for 4-bit and 8-bit bodies). `avx2` selects the narrower
+/// attention tiles and AVX2 panels. FP32 GEMM dispatches inside the `gemm`
+/// crate.
 /// Traces, linear-input captures and prefills of at most 8 rows take the
 /// FP32 path with the online softmax regardless.
 pub fn prefill_plan(
@@ -703,19 +705,28 @@ pub(crate) type Axpy = fn(f32, &[f32], &mut [f32]);
 
 /// Multi-row FP32 dot kernel for `simd` (`None` for scalar).
 fn dot_rows_kernel(simd: Simd) -> Option<DotRows> {
-    let selected = simd.resolved();
     #[cfg(target_arch = "x86_64")]
-    if selected != Simd::Scalar && avx2_available() {
-        if simd == Simd::Auto && avx512_available() && std::is_x86_feature_detected!("avx512vl") {
-            return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx512vl(x, st, n, b, o) });
+    {
+        static CAPS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        let &(has_avx2, has_avx512vl) = CAPS.get_or_init(|| {
+            let avx2 = avx2_available();
+            let vl = avx2 && avx512_available() && std::is_x86_feature_detected!("avx512vl");
+            (avx2, vl)
+        });
+        let selected = simd.resolved();
+        if selected != Simd::Scalar && has_avx2 {
+            if simd == Simd::Auto && has_avx512vl {
+                return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx512vl(x, st, n, b, o) });
+            }
+            return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx2(x, st, n, b, o) });
         }
-        return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx2(x, st, n, b, o) });
+        None
     }
     #[cfg(target_arch = "aarch64")]
-    if selected == Simd::Neon {
+    if simd.resolved() == Simd::Neon {
         return Some(|x, st, n, b, o| unsafe { dot_rows_chunked::<crate::simd::Neon>(x, st, n, b, o) });
     }
-    let _ = selected;
+    #[cfg(not(target_arch = "x86_64"))]
     None
 }
 

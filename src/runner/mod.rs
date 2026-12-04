@@ -580,10 +580,7 @@ impl Runner {
             total_ms: routed.timings.total_ms,
         });
         let mut scoped = PrefixedTrace::new(trace, "rerun");
-        let rerun_options = GenerationOptions {
-            prune_patches: None,
-            ..options.at(router::CAP)
-        };
+        let rerun_options = options.at(router::CAP);
         let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
         rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
         rerun.timings.total_ms += routed.timings.total_ms;

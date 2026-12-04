@@ -345,7 +345,7 @@ impl DraftHead {
             let (nf, ef) = floor_thresholds(st.options);
             node_floors[p] = nf;
             expand_floors[p] = ef;
-            let cap_nodes = max_nodes[p].min(MAX_TREE - 1).min(global_budget);
+            let cap_nodes = max_nodes[p].min(MAX_TREE - 1);
             page_max_len[p] = 1 + cap_nodes;
             page_max_depth[p] = max_depth[p].min(cap_nodes);
 
@@ -404,13 +404,13 @@ impl DraftHead {
 
         // Phase B: when rollover slots remain, batch-expand placed depth-1 roots
         // and expand secondary branches in global best-first order.
-        if total_drafted < global_budget {
-            for &(prob, p_u8, token) in &root_extra[..root_extra_len] {
-                if frontier_len < frontier.len() {
-                    frontier[frontier_len] = (prob, p_u8, 0, token, 1);
-                    frontier_len += 1;
-                }
+        for &(prob, p_u8, token) in &root_extra[..root_extra_len] {
+            if frontier_len < frontier.len() {
+                frontier[frontier_len] = (prob, p_u8, 0, token, 1);
+                frontier_len += 1;
             }
+        }
+        if total_drafted < global_budget {
             let mut exp = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
             let mut exp_len = 0_usize;
             for &(prob, p_u8, token) in &placed_roots[..placed_roots_len] {
@@ -437,6 +437,13 @@ impl DraftHead {
                     &mut frontier_len,
                 );
             }
+        } else {
+            for &(prob, p_u8, _) in &placed_roots[..placed_roots_len] {
+                let p = p_u8 as usize;
+                if trees[p].len < page_max_len[p] && page_max_depth[p] >= 2 && prob >= expand_floors[p] {
+                    budget_starved[p] = true;
+                }
+            }
         }
 
         while expand_res.is_ok() && total_drafted < global_budget && frontier_len > 0 {
@@ -449,11 +456,12 @@ impl DraftHead {
             total_drafted += 1;
             expected_accepted[p] += path_prob;
 
-            if total_drafted >= global_budget
-                || trees[p].len >= page_max_len[p]
-                || (depth as usize) >= page_max_depth[p]
-                || path_prob < expand_floors[p]
+            if trees[p].len >= page_max_len[p] || (depth as usize) >= page_max_depth[p] || path_prob < expand_floors[p]
             {
+                continue;
+            }
+            if total_drafted >= global_budget {
+                budget_starved[p] = true;
                 continue;
             }
 
@@ -484,6 +492,15 @@ impl DraftHead {
                 &mut frontier,
                 &mut frontier_len,
             );
+        }
+
+        if expand_res.is_ok() && total_drafted >= global_budget {
+            for &(_, p_u8, _, _, depth) in &frontier[..frontier_len] {
+                let p = p_u8 as usize;
+                if trees[p].len < page_max_len[p] && (depth as usize) <= page_max_depth[p] {
+                    budget_starved[p] = true;
+                }
+            }
         }
 
         for p in 0..pages {

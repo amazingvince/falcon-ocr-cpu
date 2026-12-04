@@ -7,6 +7,8 @@ function Run($cmd) { Write-Host "> $cmd"; Invoke-Expression $cmd; if ($LASTEXITC
 Run 'cargo fmt --all -- --check'
 if (Get-Command rustdoc-checker -ErrorAction SilentlyContinue) {
     Run 'rustdoc-checker src --strict --mode docs'
+} else {
+    Write-Host "skipping rustdoc-checker (not installed)"
 }
 Run 'cargo clippy --release --all-targets --locked -- -D warnings'
 Run 'cargo test --release --tests --locked'

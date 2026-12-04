@@ -15,11 +15,13 @@
 //! chunk to its smallest fitted budget; here every page keeps its own, as it
 //! would alone.
 //!
-//! When `DraftHead` is active and fewer than `MAX_ROWS` (8) pages are in
-//! flight, active rows propose best-first speculative trees (`draft_trees_global_batch`)
-//! up to the remaining `MAX_ROWS - pages` row budget and verify them in one
-//! joint `forward_batch_trees` pass (falling back to 1-token joint steps when
-//! all `MAX_ROWS` slots are occupied or when n-gram drafting is selected).
+//! When speculation is active on a split KV cache and fewer than `MAX_ROWS` (8)
+//! pages are in flight, active rows propose speculative trees up to the
+//! remaining `MAX_ROWS - pages` row budget (`draft_trees_global_batch` with
+//! `DraftHead`, or linear chains packed as trees when n-gram drafting is
+//! selected) and verify them in one joint `forward_batch_trees` pass (falling
+//! back to 1-token joint steps when all `MAX_ROWS` slots are occupied or
+//! speculation is off).
 //! A page that starts with no other page decoding or left to start (a single
 //! input, or the last page once the others are done) runs as a single page
 //! does, unless its prefill has already run on the second pool (`--pipeline`),

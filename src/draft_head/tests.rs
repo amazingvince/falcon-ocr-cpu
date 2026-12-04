@@ -714,11 +714,13 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
     let v1_dup = write_fp32_head("v1_dup.safetensors", FORMAT, "0,10,10", &[]);
     assert!(DraftHead::load(&v1_dup).is_err(), "duplicate layers must fail");
 
-    // 3. v2 accepts 4 layers when n_feat_layers matches (or is absent) and rejects mismatch.
+    // 3. v2 requires n_feat_layers and rejects missing or mismatched values.
     let v2_ok = write_fp32_head("v2_ok.safetensors", FORMAT_V2, "2,11,19,21", &[("n_feat_layers", "4")]);
     let loaded_v2 = DraftHead::load(&v2_ok).unwrap();
     assert_eq!(loaded_v2.layers(), &[2, 11, 19, 21]);
     assert_eq!(loaded_v2.fc.bits(), 8);
+    let v2_missing = write_fp32_head("v2_missing.safetensors", FORMAT_V2, "2,11,19,21", &[]);
+    assert!(DraftHead::load(&v2_missing).is_err(), "missing n_feat_layers must fail");
     let v2_bad = write_fp32_head("v2_bad.safetensors", FORMAT_V2, "2,11,19,21", &[("n_feat_layers", "3")]);
     assert!(DraftHead::load(&v2_bad).is_err(), "mismatched n_feat_layers must fail");
 
@@ -836,6 +838,101 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
     let loaded_w4 = DraftHead::load(&packed_path).unwrap();
     assert_eq!(loaded_w4.fc.bits(), 4);
     assert_eq!(loaded_w4.fc.group_size(), 32);
+
+    // v1 formats must reject `blocks.0.*` tensor names, while v2 accepts them.
+    for (fmt, ok) in [(PACKED_FORMAT, false), (super::PACKED_FORMAT_V2, true)] {
+        let b0_path = dir.path().join(format!("{fmt}.safetensors"));
+        safetensors::serialize_to_file(
+            [
+                (
+                    "fc.qweight",
+                    TensorView::new(Dtype::U8, vec![DIM, 3 * DIM / 2], &fc_qw).unwrap(),
+                ),
+                (
+                    "fc.scales",
+                    TensorView::new(Dtype::BF16, vec![DIM, 3 * DIM / 32], &fc_s).unwrap(),
+                ),
+                (
+                    "fc.zeros",
+                    TensorView::new(Dtype::BF16, vec![DIM, 3 * DIM / 32], &fc_z).unwrap(),
+                ),
+                (
+                    "blocks.0.qkv.qweight",
+                    TensorView::new(Dtype::U8, vec![QKV, DIM], &qkv_qw).unwrap(),
+                ),
+                (
+                    "blocks.0.qkv.scales",
+                    TensorView::new(Dtype::BF16, vec![QKV, 2 * DIM / 32], &qkv_s).unwrap(),
+                ),
+                (
+                    "blocks.0.qkv.zeros",
+                    TensorView::new(Dtype::BF16, vec![QKV, 2 * DIM / 32], &qkv_z).unwrap(),
+                ),
+                (
+                    "blocks.0.o.qweight",
+                    TensorView::new(Dtype::U8, vec![DIM, HEADS * HEAD_DIM / 2], &o_qw).unwrap(),
+                ),
+                (
+                    "blocks.0.o.scales",
+                    TensorView::new(Dtype::BF16, vec![DIM, HEADS * HEAD_DIM / 32], &o_s).unwrap(),
+                ),
+                (
+                    "blocks.0.o.zeros",
+                    TensorView::new(Dtype::BF16, vec![DIM, HEADS * HEAD_DIM / 32], &o_z).unwrap(),
+                ),
+                (
+                    "blocks.0.w13.qweight",
+                    TensorView::new(Dtype::U8, vec![2 * FFN, DIM / 2], &w13_qw).unwrap(),
+                ),
+                (
+                    "blocks.0.w13.scales",
+                    TensorView::new(Dtype::BF16, vec![2 * FFN, DIM / 32], &w13_s).unwrap(),
+                ),
+                (
+                    "blocks.0.w13.zeros",
+                    TensorView::new(Dtype::BF16, vec![2 * FFN, DIM / 32], &w13_z).unwrap(),
+                ),
+                (
+                    "blocks.0.w2.qweight",
+                    TensorView::new(Dtype::U8, vec![DIM, FFN / 2], &w2_qw).unwrap(),
+                ),
+                (
+                    "blocks.0.w2.scales",
+                    TensorView::new(Dtype::BF16, vec![DIM, FFN / 32], &w2_s).unwrap(),
+                ),
+                (
+                    "blocks.0.w2.zeros",
+                    TensorView::new(Dtype::BF16, vec![DIM, FFN / 32], &w2_z).unwrap(),
+                ),
+                (
+                    "head.qweight",
+                    TensorView::new(Dtype::U8, vec![64, DIM / 2], &hd_qw).unwrap(),
+                ),
+                (
+                    "head.scales",
+                    TensorView::new(Dtype::BF16, vec![64, DIM / 32], &hd_s).unwrap(),
+                ),
+                (
+                    "head.zeros",
+                    TensorView::new(Dtype::BF16, vec![64, DIM / 32], &hd_z).unwrap(),
+                ),
+                ("norm.weight", TensorView::new(Dtype::F32, vec![DIM], &norm).unwrap()),
+                (
+                    "vocab_ids",
+                    TensorView::new(Dtype::I32, vec![64], &vocab_bytes).unwrap(),
+                ),
+            ],
+            Some(HashMap::from([
+                ("format".to_owned(), fmt.to_owned()),
+                ("image".to_owned(), "false".to_owned()),
+                ("layers".to_owned(), "0,10,21".to_owned()),
+                ("n_feat_layers".to_owned(), "3".to_owned()),
+            ])),
+            &b0_path,
+        )
+        .unwrap();
+        assert_eq!(DraftHead::load(&b0_path).is_ok(), ok, "format {fmt}");
+    }
 }
 
 #[test]
@@ -912,4 +1009,71 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
     assert_eq!(trees[0].drafted(), 0);
     assert_eq!((states[0].skip, states[0].failures), (1, 1));
     assert!(trees[1].drafted() > 0);
+
+    // Phase B budget starvation: a 2-token uniform head gives exact probabilities
+    // `[0.5, 0.5]`. With `confidence = 0.75` (`nf = 0.375`), `global_budget = 4`
+    // places both roots per page (`0.5 + 0.5 = 1.0 >= 0.75`), while `global_budget = 2`
+    // places only 1 root per page (`0.5 < 0.75`) and leaves each page's second root
+    // in `frontier`; neither budget-starved page may be charged a backoff failure.
+    let zero_q = |o: usize, i: usize| QuantLinear::quantize(&vec![0.0_f32; o * i], o, i, GROUP).unwrap();
+    let uniform_head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: zero_q(DIM, 3 * DIM),
+        qkv: zero_q(QKV, 2 * DIM),
+        o: zero_q(DIM, HEADS * HEAD_DIM),
+        w13: zero_q(2 * FFN, DIM),
+        w2: zero_q(DIM, FFN),
+        head: Head::Dense(zero_q(2, DIM)),
+        norm: vec![1.0; DIM],
+        vocab: vec![100, 101],
+        inv_freq: [1.0; HEAD_DIM / 2],
+    };
+    let mut phase_b_opt = options(DraftKv::Q8, 8);
+    phase_b_opt.backoff = 4;
+    phase_b_opt.confidence = 0.75;
+    let mut pb_states = [DraftState::new(phase_b_opt), DraftState::new(phase_b_opt)];
+    uniform_head
+        .push_rows_batch(
+            &mut pb_states,
+            &[&[100], &[100]],
+            |_, _| &f1,
+            |_| &emb,
+            &mut work,
+            Simd::Auto,
+        )
+        .unwrap();
+    uniform_head
+        .draft_roots_batch(&pb_states, &mut work, Simd::Auto)
+        .unwrap();
+    uniform_head
+        .draft_trees_global_batch(
+            &mut pb_states,
+            &mut work,
+            &[4, 4],
+            &[4, 4],
+            4,
+            |_| &emb,
+            &mut trees,
+            Simd::Auto,
+        )
+        .unwrap();
+    assert_eq!((trees[0].drafted(), trees[1].drafted()), (2, 2));
+    uniform_head
+        .draft_roots_batch(&pb_states, &mut work, Simd::Auto)
+        .unwrap();
+    uniform_head
+        .draft_trees_global_batch(
+            &mut pb_states,
+            &mut work,
+            &[4, 4],
+            &[4, 4],
+            2,
+            |_| &emb,
+            &mut trees,
+            Simd::Auto,
+        )
+        .unwrap();
+    assert_eq!((trees[0].drafted(), trees[1].drafted()), (0, 0));
+    assert_eq!((pb_states[0].failures, pb_states[0].skip), (0, 0));
+    assert_eq!((pb_states[1].failures, pb_states[1].skip), (0, 0));
 }

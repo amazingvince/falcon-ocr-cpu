@@ -507,7 +507,7 @@ pub(super) fn select_dot_rows_u4g32(simd: crate::kernels::Simd) -> Option<DotRow
 /// `kernels::dot_scalar` over `fl(q * scale + zero)` weights in ascending `k`
 /// order, matching `kernels::linear_with_simd(..., Simd::Scalar)` bit-for-bit.
 fn dot_u4g32_scalar(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
-    let mut sum = 0.0f32;
+    let mut sum = -0.0f32;
     for ((xg, bytes), &word) in x.chunks_exact(32).zip(packed.chunks_exact(16)).zip(sz) {
         let (scale, zero) = unpack_bf16_sz(word);
         for j in 0..16 {
