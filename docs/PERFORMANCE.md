@@ -671,14 +671,17 @@ What each comparison shows:
   (`2,300 → 2,058 ms`); single-row decode projections and `ScreenedHead` (~1.0
   ms/step) are memory-bandwidth bound at one row, while 512-bit `q16` cache scan
   trims 3.3% off decode attention (`7.97 → 7.71 ms/step`).
-- **512-bit `load32_wide` `q4r` nibble unpack (`fast --kv-cache q4r`):**
-  Unpacking 4-bit rotated KV codes directly in 512-bit registers cuts `q4r`
-  decode attention by 17.4% against the 8-lane byte-nibble unpack
-  (`3.25 → 2.68 ms/step`), taking `fast --kv-cache q4r --speculate 0` decode
-  from `7.85` to `7.32 ms/token` (below `fast` `q8`'s `8.28 ms/token`). SIMD
-  `SealIsa` prefix sealing (`seal.rs`, `codec.rs`) seals all 22 rotated layers
-  (`143,968` records, `719,840` 32-point Hadamard transforms) in `32.6–37.6 ms`
-  with no gain of AVX-512 over AVX2 (`cache_append` `0.042–0.055 ms/step`).
+- **AVX-512 vs AVX2 `q4r` decode attention (`fast --kv-cache q4r`):**
+  The 512-bit `q4r` decode attention path (wide two-key QK/PV accumulation plus
+  `load32_wide` nibble unpack, against the 8-lane AVX2 QK/PV path and
+  byte-nibble unpack; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
+  decode attention by 17.4% (`3.25 → 2.68 ms/step`), taking
+  `fast --kv-cache q4r --speculate 0` decode from `7.85` to `7.32 ms/token`
+  (below `fast` `q8`'s `8.28 ms/token`). SIMD `SealIsa` prefix sealing
+  (`seal.rs`, `codec.rs`) seals all 22 rotated layers × 8 KV groups
+  (`1,151,744` group-records—`143,968` per KV group—and `5,758,720` 32-point
+  Hadamard transforms, `719,840` per KV group) in `32.6–37.6 ms` with no gain
+  of AVX-512 over AVX2 (`cache_append` `0.042–0.055 ms/step`).
 - **10-bit `pack_u4g32` INT16 panels and `W4G32-Asym` decode (`--mode w4`):**
   Repacking `W4G32-Asym` body matrices into signed 10-bit `[-1020, 1020]` INT16
   panels (`panel-i16-vnni`) cuts prefill projections by 45.2% against

@@ -840,18 +840,22 @@ pages on a book before choosing this option.
      `v3_stress_30` rows use `EXPERIMENT_LOG.md`'s unmasked all-page normalized
      corpus CER scorer.
   2. **Input-policy confounding:** At equal `1536px` uncropped input, `w4` V2
-     was ~8–20% faster than `fast` (`668.3`–`742.9` vs `616.6` pages/hour on
-     `english-gate-118`; `838.1` vs `644.1` on `v3_stress_30`). The larger
-     `1.8×–2.4×` rates on the `1280 + crop` (+ `--prune-patches`) rows come
-     mostly from shrinking the image token count—flags that also exist on the
-     stock modes and were not enabled on the stock rows here:
+     was `+8.4%`–`+20.5%` faster than `fast` on `english-gate-118` (`668.3` in
+     `EXPERIMENT_LOG.md` §2.2 `english-1536-v2`—the run that supplied the
+     `14.18%` CER—and `742.9` in the earlier §2.1 similarity-only run, vs
+     `616.6` pages/hour) and `+30.1%` faster on `v3_stress_30` (`838.1` vs
+     `644.1` pages/hour in §2.2 matrix-mix; `774.0` / `+20.2%` in §2.2
+     `stress-1536-v2`). The larger `1.8×–2.4×` rates on the `1280 + crop` (+
+     `--prune-patches`) rows come mostly from shrinking the image token
+     count—flags that also exist on the stock modes and were not enabled on the
+     stock rows here:
 
 | Benchmark (`b=4`, `--pipeline`, `2026-11-30`) | Mode / Input Policy | Pages/hour | CER (scorer / receipt) | Repetition stops |
 |---|---|---:|---|---:|
 | `english-gate-118` | `near-exact` (`1536px`, uncropped) | 368.1 | 13.36% unmasked (`english-gate-v1-results.json`) / 12.58% fig-masked (`-masked-results.json`) | 0 |
 | `english-gate-118` | `fast` (`1536px`, uncropped) | 616.6 | 13.37% unmasked (`english-gate-v1-results.json`, ordinary Fail) / 12.47% fig-masked | 0 |
-| `english-gate-118` | `w4` V2 (`1536px`, uncropped, at `c86e132`) | 668.3–742.9 | 14.18% (all-page unmasked, `EXPERIMENT_LOG.md`) | 1 |
-| `english-gate-118` | `w4` V2 (`1280 + crop`, at `c86e132`) | 1,157.1 | 14.86% (all-page unmasked, `EXPERIMENT_LOG.md`) | 1 |
+| `english-gate-118` | `w4` V2 (`1536px`, uncropped, at `c86e132`) | 668.3 (§2.2 `D0_old`) / 742.9 (§2.1) | 14.18% (all-page unmasked on the `668.3` §2.2 `english-1536-v2` run; §2.1 scored similarity only) | 1 |
+| `english-gate-118` | `w4` V2 (`1280 + crop`, at `c86e132`) | 1,117.2 (`D0_old`) / 1,157.1 (retrained drafter) | 14.86% (all-page unmasked, `EXPERIMENT_LOG.md` §2.2; token-identical across both drafters) | 1 |
 | `english-gate-118` | `w4` V3-sparse (`1280 + crop + aggr`, at `c86e132`) | 1,499.3 | 14.39% (all-page unmasked, `EXPERIMENT_LOG.md`) | 3 |
 | `v3_stress_30` | `near-exact` (`1536px`, uncropped) | 348.0 | — | 5 |
 | `v3_stress_30` | `fast` (`1536px`, uncropped) | 644.1 | 36.53% (all-page, `EXPERIMENT_LOG.md` §2.2) | 5 |
