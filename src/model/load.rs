@@ -288,6 +288,21 @@ impl Model {
         self.map = Store::Owned(words);
     }
 
+    /// Round `tok_embeddings.weight` and `output.weight` to BF16 precision (kept
+    /// as widened FP32 in `owned`), matching the BF16 storage [`Model::write_packed`]
+    /// emits for `MixedW4` so direct `--w4-artifact` runs and packed W4 runs use
+    /// bit-identical effective weights and screened heads.
+    pub(super) fn round_w4_embedding_and_head_to_bf16(&mut self) {
+        let round = |src: &[f32]| -> Arc<[f32]> {
+            src.iter()
+                .map(|&x| f32::from_bits(round_bf16_bits(x.to_bits())))
+                .collect::<Vec<_>>()
+                .into()
+        };
+        self.embedding.owned = Some(round(self.w(&self.embedding)));
+        self.output.owned = Some(round(self.w(&self.output)));
+    }
+
     /// Overwrite optional QAT-updated non-body tensors (`img_projector.weight`,
     /// `norm.weight`, `layers.{i}.attention.sinks`) from a V2 W4 overlay so the
     /// overlay is self-contained on top of the stock checkpoint.
@@ -493,6 +508,9 @@ impl Model {
             }
             model.overlay_sha256 = Some(format!("{:x}", Sha256::digest(bytes)));
         }
+        if profile.weights == crate::quant::Weights::Int4 && !weights_bf16 {
+            model.round_w4_embedding_and_head_to_bf16();
+        }
         if let Some(tensors) = &tensors
             && profile.weights == crate::quant::Weights::Int4
         {
@@ -582,7 +600,15 @@ impl Model {
     /// Weight storage of this model (`falcon-ocr-eval` reports it).
     pub fn memory_report(&self) -> MemoryReport {
         let qbytes = |w: &Weight| w.quantized.as_ref().map_or(0, |q| q.payload_bytes());
-        let effective = |w: &Weight| w.quantized.as_ref().map_or(w.range.len(), |q| q.payload_bytes());
+        let effective = |w: &Weight| {
+            if let Some(q) = &w.quantized {
+                q.payload_bytes()
+            } else if let Some(owned) = &w.owned {
+                std::mem::size_of_val(&owned[..])
+            } else {
+                w.range.len()
+            }
+        };
         let body = |f: &dyn Fn(&Weight) -> usize| {
             self.layers
                 .iter()
@@ -861,7 +887,7 @@ pub(crate) fn overlay_facts(path: &Path, layers: usize) -> Result<(usize, bool, 
 
 /// FP32 bits rounded to the nearest BF16 value (ties to even), as FP32 bits.
 /// NaN and infinity are returned unchanged.
-fn round_bf16_bits(bits: u32) -> u32 {
+pub(super) fn round_bf16_bits(bits: u32) -> u32 {
     if (bits & 0x7F80_0000) == 0x7F80_0000 {
         return bits;
     }

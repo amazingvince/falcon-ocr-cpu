@@ -79,8 +79,7 @@ impl Model {
         let to_bf16 = |w: &Weight| -> Vec<u8> {
             let mut out = Vec::with_capacity(self.w(w).len() * 2);
             for &x in self.w(w) {
-                let b = x.to_bits();
-                let rounded = (b.wrapping_add(0x7FFF + ((b >> 16) & 1)) >> 16) as u16;
+                let rounded = (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16;
                 out.extend_from_slice(&rounded.to_le_bytes());
             }
             out

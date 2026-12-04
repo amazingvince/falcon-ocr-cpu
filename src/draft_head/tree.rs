@@ -513,8 +513,9 @@ impl DraftHead {
             if trees[p].len <= 1 || !expected_accepted[p].is_finite() || expected_accepted[p] < confidences[p] {
                 trees[p].clear();
             }
-            if attempted[p] && !budget_starved[p] {
-                update_backoff(st, trees[p].drafted() > 0);
+            let usable = trees[p].drafted() > 0;
+            if attempted[p] && (usable || !budget_starved[p]) {
+                update_backoff(st, usable);
             }
         }
         expand_res

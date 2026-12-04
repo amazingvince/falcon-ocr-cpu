@@ -344,6 +344,142 @@ fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
     assert_eq!(plain.token_ids, fixture.token_ids, "w4 repacked non-speculative parity");
 }
 
+/// Reconstructs a `falcon-ocr-w4g32-asym-v2` overlay from the published W4
+/// kernel-ready file, runs direct `--w4-artifact` inference against the FP32
+/// checkpoint, packs to a new W4 file, reloads, and verifies identical
+/// `tensors_sha256`, `MemoryReport` scan bytes, output tokens, stop reason, and
+/// `--resume` metadata on `754444afd4659b07`.
+#[test]
+#[ignore = "needs artifacts/model, artifacts/packed/falcon-ocr-v1.5-int4-qat-g32.safetensors, and corpus v3"]
+fn w4_direct_overlay_pack_and_reload_produce_identical_tokens() {
+    use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+
+    let published_path = Path::new(PACKED_DIR).join(Mode::W4.packed_file_name().unwrap());
+    let published_bytes = std::fs::read(&published_path).unwrap();
+    let st = SafeTensors::deserialize(&published_bytes).unwrap();
+    let pub_meta = safetensors_metadata(&published_path);
+
+    let mut owned_tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in st.names() {
+        let t = st.tensor(name).unwrap();
+        if name == "img_projector.weight"
+            || name == "norm.weight"
+            || (name.starts_with("layers.") && name.ends_with(".attention.sinks"))
+        {
+            owned_tensors.push(((*name).to_owned(), t.dtype(), t.shape().to_vec(), t.data().to_vec()));
+        } else if let Some(prefix) = name.strip_suffix(".__qweight") {
+            owned_tensors.push((
+                format!("{prefix}.qweight"),
+                Dtype::U8,
+                t.shape().to_vec(),
+                t.data().to_vec(),
+            ));
+            let sz = st.tensor(&format!("{prefix}.__sz")).unwrap();
+            let mut scales = Vec::with_capacity(sz.data().len() / 2);
+            let mut zeros = Vec::with_capacity(sz.data().len() / 2);
+            for word in sz.data().chunks_exact(4) {
+                scales.extend_from_slice(&word[0..2]);
+                zeros.extend_from_slice(&word[2..4]);
+            }
+            owned_tensors.push((format!("{prefix}.scales"), Dtype::BF16, sz.shape().to_vec(), scales));
+            owned_tensors.push((format!("{prefix}.zeros"), Dtype::BF16, sz.shape().to_vec(), zeros));
+        } else if let Some(prefix) = name.strip_suffix(".__codes")
+            && prefix.starts_with("layers.")
+        {
+            owned_tensors.push((
+                format!("{prefix}.w8_codes"),
+                Dtype::I8,
+                t.shape().to_vec(),
+                t.data().to_vec(),
+            ));
+            let sc = st.tensor(&format!("{prefix}.__scales")).unwrap();
+            owned_tensors.push((
+                format!("{prefix}.w8_scales"),
+                Dtype::F32,
+                sc.shape().to_vec(),
+                sc.data().to_vec(),
+            ));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let overlay_path = dir.path().join("reconstructed-v2-overlay.safetensors");
+    let mut ov_meta = std::collections::HashMap::from([
+        ("format".to_owned(), "falcon-ocr-w4g32-asym-v2".to_owned()),
+        (
+            "source_sha256".to_owned(),
+            pub_meta["source_sha256"].as_str().unwrap().to_owned(),
+        ),
+    ]);
+    if let Some(kv) = pub_meta.get("kv_q8_layers").and_then(|v| v.as_str()) {
+        ov_meta.insert("kv_q8_layers".to_owned(), kv.to_owned());
+    }
+    let views: Vec<_> = owned_tensors
+        .iter()
+        .map(|(n, dt, sh, d)| (n.clone(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, Some(ov_meta), &overlay_path).unwrap();
+
+    let direct_plan = resolve_weights(&ModelRequest {
+        model_dir: Path::new(MODEL_DIR),
+        mode: Some(Mode::W4),
+        w4_artifact: Some(&overlay_path),
+        ..ModelRequest::default()
+    })
+    .unwrap();
+    let direct = Arc::new(load_model(&direct_plan, true).unwrap());
+
+    let repacked_path = dir.path().join("repacked-w4.safetensors");
+    direct.write_packed(&repacked_path).unwrap();
+    let repacked_meta = safetensors_metadata(&repacked_path);
+    assert_eq!(
+        repacked_meta["tensors_sha256"], pub_meta["tensors_sha256"],
+        "packing reconstructed v2 overlay must reproduce published tensors_sha256"
+    );
+
+    let reloaded = Arc::new(Model::load_packed(&repacked_path, true).unwrap());
+    let rep_direct = direct.memory_report();
+    let rep_packed = reloaded.memory_report();
+    assert_eq!(
+        rep_packed.source_mapping_bytes,
+        std::fs::metadata(&repacked_path).unwrap().len() as usize
+    );
+    assert_eq!(rep_packed.quantized_weight_payload_bytes, 118_849_536);
+    assert_eq!(
+        rep_packed.logical_decode_weight_scan_bytes,
+        118_849_536 + 65_536 * 768 * 4
+    );
+    assert_eq!(
+        rep_direct.logical_decode_weight_scan_bytes,
+        rep_packed.logical_decode_weight_scan_bytes
+    );
+
+    let cfg = RunnerConfig {
+        decode_threads: DecodeThreads::Fixed(8),
+        speculation: None,
+        ..RunnerConfig::default()
+    };
+    let page = "artifacts/corpus/v3/754444afd4659b07/canonical-rgb.png";
+    let gen_opts = GenerationOptions {
+        max_dimension: 512,
+        ..options(384)
+    };
+    let direct_runner = runner(direct, MODEL_DIR, cfg.clone());
+    let packed_runner = runner(reloaded, MODEL_DIR, cfg);
+    assert_eq!(
+        direct_runner.resolved().weights_sha256,
+        packed_runner.resolved().weights_sha256
+    );
+    assert_eq!(
+        direct_runner.resolved().overlay_sha256,
+        packed_runner.resolved().overlay_sha256
+    );
+    let direct_res = direct_runner.recognize_file(page, &gen_opts).unwrap();
+    let packed_res = packed_runner.recognize_file(page, &gen_opts).unwrap();
+    assert_eq!(direct_res.token_ids, packed_res.token_ids);
+    assert_eq!(direct_res.finish_reason, packed_res.finish_reason);
+}
+
 /// HILLCLIMB T12: a kernel-ready file holds what the checkpoint loader
 /// computes. The gate compares selected metadata fields and generated tokens
 /// with the published files, not metadata key order or whole-file bytes.
