@@ -55,21 +55,35 @@ type ExpSum = fn(&[f32], f32) -> f32;
 fn exp_sum_kernel(simd: Simd) -> ExpSum {
     match simd.resolved() {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: `simd.resolved() == Simd::Avx2` guarantees `avx2` and `fma`.
         Simd::Avx2 => |x, shift| unsafe { exp_sum_avx2(x, shift) },
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on `aarch64`.
         Simd::Neon => |x, shift| unsafe { exp_sum::<crate::simd::Neon>(x, shift) },
+        // SAFETY: `Portable` requires no target features.
         _ => |x, shift| unsafe { exp_sum::<crate::simd::Portable>(x, shift) },
     }
 }
 
+/// AVX2/FMA wrapper for [`exp_sum`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_sum_avx2(x: &[f32], shift: f32) -> f32 {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { exp_sum::<crate::simd::Avx2Fast>(x, shift) }
 }
 
+/// Sums `exp(v - shift)` across `x` using `S::exp_fast` in 8-wide chunks.
+///
+/// # Safety
+/// The caller must enable the target features required by `S`.
 #[inline(always)]
 unsafe fn exp_sum<S: crate::simd::Simd>(x: &[f32], shift: f32) -> f32 {
+    // SAFETY: the caller enabled `S`'s target features, and `chunks_exact(8)`
+    // guarantees every `chunk.as_ptr()` points to 8 valid `f32`s.
     unsafe {
         let s = S::splat(shift);
         let mut acc = S::zero();
@@ -206,6 +220,8 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
                     &src[row * KV_WIDTH + g * HEAD_DIM..][..HEAD_DIM]
                 };
                 for h in [2 * g, 2 * g + 1] {
+                    // SAFETY: each KV group `g` owns heads `2 * g` and `2 * g + 1`, so
+                    // score and output slices are disjoint across tasks.
                     let (s, o) = unsafe { (scores.slice(h * total, total), out.slice(h * HEAD_DIM, HEAD_DIM)) };
                     let qh = &q[h * HEAD_DIM..(h + 1) * HEAD_DIM];
                     let mut max = f32::NEG_INFINITY;
@@ -239,6 +255,7 @@ pub(super) fn attend(st: &mut DraftState, bases: usize, simd: Simd) {
                     chain_values,
                     group: g,
                 };
+                // SAFETY: each task `g` owns heads `2 * g` and `2 * g + 1` disjointly.
                 let (s, o) = unsafe {
                     (
                         scores.slice(2 * g * total, 2 * total),
@@ -292,6 +309,7 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
         match &st.kv {
             Kv::F32 { keys, values } => {
                 for h in [2 * g, 2 * g + 1] {
+                    // SAFETY: each `(p, g)` task owns page `p`'s heads `2 * g` and `2 * g + 1` disjointly.
                     let (s, o) = unsafe {
                         (
                             scores.slice(sc_base + h * n, n),
@@ -329,6 +347,8 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
                     chain_values: &[],
                     group: g,
                 };
+                // SAFETY: each `(p, g)` task owns a disjoint `(2 * n)` score slice and
+                // `(2 * HEAD_DIM)` output slice for page `p`, group `g`.
                 let (s, o) = unsafe {
                     (
                         scores.slice(sc_base + 2 * g * n, 2 * n),
@@ -357,21 +377,35 @@ type GroupKernel = fn(&GroupJob<'_>, &mut [f32], &mut [f32]);
 fn q8_group_kernel(simd: Simd) -> GroupKernel {
     match simd.resolved() {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: `simd.resolved() == Simd::Avx2` guarantees `avx2` and `fma`.
         Simd::Avx2 => |job, s, o| unsafe { group_q8_avx2(job, s, o) },
         #[cfg(target_arch = "aarch64")]
+        // SAFETY: NEON is baseline on `aarch64`.
         Simd::Neon => |job, s, o| unsafe { group_q8::<crate::simd::Neon>(job, s, o) },
+        // SAFETY: `Portable` requires no target features.
         _ => |job, s, o| unsafe { group_q8::<crate::simd::Portable>(job, s, o) },
     }
 }
 
+/// AVX2/FMA wrapper for [`group_q8`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn group_q8_avx2(job: &GroupJob<'_>, scores: &mut [f32], out: &mut [f32]) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { group_q8::<crate::simd::Avx2Fast>(job, scores, out) }
 }
 
+/// Computes `dot64` of `q0` and `q1` with one key row loaded by `key`.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and `q0`/`q1` must each point
+/// to `HEAD_DIM` valid `f32`s.
 #[inline(always)]
 unsafe fn dot2<S: crate::simd::Simd>(q0: *const f32, q1: *const f32, key: impl Fn(usize) -> S::V) -> (f32, f32) {
+    // SAFETY: `c + 8 <= HEAD_DIM` for every iteration, and `S` is enabled.
     unsafe {
         let (mut a0, mut a1) = (S::zero(), S::zero());
         for c in (0..HEAD_DIM).step_by(8) {
@@ -383,6 +417,10 @@ unsafe fn dot2<S: crate::simd::Simd>(q0: *const f32, q1: *const f32, key: impl F
     }
 }
 
+/// Accumulates `p0 * value` and `p1 * value` into both heads' 64-wide accumulators.
+///
+/// # Safety
+/// The caller must enable `S`'s target features.
 #[inline(always)]
 unsafe fn pv2<S: crate::simd::Simd>(
     o: &mut [[S::V; HEAD_DIM / 8]; 2],
@@ -390,6 +428,7 @@ unsafe fn pv2<S: crate::simd::Simd>(
     p1: f32,
     value: impl Fn(usize) -> S::V,
 ) {
+    // SAFETY: `S` is enabled by the caller; `8 * c < HEAD_DIM` for every chunk.
     unsafe {
         let (p0, p1) = (S::splat(p0), S::splat(p1));
         let [o0, o1] = o;
@@ -401,6 +440,10 @@ unsafe fn pv2<S: crate::simd::Simd>(
     }
 }
 
+/// Evaluates GQA pair attention for one `Q8` KV group and optional FP32 chain rows.
+///
+/// # Safety
+/// The caller must enable `S`'s target features.
 #[inline(always)]
 unsafe fn group_q8<S: crate::simd::Simd>(job: &GroupJob<'_>, scores: &mut [f32], out: &mut [f32]) {
     let bases = job.key_scales.len();
@@ -412,6 +455,8 @@ unsafe fn group_q8<S: crate::simd::Simd>(job: &GroupJob<'_>, scores: &mut [f32],
     assert!(chain == 0 || (job.group + 1) * HEAD_DIM <= KV_WIDTH);
     let scale = (HEAD_DIM as f32).sqrt().recip();
     let (s0, s1) = scores.split_at_mut(n);
+    // SAFETY: the assertions above establish all slice lengths for `q`, `keys`,
+    // `values`, `chain_keys`, `chain_values`, and `out`; `S` is enabled by the caller.
     unsafe {
         let (q0, q1) = (job.q.as_ptr(), job.q.as_ptr().add(HEAD_DIM));
         for t in 0..bases {

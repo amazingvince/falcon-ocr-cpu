@@ -1299,35 +1299,73 @@ fn all_neg_infinity_sinks_and_zero_keys_never_produce_nan() {
     let qdim = c.query_dim();
     let p = 16;
     let v = vec![1.0_f32; p * c.kv_dim()];
-    // Positive queries against positive keys when sinks = -inf still stay finite,
-    // and `-inf` sinks with huge negative scores (`q·k = -1e6`, `exp(-1e6) == 0`,
-    // `sink = -inf`) exercise `denominator == 0.0` + `new_max == -inf` without NaN.
-    let mut k_neg = vec![0.0_f32; p * qdim];
-    for x in &mut k_neg {
-        *x = -1000.0;
-    }
-    let q_pos = vec![1000.0_f32; 2 * qdim];
-    let sinks = vec![f32::NEG_INFINITY; c.n_heads];
-    for fast_exp in [false, true] {
-        let mut cache = SplitPrefix::seal(&k_neg, &v, p, p + 2, &c, F32_PLAIN, None)
-            .unwrap()
-            .with_fast_exp(fast_exp);
-        let tk = vec![-1000.0_f32; 2 * c.kv_dim()];
-        let tv = vec![1.0_f32; 2 * c.kv_dim()];
-        push_rows(&mut cache, &c, &tk, &tv);
-        for isa in backends() {
-            let mut out1 = vec![f32::NAN; qdim];
-            cache.attention_decode(&q_pos[..qdim], p + 2, &sinks, &mut out1, isa);
-            assert!(out1.iter().all(|x| x.is_finite()), "single fast_exp={fast_exp} {isa:?}");
-            let mut out2 = vec![f32::NAN; 2 * qdim];
-            cache.attention_decode_rows(&q_pos, 2, &sinks, &mut out2, isa);
-            assert!(out2.iter().all(|x| x.is_finite()), "rows fast_exp={fast_exp} {isa:?}");
-            let mut out_tree = vec![f32::NAN; 2 * qdim];
-            cache.attention_decode_tree(&q_pos, 2, &[0b01, 0b11], &sinks, &mut out_tree, isa);
-            assert!(
-                out_tree.iter().all(|x| x.is_finite()),
-                "tree fast_exp={fast_exp} {isa:?}"
-            );
+    let tv = vec![1.0_f32; 2 * c.kv_dim()];
+    // Finite negative scores (`-1e6`, testing underflowed `exp` against `-inf`
+    // sinks) and overflowed dot products (`1e25 * -1e25 == -inf`, testing true
+    // `new_max == -inf` + `denominator == 0.0` agreement with `CompactKv`).
+    for (mag, expect_zero) in [(1000.0_f32, false), (1.0e25_f32, true)] {
+        let k_neg = vec![-mag; p * qdim];
+        let tk = vec![-mag; 2 * c.kv_dim()];
+        let q_pos = vec![mag; 2 * qdim];
+        for sink_val in [f32::NEG_INFINITY, 0.5_f32] {
+            let sinks = vec![sink_val; c.n_heads];
+            for fast_exp in [false, true] {
+                let mut cache = SplitPrefix::seal(&k_neg, &v, p, p + 2, &c, F32_PLAIN, None)
+                    .unwrap()
+                    .with_fast_exp(fast_exp);
+                push_rows(&mut cache, &c, &tk, &tv);
+                for isa in backends() {
+                    let mut out1 = vec![f32::NAN; qdim];
+                    cache.attention_decode(&q_pos[..qdim], p + 2, &sinks, &mut out1, isa);
+                    assert!(
+                        out1.iter().all(|x| x.is_finite()),
+                        "single mag={mag:e} sink={sink_val} fast_exp={fast_exp} {isa:?}"
+                    );
+                    if expect_zero {
+                        let want = compact_reference(&c, &q_pos[..qdim], &k_neg, &v, &tk, &tv, p, &sinks, isa);
+                        for (a, b) in out1.iter().zip(&want) {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "compact parity on -inf logits sink={sink_val} fast_exp={fast_exp} {isa:?}"
+                            );
+                            assert_eq!(a.to_bits(), 0.0_f32.to_bits());
+                        }
+                    }
+                    let mut out2 = vec![f32::NAN; 2 * qdim];
+                    cache.attention_decode_rows(&q_pos, 2, &sinks, &mut out2, isa);
+                    assert!(
+                        out2.iter().all(|x| x.is_finite()),
+                        "rows mag={mag:e} sink={sink_val} fast_exp={fast_exp} {isa:?}"
+                    );
+                    let mut out_tree = vec![f32::NAN; 2 * qdim];
+                    cache.attention_decode_tree(&q_pos, 2, &[0b01, 0b11], &sinks, &mut out_tree, isa);
+                    assert!(
+                        out_tree.iter().all(|x| x.is_finite()),
+                        "tree mag={mag:e} sink={sink_val} fast_exp={fast_exp} {isa:?}"
+                    );
+                    if expect_zero {
+                        assert!(out2.iter().all(|x| x.to_bits() == 0.0_f32.to_bits()));
+                        assert!(out_tree.iter().all(|x| x.to_bits() == 0.0_f32.to_bits()));
+                    }
+                }
+            }
         }
     }
+}
+
+#[test]
+#[should_panic(expected = "invalid tree mask")]
+fn tree_mask_rejects_forward_attending_node() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let qdim = c.query_dim();
+    let p = 8;
+    let (k, v, _) = fixture(&c, p, 1);
+    let mut cache = SplitPrefix::seal(&k, &v, p, p + 2, &c, F32_PLAIN, None).unwrap();
+    push_rows(&mut cache, &c, &vec![0.1; 2 * c.kv_dim()], &vec![0.2; 2 * c.kv_dim()]);
+    let q = vec![0.1_f32; 2 * qdim];
+    let sinks = vec![0.0_f32; c.n_heads];
+    let mut out = vec![0.0_f32; 2 * qdim];
+    // Row 0 cannot attend to future node 1 (`0b11`).
+    cache.attention_decode_tree(&q, 2, &[0b11, 0b11], &sinks, &mut out, Simd::Scalar);
 }

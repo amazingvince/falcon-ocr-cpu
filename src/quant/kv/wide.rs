@@ -24,26 +24,46 @@ pub(super) struct Queries {
     q1: [__m512; 8],
 }
 
+/// Duplicates 8 `f32` values `q[8 * c..8 * c + 8]` across both 256-bit halves of a ZMM.
+///
+/// # Safety
+/// AVX-512F must be enabled, and `8 * c + 8 <= q.len()`.
 #[inline(always)]
 unsafe fn dup_half(q: &[f32], c: usize) -> __m512 {
+    // SAFETY: the caller checked AVX-512F and `8 * c + 8 <= q.len()`.
     unsafe {
         let half = _mm256_castps_pd(_mm256_loadu_ps(q.as_ptr().add(8 * c)));
         _mm512_castpd_ps(_mm512_broadcast_f64x4(half))
     }
 }
 
+/// Adds low and high 128-bit lanes across two ZMM vectors.
+///
+/// # Safety
+/// AVX-512F must be enabled.
 #[inline(always)]
 unsafe fn reduce_halves(x: __m512, y: __m512) -> __m512 {
+    // SAFETY: register-only AVX-512F shuffle and add.
     unsafe { _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(x, y), _mm512_shuffle_f32x4::<0xDD>(x, y)) }
 }
 
+/// Horizontal pair addition across two ZMM vectors within 128-bit lanes.
+///
+/// # Safety
+/// AVX-512F must be enabled.
 #[inline(always)]
 unsafe fn reduce_hadd(x: __m512, y: __m512) -> __m512 {
+    // SAFETY: register-only AVX-512F shuffle and add.
     unsafe { _mm512_add_ps(_mm512_shuffle_ps::<0xDD>(x, y), _mm512_shuffle_ps::<0x88>(x, y)) }
 }
 
+/// Reduces four ZMM dot accumulators down to one ZMM of 4-lane partial sums.
+///
+/// # Safety
+/// AVX-512F must be enabled.
 #[inline(always)]
 unsafe fn reduce_pairs(t: [__m512; 4]) -> __m512 {
+    // SAFETY: AVX-512F is enabled by the caller.
     unsafe { reduce_hadd(reduce_halves(t[0], t[1]), reduce_halves(t[2], t[3])) }
 }
 
@@ -224,6 +244,8 @@ pub(super) unsafe fn pv_pair(
     debug_assert_eq!(p_a[1].len(), len);
     debug_assert_eq!(p_b[0].len(), len);
     debug_assert_eq!(p_b[1].len(), len);
+    // SAFETY: all four output slices hold 64 values, all four probability slices
+    // have length `len`, and `values` holds `len` rows of 64 values.
     unsafe {
         let mut a0 = [_mm512_setzero_ps(); 4];
         let mut a1 = [_mm512_setzero_ps(); 4];

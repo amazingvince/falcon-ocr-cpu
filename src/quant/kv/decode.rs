@@ -18,8 +18,16 @@ pub(super) trait PairKernel {
     /// Runs the kernel on the prefix and tail records.
     ///
     /// # Safety
-    /// The native vector ISA must be available, and all spans must fit the
-    /// stores and contain two 64-element queries.
+    /// - The native vector ISA (and `avx512f` + `avx512vl` when `wide` is `true`)
+    ///   must be available on the calling CPU.
+    /// - Every span must fit inside `store` (below `prefix_len`) and `tail`
+    ///   (at or above `prefix_len`, including any mapped tree-tail ancestors)
+    ///   and carry two 64-element queries (`q0`, `q1`).
+    /// - For multi-row kernels (`RowsKernel`, `TreeTailKernel`), `spans.len()`
+    ///   must lie in `1..=MAX_ROWS` with `parts.len() == spans.len()`; for
+    ///   `RowsKernel`, all spans must share `group`, `prefix_len`, and
+    ///   `tail_base`, and all non-empty (`start < end`) spans must start at the
+    ///   same position.
     unsafe fn run<R: RecordStore, T: RecordStore>(&mut self, store: &R, tail: &T);
 }
 
@@ -33,6 +41,8 @@ pub(super) struct RowsKernel<'a, 'b> {
 impl PairKernel for RowsKernel<'_, '_> {
     #[inline(always)]
     unsafe fn run<R: RecordStore, T: RecordStore>(&mut self, store: &R, tail: &T) {
+        // SAFETY: `PairKernel::run`'s caller verified the vector ISA (including
+        // `avx512f` + `avx512vl` when `self.wide`) and all `RowsKernel` span invariants.
         unsafe {
             #[cfg(target_arch = "x86_64")]
             if self.wide {
@@ -65,6 +75,8 @@ impl PairKernel for TreeTailKernel<'_, '_> {
     #[inline(always)]
     unsafe fn run<R: RecordStore, T: RecordStore>(&mut self, store: &R, tail: &T) {
         for (tree, part) in self.trees.iter().zip(self.parts.iter_mut()) {
+            // SAFETY: `PairKernel::run`'s caller verified the vector ISA and
+            // that every `tree` span and mapped ancestor lies within `store` and `tail`.
             unsafe {
                 pair_tree_tail_entry(store, tail, tree, part, self.fast_exp, self.wide);
             }
@@ -148,6 +160,7 @@ pub(super) trait RecordStore {
     /// `record` and `offset..offset + 32` must be in bounds of the store.
     #[inline(always)]
     unsafe fn load32<S: Isa>(&self, record: usize, offset: usize) -> [S::V; 4] {
+        // SAFETY: `offset..offset + 32` is in bounds and `S` is enabled by the caller.
         unsafe {
             [
                 self.load8::<S>(record, offset),
@@ -180,6 +193,7 @@ impl<const W: usize> RecordStore for F32Rec<'_, W> {
     #[inline(always)]
     unsafe fn load8<S: Isa>(&self, record: usize, offset: usize) -> S::V {
         debug_assert!((record + 1) * W <= self.0.len());
+        // SAFETY: `record * W + offset + 8 <= self.0.len()` and `S` is enabled.
         unsafe { S::load(self.0.as_ptr().add(record * W + offset)) }
     }
     #[cfg(target_arch = "x86_64")]
@@ -187,6 +201,7 @@ impl<const W: usize> RecordStore for F32Rec<'_, W> {
     unsafe fn load32_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
         debug_assert!((record + 1) * W <= self.0.len());
+        // SAFETY: `record * W + offset + 32 <= self.0.len()` and `avx512f` is enabled.
         unsafe {
             let p = self.0.as_ptr().add(record * W + offset);
             [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))]
@@ -209,6 +224,8 @@ macro_rules! scaled_records {
             unsafe fn load8<S: Isa>(&self, record: usize, offset: usize) -> S::V {
                 let at = record * W + offset;
                 debug_assert!((record + 1) * W <= self.codes.len());
+                // SAFETY: `at + 8 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+                // and `S` is enabled by the caller.
                 unsafe {
                     S::mul(
                         S::$load(self.codes.as_ptr().add(at)),
@@ -221,6 +238,8 @@ macro_rules! scaled_records {
             unsafe fn load32<S: Isa>(&self, record: usize, offset: usize) -> [S::V; 4] {
                 let at = record * W + offset;
                 debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= self.codes.len());
+                // SAFETY: `at + 32 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+                // and `S` is enabled by the caller.
                 unsafe {
                     let scale = S::splat(bf16_f32(*self.scales.get_unchecked(at / 32)));
                     let codes = self.codes.as_ptr().add(at);
@@ -240,6 +259,8 @@ macro_rules! scaled_records {
                 use std::arch::x86_64::*;
                 let at = record * W + offset;
                 debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= self.codes.len());
+                // SAFETY: `at + 32 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+                // and `avx512f` is enabled by the caller.
                 unsafe {
                     let scale = _mm512_set1_ps(bf16_f32(*self.scales.get_unchecked(at / 32)));
                     let codes = self.codes.as_ptr().add(at);
@@ -268,6 +289,8 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
     unsafe fn load8<S: Isa>(&self, record: usize, offset: usize) -> S::V {
         let at = record * W + offset;
         debug_assert!(at.is_multiple_of(8) && (record + 1) * W <= 2 * self.codes.len());
+        // SAFETY: `at / 2 + 4 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+        // and `S` is enabled by the caller.
         unsafe {
             let bytes = self.codes.as_ptr().add(at / 2).cast::<[u8; 4]>().read_unaligned();
             let codes: [i8; 8] = std::array::from_fn(|i| nibble(bytes[i / 2], i % 2));
@@ -281,6 +304,8 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
     unsafe fn load32<S: Isa>(&self, record: usize, offset: usize) -> [S::V; 4] {
         let at = record * W + offset;
         debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= 2 * self.codes.len());
+        // SAFETY: `at / 2 + 16 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+        // and `S` is enabled by the caller.
         unsafe {
             let bytes = self.codes.as_ptr().add(at / 2).cast::<[u8; 16]>().read_unaligned();
             let mut codes = [0_i8; 32];
@@ -303,6 +328,8 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
         use std::arch::x86_64::*;
         let at = record * W + offset;
         debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= 2 * self.codes.len());
+        // SAFETY: `at / 2 + 16 <= self.codes.len()`, `at / 32 < self.scales.len()`,
+        // and `avx512f` (with SSE2 128-bit integer ops) is enabled by the caller.
         unsafe {
             let raw = _mm_loadu_si128(self.codes.as_ptr().add(at / 2).cast());
             let hi_mask = _mm_set1_epi8(0xF0_u8 as i8);
@@ -319,8 +346,13 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
 }
 
 /// `dot64(q, key)` for both heads of a record.
+///
+/// # Safety
+/// `S` must be enabled, `record` and `layout`'s key blocks must fit `store`,
+/// and `q0`/`q1` must each hold at least 64 `f32`s.
 #[inline(always)]
 unsafe fn qk2<S: Isa, R: RecordStore>(store: &R, layout: Layout, record: usize, q0: &[f32], q1: &[f32]) -> (f32, f32) {
+    // SAFETY: `S` is enabled, `record` fits `store`, and `q0`/`q1` hold 64 values.
     unsafe {
         let mut a = [S::zero(); 4];
         let mut b = [S::zero(); 4];
@@ -347,8 +379,12 @@ unsafe fn qk2<S: Isa, R: RecordStore>(store: &R, layout: Layout, record: usize, 
 }
 
 /// `axpy64` into both heads' outputs with one load of each value vector.
+///
+/// # Safety
+/// `S` must be enabled by the caller.
 #[inline(always)]
 unsafe fn pv2<S: Isa>(v: [S::V; 8], p0: f32, p1: f32, o0: &mut [f32; 64], o1: &mut [f32; 64]) {
+    // SAFETY: `S` is enabled and `8 * chunk + 8 <= 64` for every chunk in `0..8`.
     unsafe {
         let f0 = S::splat(p0);
         let f1 = S::splat(p1);
@@ -360,8 +396,13 @@ unsafe fn pv2<S: Isa>(v: [S::V; 8], p0: f32, p1: f32, o0: &mut [f32; 64], o1: &m
     }
 }
 
+/// Loads all 64 value elements of `record` at `layout.value` as eight 8-lane vectors.
+///
+/// # Safety
+/// `S` must be enabled, and `record` and `layout.value..layout.value + 64` must fit `store`.
 #[inline(always)]
 unsafe fn record_value<S: Isa, R: RecordStore>(store: &R, layout: Layout, record: usize) -> [S::V; 8] {
+    // SAFETY: `S` is enabled and both 32-element value halves lie within `record`.
     unsafe {
         let [v0, v1, v2, v3] = store.load32::<S>(record, layout.value);
         let [v4, v5, v6, v7] = store.load32::<S>(record, layout.value + 32);
@@ -372,6 +413,10 @@ unsafe fn record_value<S: Isa, R: RecordStore>(store: &R, layout: Layout, record
 /// Shared 8-lane online-softmax scan over logical positions `span.start..span.end`
 /// mapped through `map_key`: initializes `part` when `!CONT` (`pair`) or
 /// continues an existing `part` when `CONT` (`pair_tree_tail`).
+///
+/// # Safety
+/// `S` must be enabled, every mapped key in `span.start..span.end` must fit
+/// `store` or `tail`, and `span.q0`/`span.q1` must each hold 64 `f32`s.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 unsafe fn pair_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: bool>(
@@ -397,6 +442,8 @@ unsafe fn pair_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: bool>(
     let first_record = span.group * span.prefix_len;
     let tail_record = |key: usize| span.tail_base + (key - span.prefix_len);
     let mut start = span.start;
+    // SAFETY: `S` is enabled, `span.q0`/`span.q1` have 64 elements, and every
+    // `map_key(start + j)` lies within `store` (`< prefix_len`) or `tail` (`>= prefix_len`).
     unsafe {
         while start < span.end {
             let len = (span.end - start).min(TILE);
@@ -449,11 +496,22 @@ unsafe fn pair_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: bool>(
     part.denominator = denominator;
 }
 
+/// Evaluates single-row pair decode attention over `span` using `S`.
+///
+/// # Safety
+/// `S` must be enabled, `span` must fit `store` and `tail`, and `span.q0`/`span.q1`
+/// must each hold 64 `f32`s.
 #[inline(always)]
 unsafe fn pair<S: Isa, R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: forwarded directly to `pair_mapped` with identity key mapping.
     unsafe { pair_mapped::<S, R, T, false>(store, tail, span, part, |k| k) }
 }
 
+/// Evaluates tree-tail continuation attention over `tree` using `S`.
+///
+/// # Safety
+/// `S` must be enabled, `tree` and all mapped `base + ancestors[..]` records
+/// must fit `store` and `tail`, and `tree.span.q0`/`q1` must each hold 64 `f32`s.
 #[inline(always)]
 unsafe fn pair_tree_tail<S: Isa, R: RecordStore, T: RecordStore>(
     store: &R,
@@ -463,6 +521,7 @@ unsafe fn pair_tree_tail<S: Isa, R: RecordStore, T: RecordStore>(
 ) {
     let base = tree.base;
     let ancestors = tree.ancestors;
+    // SAFETY: `S` is enabled and `tree`'s mapped positions fit `store` and `tail`.
     unsafe {
         pair_mapped::<S, R, T, true>(store, tail, &tree.span, part, |logical| {
             if logical < base {
@@ -474,10 +533,16 @@ unsafe fn pair_tree_tail<S: Isa, R: RecordStore, T: RecordStore>(
     }
 }
 
+/// Loads 64 `f32`s from `src` into four AVX-512 `ZMM` vectors.
+///
+/// # Safety
+/// `avx512f` must be enabled, and `src.len() >= 64`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load_vec64_wide(src: &[f32]) -> [std::arch::x86_64::__m512; 4] {
     use std::arch::x86_64::_mm512_loadu_ps;
+    debug_assert!(src.len() >= 64);
+    // SAFETY: `avx512f` is enabled and `src` holds at least 64 `f32`s.
     unsafe {
         [
             _mm512_loadu_ps(src.as_ptr()),
@@ -488,10 +553,15 @@ unsafe fn load_vec64_wide(src: &[f32]) -> [std::arch::x86_64::__m512; 4] {
     }
 }
 
+/// Stores four AVX-512 `ZMM` vectors into a 64-element `f32` array.
+///
+/// # Safety
+/// `avx512f` must be enabled.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn store_vec64_wide(dst: &mut [f32; 64], v: &[std::arch::x86_64::__m512; 4]) {
     use std::arch::x86_64::_mm512_storeu_ps;
+    // SAFETY: `avx512f` is enabled and `16 * c + 16 <= 64` for `c in 0..4`.
     unsafe {
         for (c, &vc) in v.iter().enumerate() {
             _mm512_storeu_ps(dst.as_mut_ptr().add(16 * c), vc);
@@ -499,6 +569,11 @@ unsafe fn store_vec64_wide(dst: &mut [f32; 64], v: &[std::arch::x86_64::__m512; 
     }
 }
 
+/// Loads all 64 value elements of `key` as two pairs of AVX-512 vectors.
+///
+/// # Safety
+/// `avx512f` must be enabled, and `key` must fit `store` (`< prefix_len`) or
+/// `tail` (`>= prefix_len`).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
@@ -509,6 +584,7 @@ unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
     tail_base: usize,
     key: usize,
 ) -> ([std::arch::x86_64::__m512; 2], [std::arch::x86_64::__m512; 2]) {
+    // SAFETY: `avx512f` is enabled and `key` maps to an in-bounds prefix or tail record.
     unsafe {
         if key < prefix_len {
             let rec = first_record + key;
@@ -526,6 +602,10 @@ unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
     }
 }
 
+/// Accumulates `p0 * v` and `p1 * v` into two 64-wide AVX-512 output accumulators.
+///
+/// # Safety
+/// `avx512f` must be enabled.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn pv2_wide(
@@ -537,6 +617,7 @@ unsafe fn pv2_wide(
     p1: f32,
 ) {
     use std::arch::x86_64::*;
+    // SAFETY: register-only AVX-512F FMA arithmetic.
     unsafe {
         let f0 = _mm512_set1_ps(p0);
         let f1 = _mm512_set1_ps(p1);
@@ -547,10 +628,16 @@ unsafe fn pv2_wide(
     }
 }
 
+/// Reduces two 16-lane AVX-512 partial dot vectors in the exact tree order of
+/// four 8-lane `Avx2` accumulators (`(a0 + a1) + (a2 + a3)`).
+///
+/// # Safety
+/// `avx2` and `avx512f` must be enabled.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn reduce_pair_wide(x: std::arch::x86_64::__m512, y: std::arch::x86_64::__m512) -> f32 {
     use std::arch::x86_64::*;
+    // SAFETY: register-only AVX2 + AVX-512F reduction.
     unsafe {
         let x_lo = _mm512_castps512_ps256(x);
         let x_hi = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(x)));
@@ -561,6 +648,10 @@ unsafe fn reduce_pair_wide(x: std::arch::x86_64::__m512, y: std::arch::x86_64::_
 }
 
 /// 16-lane AVX-512F `qk2`.
+///
+/// # Safety
+/// `avx2` and `avx512f` must be enabled, and `record` and `layout`'s key blocks
+/// must fit `store`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn qk2_wide<R: RecordStore>(
@@ -571,6 +662,7 @@ unsafe fn qk2_wide<R: RecordStore>(
     q1: &[std::arch::x86_64::__m512; 4],
 ) -> (f32, f32) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx2` + `avx512f` are enabled and `record` is in bounds of `store`.
     unsafe {
         let zero = _mm512_setzero_ps();
         let [t0, t1] = store.load32_wide(record, layout.temporal);
@@ -592,9 +684,14 @@ unsafe fn qk2_wide<R: RecordStore>(
     }
 }
 
-/// Shared 16-lane AVX-512F online-softmax scan unifying [`pair_wide_impl`]
-/// (`!CONT`, `identity_limit == usize::MAX`) and [`pair_tree_tail_wide_impl`]
+/// Shared 16-lane AVX-512F online-softmax scan unifying `pair_wide`
+/// (`!CONT`, `identity_limit == usize::MAX`) and `pair_tree_tail_wide`
 /// (`CONT`, `identity_limit == tree.base`).
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` (plus `S`) must be enabled, every
+/// mapped key in `span.start..span.end` must fit `store` or `tail`, and
+/// `span.q0`/`span.q1` must each hold 64 `f32`s.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
@@ -620,6 +717,8 @@ unsafe fn pair_wide_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: b
     let first_record = span.group * span.prefix_len;
     let tail_record = |key: usize| span.tail_base + (key - span.prefix_len);
     let mut start = span.start;
+    // SAFETY: `avx2`, `fma`, `avx512f`, `avx512vl`, and `S` are enabled, queries
+    // hold 64 floats, and every mapped key lies within `store` or `tail`.
     unsafe {
         let q0 = load_vec64_wide(span.q0);
         let q1 = load_vec64_wide(span.q1);
@@ -708,34 +807,64 @@ unsafe fn pair_wide_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: b
     part.denominator = denominator;
 }
 
+/// AVX-512F + VL single-row pair decode attention with exact `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and `span` must fit `store`/`tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_wide<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: target features are enabled on this function and `span` was validated by the caller.
     unsafe { pair_wide_mapped::<crate::simd::Avx2, R, T, false>(store, tail, span, part, usize::MAX, |k| k) }
 }
 
+/// AVX-512F + VL single-row pair decode attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and `span` must fit `store`/`tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_wide_fast<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: target features are enabled on this function and `span` was validated by the caller.
     unsafe { pair_wide_mapped::<crate::simd::Avx2Fast, R, T, false>(store, tail, span, part, usize::MAX, |k| k) }
 }
 
+/// Native 8-lane single-row pair decode attention with exact `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and `span` must fit `store`/`tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_native<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair::<crate::simd::Avx2, R, T>(store, tail, span, part) }
 }
+/// Native 8-lane single-row pair decode attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and `span` must fit `store`/`tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_native_fast<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair::<crate::simd::Avx2Fast, R, T>(store, tail, span, part) }
 }
+/// NEON single-row pair decode attention.
+///
+/// # Safety
+/// `span` must fit `store` and `tail` with two 64-element queries.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_native<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: NEON is baseline on `aarch64` and `span` was validated by the caller.
     unsafe { pair::<crate::simd::Neon, R, T>(store, tail, span, part) }
 }
+/// NEON single-row pair decode attention (`Neon` always uses polynomial `exp`).
+///
+/// # Safety
+/// `span` must fit `store` and `tail` with two 64-element queries.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_native_fast<R: RecordStore, T: RecordStore>(store: &R, tail: &T, span: &Span<'_>, part: &mut Partial) {
+    // SAFETY: forwarded to `pair_native`.
     unsafe { pair_native(store, tail, span, part) }
 }
 
@@ -755,6 +884,7 @@ pub(super) unsafe fn pair_entry<R: RecordStore, T: RecordStore>(
     fast_exp: bool,
     wide: bool,
 ) {
+    // SAFETY: `pair_entry`'s caller verified the vector ISA and `span` bounds.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         if wide {
@@ -789,6 +919,12 @@ fn key_slot<const WIDE: bool>(j: usize) -> (usize, usize) {
     (j * KEY_ROW, 8)
 }
 
+/// Interleaves one 32-element key block of `rec0` and `rec1` into the paired
+/// AVX-512 sub-tile buffer at `dst + 16 * chunk_base`.
+///
+/// # Safety
+/// `avx512f` must be enabled, `rec0`/`rec1` and `offset..offset + 32` must fit
+/// `store`, and `dst` must hold at least `16 * (chunk_base + 4)` floats.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn store_paired_block_wide<R: RecordStore>(
@@ -800,6 +936,7 @@ unsafe fn store_paired_block_wide<R: RecordStore>(
     chunk_base: usize,
 ) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx512f` is enabled, `rec0`/`rec1` fit `store`, and `dst` has room for 64 floats.
     unsafe {
         let [a0, a1] = store.load32_wide(rec0, offset);
         let [b0, b1] = store.load32_wide(rec1, offset);
@@ -814,10 +951,17 @@ unsafe fn store_paired_block_wide<R: RecordStore>(
     }
 }
 
+/// Decodes and interleaves all three 32-element key halves of `rec0` and `rec1`
+/// into `2 * KEY_ROW` floats at `dst`.
+///
+/// # Safety
+/// `avx512f` must be enabled, `rec0`/`rec1` must fit `store`, and `dst` must
+/// hold at least `2 * KEY_ROW` (`192`) floats.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn decode_key_pair_wide<R: RecordStore>(store: &R, layout: Layout, rec0: usize, rec1: usize, dst: *mut f32) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx512f` is enabled, `rec0`/`rec1` fit `store`, and `16 * 12 == 2 * KEY_ROW`.
     unsafe {
         store_paired_block_wide(store, rec0, rec1, layout.temporal, dst, 0);
         store_paired_block_wide(store, rec0, rec1, layout.spatial[0], dst, 4);
@@ -831,8 +975,13 @@ unsafe fn decode_key_pair_wide<R: RecordStore>(store: &R, layout: Layout, rec0: 
     }
 }
 
+/// Decodes the temporal and both spatial key halves of `record` into `dst` at `stride`.
+///
+/// # Safety
+/// `S` must be enabled, `record` must fit `store`, and `dst + stride * 11 + 8` must be valid.
 #[inline(always)]
 unsafe fn decode_key<S: Isa, R: RecordStore>(store: &R, layout: Layout, record: usize, dst: *mut f32, stride: usize) {
+    // SAFETY: `S` is enabled, `record` fits `store`, and all 12 8-float slots fit `dst`.
     unsafe {
         let t = store.load32::<S>(record, layout.temporal);
         let s0 = store.load32::<S>(record, layout.spatial[0]);
@@ -849,8 +998,14 @@ unsafe fn decode_key<S: Isa, R: RecordStore>(store: &R, layout: Layout, record: 
     }
 }
 
+/// `qk2` against one decoded `KEY_ROW`-element key at `key`.
+///
+/// # Safety
+/// `S` must be enabled, `key` must point to `KEY_ROW` (`96`) floats, and
+/// `q0`/`q1` must each hold at least 64 floats.
 #[inline(always)]
 unsafe fn qk2_decoded<S: Isa>(key: *const f32, q0: &[f32], q1: &[f32]) -> (f32, f32) {
+    // SAFETY: `S` is enabled, `key` holds 96 floats, and `q0`/`q1` hold 64 floats.
     unsafe {
         let mut a = [S::zero(); 4];
         let mut b = [S::zero(); 4];
@@ -870,8 +1025,13 @@ unsafe fn qk2_decoded<S: Isa>(key: *const f32, q0: &[f32], q1: &[f32]) -> (f32, 
     }
 }
 
+/// Accumulates one head's PV product over `probabilities.len()` decoded 64-wide values.
+///
+/// # Safety
+/// `S` must be enabled, and `values` must hold `probabilities.len() * 64` floats.
 #[inline(always)]
 unsafe fn pv_decoded<S: Isa>(values: *const f32, probabilities: &[f32], denominator: &mut f32, out: &mut [f32; 64]) {
+    // SAFETY: `S` is enabled, `out` has 64 floats, and `values` has `probabilities.len() * 64` floats.
     unsafe {
         let mut o = [S::zero(); 8];
         for (c, o) in o.iter_mut().enumerate() {
@@ -891,6 +1051,11 @@ unsafe fn pv_decoded<S: Isa>(values: *const f32, probabilities: &[f32], denomina
     }
 }
 
+/// Evaluates `qk2_decoded` for keys `sub..hi` of one row into `logits` and `block_max`.
+///
+/// # Safety
+/// `S` must be enabled, `keys` must hold `(hi - sub) * KEY_ROW` floats, `hi <= TILE`,
+/// and `span.q0`/`span.q1` must each hold 64 floats.
 #[inline(always)]
 unsafe fn qk_row<S: Isa>(
     keys: *const f32,
@@ -901,6 +1066,7 @@ unsafe fn qk_row<S: Isa>(
     block_max: &mut [f32; 2],
 ) {
     let scale = (64_f32).sqrt().recip();
+    // SAFETY: `S` is enabled, `(j - sub) < hi - sub`, and `span.q0`/`q1` hold 64 floats.
     unsafe {
         let [l0, l1] = logits;
         for (j, (l0, l1)) in (sub..hi).zip(l0[sub..hi].iter_mut().zip(&mut l1[sub..hi])) {
@@ -913,6 +1079,11 @@ unsafe fn qk_row<S: Isa>(
     }
 }
 
+/// Evaluates PV over `p[0].len()` decoded values for both heads of one row.
+///
+/// # Safety
+/// `S` (and `avx512f` when `WIDE` is `true`) must be enabled, `p[0].len() == p[1].len()`,
+/// and `values` must hold `p[0].len() * 64` floats.
 #[inline(always)]
 unsafe fn pv_row<S: Isa, const WIDE: bool>(
     values: *const f32,
@@ -920,6 +1091,7 @@ unsafe fn pv_row<S: Isa, const WIDE: bool>(
     denominator: &mut [f32; 2],
     out: &mut [[f32; 64]; 2],
 ) {
+    // SAFETY: `S` (and `avx512f` when `WIDE`) is enabled and `values` holds `p[0].len() * 64` floats.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         if WIDE {
@@ -931,6 +1103,12 @@ unsafe fn pv_row<S: Isa, const WIDE: bool>(
     }
 }
 
+/// Multi-row online-softmax decode attention over `spans` (`1..=MAX_ROWS`),
+/// decoding each `SUB`-key sub-tile once across all active rows.
+///
+/// # Safety
+/// `S` (and `avx512f` + `avx512vl` when `WIDE` is `true`) must be enabled, and
+/// all `RowsKernel` preconditions in [`PairKernel::run`] must hold.
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
 unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
@@ -960,6 +1138,8 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
     let end = spans.iter().map(|s| s.end).max().unwrap_or(start);
     let mut sub_buf = [0.0_f32; SUB * KEY_ROW];
     let scale = (64_f32).sqrt().recip();
+    // SAFETY: `S` (and `avx512f` + `avx512vl` when `WIDE`) is enabled, `sub_buf`
+    // holds `SUB * KEY_ROW` (`>= SUB * 64`) floats, and all spans fit `store` and `tail`.
     unsafe {
         while start < end {
             let mut lens = [0_usize; MAX_ROWS];
@@ -1169,6 +1349,10 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
     }
 }
 
+/// Native 8-lane multi-row decode attention with exact `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and all `RowsKernel` invariants must hold.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
@@ -1177,8 +1361,13 @@ unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair_rows::<crate::simd::Avx2, R, T, false>(store, tail, spans, parts) }
 }
+/// Native 8-lane multi-row decode attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and all `RowsKernel` invariants must hold.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
@@ -1187,10 +1376,15 @@ unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair_rows::<crate::simd::Avx2Fast, R, T, false>(store, tail, spans, parts) }
 }
 
 /// 16-lane AVX-512F `qk2` for two rows simultaneously against one record.
+///
+/// # Safety
+/// `avx2` and `avx512f` must be enabled, and `record` and `layout`'s key blocks
+/// must fit `store`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1398,7 @@ unsafe fn qk2_pair_wide<R: RecordStore>(
     q11: &[std::arch::x86_64::__m512; 4],
 ) -> ((f32, f32), (f32, f32)) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx2` + `avx512f` are enabled and `record` fits `store`.
     unsafe {
         let zero = _mm512_setzero_ps();
         let [t0, t1] = store.load32_wide(record, layout.temporal);
@@ -1241,6 +1436,11 @@ unsafe fn qk2_pair_wide<R: RecordStore>(
 
 /// Dedicated register-resident 2-row AVX-512F decode attention (`spans.len() == 2`,
 /// both spans live and starting together), bitwise identical to [`pair_wide`].
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, `avx512vl`, and `S` must be enabled, `spans` and
+/// `parts` must each have length 2 with both spans non-empty and starting at the
+/// same position, and all records and 64-element queries must be in bounds.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 #[allow(clippy::needless_range_loop)]
@@ -1270,6 +1470,8 @@ unsafe fn pair2_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
     let mut start = first.start;
     let (end0, end1) = (spans[0].end, spans[1].end);
     let end = end0.max(end1);
+    // SAFETY: target features are enabled, both spans' queries hold 64 floats,
+    // and every key in `start..end` lies within `store` or `tail`.
     unsafe {
         let q00 = load_vec64_wide(spans[0].q0);
         let q01 = load_vec64_wide(spans[0].q1);
@@ -1426,6 +1628,10 @@ unsafe fn pair2_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
     }
 }
 
+/// AVX-512F + VL multi-row decode attention with exact `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and all `RowsKernel` invariants must hold.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
@@ -1434,6 +1640,7 @@ unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: target features are enabled and all `RowsKernel` invariants hold.
     unsafe {
         if spans.len() == 2 && spans[0].start < spans[0].end && spans[1].start < spans[1].end {
             pair2_wide_impl::<crate::simd::Avx2, R, T>(store, tail, spans, parts);
@@ -1442,6 +1649,10 @@ unsafe fn pair_rows_wide<R: RecordStore, T: RecordStore>(
         }
     }
 }
+/// AVX-512F + VL multi-row decode attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and all `RowsKernel` invariants must hold.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_rows_wide_fast<R: RecordStore, T: RecordStore>(
@@ -1450,6 +1661,7 @@ unsafe fn pair_rows_wide_fast<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: target features are enabled and all `RowsKernel` invariants hold.
     unsafe {
         if spans.len() == 2 && spans[0].start < spans[0].end && spans[1].start < spans[1].end {
             pair2_wide_impl::<crate::simd::Avx2Fast, R, T>(store, tail, spans, parts);
@@ -1458,6 +1670,10 @@ unsafe fn pair_rows_wide_fast<R: RecordStore, T: RecordStore>(
         }
     }
 }
+/// NEON multi-row decode attention.
+///
+/// # Safety
+/// All `RowsKernel` invariants must hold.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
     store: &R,
@@ -1465,8 +1681,13 @@ unsafe fn pair_rows_native<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: NEON is baseline on `aarch64` and `RowsKernel` invariants hold.
     unsafe { pair_rows::<crate::simd::Neon, R, T, false>(store, tail, spans, parts) }
 }
+/// NEON multi-row decode attention (`Neon` always uses polynomial `exp`).
+///
+/// # Safety
+/// All `RowsKernel` invariants must hold.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
     store: &R,
@@ -1474,9 +1695,14 @@ unsafe fn pair_rows_native_fast<R: RecordStore, T: RecordStore>(
     spans: &[Span<'_>],
     parts: &mut [Partial],
 ) {
+    // SAFETY: forwarded to `pair_rows_native`.
     unsafe { pair_rows_native(store, tail, spans, parts) }
 }
 
+/// Native 8-lane tree-tail continuation attention with exact `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and `tree` must fit `store` and `tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
@@ -1485,9 +1711,14 @@ unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
     tree: &TreeTailSpan<'_>,
     part: &mut Partial,
 ) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair_tree_tail::<crate::simd::Avx2, R, T>(store, tail, tree, part) }
 }
 
+/// Native 8-lane tree-tail continuation attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2` and `fma` must be supported, and `tree` must fit `store` and `tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
@@ -1496,9 +1727,14 @@ unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
     tree: &TreeTailSpan<'_>,
     part: &mut Partial,
 ) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { pair_tree_tail::<crate::simd::Avx2Fast, R, T>(store, tail, tree, part) }
 }
 
+/// AVX-512F + VL tree-tail continuation attention with exact `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and `tree` must fit `store` and `tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_tree_tail_wide<R: RecordStore, T: RecordStore>(
@@ -1509,6 +1745,7 @@ unsafe fn pair_tree_tail_wide<R: RecordStore, T: RecordStore>(
 ) {
     let base = tree.base;
     let anc = tree.ancestors;
+    // SAFETY: target features are enabled and `tree`'s mapped positions fit `store` and `tail`.
     unsafe {
         pair_wide_mapped::<crate::simd::Avx2, R, T, true>(store, tail, &tree.span, part, base, |l| {
             if l < base { l } else { base + anc[l - base] as usize }
@@ -1516,6 +1753,10 @@ unsafe fn pair_tree_tail_wide<R: RecordStore, T: RecordStore>(
     }
 }
 
+/// AVX-512F + VL tree-tail continuation attention with polynomial `exp`.
+///
+/// # Safety
+/// `avx2`, `fma`, `avx512f`, and `avx512vl` must be supported, and `tree` must fit `store` and `tail`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
 unsafe fn pair_tree_tail_wide_fast<R: RecordStore, T: RecordStore>(
@@ -1526,6 +1767,7 @@ unsafe fn pair_tree_tail_wide_fast<R: RecordStore, T: RecordStore>(
 ) {
     let base = tree.base;
     let anc = tree.ancestors;
+    // SAFETY: target features are enabled and `tree`'s mapped positions fit `store` and `tail`.
     unsafe {
         pair_wide_mapped::<crate::simd::Avx2Fast, R, T, true>(store, tail, &tree.span, part, base, |l| {
             if l < base { l } else { base + anc[l - base] as usize }
@@ -1533,6 +1775,10 @@ unsafe fn pair_tree_tail_wide_fast<R: RecordStore, T: RecordStore>(
     }
 }
 
+/// NEON tree-tail continuation attention.
+///
+/// # Safety
+/// `tree` must fit `store` and `tail` with two 64-element queries.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
     store: &R,
@@ -1540,9 +1786,14 @@ unsafe fn pair_tree_tail_native<R: RecordStore, T: RecordStore>(
     tree: &TreeTailSpan<'_>,
     part: &mut Partial,
 ) {
+    // SAFETY: NEON is baseline on `aarch64` and `tree` fits `store` and `tail`.
     unsafe { pair_tree_tail::<crate::simd::Neon, R, T>(store, tail, tree, part) }
 }
 
+/// NEON tree-tail continuation attention (`Neon` always uses polynomial `exp`).
+///
+/// # Safety
+/// `tree` must fit `store` and `tail` with two 64-element queries.
 #[cfg(target_arch = "aarch64")]
 unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
     store: &R,
@@ -1550,6 +1801,7 @@ unsafe fn pair_tree_tail_native_fast<R: RecordStore, T: RecordStore>(
     tree: &TreeTailSpan<'_>,
     part: &mut Partial,
 ) {
+    // SAFETY: forwarded to `pair_tree_tail_native`.
     unsafe { pair_tree_tail_native(store, tail, tree, part) }
 }
 
@@ -1569,6 +1821,7 @@ pub(super) unsafe fn pair_tree_tail_entry<R: RecordStore, T: RecordStore>(
     fast_exp: bool,
     wide: bool,
 ) {
+    // SAFETY: `pair_tree_tail_entry`'s caller verified the vector ISA and `tree` bounds.
     unsafe {
         #[cfg(target_arch = "x86_64")]
         if wide {

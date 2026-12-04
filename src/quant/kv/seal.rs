@@ -1,14 +1,17 @@
-//! Prefix sealing and generated-tail encoding over [`BlockCodec`], dispatched
-//! once per call from cached CPU feature flags and obeying `Simd`.
+//! Prefix sealing and generated-tail encoding over [`BlockCodec`] and
+//! [`SealIsa`], dispatched once per call from cached CPU feature flags and
+//! obeying `Simd`.
 use std::sync::OnceLock;
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+#[cfg(target_arch = "x86_64")]
+use super::codec::{Avx2Seal, Avx512Seal};
 use super::{
     Format, Q8_SCALES, RECORD, RECORD_BLOCKS, Records, SPATIAL, Storage, TAIL_BLOCKS, TAIL_RECORD, TEMPORAL, VALUE,
-    codec::{BlockCodec, Q4Codec, Q8Codec, Q16Codec, each_block},
-    rotation::{self, BLOCK},
+    codec::{BlockCodec, Q4Codec, Q8Codec, Q16Codec, ScalarSeal, SealIsa, each_block},
+    rotation,
 };
 use crate::kernels::Simd;
 
@@ -78,40 +81,13 @@ impl KvIsa {
     }
 }
 
-#[inline]
-fn gather_record_scalar(
-    k: &[f32],
-    v: &[f32],
-    prefix_len: usize,
-    heads: usize,
-    groups: usize,
-    rotated: bool,
-    record: usize,
-    dst: &mut [f32; RECORD],
-) -> Result<()> {
-    let (g, t) = (record / prefix_len, record % prefix_len);
-    let a = (t * heads + 2 * g) * 64;
-    let b = a + 64;
-    ensure!(
-        bytemuck::cast_slice::<f32, u32>(&k[a..a + 32]) == bytemuck::cast_slice::<f32, u32>(&k[b..b + 32]),
-        "temporal keys differ inside GQA pair; refusing illegal sharing"
-    );
-    let value = (t * groups + g) * 64;
-    dst[TEMPORAL..TEMPORAL + 32].copy_from_slice(&k[a..a + 32]);
-    dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k[a + 32..a + 64]);
-    dst[SPATIAL[1]..SPATIAL[1] + 32].copy_from_slice(&k[b + 32..b + 64]);
-    dst[VALUE..VALUE + 64].copy_from_slice(&v[value..value + 64]);
-    ensure!(dst.iter().all(|x| x.is_finite()), "nonfinite or incomplete KV group");
-    if rotated {
-        each_block(dst, &RECORD_BLOCKS, rotation::rotate);
-        ensure!(dst.iter().all(|x| x.is_finite()), "rotated KV group overflows");
-    }
-    Ok(())
-}
-
-#[cfg(target_arch = "x86_64")]
+/// Gathers one `(group, position)` prefix record into `dst`, validating shared
+/// temporal GQA keys and finiteness and optionally rotating every 32-element block.
+///
+/// # Safety
+/// The caller must enable the target features required by `S`.
 #[inline(always)]
-unsafe fn gather_record_avx2(
+unsafe fn gather_record<S: SealIsa>(
     k: &[f32],
     v: &[f32],
     prefix_len: usize,
@@ -121,7 +97,6 @@ unsafe fn gather_record_avx2(
     record: usize,
     dst: &mut [f32; RECORD],
 ) -> Result<()> {
-    use std::arch::x86_64::*;
     let (g, t) = (record / prefix_len, record % prefix_len);
     let a = (t * heads + 2 * g) * 64;
     let b = a + 64;
@@ -134,31 +109,23 @@ unsafe fn gather_record_avx2(
     dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k[a + 32..a + 64]);
     dst[SPATIAL[1]..SPATIAL[1] + 32].copy_from_slice(&k[b + 32..b + 64]);
     dst[VALUE..VALUE + 64].copy_from_slice(&v[value..value + 64]);
-    unsafe {
-        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
-        let inf = _mm256_set1_ps(f32::INFINITY);
-        let mut ok = _mm256_set1_ps(f32::from_bits(u32::MAX));
-        let ptr = dst.as_ptr();
-        for c in 0..(RECORD / 8) {
-            let a = _mm256_castsi256_ps(_mm256_and_si256(
-                _mm256_castps_si256(_mm256_loadu_ps(ptr.add(8 * c))),
-                abs_mask,
-            ));
-            ok = _mm256_and_ps(ok, _mm256_cmp_ps::<_CMP_LT_OQ>(a, inf));
-        }
-        ensure!(_mm256_movemask_ps(ok) == 0xFF, "nonfinite or incomplete KV group");
-        if rotated {
-            let (blocks, _) = dst.as_chunks_mut::<BLOCK>();
-            for (block, &kind) in blocks.iter_mut().zip(&RECORD_BLOCKS) {
-                rotation::rotate_avx2(block, kind);
-            }
-        }
+    // SAFETY: the caller enabled `S`'s target features.
+    ensure!(unsafe { S::all_finite(dst) }, "nonfinite or incomplete KV group");
+    if rotated {
+        // SAFETY: the caller enabled `S`'s target features.
+        unsafe { S::rotate_blocks(dst, &RECORD_BLOCKS) };
+        ensure!(unsafe { S::all_finite(dst) }, "rotated KV group overflows");
     }
     Ok(())
 }
 
+/// Quantizes one parallel chunk of prefix records starting at `base_record`.
+///
+/// # Safety
+/// The caller must enable the target features required by `S`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn seal_chunk_scalar<C: BlockCodec>(
+unsafe fn seal_chunk<S: SealIsa, C: BlockCodec>(
     k: &[f32],
     v: &[f32],
     prefix_len: usize,
@@ -176,19 +143,25 @@ fn seal_chunk_scalar<C: BlockCodec>(
         .enumerate()
     {
         let mut values = [0.0_f32; RECORD];
-        gather_record_scalar(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)?;
+        // SAFETY: the caller enabled `S`'s target features.
+        unsafe { gather_record::<S>(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
         let (val_blocks, _) = values.as_chunks::<32>();
         for ((codes, vals), scale_out) in rec_dst
             .chunks_exact_mut(C::CODE_STRIDE)
             .zip(val_blocks)
             .zip(rec_scales.iter_mut())
         {
-            *scale_out = C::seal_block_scalar(vals, codes)?;
+            // SAFETY: the caller enabled `S`'s target features and `codes.len() == C::CODE_STRIDE`.
+            *scale_out = unsafe { C::seal_block::<S>(vals, codes)? };
         }
     }
     Ok(())
 }
 
+/// AVX2 entry point for [`seal_chunk`].
+///
+/// # Safety
+/// The CPU must support `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -203,26 +176,14 @@ unsafe fn seal_chunk_avx2<C: BlockCodec>(
     dst: &mut [C::Code],
     scales: &mut [u16],
 ) -> Result<()> {
-    let rec_stride = Q8_SCALES * C::CODE_STRIDE;
-    for (i, (rec_dst, rec_scales)) in dst
-        .chunks_exact_mut(rec_stride)
-        .zip(scales.chunks_exact_mut(Q8_SCALES))
-        .enumerate()
-    {
-        let mut values = [0.0_f32; RECORD];
-        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
-        let (val_blocks, _) = values.as_chunks::<32>();
-        for ((codes, vals), scale_out) in rec_dst
-            .chunks_exact_mut(C::CODE_STRIDE)
-            .zip(val_blocks)
-            .zip(rec_scales.iter_mut())
-        {
-            *scale_out = unsafe { C::seal_block_avx2(vals, codes)? };
-        }
-    }
-    Ok(())
+    // SAFETY: `avx2` is enabled on this function.
+    unsafe { seal_chunk::<Avx2Seal, C>(k, v, prefix_len, heads, groups, rotated, base_record, dst, scales) }
 }
 
+/// AVX-512F entry point for [`seal_chunk`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `avx512f`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f")]
 #[allow(clippy::too_many_arguments)]
@@ -237,24 +198,8 @@ unsafe fn seal_chunk_avx512<C: BlockCodec>(
     dst: &mut [C::Code],
     scales: &mut [u16],
 ) -> Result<()> {
-    let rec_stride = Q8_SCALES * C::CODE_STRIDE;
-    for (i, (rec_dst, rec_scales)) in dst
-        .chunks_exact_mut(rec_stride)
-        .zip(scales.chunks_exact_mut(Q8_SCALES))
-        .enumerate()
-    {
-        let mut values = [0.0_f32; RECORD];
-        unsafe { gather_record_avx2(k, v, prefix_len, heads, groups, rotated, base_record + i, &mut values)? };
-        let (val_blocks, _) = values.as_chunks::<32>();
-        for ((codes, vals), scale_out) in rec_dst
-            .chunks_exact_mut(C::CODE_STRIDE)
-            .zip(val_blocks)
-            .zip(rec_scales.iter_mut())
-        {
-            *scale_out = unsafe { C::seal_block_avx512(vals, codes)? };
-        }
-    }
-    Ok(())
+    // SAFETY: `avx2` and `avx512f` are enabled on this function.
+    unsafe { seal_chunk::<Avx512Seal, C>(k, v, prefix_len, heads, groups, rotated, base_record, dst, scales) }
 }
 
 fn seal_coded<C: BlockCodec>(
@@ -287,7 +232,10 @@ fn seal_coded<C: BlockCodec>(
                 KvIsa::Avx2 => unsafe {
                     seal_chunk_avx2::<C>(k, v, prefix_len, heads, groups, rotated, base, dst, chunk_scales)
                 },
-                _ => seal_chunk_scalar::<C>(k, v, prefix_len, heads, groups, rotated, base, dst, chunk_scales),
+                // SAFETY: `ScalarSeal` requires no target features.
+                _ => unsafe {
+                    seal_chunk::<ScalarSeal, C>(k, v, prefix_len, heads, groups, rotated, base, dst, chunk_scales)
+                },
             }
         })?;
     Ok((codes, scales))
@@ -311,7 +259,10 @@ pub(super) fn seal_records(
             let mut data = vec![0.0_f32; count * RECORD];
             data.par_chunks_mut(RECORD).enumerate().try_for_each(|(record, dst)| {
                 let mut values = [0.0; RECORD];
-                gather_record_scalar(k, v, prefix_len, heads, groups, storage.rotated, record, &mut values)?;
+                // SAFETY: `ScalarSeal` requires no target features.
+                unsafe {
+                    gather_record::<ScalarSeal>(k, v, prefix_len, heads, groups, storage.rotated, record, &mut values)?
+                };
                 dst.copy_from_slice(&values);
                 Ok::<_, anyhow::Error>(())
             })?;
@@ -332,8 +283,13 @@ pub(super) fn seal_records(
     }
 }
 
+/// Encodes one generated tail position across all `kv_heads` groups using `S`.
+///
+/// # Safety
+/// The caller must enable the target features required by `S`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn push_tail_scalar<C: BlockCodec>(
+unsafe fn push_tail<S: SealIsa, C: BlockCodec>(
     k: &[f32],
     v: &[f32],
     kv_heads: usize,
@@ -350,7 +306,8 @@ fn push_tail_scalar<C: BlockCodec>(
         values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
         values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
         if rotated {
-            each_block(&mut values, &TAIL_BLOCKS, rotation::rotate);
+            // SAFETY: the caller enabled `S`'s target features.
+            unsafe { S::rotate_blocks(&mut values, &TAIL_BLOCKS) };
         }
         let record = g * tail_capacity + tail_len;
         let at = record * rec_stride;
@@ -360,11 +317,16 @@ fn push_tail_scalar<C: BlockCodec>(
             .zip(val_blocks)
             .enumerate()
         {
-            scales[record * blocks + block] = C::tail_block_scalar(vals, dst);
+            // SAFETY: the caller enabled `S`'s target features and `dst.len() == C::CODE_STRIDE`.
+            scales[record * blocks + block] = unsafe { C::tail_block::<S>(vals, dst) };
         }
     }
 }
 
+/// AVX2 entry point for [`push_tail`].
+///
+/// # Safety
+/// The CPU must support `avx2`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -378,31 +340,14 @@ unsafe fn push_tail_avx2<C: BlockCodec>(
     codes: &mut [C::Code],
     scales: &mut [u16],
 ) {
-    let blocks = TAIL_RECORD / 32;
-    let rec_stride = blocks * C::CODE_STRIDE;
-    for g in 0..kv_heads {
-        let mut values = [0.0_f32; TAIL_RECORD];
-        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
-        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
-        if rotated {
-            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
-            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
-                unsafe { rotation::rotate_avx2(block, kind) };
-            }
-        }
-        let record = g * tail_capacity + tail_len;
-        let at = record * rec_stride;
-        let (val_blocks, _) = values.as_chunks::<32>();
-        for (block, (dst, vals)) in codes[at..at + rec_stride]
-            .chunks_exact_mut(C::CODE_STRIDE)
-            .zip(val_blocks)
-            .enumerate()
-        {
-            scales[record * blocks + block] = unsafe { C::tail_block_avx2(vals, dst) };
-        }
-    }
+    // SAFETY: `avx2` is enabled on this function.
+    unsafe { push_tail::<Avx2Seal, C>(k, v, kv_heads, tail_capacity, tail_len, rotated, codes, scales) }
 }
 
+/// AVX-512F entry point for [`push_tail`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `avx512f`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,avx512f")]
 #[allow(clippy::too_many_arguments)]
@@ -416,29 +361,8 @@ unsafe fn push_tail_avx512<C: BlockCodec>(
     codes: &mut [C::Code],
     scales: &mut [u16],
 ) {
-    let blocks = TAIL_RECORD / 32;
-    let rec_stride = blocks * C::CODE_STRIDE;
-    for g in 0..kv_heads {
-        let mut values = [0.0_f32; TAIL_RECORD];
-        values[..64].copy_from_slice(&k[g * 64..(g + 1) * 64]);
-        values[64..].copy_from_slice(&v[g * 64..(g + 1) * 64]);
-        if rotated {
-            let (val_blocks, _) = values.as_chunks_mut::<BLOCK>();
-            for (block, &kind) in val_blocks.iter_mut().zip(&TAIL_BLOCKS) {
-                unsafe { rotation::rotate_avx2(block, kind) };
-            }
-        }
-        let record = g * tail_capacity + tail_len;
-        let at = record * rec_stride;
-        let (val_blocks, _) = values.as_chunks::<32>();
-        for (block, (dst, vals)) in codes[at..at + rec_stride]
-            .chunks_exact_mut(C::CODE_STRIDE)
-            .zip(val_blocks)
-            .enumerate()
-        {
-            scales[record * blocks + block] = unsafe { C::tail_block_avx512(vals, dst) };
-        }
-    }
+    // SAFETY: `avx2` and `avx512f` are enabled on this function.
+    unsafe { push_tail::<Avx512Seal, C>(k, v, kv_heads, tail_capacity, tail_len, rotated, codes, scales) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -464,7 +388,10 @@ fn push_tail_coded<C: BlockCodec>(
         KvIsa::Avx2 => unsafe {
             push_tail_avx2::<C>(k, v, kv_heads, tail_capacity, tail_len, rotated, codes, scales);
         },
-        _ => push_tail_scalar::<C>(k, v, kv_heads, tail_capacity, tail_len, rotated, codes, scales),
+        // SAFETY: `ScalarSeal` requires no target features.
+        _ => unsafe {
+            push_tail::<ScalarSeal, C>(k, v, kv_heads, tail_capacity, tail_len, rotated, codes, scales);
+        },
     }
 }
 

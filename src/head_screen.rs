@@ -250,9 +250,7 @@ impl ScreenedHead {
             let rows = start..start + upper.len();
             let codes = &self.codes[rows.start * dim..rows.end * dim];
             let scales = &self.scales[rows.start * groups..rows.end * groups];
-            // SAFETY: `isa` was validated by `ScreenIsa::for_simd`; slices are
-            // whole rows of this block.
-            let lower_max = unsafe { screen_block_dispatch(isa, x, codes, scales, norms, kappa, upper) };
+            let lower_max = screen_block_dispatch(isa, x, codes, scales, norms, kappa, upper);
             // SAFETY: one maximum slot per block.
             unsafe { lower_all.slice(block, 1)[0] = lower_max };
         });
@@ -394,11 +392,8 @@ impl ScreenedHead {
                         &mut []
                     }
                 });
-                // SAFETY: `isa` was validated by `ScreenIsa::for_simd`; slices
-                // are whole rows of this block.
-                let lower = unsafe {
-                    screen_block_rows_dispatch(isa, &inputs[..n], &norms[..n], codes, scales, kappa, &mut upper[..n])
-                };
+                let lower =
+                    screen_block_rows_dispatch(isa, &inputs[..n], &norms[..n], codes, scales, kappa, &mut upper[..n]);
                 for (i, value) in lower[..n].iter().enumerate() {
                     // SAFETY: one maximum slot per (input, block).
                     unsafe { lowers[i].slice(block, 1)[0] = *value };
@@ -458,10 +453,14 @@ fn quantize_row(row: &[f32], codes: &mut [i8], scales: &mut [f32]) -> Result<f32
 
 /// Approximate logit `q` and `S = sum_g s_g n_g` for one INT8 row. The bound
 /// holds for any summation order, so the reduction tree is not significant.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and `x.len() == codes.len() == scales.len() * GROUP`.
 #[inline(always)]
 unsafe fn screen_row<S: crate::simd::Simd>(x: &[f32], codes: &[i8], scales: &[f32], norms: &[f32]) -> (f32, f32) {
     debug_assert_eq!(x.len(), codes.len());
     debug_assert_eq!(scales.len() * GROUP, codes.len());
+    // SAFETY: `S` is enabled by the caller.
     let mut row = unsafe { S::zero() };
     let mut total = 0.0_f32;
     for (group, (&scale, &norm)) in scales.iter().zip(norms).enumerate() {
@@ -480,11 +479,16 @@ unsafe fn screen_row<S: crate::simd::Simd>(x: &[f32], codes: &[i8], scales: &[f3
         }
         total = scale.mul_add(norm, total);
     }
+    // SAFETY: `S` is enabled by the caller.
     (unsafe { S::sum(row) }, total)
 }
 
 /// Screen one block of rows: write `q + B` per row, return the block's
 /// largest `q - B`.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and `codes`/`scales` must cover
+/// `upper.len()` rows of width `x.len()`.
 #[inline(always)]
 unsafe fn screen_block<S: crate::simd::Simd>(
     x: &[f32],
@@ -498,6 +502,7 @@ unsafe fn screen_block<S: crate::simd::Simd>(
     let groups = dim / GROUP;
     let mut lower_max = f32::NEG_INFINITY;
     for (i, hi) in upper.iter_mut().enumerate() {
+        // SAFETY: `S` is enabled by the caller, and row `i` is in bounds of `codes` and `scales`.
         let (q, s) = unsafe {
             screen_row::<S>(
                 x,
@@ -516,6 +521,10 @@ unsafe fn screen_block<S: crate::simd::Simd>(
 /// Approximate logit `q` and `S = sum_g s_g n_g` for `R` inputs against one
 /// INT8 row: decodes each 8-code chunk once and feeds all `R` rows in lockstep.
 /// Per row, the FMA sequence and reduction tree match [`screen_row`] bitwise.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and every slice in `xs[..R]` must
+/// match `codes.len() == scales.len() * GROUP`.
 #[inline(always)]
 unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
     xs: &[&[f32]],
@@ -526,6 +535,7 @@ unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
     debug_assert_eq!(xs.len(), R);
     debug_assert_eq!(norms.len(), R);
     debug_assert_eq!(scales.len() * GROUP, codes.len());
+    // SAFETY: `S` is enabled by the caller.
     let mut rows = [unsafe { S::zero() }; R];
     let mut totals = [0.0_f32; R];
     for (group, &scale) in scales.iter().enumerate() {
@@ -554,6 +564,7 @@ unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
     }
     let mut qs = [0.0_f32; R];
     for r in 0..R {
+        // SAFETY: `S` is enabled by the caller.
         qs[r] = unsafe { S::sum(rows[r]) };
     }
     (qs, totals)
@@ -561,6 +572,10 @@ unsafe fn screen_row_multi<S: crate::simd::Simd, const R: usize>(
 
 /// [`screen_block`] for `R` inputs: each screen row's INT8 codes are decoded
 /// once for all `R` inputs.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and `inputs`, `norms`, and
+/// `upper` must each hold `R` slices matching `codes` and `scales`.
 #[inline(always)]
 unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
     inputs: &[&[f32]],
@@ -576,6 +591,7 @@ unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
     for i in 0..upper[0].len() {
         let row_codes = &codes[i * dim..(i + 1) * dim];
         let row_scales = &scales[i * groups..(i + 1) * groups];
+        // SAFETY: `S` is enabled by the caller and row `i` is in bounds.
         let (qs, ss) = unsafe { screen_row_multi::<S, R>(inputs, row_codes, row_scales, norms) };
         for r in 0..R {
             let bound = kappa.mul_add(ss[r], ETA);
@@ -589,6 +605,10 @@ unsafe fn screen_block_n<S: crate::simd::Simd, const R: usize>(
 /// [`screen_block`] for several inputs: each screen row is decoded once per
 /// chunk of up to `MAX_CHUNK` inputs (4 on 16-register AVX2, 8 on 32-register
 /// AVX-512VL/NEON).
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and `inputs`, `norms`, and
+/// `upper` must share the same length `<= MAX_ROWS` matching `codes` and `scales`.
 #[inline(always)]
 unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
     inputs: &[&[f32]],
@@ -603,6 +623,7 @@ unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
     let mut r = 0;
     while r < n {
         let rem = (n - r).min(MAX_CHUNK);
+        // SAFETY: `S` is enabled by the caller and `r + rem <= n`.
         let chunk_lower = unsafe {
             match rem {
                 1 => screen_block_n::<S, 1>(
@@ -681,6 +702,10 @@ unsafe fn screen_block_rows<S: crate::simd::Simd, const MAX_CHUNK: usize>(
 /// chunk once and feeds all `R` rows in lockstep using `R <= 8` ZMM
 /// accumulators (zero spills). Per row, the FMA sequence is identical for all
 /// `R`, so `select_rows` matches single-row `select` bit for bit.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, and `inputs`, `norms`,
+/// and `upper` must each hold `R` slices (`1..=MAX_ROWS`) matching `codes` and `scales`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn screen_block_avx512_n<const R: usize>(
@@ -696,6 +721,8 @@ unsafe fn screen_block_avx512_n<const R: usize>(
     let groups = dim / GROUP;
     let mut lower_max = [f32::NEG_INFINITY; MAX_ROWS];
     let x_ptrs: [*const f32; R] = std::array::from_fn(|r| inputs[r].as_ptr());
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled; `off + 16 <= dim` for
+    // every group/sub-block and `i < upper[0].len()` stays in bounds of `codes` and `scales`.
     unsafe {
         for i in 0..upper[0].len() {
             let c_ptr = codes.as_ptr().add(i * dim);
@@ -728,6 +755,10 @@ unsafe fn screen_block_avx512_n<const R: usize>(
     lower_max
 }
 
+/// AVX-512F multi-row dispatcher over `1..=MAX_ROWS` inputs.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, and `inputs.len()` must be `1..=MAX_ROWS`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn screen_block_rows_avx512(
@@ -738,6 +769,7 @@ unsafe fn screen_block_rows_avx512(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled and `inputs.len()` matches `R`.
     unsafe {
         match inputs.len() {
             1 => screen_block_avx512_n::<1>(inputs, norms, codes, scales, kappa, upper),
@@ -752,6 +784,10 @@ unsafe fn screen_block_rows_avx512(
     }
 }
 
+/// AVX2/FMA multi-row wrapper for [`screen_block_rows`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn screen_block_rows_avx2(
@@ -762,10 +798,11 @@ unsafe fn screen_block_rows_avx2(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { screen_block_rows::<crate::simd::Avx2, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 
-unsafe fn screen_block_rows_dispatch(
+fn screen_block_rows_dispatch(
     isa: ScreenIsa,
     inputs: &[&[f32]],
     norms: &[&[f32]],
@@ -774,21 +811,27 @@ unsafe fn screen_block_rows_dispatch(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    match isa {
-        #[cfg(target_arch = "x86_64")]
-        ScreenIsa::Avx512 => unsafe { screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper) },
-        #[cfg(target_arch = "x86_64")]
-        ScreenIsa::Avx2 => unsafe { screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper) },
-        #[cfg(target_arch = "aarch64")]
-        ScreenIsa::Neon => unsafe {
-            screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper)
-        },
-        ScreenIsa::Portable => unsafe {
-            screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper)
-        },
+    // SAFETY: `ScreenIsa::for_simd` already verified CPU feature availability
+    // for `isa`, and `select_rows` validated all slice shapes for `1..=MAX_ROWS`.
+    unsafe {
+        match isa {
+            #[cfg(target_arch = "x86_64")]
+            ScreenIsa::Avx512 => screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper),
+            #[cfg(target_arch = "x86_64")]
+            ScreenIsa::Avx2 => screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper),
+            #[cfg(target_arch = "aarch64")]
+            ScreenIsa::Neon => screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper),
+            ScreenIsa::Portable => {
+                screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper)
+            }
+        }
     }
 }
 
+/// AVX2/FMA single-row wrapper for [`screen_block`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn screen_block_avx2(
@@ -799,10 +842,11 @@ unsafe fn screen_block_avx2(
     kappa: f32,
     upper: &mut [f32],
 ) -> f32 {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { screen_block::<crate::simd::Avx2>(x, codes, scales, norms, kappa, upper) }
 }
 
-unsafe fn screen_block_dispatch(
+fn screen_block_dispatch(
     isa: ScreenIsa,
     x: &[f32],
     codes: &[i8],
@@ -811,17 +855,21 @@ unsafe fn screen_block_dispatch(
     kappa: f32,
     upper: &mut [f32],
 ) -> f32 {
-    match isa {
-        #[cfg(target_arch = "x86_64")]
-        ScreenIsa::Avx512 => {
-            let mut up = [upper];
-            unsafe { screen_block_avx512_n::<1>(&[x], &[norms], codes, scales, kappa, &mut up)[0] }
+    // SAFETY: `ScreenIsa::for_simd` already verified CPU feature availability
+    // for `isa`, and `select` validated `x`, `norms`, `codes`, `scales`, and `upper`.
+    unsafe {
+        match isa {
+            #[cfg(target_arch = "x86_64")]
+            ScreenIsa::Avx512 => {
+                let mut up = [upper];
+                screen_block_avx512_n::<1>(&[x], &[norms], codes, scales, kappa, &mut up)[0]
+            }
+            #[cfg(target_arch = "x86_64")]
+            ScreenIsa::Avx2 => screen_block_avx2(x, codes, scales, norms, kappa, upper),
+            #[cfg(target_arch = "aarch64")]
+            ScreenIsa::Neon => screen_block::<crate::simd::Neon>(x, codes, scales, norms, kappa, upper),
+            ScreenIsa::Portable => screen_block::<crate::simd::Portable>(x, codes, scales, norms, kappa, upper),
         }
-        #[cfg(target_arch = "x86_64")]
-        ScreenIsa::Avx2 => unsafe { screen_block_avx2(x, codes, scales, norms, kappa, upper) },
-        #[cfg(target_arch = "aarch64")]
-        ScreenIsa::Neon => unsafe { screen_block::<crate::simd::Neon>(x, codes, scales, norms, kappa, upper) },
-        ScreenIsa::Portable => unsafe { screen_block::<crate::simd::Portable>(x, codes, scales, norms, kappa, upper) },
     }
 }
 
@@ -981,6 +1029,7 @@ mod tests {
                 .sum();
             let norms: Vec<f32> = x.chunks(GROUP).map(|g| g.iter().map(|v| v.abs()).sum()).collect();
             {
+                // SAFETY: `Portable` needs no target features and slice lengths match `ScreenedHead::build`.
                 let (q, s) = unsafe { screen_row::<crate::simd::Portable>(&x, codes, scales, &norms) };
                 let bound = f64::from(screened.kappa) * f64::from(s);
                 assert!((exact - f64::from(q)).abs() <= bound, "row {row}");

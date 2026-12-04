@@ -145,6 +145,10 @@ pub(super) unsafe fn head<A: Arith>(
         }
         running_max = new_max;
     }
+    if denominator == 0.0 {
+        out.fill(0.0);
+        return;
+    }
     let logsumexp = running_max + denominator.ln();
     let sink_scale = 1.0 / (1.0 + (sinks[head] - logsumexp).exp());
     for value in out {

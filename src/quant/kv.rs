@@ -262,6 +262,24 @@ thread_local! {
     static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Validates causal topological masks for `rows` tree nodes (`1..=MAX_ROWS`):
+/// node `r` must attend to itself (`bit r == 1`) and never to a later node
+/// (`(m >> (r + 1)) == 0`). Returns `true` when `masks` is a linear chain.
+#[inline]
+fn validate_tree_masks(rows: usize, masks: &[u8]) -> bool {
+    let mut linear = true;
+    for (r, &m) in masks.iter().enumerate() {
+        assert!(
+            ((u16::from(m) >> (r + 1)) == 0) && ((m >> r) & 1) != 0,
+            "invalid tree mask {m:#x} for row {r} of {rows}"
+        );
+        if m != ((1_u16 << (r + 1)) - 1) as u8 {
+            linear = false;
+        }
+    }
+    linear
+}
+
 /// Unpacks set bit positions of `mask` in ascending order into `[0..count]`.
 #[inline]
 fn unpack_mask(mut mask: u8) -> ([u8; MAX_ROWS], usize) {
@@ -585,9 +603,16 @@ impl SplitPrefix {
 
     /// Dispatches [`pair_entry`] over this cache's concrete record and tail
     /// stores for one `(group, chunk)` span.
+    ///
+    /// # Safety
+    /// The native vector ISA (and AVX-512F + AVX-512VL when `wide` is `true`)
+    /// must be available, and `span` must lie within this cache's prefix and
+    /// tail stores with two 64-element queries.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
     unsafe fn dispatch_single(&self, span: &Span<'_>, part: &mut Partial, wide: bool) {
+        // SAFETY: the caller checked the vector ISA and span bounds; `self.records`
+        // and `self.tail` share the same storage variant by construction.
         unsafe {
             match (&self.records, &self.tail) {
                 (Records::F32(d), Records::F32(t)) => {
@@ -700,7 +725,12 @@ impl SplitPrefix {
     }
 
     /// Record stores of this cache, passed to `kernel` with their concrete types.
+    ///
+    /// # Safety
+    /// All [`PairKernel::run`] preconditions must hold for `kernel` against
+    /// `self.records` and `self.tail`.
     unsafe fn dispatch(&self, kernel: &mut impl PairKernel) {
+        // SAFETY: the caller guarantees `PairKernel::run`'s ISA and span bounds.
         unsafe {
             match (&self.records, &self.tail) {
                 (Records::F32(d), Records::F32(t)) => kernel.run(&F32Rec::<RECORD>(d), &F32Rec::<TAIL_RECORD>(t)),
@@ -773,13 +803,7 @@ impl SplitPrefix {
         assert_eq!(q.len(), rows * width);
         assert_eq!(output.len(), q.len());
         assert_eq!(sinks.len(), self.heads);
-        let valid_bits = if rows == 8 { u8::MAX } else { (1_u8 << rows) - 1 };
-        for (r, &m) in masks.iter().enumerate() {
-            assert!(
-                (m & !valid_bits) == 0 && ((m >> r) & 1) != 0,
-                "invalid tree mask {m:#x} for row {r} of {rows}"
-            );
-        }
+        let _ = validate_tree_masks(rows, masks);
         self.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
             self.tree_stored(q, rows, masks, sinks, output, simd)
         });
@@ -792,11 +816,7 @@ impl SplitPrefix {
             self.decode_stored(q, last, sinks, output, simd);
             return;
         }
-        let linear_chain = masks
-            .iter()
-            .enumerate()
-            .all(|(r, &m)| m == ((1_u16 << (r + 1)) - 1) as u8);
-        if linear_chain {
+        if validate_tree_masks(rows, masks) {
             self.rows_stored(q, rows, sinks, output, simd);
             return;
         }
@@ -906,6 +926,112 @@ impl SplitPrefix {
         });
     }
 
+    /// Builds up to `MAX_ROWS` linear-row [`Span`]s for `(g, chunk_start..chunk_limit)`
+    /// over row indices `rows[..n]` (`1..=MAX_ROWS`) with per-row lengths `row_end(r)`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn build_row_spans<'a>(
+        &self,
+        q: &'a [f32],
+        width: usize,
+        g: usize,
+        chunk_start: usize,
+        chunk_limit: usize,
+        rows: &[usize],
+        row_end: impl Fn(usize) -> usize,
+    ) -> [Span<'a>; MAX_ROWS] {
+        let n = rows.len();
+        std::array::from_fn(|i| {
+            let r = rows[i.min(n - 1)];
+            let t = row_end(r);
+            let qbase = r * width;
+            Span {
+                prefix_len: self.prefix_len,
+                group: g,
+                tail_base: g * self.tail_capacity,
+                start: chunk_start.min(t),
+                end: chunk_limit.min(t),
+                q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+            }
+        })
+    }
+
+    /// Evaluates one `(group, chunk)` of speculative tree verification across
+    /// `rows` (`1..=MAX_ROWS`): shared full tiles run [`RowsKernel`] once, and
+    /// any remaining masked tail positions run [`TreeTailKernel`].
+    ///
+    /// # Safety
+    /// The native vector ISA (and AVX-512F + AVX-512VL when `wide` is `true`)
+    /// must be available, and every row's query slice, `totals[r]`, and
+    /// `ancestors[r]` must lie in bounds of `q` and `self`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_tree_chunk(
+        &self,
+        q: &[f32],
+        width: usize,
+        g: usize,
+        chunk_start: usize,
+        chunk_limit: usize,
+        base: usize,
+        rows: &[usize],
+        totals: &[usize],
+        ancestors: &[[u8; MAX_ROWS]],
+        wide: bool,
+        local: &mut [Partial],
+    ) {
+        let n = rows.len();
+        let shared_tile_end = (base / TILE) * TILE;
+        let full_end = chunk_limit.min(shared_tile_end);
+        if chunk_start < full_end {
+            let spans = self.build_row_spans(q, width, g, chunk_start, full_end, rows, |_| full_end);
+            // SAFETY: the caller checked the vector ISA; all `n` spans share
+            // `(g, prefix_len, tail_base)` and start together at `chunk_start < full_end`.
+            unsafe {
+                self.dispatch(&mut RowsKernel {
+                    spans: &spans[..n],
+                    parts: &mut local[..n],
+                    fast_exp: self.fast_exp,
+                    wide,
+                })
+            };
+        }
+        let rem_start = chunk_start.max(full_end);
+        if rows.iter().any(|&r| chunk_limit.min(totals[r]) > rem_start) {
+            let trees: [TreeTailSpan<'_>; MAX_ROWS] = std::array::from_fn(|i| {
+                let r = rows[i.min(n - 1)];
+                let row_end = chunk_limit.min(totals[r]);
+                let qbase = r * width;
+                TreeTailSpan {
+                    span: Span {
+                        prefix_len: self.prefix_len,
+                        group: g,
+                        tail_base: g * self.tail_capacity,
+                        start: rem_start.min(row_end),
+                        end: row_end,
+                        q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
+                        q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
+                    },
+                    base,
+                    ancestors: ancestors[r],
+                }
+            });
+            // SAFETY: the caller checked the vector ISA and validated tree masks,
+            // so `base + ancestors[..]` stays within this cache's tail records.
+            unsafe {
+                self.dispatch(&mut TreeTailKernel {
+                    trees: &trees[..n],
+                    parts: &mut local[..n],
+                    fast_exp: self.fast_exp,
+                    wide,
+                })
+            };
+        }
+    }
+
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)]
     fn attention_pairs_tree(
@@ -921,7 +1047,6 @@ impl SplitPrefix {
         let width = self.heads * 64;
         let groups = self.kv_heads;
         let base = last - rows;
-        let shared_tile_end = (base / TILE) * TILE;
         let mut ancestors = [[0_u8; MAX_ROWS]; MAX_ROWS];
         let mut totals = [0_usize; MAX_ROWS];
         for (r, &mask) in masks.iter().enumerate() {
@@ -962,62 +1087,26 @@ impl SplitPrefix {
                     let (g, chunk) = (index / chunks, index % chunks);
                     let chunk_start = chunk * per_chunk * TILE;
                     let chunk_limit = (chunk + 1) * per_chunk * TILE;
-                    let full_end = chunk_limit.min(shared_tile_end);
                     let mut local = [Partial::EMPTY; MAX_ROWS];
-                    if chunk_start < full_end {
-                        let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                            let r = members[i.min(n - 1)];
-                            let qbase = r * width;
-                            Span {
-                                prefix_len: self.prefix_len,
-                                group: g,
-                                tail_base: g * self.tail_capacity,
-                                start: chunk_start,
-                                end: full_end,
-                                q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
-                                q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
-                            }
-                        });
-                        unsafe {
-                            self.dispatch(&mut RowsKernel {
-                                spans: &spans[..n],
-                                parts: &mut local[..n],
-                                fast_exp: self.fast_exp,
-                                wide,
-                            })
-                        };
-                    }
-                    let rem_start = chunk_start.max(full_end);
-                    let any_rem = (0..n).any(|i| chunk_limit.min(totals[members[i]]) > rem_start);
-                    if any_rem {
-                        let trees: [TreeTailSpan<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                            let r = members[i.min(n - 1)];
-                            let row_end = chunk_limit.min(totals[r]);
-                            let qbase = r * width;
-                            TreeTailSpan {
-                                span: Span {
-                                    prefix_len: self.prefix_len,
-                                    group: g,
-                                    tail_base: g * self.tail_capacity,
-                                    start: rem_start.min(row_end),
-                                    end: row_end,
-                                    q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
-                                    q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
-                                },
-                                base,
-                                ancestors: ancestors[r],
-                            }
-                        });
-                        unsafe {
-                            self.dispatch(&mut TreeTailKernel {
-                                trees: &trees[..n],
-                                parts: &mut local[..n],
-                                fast_exp: self.fast_exp,
-                                wide,
-                            })
-                        };
+                    // SAFETY: `tree_stored` checked the native/wide vector ISA, query
+                    // shapes, and tree masks before calling `attention_pairs_tree`.
+                    unsafe {
+                        self.run_tree_chunk(
+                            q,
+                            width,
+                            g,
+                            chunk_start,
+                            chunk_limit,
+                            base,
+                            &members[..n],
+                            &totals,
+                            &ancestors,
+                            wide,
+                            &mut local[..n],
+                        );
                     }
                     for (i, part) in local[..n].iter().enumerate() {
+                        // SAFETY: each `(g, chunk)` task writes its own disjoint slot per row `i`.
                         unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
                     }
                 });
@@ -1111,21 +1200,19 @@ impl SplitPrefix {
                 let shared = crate::team::SharedMut::new(parts);
                 crate::team::for_each(groups * chunks, |index| {
                     let (g, chunk) = (index / chunks, index % chunks);
-                    let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                        let r = members[i.min(n - 1)];
-                        let t = total(r);
-                        let base = r * width;
-                        Span {
-                            prefix_len: self.prefix_len,
-                            group: g,
-                            tail_base: g * self.tail_capacity,
-                            start: (chunk * per_chunk * TILE).min(t),
-                            end: ((chunk + 1) * per_chunk * TILE).min(t),
-                            q0: &q[base + 2 * g * 64..base + (2 * g + 1) * 64],
-                            q1: &q[base + (2 * g + 1) * 64..base + (2 * g + 2) * 64],
-                        }
-                    });
+                    let spans = self.build_row_spans(
+                        q,
+                        width,
+                        g,
+                        chunk * per_chunk * TILE,
+                        (chunk + 1) * per_chunk * TILE,
+                        &members[..n],
+                        total,
+                    );
                     let mut local = [Partial::EMPTY; MAX_ROWS];
+                    // SAFETY: `rows_stored` checked the native/wide vector ISA; all
+                    // `n` spans share `(g, prefix_len, tail_base)` and start together
+                    // because every member shares the same `(chunks, per_chunk)` partition.
                     unsafe {
                         self.dispatch(&mut RowsKernel {
                             spans: &spans[..n],
@@ -1135,6 +1222,7 @@ impl SplitPrefix {
                         })
                     };
                     for (i, part) in local[..n].iter().enumerate() {
+                        // SAFETY: each `(g, chunk)` task writes its own disjoint slot per row `i`.
                         unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
                     }
                 });
@@ -1237,7 +1325,10 @@ impl SplitPrefix {
                             q0: &q[q_base + 2 * g * 64..q_base + (2 * g + 1) * 64],
                             q1: &q[q_base + (2 * g + 1) * 64..q_base + (2 * g + 2) * 64],
                         };
+                        // SAFETY: each `task` in `0..total_tasks` owns one disjoint element of `parts`.
                         let part = unsafe { &mut shared.slice(task, 1)[0] };
+                        // SAFETY: `vector` and `wide` were checked above, and `total_lens[r]`
+                        // equals `cache.prefix_len + cache.tail_len`.
                         unsafe { cache.dispatch_single(&span, part, wide) };
                     });
                     for r in 0..rows {
@@ -1330,22 +1421,12 @@ impl SplitPrefix {
                 let last = cache.prefix_len + cache.tail_len;
                 let base = last - n;
                 page_base[p] = base;
-                let valid_bits = if n == 8 { u8::MAX } else { (1_u8 << n) - 1 };
-                let mut linear = true;
+                page_linear[p] = validate_tree_masks(n, &masks[off..off + n]);
                 for i in 0..n {
-                    let m = masks[off + i];
-                    assert!(
-                        (m & !valid_bits) == 0 && ((m >> i) & 1) != 0,
-                        "invalid tree mask {m:#x} for page {p} row {i} of {n}"
-                    );
-                    if m != ((1_u16 << (i + 1)) - 1) as u8 {
-                        linear = false;
-                    }
-                    let (anc, count) = unpack_mask(m);
+                    let (anc, count) = unpack_mask(masks[off + i]);
                     ancestors[off + i] = anc;
                     row_totals[off + i] = base + count;
                 }
-                page_linear[p] = linear;
                 let partition = |total: usize| {
                     let tiles = total.div_ceil(TILE);
                     let chunks = cache.chunks.clamp(1, MAX_CHUNKS).min(tiles);
@@ -1404,26 +1485,27 @@ impl SplitPrefix {
                                     q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
                                     q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
                                 };
+                                // SAFETY: each `(p, g, chunk)` task writes one disjoint slot of `parts`.
                                 let part = unsafe { &mut shared.slice(parts_start[p] + g * chunks + chunk, 1)[0] };
+                                // SAFETY: `vector` and `wide` were checked above; `span` lies within `cache`.
                                 unsafe { cache.dispatch_single(&span, part, wide) };
                                 return;
                             }
+                            let page_rows: [usize; MAX_ROWS] = std::array::from_fn(|i| roff + i);
                             let mut local = [Partial::EMPTY; MAX_ROWS];
                             if page_linear[p] {
-                                let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                                    let row = roff + i.min(n - 1);
-                                    let t = row_totals[row];
-                                    let qbase = row * width;
-                                    Span {
-                                        prefix_len: cache.prefix_len,
-                                        group: g,
-                                        tail_base: g * cache.tail_capacity,
-                                        start: chunk_start.min(t),
-                                        end: chunk_limit.min(t),
-                                        q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
-                                        q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
-                                    }
-                                });
+                                let spans = cache.build_row_spans(
+                                    q,
+                                    width,
+                                    g,
+                                    chunk_start,
+                                    chunk_limit,
+                                    &page_rows[..n],
+                                    |row| row_totals[row],
+                                );
+                                // SAFETY: `vector` and `wide` were checked above; all `n` rows of
+                                // page `p` share the same `(chunks, per_chunk)` partition, so live
+                                // spans start together.
                                 unsafe {
                                     cache.dispatch(&mut RowsKernel {
                                         spans: &spans[..n],
@@ -1433,64 +1515,25 @@ impl SplitPrefix {
                                     })
                                 };
                             } else {
-                                let base = page_base[p];
-                                let shared_tile_end = (base / TILE) * TILE;
-                                let full_end = chunk_limit.min(shared_tile_end);
-                                if chunk_start < full_end {
-                                    let spans: [Span<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                                        let row = roff + i.min(n - 1);
-                                        let qbase = row * width;
-                                        Span {
-                                            prefix_len: cache.prefix_len,
-                                            group: g,
-                                            tail_base: g * cache.tail_capacity,
-                                            start: chunk_start,
-                                            end: full_end,
-                                            q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
-                                            q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
-                                        }
-                                    });
-                                    unsafe {
-                                        cache.dispatch(&mut RowsKernel {
-                                            spans: &spans[..n],
-                                            parts: &mut local[..n],
-                                            fast_exp: cache.fast_exp,
-                                            wide,
-                                        })
-                                    };
-                                }
-                                let rem_start = chunk_start.max(full_end);
-                                let any_rem = (0..n).any(|i| chunk_limit.min(row_totals[roff + i]) > rem_start);
-                                if any_rem {
-                                    let trees: [TreeTailSpan<'_>; MAX_ROWS] = std::array::from_fn(|i| {
-                                        let row = roff + i.min(n - 1);
-                                        let row_end = chunk_limit.min(row_totals[row]);
-                                        let qbase = row * width;
-                                        TreeTailSpan {
-                                            span: Span {
-                                                prefix_len: cache.prefix_len,
-                                                group: g,
-                                                tail_base: g * cache.tail_capacity,
-                                                start: rem_start.min(row_end),
-                                                end: row_end,
-                                                q0: &q[qbase + 2 * g * 64..qbase + (2 * g + 1) * 64],
-                                                q1: &q[qbase + (2 * g + 1) * 64..qbase + (2 * g + 2) * 64],
-                                            },
-                                            base,
-                                            ancestors: ancestors[row],
-                                        }
-                                    });
-                                    unsafe {
-                                        cache.dispatch(&mut TreeTailKernel {
-                                            trees: &trees[..n],
-                                            parts: &mut local[..n],
-                                            fast_exp: cache.fast_exp,
-                                            wide,
-                                        })
-                                    };
+                                // SAFETY: `vector`, `wide`, shapes, and `masks` were checked above.
+                                unsafe {
+                                    cache.run_tree_chunk(
+                                        q,
+                                        width,
+                                        g,
+                                        chunk_start,
+                                        chunk_limit,
+                                        page_base[p],
+                                        &page_rows[..n],
+                                        &row_totals,
+                                        &ancestors,
+                                        wide,
+                                        &mut local[..n],
+                                    );
                                 }
                             }
                             for (i, part) in local[..n].iter().enumerate() {
+                                // SAFETY: each `(p, g, chunk)` task writes its own disjoint slot per row `i`.
                                 unsafe {
                                     shared.slice(parts_start[p] + (i * groups + g) * chunks + chunk, 1)[0] = *part;
                                 }
