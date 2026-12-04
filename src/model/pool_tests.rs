@@ -37,6 +37,7 @@ fn bits(x: &[f32]) -> Vec<u32> {
 fn weight(matrix: Option<QuantLinear>) -> Weight {
     Weight {
         range: 0..0,
+        owned: None,
         quantized: matrix.map(Arc::new),
     }
 }
@@ -386,6 +387,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         stored.extend(data.iter().map(|x| x.to_bits()));
         Weight {
             range: start..4 * stored.len(),
+            owned: None,
             quantized: None,
         }
     };
@@ -418,6 +420,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
             rtn: true,
         },
         weights_sha256: String::new(),
+        unverified_weights: false,
     };
     for (mode, mask) in [(Kv::F32Split, 0), (Kv::Q16, 0), (Kv::Q16, 0b010), (Kv::Q8, 0)] {
         model.profile.kv = mode;

@@ -154,6 +154,7 @@ fn warm_fp32_decode_has_no_heap_allocations() {
                     ..RunnerConfig::default()
                 },
                 packed,
+                Some(falcon_ocr::Mode::NearExact),
                 false,
             );
             Runner::new(q_model.clone(), packed, cfg).unwrap()

@@ -332,6 +332,69 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
             assert_cli_error(output, "apply to the checkpoint loader, not to --model-file");
         }
     }
+    // A packed W4 file succeeds in `falcon-ocr-eval doctor`, while a 4-bit
+    // profile without `--model-file` is rejected by both `bench` and `doctor`.
+    let w4_file = temporary.path().join("w4.safetensors");
+    let w4_view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
+    let w4_meta = std::collections::HashMap::from([
+        ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT_W4.to_owned()),
+        ("profile".to_owned(), "w4-body-kv-q4r".to_owned()),
+        ("weight_bits".to_owned(), "4".to_owned()),
+        ("group_size".to_owned(), "32".to_owned()),
+        ("kv_q8_layers".to_owned(), "13,14,16".to_owned()),
+        (
+            "config".to_owned(),
+            include_str!("fixtures/model-config.json").to_owned(),
+        ),
+    ]);
+    safetensors::serialize_to_file(
+        vec![("layers.0.attention.wo.__qweight", w4_view)],
+        Some(w4_meta),
+        &w4_file,
+    )
+    .unwrap();
+    let w4_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
+        .arg("--model")
+        .arg(temporary.path())
+        .arg("--model-file")
+        .arg(&w4_file)
+        .arg("doctor")
+        .output()
+        .unwrap();
+    assert!(
+        w4_doc_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&w4_doc_out.stderr)
+    );
+    let w4_doc: serde_json::Value = serde_json::from_slice(&w4_doc_out.stdout).unwrap();
+    assert!(w4_doc["error"].is_null(), "{w4_doc}");
+    assert_eq!(w4_doc["plan"]["profile"], "w4-body-kv-q4r");
+    assert_eq!(w4_doc["plan"]["mode"], "w4");
+    assert_eq!(w4_doc["plan"]["experimental"], true);
+
+    let w4_bench_err = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
+        .arg("--model")
+        .arg(temporary.path())
+        .args(["--profile", "w4-body-kv-q4r", "bench", "page.png", "--report", "r.json"])
+        .output()
+        .unwrap();
+    assert_cli_error(w4_bench_err, "4-bit profile w4-body-kv-q4r requires QAT weights");
+
+    let w4_rtn_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
+        .arg("--model")
+        .arg(temporary.path())
+        .args(["--profile", "w4-body-kv-q4r", "doctor"])
+        .output()
+        .unwrap();
+    assert!(w4_rtn_doc_out.status.success());
+    let w4_rtn_doc: serde_json::Value = serde_json::from_slice(&w4_rtn_doc_out.stdout).unwrap();
+    assert!(w4_rtn_doc["plan"].is_null());
+    assert!(
+        w4_rtn_doc["error"]
+            .as_str()
+            .unwrap()
+            .contains("4-bit profile w4-body-kv-q4r requires QAT weights")
+    );
 }
 
 #[test]

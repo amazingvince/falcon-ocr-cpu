@@ -362,7 +362,7 @@ fn speculative_drafters_verify_accept_and_preserve_tokens_in_every_mode() {
         }),
         ..RunnerConfig::default()
     };
-    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), false);
+    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), None, false);
     assert_eq!(head.drafter, Drafter::Head, "the published head must be discovered");
     assert!(head.draft_head.is_some());
     for mode in [Mode::Exact, Mode::NearExact, Mode::Fast] {

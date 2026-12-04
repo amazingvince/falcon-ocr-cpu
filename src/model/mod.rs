@@ -72,6 +72,7 @@ use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
 #[derive(Clone)]
 struct Weight {
     range: Range<usize>,
+    owned: Option<Arc<[f32]>>,
     quantized: Option<Arc<crate::quant::linear::QuantLinear>>,
 }
 struct Layer {
@@ -129,6 +130,7 @@ pub struct Model {
     pub(crate) qat_overlay: Option<QatOverlayFacts>,
     source: WeightsSource,
     pub(crate) weights_sha256: String,
+    pub(crate) unverified_weights: bool,
 }
 
 impl Model {
@@ -274,8 +276,11 @@ impl Model {
         Ok(())
     }
 
-    fn w(&self, weight: &Weight) -> &[f32] {
-        bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
+    fn w<'a>(&'a self, weight: &'a Weight) -> &'a [f32] {
+        weight
+            .owned
+            .as_deref()
+            .unwrap_or_else(|| bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()]))
     }
 
     /// The input embedding of `token`.

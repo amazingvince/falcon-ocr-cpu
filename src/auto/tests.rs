@@ -87,34 +87,57 @@ fn the_published_draft_head_drafts_unless_a_drafter_was_chosen() {
     let base = RunnerConfig::default();
     assert!(base.speculation.is_some() && base.draft_head.is_none());
     // No head file: nothing changes.
-    let config = with_default_draft_head(base.clone(), dir.path(), false);
+    let config = with_default_draft_head(base.clone(), dir.path(), None, false);
     assert_eq!((config.drafter, config.draft_head), (base.drafter, None));
-    std::fs::write(dir.path().join(DRAFT_HEAD_FILE), b"stub").unwrap();
+    // With only the W4 head present, stock modes do not fall back across modes.
     std::fs::write(dir.path().join(DRAFT_HEAD_W4_FILE), b"stub-w4").unwrap();
-    let config = with_default_draft_head(base.clone(), dir.path(), false);
+    for mode in [None, Some(Mode::Exact), Some(Mode::NearExact), Some(Mode::Fast)] {
+        assert_eq!(
+            with_default_draft_head(base.clone(), dir.path(), mode, false).draft_head,
+            None,
+            "stock mode {mode:?} must not fall back to DRAFT_HEAD_W4_FILE"
+        );
+    }
+    assert_eq!(
+        with_default_draft_head(base.clone(), dir.path(), Some(Mode::W4), false).draft_head,
+        Some(dir.path().join(DRAFT_HEAD_W4_FILE)),
+    );
+    // Likewise, with only the FP32 head present, Mode::W4 does not fall back to it.
+    std::fs::remove_file(dir.path().join(DRAFT_HEAD_W4_FILE)).unwrap();
+    std::fs::write(dir.path().join(DRAFT_HEAD_FILE), b"stub").unwrap();
+    assert_eq!(
+        with_default_draft_head(base.clone(), dir.path(), Some(Mode::W4), false).draft_head,
+        None,
+        "Mode::W4 must not fall back to DRAFT_HEAD_FILE"
+    );
+    std::fs::write(dir.path().join(DRAFT_HEAD_W4_FILE), b"stub-w4").unwrap();
+    let config = with_default_draft_head(base.clone(), dir.path(), None, false);
     assert_eq!(config.drafter, Drafter::Head);
     assert_eq!(config.draft_head, Some(dir.path().join(DRAFT_HEAD_FILE)));
     for mode in [None, Some(Mode::Exact), Some(Mode::NearExact), Some(Mode::Fast)] {
-        let chosen = with_default_draft_head_for_mode(base.clone(), dir.path(), mode, false);
+        let chosen = with_default_draft_head(base.clone(), dir.path(), mode, false);
         assert_eq!(
             chosen.draft_head,
             Some(dir.path().join(DRAFT_HEAD_FILE)),
             "stock mode {mode:?} must prefer DRAFT_HEAD_FILE"
         );
     }
-    let w4_chosen = with_default_draft_head_for_mode(base.clone(), dir.path(), Some(Mode::W4), false);
+    let w4_chosen = with_default_draft_head(base.clone(), dir.path(), Some(Mode::W4), false);
     assert_eq!(
         w4_chosen.draft_head,
         Some(dir.path().join(DRAFT_HEAD_W4_FILE)),
         "Mode::W4 must prefer DRAFT_HEAD_W4_FILE"
     );
     // An explicit --drafter/--draft-head, or no speculation, keeps the choice.
-    assert_eq!(with_default_draft_head(base.clone(), dir.path(), true).draft_head, None);
+    assert_eq!(
+        with_default_draft_head(base.clone(), dir.path(), None, true).draft_head,
+        None
+    );
     let off = RunnerConfig {
         speculation: None,
         ..base
     };
-    assert_eq!(with_default_draft_head(off, dir.path(), false).draft_head, None);
+    assert_eq!(with_default_draft_head(off, dir.path(), None, false).draft_head, None);
     // The folder of --model-file, else --model.
     let file = dir.path().join(Mode::Fast.packed_file_name().unwrap());
     let request = ModelRequest {
@@ -926,10 +949,16 @@ fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
     assert_eq!(report.error, None);
     let resolved = report.plan.unwrap();
     assert_eq!(resolved.mode, Some(Mode::W4));
+    assert!(resolved.experimental);
     assert_eq!(resolved.overlay_sha256.as_deref(), Some("deadbeefcafe"));
     assert_eq!(resolved.bytes.weights_per_token, 384 + 96 + 64);
     assert_eq!(resolved.tuning.kv_q8_layers, (1 << 0) | (1 << 21));
-    assert!(resolved.to_string().contains("(q8 layers 0,21)"), "{resolved}");
+    let rendered = resolved.to_string();
+    assert!(
+        rendered.starts_with("mode w4 [experimental] (w4-body-kv-q4r)"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("(q8 layers 0,21)"), "{rendered}");
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         let proj = resolved.prefill.projection.to_string();
@@ -938,4 +967,53 @@ fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
             "packed W4 header must select INT16 panels without --load, got {proj}"
         );
     }
+
+    // 4. 4-bit research profile without `--model-file` or `--w4-artifact` is rejected.
+    let err_w4_profile = resolve_weights(&ModelRequest {
+        model_dir: dir,
+        profile: Some(Profile::new(Weights::Int4, Kv::Q4Rot)),
+        ..Default::default()
+    })
+    .unwrap_err()
+    .to_string();
+    assert!(err_w4_profile.contains("4-bit profile"), "{err_w4_profile}");
+
+    // 5. `--mode fast --allow-unverified-weights` still requires `--allow-rtn` when
+    //    `w8-gptq.safetensors` is absent, and uses `w8-gptq.safetensors` when present.
+    assert!(
+        resolve_weights(&ModelRequest {
+            model_dir: dir,
+            mode: Some(Mode::Fast),
+            allow_unverified_weights: true,
+            ..Default::default()
+        })
+        .is_err()
+    );
+    let gptq_path = dir.join(DEFAULT_OVERLAY);
+    std::fs::write(&gptq_path, b"stub-gptq").unwrap();
+    let fast_unverified = resolve_weights(&ModelRequest {
+        model_dir: dir,
+        mode: Some(Mode::Fast),
+        allow_unverified_weights: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(fast_unverified.allow_unverified_weights);
+    assert_eq!(
+        fast_unverified.source,
+        WeightsSource::Checkpoint {
+            dir: dir.to_path_buf(),
+            overlay: Some(gptq_path),
+            rtn: false,
+        }
+    );
+    let unverified_facts = ModelFacts::from_plan(&fast_unverified).unwrap();
+    assert!(unverified_facts.unverified_weights);
+    assert_eq!(unverified_facts.weights_sha256, None);
+    let unverified_resolved = Resolved::new(HostInfo::detect(), &RunnerConfig::default(), &unverified_facts, dir);
+    assert!(unverified_resolved.unverified_weights);
+    assert!(
+        unverified_resolved.to_string().contains("[unverified]"),
+        "{unverified_resolved}"
+    );
 }

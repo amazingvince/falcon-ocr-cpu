@@ -5,7 +5,7 @@ use falcon_ocr::{
     CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig, WeightLayout,
     auto::{
         ModelRequest, WeightsPlan, load_model, model_files_dir, request_uses_w4, resolve_weights,
-        with_default_draft_head_for_mode,
+        with_default_draft_head,
     },
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
@@ -44,8 +44,8 @@ struct Cli {
     /// What to optimize for [default: near-exact]. Loads the kernel-ready
     /// file for the mode from --model when present, otherwise the FP32
     /// checkpoint. Near-exact and fast quantize at load (fast needs the
-    /// GPTQ overlay); experimental `w4` requires the packed QAT file or
-    /// `--w4-artifact`.
+    /// GPTQ overlay); experimental `w4` requires the packed QAT file
+    /// (`falcon-ocr-v1.5-int4-qat-g32.safetensors`).
     #[arg(long, value_enum, global = true)]
     mode: Option<Mode>,
     /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
@@ -264,7 +264,7 @@ fn main() -> Result<()> {
     } else {
         request.mode
     };
-    let config = with_default_draft_head_for_mode(config, &model_files_dir(&request), draft_mode, explicit);
+    let config = with_default_draft_head(config, &model_files_dir(&request), draft_mode, explicit);
     if let Command::Doctor { text, load, probe } = &cli.command {
         return print_doctor(&request, &config, *text, *load, *probe);
     }
@@ -278,6 +278,9 @@ fn main() -> Result<()> {
         Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
         _ => None,
     };
+    if plan.allow_unverified_weights {
+        note!("unverified weights: skipping pinned checkpoint SHA-256 check (--allow-unverified-weights)");
+    }
     if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
@@ -579,7 +582,8 @@ impl RunJob {
             &self.options,
             book::Kernels::of(resolved),
             self.escalate,
-        );
+        )
+        .with_weights_sha256(resolved.weights_sha256.as_deref());
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
             && let Some(warning) = book::resume_warning(existing, &this)
         {

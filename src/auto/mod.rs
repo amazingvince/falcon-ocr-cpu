@@ -35,10 +35,11 @@ pub enum Mode {
     /// scans.
     Fast,
     /// Experimental QAT-retrained 4-bit model: mixed W4G32 asymmetric body
-    /// weights (W8G64 on layers 5-8) and a 4-bit rotated KV cache (Q8 on
-    /// layers 0 and 21), ~562 MB packed. Retrained weights produce different
-    /// text from the other three modes and have no registered held-out quality
-    /// gate yet (docs/MODES.md, research/qat/EXPERIMENT_LOG.md).
+    /// weights (W8G64 on layers 5-8), BF16 embeddings and LM head (INT8
+    /// head screen built at load), and a 4-bit rotated KV cache (Q8 on
+    /// layers 13, 14 and 16), 323 MB packed. Retrained weights produce
+    /// different text from the other three modes and have no registered
+    /// held-out quality gate yet (docs/MODES.md, research/qat/EXPERIMENT_LOG.md).
     W4,
 }
 
@@ -76,37 +77,16 @@ pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
 }
 
 /// Default published draft head in `dir`: [`DRAFT_HEAD_W4_FILE`] when `w4` is
-/// true, else [`DRAFT_HEAD_FILE`], falling back to the other head only when the
-/// preferred file is absent.
+/// true, else [`DRAFT_HEAD_FILE`], without falling back across modes.
 pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
-    let (primary, fallback) = if w4 {
-        (DRAFT_HEAD_W4_FILE, DRAFT_HEAD_FILE)
-    } else {
-        (DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE)
-    };
-    let primary_path = dir.join(primary);
-    if primary_path.is_file() {
-        return Some(primary_path);
-    }
-    let fallback_path = dir.join(fallback);
-    fallback_path.is_file().then_some(fallback_path)
+    let path = dir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
+    path.is_file().then_some(path)
 }
 
-/// `config` drafting with the published draft head for `exact`, `near-exact`
-/// and `fast` when `dir` holds [`DRAFT_HEAD_FILE`] (or [`DRAFT_HEAD_W4_FILE`]
-/// as fallback), speculation is on and the caller chose no drafter.
-pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, explicit: bool) -> RunnerConfig {
-    with_default_draft_head_for_mode(config, dir, None, explicit)
-}
-
-/// Mode-aware [`with_default_draft_head`]: prefers [`DRAFT_HEAD_W4_FILE`] only
-/// for [`Mode::W4`], and [`DRAFT_HEAD_FILE`] for the three stock modes.
-pub fn with_default_draft_head_for_mode(
-    config: RunnerConfig,
-    dir: &Path,
-    mode: Option<Mode>,
-    explicit: bool,
-) -> RunnerConfig {
+/// `config` drafting with the mode's published draft head ([`DRAFT_HEAD_W4_FILE`]
+/// for [`Mode::W4`], [`DRAFT_HEAD_FILE`] otherwise) when `dir` holds it,
+/// speculation is on and the caller chose no drafter (`!explicit`).
+pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, mode: Option<Mode>, explicit: bool) -> RunnerConfig {
     if explicit || config.speculation.is_none() || config.draft_head.is_some() {
         return config;
     }
@@ -461,6 +441,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     }
     if let Some(profile) = request.profile {
         // Research: a named profile from the checkpoint.
+        ensure!(
+            profile.weights != Weights::Int4,
+            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4> or --w4-artifact <overlay>",
+            profile.label()
+        );
         if let Some(requested) = request.mode {
             ensure!(
                 Mode::of_profile(profile) == Some(requested),
@@ -501,7 +486,6 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     );
     if let Some(name) = mode.packed_file_name()
         && !request.from_checkpoint
-        && !request.allow_unverified_weights
         && request.w8_artifact.is_none()
     {
         let packed = dir.join(name);
@@ -514,7 +498,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 profile.label(),
             );
             return Ok(WeightsPlan {
-                allow_unverified_weights: false,
+                allow_unverified_weights: request.allow_unverified_weights,
                 source: WeightsSource::Packed { path: packed },
                 mode: Some(mode),
                 profile: if mode == Mode::Exact && !request.allow_research {
@@ -543,9 +527,9 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         overlay = request
             .w8_artifact
             .map(Path::to_path_buf)
-            .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| !request.allow_unverified_weights && p.is_file()));
+            .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()));
         ensure!(
-            overlay.is_some() || request.allow_rtn || request.allow_unverified_weights,
+            overlay.is_some() || request.allow_rtn,
             "fast mode needs the GPTQ overlay {} (round-to-nearest quantization triples the changed tokens): \
              download falcon-ocr-v1.5-int8-gptq-g64.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into the model \
              directory, build the overlay with tools/make_gptq_overlay.sh, or pass --allow-rtn",
@@ -654,6 +638,10 @@ pub struct ModelFacts {
     pub body_bits: Option<u32>,
     #[serde(default)]
     pub qat_overlay: Option<crate::model::QatOverlayFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_weights: bool,
     pub overlay_sha256: Option<String>,
     /// `Model::exception_bytes`: the body's exception columns, read per
     /// token on top of the codes (zero without any).
@@ -678,12 +666,13 @@ impl ModelFacts {
 
     fn from_plan_with_overlay_error(plan: &WeightsPlan) -> Result<(Self, Option<anyhow::Error>)> {
         let mut qat_overlay = None;
-        let (config, overlay_sha256, overlay_facts) = match &plan.source {
+        let (config, weights_sha256, overlay_sha256, overlay_facts) = match &plan.source {
             WeightsSource::Packed { path } => {
                 let packed = crate::model::packed_facts(path)?;
                 qat_overlay = packed.qat_overlay;
                 (
                     packed.config,
+                    packed.weights_sha256,
                     packed.overlay_sha256,
                     Ok(Some((packed.exception_bytes, packed.groups_of_32, false))),
                 )
@@ -704,7 +693,8 @@ impl ModelFacts {
                         }
                     })
                     .transpose();
-                (config, None, facts)
+                let weights_sha256 = (!plan.allow_unverified_weights).then(|| crate::config::WEIGHTS_SHA256.to_owned());
+                (config, weights_sha256, None, facts)
             }
         };
         let ((exception_bytes, groups_of_32, mixed_body), overlay_error) = match overlay_facts {
@@ -735,6 +725,8 @@ impl ModelFacts {
             config,
             body_bits,
             qat_overlay,
+            weights_sha256,
+            unverified_weights: plan.allow_unverified_weights,
             overlay_sha256,
             exception_bytes,
             i16_misfit,
@@ -752,6 +744,8 @@ impl Model {
             config: self.config().clone(),
             body_bits: self.body_bits(),
             qat_overlay: self.qat_overlay,
+            weights_sha256: Some(self.weights_sha256.clone()),
+            unverified_weights: self.unverified_weights,
             overlay_sha256: self.overlay_sha256().map(str::to_owned),
             exception_bytes: self.exception_bytes(),
             i16_misfit: self.i16_misfit(),
@@ -799,8 +793,14 @@ pub struct Resolved {
     /// `None` for a research profile (the eval binary's, or one
     /// `falcon-ocr --kv-cache` makes).
     pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
     pub profile: Profile,
     pub weights: WeightsSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_weights: bool,
     pub overlay_sha256: Option<String>,
     pub tokenizer_dir: PathBuf,
     /// Instruction set of the decode GEMV and attention kernels.
@@ -863,10 +863,14 @@ impl Resolved {
                 }
             }
         };
+        let mode = Mode::of_profile(profile);
         Self {
-            mode: Mode::of_profile(profile),
+            mode,
+            experimental: mode == Some(Mode::W4),
             profile,
             weights: facts.source.clone(),
+            weights_sha256: facts.weights_sha256.clone(),
+            unverified_weights: facts.unverified_weights,
             overlay_sha256: facts.overlay_sha256.clone(),
             tokenizer_dir: tokenizer_dir.to_path_buf(),
             decode_isa: format!("{:?}", simd.resolved()).to_lowercase(),
@@ -1009,12 +1013,17 @@ impl std::fmt::Display for Resolved {
             }
             _ => String::new(),
         };
+        let mode_label = match self.mode {
+            Some(Mode::W4) => "w4 [experimental]",
+            Some(mode) => mode.label(),
+            None => "research",
+        };
+        let unverified = if self.unverified_weights { " [unverified]" } else { "" };
         write!(
             f,
-            "mode {} ({}) | weights {weights} | prefill {} threads, projections {}, attention {} | decode {decode} \
+            "mode {mode_label} ({}) | weights {weights}{unverified} | prefill {} threads, projections {}, attention {} | decode {decode} \
              threads, {} kernels{}, kv {}{q8_layers} | head {:?} | speculation {speculation} | repetition stop {} | \
              exp {:?}",
-            self.mode.map_or("research", Mode::label),
             self.profile.label(),
             self.threads.prefill,
             self.prefill.projection,

@@ -348,6 +348,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                     ..RunnerConfig::default()
                 },
                 packed,
+                Some(mode),
                 false,
             )
         };

@@ -145,6 +145,7 @@ impl Model {
                         tensor.shape().to_vec(),
                         Weight {
                             range: start..start + tensor.data().len(),
+                            owned: None,
                             quantized: None,
                         },
                     ),
@@ -176,6 +177,7 @@ impl Model {
                         tensor.shape().to_vec(),
                         Weight {
                             range: start_word * 4..end_word * 4,
+                            owned: None,
                             quantized: None,
                         },
                     ),
@@ -239,6 +241,7 @@ impl Model {
                 rtn: false,
             },
             weights_sha256: hash,
+            unverified_weights: !verified,
         })
     }
 
