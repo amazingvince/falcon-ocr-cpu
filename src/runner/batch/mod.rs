@@ -15,7 +15,7 @@
 //! chunk to its smallest fitted budget; here every page keeps its own, as it
 //! would alone.
 //!
-//! When speculation is active on a split KV cache and fewer than `MAX_ROWS` (8)
+//! When speculation is active on a split KV cache and fewer than `MAX_ROWS` (12)
 //! pages are in flight, active rows propose speculative trees up to the
 //! remaining `MAX_ROWS - pages` row budget (`draft_trees_global_batch` with
 //! `DraftHead`, or linear chains packed as trees when n-gram drafting is

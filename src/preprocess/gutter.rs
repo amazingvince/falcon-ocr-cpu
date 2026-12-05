@@ -10,12 +10,20 @@ use image::RgbImage;
 
 /// Minimum image side (in pixels) eligible for sub-page gutter tiling.
 const MIN_PAGE_SIDE: u32 = 512;
+/// Minimum crop side (in pixels) required for every emitted tile.
+const MIN_TILE_SIDE_PX: u32 = 16;
+/// Maximum aspect ratio (`long / short <= 200`) accepted by [`super::prepare_rgb`].
+const MAX_TILE_ASPECT_RATIO: u64 = 200;
 /// Maximum sampling steps along either axis for luminance statistics.
 const MAX_GRID_STEPS: u32 = 512;
 /// Minimum 75th-percentile paper luma required to treat a page as light-background.
 const LIGHT_BACKGROUND: u8 = 160;
 /// Maximum luma drop below estimated paper background still classified as paper.
 const PAPER_TOLERANCE: u8 = 22;
+/// Minimum luma drop below estimated paper background required to count a pixel as real ink.
+const INK_DROP: u8 = 28;
+/// Minimum per-mille (`0.5%`) of dark ink pixels required on both sides of any split.
+const MIN_ZONE_INK_MILLE: u64 = 5;
 
 /// Top percentage bound of the central band used for vertical gutter detection.
 const V_BAND_TOP_PCT: u64 = 12;
@@ -78,7 +86,7 @@ pub struct GutterSplitConfig {
     pub max_line_height_px: f64,
     /// Maximum number of tiles to split a single page into (must be `>= 2` to split).
     pub max_tiles: usize,
-    /// Padding in pixels added around each split boundary and clamped to image bounds.
+    /// Maximum overlap padding in pixels added around each split boundary (clamped to half the gap width).
     pub pad_px: u32,
 }
 
@@ -86,18 +94,18 @@ impl Default for GutterSplitConfig {
     fn default() -> Self {
         Self {
             max_line_height_px: 9.2,
-            max_tiles: 3,
+            max_tiles: 4,
             pad_px: 16,
         }
     }
 }
 
 /// Candidate interior whitespace gap along either the horizontal or vertical axis.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WhitespaceGap {
     /// Center coordinate of the whitespace valley in source pixels.
     center: u32,
-    /// Width or height of the contiguous whitespace valley in source pixels.
+    /// Verified paper width or height of the contiguous whitespace valley in source pixels.
     span: u32,
 }
 
@@ -132,8 +140,8 @@ pub struct PlannedTile {
 /// vertically restricted columns: `[top_header?, col_1, col_2, ..., bottom_footer?]`.
 ///
 /// Returns an empty `Vec` (leaving the whole-page path active) whenever the page is already
-/// legible, too small (`< 512` px on either side), dark/inverted (`p75 < 160`), or lacks
-/// clean interior gutters / tall-page horizontal whitespace bands.
+/// legible, too small (`< 512` px on either side), dark/inverted (`p75 < 160`), blank/margin-only,
+/// or lacks clean interior gutters / tall-page horizontal whitespace bands.
 pub fn plan_gutter_tiles(image: &RgbImage, line_height_px_at_cap: f64, config: &GutterSplitConfig) -> Vec<Crop> {
     plan_gutter_zones(image, line_height_px_at_cap, config)
         .into_iter()
@@ -154,32 +162,43 @@ pub fn plan_gutter_zones(image: &RgbImage, line_height_px_at_cap: f64, config: &
 
     let step_x = width.div_ceil(MAX_GRID_STEPS).max(1);
     let step_y = height.div_ceil(MAX_GRID_STEPS).max(1);
-    let Some(bg) = estimate_paper_background(image.as_raw(), width, height, step_x, step_y) else {
+    let raw = image.as_raw();
+    let Some(bg) = estimate_paper_background(raw, width, height, step_x, step_y) else {
         return Vec::new();
     };
     if bg < LIGHT_BACKGROUND {
         return Vec::new();
     }
     let paper_thresh = bg.saturating_sub(PAPER_TOLERANCE);
+    let ink_thresh = bg.saturating_sub(INK_DROP);
     let max_splits = config.max_tiles - 1;
 
-    let vertical_splits = find_vertical_splits(image.as_raw(), width, height, step_x, step_y, paper_thresh, max_splits);
-    if !vertical_splits.is_empty() {
-        return build_three_zone_column_tiles(
-            image.as_raw(),
+    let v_candidates = find_vertical_candidates(raw, width, height, step_x, step_y, paper_thresh);
+    if !v_candidates.is_empty() {
+        let tiles = build_three_zone_column_tiles(
+            raw,
             width,
             height,
-            &vertical_splits,
-            config.pad_px,
+            step_x,
+            step_y,
+            &v_candidates,
+            config,
             paper_thresh,
+            ink_thresh,
         );
+        if validate_planned_tiles(&tiles, config.max_tiles) {
+            return tiles;
+        }
     }
 
     if (height as u64) * H_TALL_NUM > (width as u64) * H_TALL_DEN {
-        let horizontal_splits =
-            find_horizontal_splits(image.as_raw(), width, height, step_x, step_y, paper_thresh, max_splits);
-        if !horizontal_splits.is_empty() {
-            return build_horizontal_band_tiles(width, height, &horizontal_splits, config.pad_px);
+        let mut h_splits = find_horizontal_splits(raw, width, height, step_x, step_y, paper_thresh, max_splits);
+        filter_horizontal_splits_by_ink(raw, width, height, step_x, step_y, ink_thresh, &mut h_splits);
+        if !h_splits.is_empty() {
+            let tiles = build_horizontal_band_tiles(width, height, &h_splits, config.pad_px);
+            if validate_planned_tiles(&tiles, config.max_tiles) {
+                return tiles;
+            }
         }
     }
 
@@ -247,6 +266,133 @@ pub fn crop_tiles(image: &RgbImage, tiles: &[Crop]) -> Vec<RgbImage> {
         .collect()
 }
 
+/// Verify that `tiles` is non-trivial (`2..=max_tiles`) and every tile meets
+/// `preprocess`'s minimum patch size (`>= 16` px) and `200:1` aspect-ratio limit.
+fn validate_planned_tiles(tiles: &[PlannedTile], max_tiles: usize) -> bool {
+    if tiles.len() < 2 || tiles.len() > max_tiles {
+        return false;
+    }
+    tiles.iter().all(|tile| {
+        let w = u64::from(tile.crop.width);
+        let h = u64::from(tile.crop.height);
+        w >= u64::from(MIN_TILE_SIDE_PX)
+            && h >= u64::from(MIN_TILE_SIDE_PX)
+            && w <= h * MAX_TILE_ASPECT_RATIO
+            && h <= w * MAX_TILE_ASPECT_RATIO
+    })
+}
+
+/// Return `true` when `[x0..x1) x [y0..y1)` contains at least `0.5%` dark ink
+/// pixels (`luma <= ink_thresh`) on the `(step_x, step_y)` sampling grid.
+#[allow(clippy::too_many_arguments)]
+fn rect_has_min_ink(
+    raw: &[u8],
+    width: u32,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+    step_x: u32,
+    step_y: u32,
+    ink_thresh: u8,
+) -> bool {
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let row_stride = width as usize * 3;
+    let mut total = 0u64;
+    let mut ink = 0u64;
+    let mut y = y0;
+    while y < y1 {
+        let row_off = y as usize * row_stride;
+        let mut x = x0;
+        while x < x1 {
+            let px = row_off + x as usize * 3;
+            if luma(&raw[px..px + 3]) <= ink_thresh {
+                ink += 1;
+            }
+            total += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    total > 0 && ink * 1000 >= total * MIN_ZONE_INK_MILLE
+}
+
+/// Drop any vertical split whose adjacent left or right column within `[y0..y1)`
+/// lacks at least `0.5%` dark ink (`luma <= ink_thresh`).
+#[allow(clippy::too_many_arguments)]
+fn filter_vertical_splits_by_ink(
+    raw: &[u8],
+    width: u32,
+    y0: u32,
+    y1: u32,
+    step_x: u32,
+    step_y: u32,
+    ink_thresh: u8,
+    splits: &mut Vec<WhitespaceGap>,
+) {
+    loop {
+        let mut drop_idx = None;
+        for i in 0..splits.len() {
+            let prev_x = if i == 0 { 0 } else { splits[i - 1].center };
+            let cur_x = splits[i].center;
+            let next_x = if i + 1 == splits.len() {
+                width
+            } else {
+                splits[i + 1].center
+            };
+            if !rect_has_min_ink(raw, width, prev_x, y0, cur_x, y1, step_x, step_y, ink_thresh)
+                || !rect_has_min_ink(raw, width, cur_x, y0, next_x, y1, step_x, step_y, ink_thresh)
+            {
+                drop_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = drop_idx {
+            splits.remove(idx);
+        } else {
+            break;
+        }
+    }
+}
+
+/// Drop any horizontal split whose adjacent upper or lower band lacks at least
+/// `0.5%` dark ink (`luma <= ink_thresh`).
+fn filter_horizontal_splits_by_ink(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    step_x: u32,
+    step_y: u32,
+    ink_thresh: u8,
+    splits: &mut Vec<WhitespaceGap>,
+) {
+    loop {
+        let mut drop_idx = None;
+        for i in 0..splits.len() {
+            let prev_y = if i == 0 { 0 } else { splits[i - 1].center };
+            let cur_y = splits[i].center;
+            let next_y = if i + 1 == splits.len() {
+                height
+            } else {
+                splits[i + 1].center
+            };
+            if !rect_has_min_ink(raw, width, 0, prev_y, width, cur_y, step_x, step_y, ink_thresh)
+                || !rect_has_min_ink(raw, width, 0, cur_y, width, next_y, step_x, step_y, ink_thresh)
+            {
+                drop_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = drop_idx {
+            splits.remove(idx);
+        } else {
+            break;
+        }
+    }
+}
+
 /// Estimate the 75th-percentile luma across a `<= 512 x 512` strided pixel grid.
 fn estimate_paper_background(raw: &[u8], width: u32, height: u32, step_x: u32, step_y: u32) -> Option<u8> {
     let row_stride = width as usize * 3;
@@ -277,16 +423,15 @@ fn estimate_paper_background(raw: &[u8], width: u32, height: u32, step_x: u32, s
         .map(|idx| idx as u8)
 }
 
-/// Detect clean vertical column gutters inside `[20%..80%]` width over the central `[12%..88%]` height band.
-fn find_vertical_splits(
+/// Detect candidate vertical column gutters inside `[20%..80%]` width over the central `[12%..88%]` height band.
+fn find_vertical_candidates(
     raw: &[u8],
     width: u32,
     height: u32,
     step_x: u32,
     step_y: u32,
     paper_thresh: u8,
-    max_splits: usize,
-) -> Vec<u32> {
+) -> Vec<WhitespaceGap> {
     let y_lo = ((height as u64 * V_BAND_TOP_PCT) / 100) as u32;
     let y_hi = ((height as u64 * V_BAND_BOT_PCT) / 100) as u32;
     let x_lo = ((width as u64 * V_SEARCH_LEFT_PCT) / 100) as u32;
@@ -335,13 +480,14 @@ fn find_vertical_splits(
                 let end = sx - 1;
                 let gutter_w = (end - start + 1) as u32 * step_x;
                 if gutter_w >= min_gutter_w {
-                    let left_x = start as u32 * step_x;
-                    let right_x = ((end as u32 + 1) * step_x).min(x_hi);
-                    let center_x = (left_x + right_x) / 2;
+                    let first_x = start as u32 * step_x;
+                    let last_x = (end as u32 * step_x).min(x_hi.saturating_sub(1));
+                    let center_x = (first_x + last_x) / 2;
+                    let safe_span = last_x.saturating_sub(first_x) + 1;
                     if !has_spanning_horizontal_rules(raw, width, y_lo, y_hi, center_x, gutter_w, paper_thresh) {
                         candidates.push(WhitespaceGap {
                             center: center_x,
-                            span: gutter_w,
+                            span: safe_span,
                         });
                     }
                 }
@@ -351,8 +497,7 @@ fn find_vertical_splits(
         }
     }
 
-    let min_col_w = ((width as u64 * MIN_TILE_SHARE_PCT) / 100) as u32;
-    select_balanced_splits(candidates, width, max_splits, min_col_w)
+    candidates
 }
 
 /// Return `true` when more than 6% of rows in `[y_lo..y_hi)` draw continuous ink across `center_x`.
@@ -398,7 +543,7 @@ fn find_horizontal_splits(
     step_y: u32,
     paper_thresh: u8,
     max_splits: usize,
-) -> Vec<u32> {
+) -> Vec<WhitespaceGap> {
     let y_lo = ((height as u64 * H_BAND_TOP_PCT) / 100) as u32;
     let y_hi = ((height as u64 * H_BAND_BOT_PCT) / 100) as u32;
     let x_lo = ((width as u64 * H_SEARCH_LEFT_PCT) / 100) as u32;
@@ -442,11 +587,11 @@ fn find_horizontal_splits(
                 let end = sy - 1;
                 let band_h = (end - start + 1) as u32 * step_y;
                 if band_h >= min_band_h {
-                    let top_y = start as u32 * step_y;
-                    let bot_y = ((end as u32 + 1) * step_y).min(y_hi);
+                    let first_y = start as u32 * step_y;
+                    let last_y = (end as u32 * step_y).min(y_hi.saturating_sub(1));
                     candidates.push(WhitespaceGap {
-                        center: (top_y + bot_y) / 2,
-                        span: band_h,
+                        center: (first_y + last_y) / 2,
+                        span: last_y.saturating_sub(first_y) + 1,
                     });
                 }
                 run_start = None;
@@ -456,40 +601,116 @@ fn find_horizontal_splits(
     }
 
     let min_band_tile_h = ((height as u64 * MIN_TILE_SHARE_PCT) / 100) as u32;
-    select_balanced_splits(candidates, height, max_splits, min_band_tile_h)
+    select_balanced_splits(&candidates, height, max_splits, min_band_tile_h)
 }
 
 /// Greedily pick up to `max_splits` widest gaps keeping every resulting tile `>= min_tile_extent`.
 fn select_balanced_splits(
-    mut candidates: Vec<WhitespaceGap>,
+    candidates: &[WhitespaceGap],
     total_extent: u32,
     max_splits: usize,
     min_tile_extent: u32,
-) -> Vec<u32> {
-    candidates.sort_by(|a, b| b.span.cmp(&a.span).then_with(|| a.center.cmp(&b.center)));
-    let mut splits: Vec<u32> = Vec::new();
-    for cand in candidates {
+) -> Vec<WhitespaceGap> {
+    if max_splits == 0 {
+        return Vec::new();
+    }
+    let mut sorted = candidates.to_vec();
+    sorted.sort_by(|a, b| b.span.cmp(&a.span).then_with(|| a.center.cmp(&b.center)));
+    let mut splits: Vec<WhitespaceGap> = Vec::new();
+    for cand in sorted {
         if splits.len() >= max_splits {
             break;
         }
         if cand.center < min_tile_extent || total_extent - cand.center < min_tile_extent {
             continue;
         }
-        if splits.iter().all(|&s| s.abs_diff(cand.center) >= min_tile_extent) {
-            splits.push(cand.center);
+        if splits.iter().all(|s| s.center.abs_diff(cand.center) >= min_tile_extent) {
+            splits.push(cand);
         }
     }
-    splits.sort_unstable();
+    splits.sort_by_key(|s| s.center);
     splits
+}
+
+/// Return `true` when row `y` is predominantly clean paper (`>= 98.5%` columns `>= paper_thresh`)
+/// across the `[8%..92%]` interior width band.
+fn is_full_width_paper_row(raw: &[u8], width: u32, y: u32, step_x: u32, paper_thresh: u8) -> bool {
+    let x_lo = ((width as u64 * H_SEARCH_LEFT_PCT) / 100) as u32;
+    let x_hi = ((width as u64 * H_SEARCH_RIGHT_PCT) / 100) as u32;
+    if x_hi <= x_lo {
+        return false;
+    }
+    let row_off = y as usize * width as usize * 3;
+    let mut total = 0u64;
+    let mut paper = 0u64;
+    let mut x = x_lo;
+    while x < x_hi {
+        let px = row_off + x as usize * 3;
+        if luma(&raw[px..px + 3]) >= paper_thresh {
+            paper += 1;
+        }
+        total += 1;
+        x += step_x;
+    }
+    total > 0 && paper * 1000 >= total * H_PAPER_MILLE
+}
+
+/// Measure the contiguous full-width horizontal whitespace gap starting at `y_start`
+/// and extending downward toward `y_limit`.
+fn measure_horizontal_gap_down(
+    raw: &[u8],
+    width: u32,
+    y_start: u32,
+    y_limit: u32,
+    step_x: u32,
+    paper_thresh: u8,
+) -> WhitespaceGap {
+    let mut y = y_start;
+    while y < y_limit && is_full_width_paper_row(raw, width, y, step_x, paper_thresh) {
+        y += 1;
+    }
+    let span = y.saturating_sub(y_start);
+    WhitespaceGap {
+        center: y_start + span / 2,
+        span,
+    }
+}
+
+/// Measure the contiguous full-width horizontal whitespace gap ending at `y_end`
+/// and extending upward toward `y_limit`.
+fn measure_horizontal_gap_up(
+    raw: &[u8],
+    width: u32,
+    y_limit: u32,
+    y_end: u32,
+    step_x: u32,
+    paper_thresh: u8,
+) -> WhitespaceGap {
+    let mut y = y_end;
+    while y > y_limit && is_full_width_paper_row(raw, width, y - 1, step_x, paper_thresh) {
+        y -= 1;
+    }
+    let span = y_end.saturating_sub(y);
+    WhitespaceGap {
+        center: y + span / 2,
+        span,
+    }
 }
 
 /// Return `true` when at least [`MIN_GUTTER_ROW_INK_PX`] pixels inside the horizontal
 /// probe centered on any chosen column split `x` at row `y` are non-paper (`luma < paper_thresh`).
-fn row_blocks_any_gutter(raw: &[u8], width: u32, y: u32, splits: &[u32], probe_half: u32, paper_thresh: u8) -> bool {
+fn row_blocks_any_gutter(
+    raw: &[u8],
+    width: u32,
+    y: u32,
+    splits: &[WhitespaceGap],
+    probe_half: u32,
+    paper_thresh: u8,
+) -> bool {
     let row_off = y as usize * width as usize * 3;
-    splits.iter().any(|&center_x| {
-        let probe_l = center_x.saturating_sub(probe_half);
-        let probe_r = (center_x + probe_half).min(width - 1);
+    splits.iter().any(|split| {
+        let probe_l = split.center.saturating_sub(probe_half);
+        let probe_r = (split.center + probe_half).min(width - 1);
         let ink_px = (probe_l..=probe_r)
             .filter(|&x| {
                 let px = row_off + x as usize * 3;
@@ -508,7 +729,7 @@ fn find_column_vertical_bounds(
     raw: &[u8],
     width: u32,
     height: u32,
-    splits: &[u32],
+    splits: &[WhitespaceGap],
     paper_thresh: u8,
 ) -> (u32, u32, bool, bool) {
     let probe_half =
@@ -550,37 +771,131 @@ fn find_column_vertical_bounds(
 }
 
 /// Emit reading-order `[top_header?, col_1, col_2, ..., bottom_footer?]` tiles
-/// around the detected vertical column splits.
+/// around the detected vertical column splits while enforcing `config.max_tiles`,
+/// `>= 0.5%` ink presence on both sides of every split, and gap-clamped overlap padding.
+#[allow(clippy::too_many_arguments)]
 fn build_three_zone_column_tiles(
     raw: &[u8],
     width: u32,
     height: u32,
-    splits: &[u32],
-    pad_px: u32,
+    step_x: u32,
+    step_y: u32,
+    candidates: &[WhitespaceGap],
+    config: &GutterSplitConfig,
     paper_thresh: u8,
+    ink_thresh: u8,
 ) -> Vec<PlannedTile> {
-    let (y_col_top, y_col_bot, top_has_ink, bot_has_ink) =
-        find_column_vertical_bounds(raw, width, height, splits, paper_thresh);
+    let min_col_w = ((width as u64 * MIN_TILE_SHARE_PCT) / 100) as u32;
+    let mut splits = select_balanced_splits(candidates, width, config.max_tiles - 1, min_col_w);
+    if splits.is_empty() {
+        return Vec::new();
+    }
 
-    let (use_top, use_bot, y_body_start, y_body_end) = {
-        let start = if top_has_ink { y_col_top } else { 0 };
-        let end = if bot_has_ink { y_col_bot } else { height };
-        if end.saturating_sub(start) < MIN_SPAN_ZONE_HEIGHT {
-            (false, false, 0, height)
+    let (y_col_top, y_col_bot, raw_top_ink, raw_bot_ink) =
+        find_column_vertical_bounds(raw, width, height, &splits, paper_thresh);
+
+    let (mut use_top, mut use_bot) = {
+        let prelim_start = if raw_top_ink { y_col_top } else { 0 };
+        let prelim_end = if raw_bot_ink { y_col_bot } else { height };
+        if prelim_end.saturating_sub(prelim_start) < MIN_SPAN_ZONE_HEIGHT {
+            (false, false)
         } else {
-            (top_has_ink, bot_has_ink, start, end)
+            let top_ok = raw_top_ink
+                && rect_has_min_ink(raw, width, 0, 0, width, y_col_top, step_x, step_y, ink_thresh)
+                && rect_has_min_ink(raw, width, 0, y_col_top, width, prelim_end, step_x, step_y, ink_thresh);
+            let bot_ok = raw_bot_ink
+                && rect_has_min_ink(raw, width, 0, y_col_bot, width, height, step_x, step_y, ink_thresh)
+                && rect_has_min_ink(
+                    raw,
+                    width,
+                    0,
+                    prelim_start,
+                    width,
+                    y_col_bot,
+                    step_x,
+                    step_y,
+                    ink_thresh,
+                );
+            (top_ok, bot_ok)
         }
     };
 
-    let mut tiles = Vec::with_capacity(splits.len() + 1 + usize::from(use_top) + usize::from(use_bot));
-    if use_top {
+    // Enforce `num_HeadersFooters + num_Columns <= config.max_tiles` with `num_Columns >= 1`.
+    if config.max_tiles == 2 && use_top && use_bot {
+        if y_col_top >= height.saturating_sub(y_col_bot) {
+            use_bot = false;
+        } else {
+            use_top = false;
+        }
+    }
+    let num_headers_footers = usize::from(use_top) + usize::from(use_bot);
+    let max_cols = config.max_tiles.saturating_sub(num_headers_footers);
+    if max_cols == 0 {
+        return Vec::new();
+    }
+    let allowed_col_splits = max_cols - 1;
+    if splits.len() > allowed_col_splits {
+        splits = select_balanced_splits(candidates, width, allowed_col_splits, min_col_w);
+    }
+
+    let raw_body_top = if use_top { y_col_top } else { 0 };
+    let raw_body_bot = if use_bot { y_col_bot } else { height };
+    let top_gap =
+        use_top.then(|| measure_horizontal_gap_down(raw, width, y_col_top, raw_body_bot, step_x, paper_thresh));
+    let bot_gap = use_bot.then(|| measure_horizontal_gap_up(raw, width, raw_body_top, y_col_bot, step_x, paper_thresh));
+
+    let y_body_start = top_gap.map_or(0, |gap| {
+        let pad = (gap.span / 2).min(config.pad_px);
+        gap.center.saturating_sub(pad)
+    });
+    let y_body_end = bot_gap.map_or(height, |gap| {
+        let pad = (gap.span / 2).min(config.pad_px);
+        gap.center.saturating_add(pad).min(height)
+    });
+    if y_body_end.saturating_sub(y_body_start) < MIN_SPAN_ZONE_HEIGHT {
+        return Vec::new();
+    }
+
+    filter_vertical_splits_by_ink(
+        raw,
+        width,
+        y_body_start,
+        y_body_end,
+        step_x,
+        step_y,
+        ink_thresh,
+        &mut splits,
+    );
+    if splits.is_empty() && !use_top && !use_bot {
+        return Vec::new();
+    }
+    if splits.is_empty()
+        && !rect_has_min_ink(
+            raw,
+            width,
+            0,
+            y_body_start,
+            width,
+            y_body_end,
+            step_x,
+            step_y,
+            ink_thresh,
+        )
+    {
+        return Vec::new();
+    }
+
+    let mut tiles = Vec::with_capacity(splits.len() + 1 + num_headers_footers);
+    if let Some(gap) = top_gap {
+        let pad = (gap.span / 2).min(config.pad_px);
+        let header_end = gap.center.saturating_add(pad).min(height);
         tiles.push(PlannedTile {
             zone: ZoneKind::TopHeader,
             crop: Crop {
                 x: 0,
                 y: 0,
                 width,
-                height: y_col_top.saturating_add(pad_px).min(height),
+                height: header_end,
                 first_width: width,
                 first_height: height,
             },
@@ -589,10 +904,23 @@ fn build_three_zone_column_tiles(
 
     let body_h = y_body_end - y_body_start;
     for idx in 0..=splits.len() {
-        let raw_start = if idx == 0 { 0 } else { splits[idx - 1] };
-        let raw_end = if idx == splits.len() { width } else { splits[idx] };
-        let start = raw_start.saturating_sub(pad_px);
-        let end = raw_end.saturating_add(pad_px).min(width);
+        let start = if idx == 0 {
+            0
+        } else {
+            let left_gap = splits[idx - 1];
+            let pad_l = (left_gap.span / 2).min(config.pad_px);
+            left_gap.center.saturating_sub(pad_l)
+        };
+        let end = if idx == splits.len() {
+            width
+        } else {
+            let right_gap = splits[idx];
+            let pad_r = (right_gap.span / 2).min(config.pad_px);
+            right_gap.center.saturating_add(pad_r).min(width)
+        };
+        if end <= start {
+            return Vec::new();
+        }
         tiles.push(PlannedTile {
             zone: ZoneKind::Column,
             crop: Crop {
@@ -606,8 +934,9 @@ fn build_three_zone_column_tiles(
         });
     }
 
-    if use_bot {
-        let bot_y = y_col_bot.saturating_sub(pad_px);
+    if let Some(gap) = bot_gap {
+        let pad = (gap.span / 2).min(config.pad_px);
+        let bot_y = gap.center.saturating_sub(pad);
         tiles.push(PlannedTile {
             zone: ZoneKind::BottomFooter,
             crop: Crop {
@@ -624,14 +953,27 @@ fn build_three_zone_column_tiles(
     tiles
 }
 
-/// Convert sorted horizontal split coordinates along Y into padded [`PlannedTile`] bands.
-fn build_horizontal_band_tiles(width: u32, height: u32, splits: &[u32], pad_px: u32) -> Vec<PlannedTile> {
+/// Convert sorted horizontal [`WhitespaceGap`] splits along Y into gap-clamped [`PlannedTile`] bands.
+fn build_horizontal_band_tiles(width: u32, height: u32, splits: &[WhitespaceGap], pad_px: u32) -> Vec<PlannedTile> {
     let mut tiles = Vec::with_capacity(splits.len() + 1);
     for idx in 0..=splits.len() {
-        let raw_start = if idx == 0 { 0 } else { splits[idx - 1] };
-        let raw_end = if idx == splits.len() { height } else { splits[idx] };
-        let start = raw_start.saturating_sub(pad_px);
-        let end = raw_end.saturating_add(pad_px).min(height);
+        let start = if idx == 0 {
+            0
+        } else {
+            let top_gap = splits[idx - 1];
+            let pad_t = (top_gap.span / 2).min(pad_px);
+            top_gap.center.saturating_sub(pad_t)
+        };
+        let end = if idx == splits.len() {
+            height
+        } else {
+            let bot_gap = splits[idx];
+            let pad_b = (bot_gap.span / 2).min(pad_px);
+            bot_gap.center.saturating_add(pad_b).min(height)
+        };
+        if end <= start {
+            return Vec::new();
+        }
         tiles.push(PlannedTile {
             zone: ZoneKind::HorizontalBand,
             crop: Crop {
@@ -648,259 +990,4 @@ fn build_horizontal_band_tiles(width: u32, height: u32, splits: &[u32], pad_px: 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Fill a rectangle `[x0..x1) x [y0..y1)` with synthetic dark text-like stripes on paper.
-    fn draw_text_block(img: &mut RgbImage, x0: u32, y0: u32, x1: u32, y1: u32, line_pitch: u32) {
-        let ink = image::Rgb([22, 24, 28]);
-        for y in y0..y1 {
-            if y % line_pitch < (line_pitch / 2).max(2) {
-                for x in x0..x1 {
-                    if x % 5 != 0 {
-                        img.put_pixel(x, y, ink);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn normal_prose_returns_no_splits() {
-        let mut img = RgbImage::from_pixel(1200, 1500, image::Rgb([250, 248, 244]));
-        draw_text_block(&mut img, 80, 150, 560, 1350, 12);
-        draw_text_block(&mut img, 640, 150, 1120, 1350, 12);
-        let cfg = GutterSplitConfig::default();
-        assert!(plan_gutter_tiles(&img, 14.0, &cfg).is_empty());
-        assert!(plan_gutter_tiles(&img, 9.2, &cfg).is_empty());
-        assert!(plan_gutter_tiles(&img, 0.0, &cfg).is_empty());
-        assert!(plan_gutter_tiles(&img, f64::NAN, &cfg).is_empty());
-    }
-
-    #[test]
-    fn two_column_dense_newspaper_splits_left_to_right_with_padding() {
-        let mut img = RgbImage::from_pixel(1200, 1536, image::Rgb([248, 246, 240]));
-        // Pure two dense columns separated by a 40 px central gutter [580..620) with no spanning header/footer.
-        draw_text_block(&mut img, 60, 160, 580, 1380, 8);
-        draw_text_block(&mut img, 620, 160, 1140, 1380, 8);
-
-        let cfg = GutterSplitConfig::default();
-        let crops = plan_gutter_tiles(&img, 7.5, &cfg);
-        assert_eq!(crops.len(), 2, "expected 2 column tiles, got {crops:?}");
-        assert_eq!(crops[0].x, 0);
-        assert!(crops[0].width > 580 && crops[0].x + crops[0].width <= 1200);
-        assert!(crops[1].x < 620 && crops[1].x > 0);
-        assert_eq!(crops[1].x + crops[1].width, 1200);
-        assert!(crops[0].x < crops[1].x, "crops must be ordered left-to-right");
-        assert!(crops.iter().all(|c| c.y == 0 && c.height == 1536));
-
-        let tiles = crop_tiles(&img, &crops);
-        assert_eq!(tiles.len(), 2);
-        assert_eq!(tiles[0].dimensions(), (crops[0].width, crops[0].height));
-        assert_eq!(tiles[1].dimensions(), (crops[1].width, crops[1].height));
-    }
-
-    #[test]
-    fn two_column_newspaper_with_masthead_and_footer_produces_three_zone_crops() {
-        let mut img = RgbImage::from_pixel(1000, 1400, image::Rgb([249, 248, 244]));
-        // Spanning top masthead (y = 40..140 crossing center x = 500).
-        draw_text_block(&mut img, 60, 40, 940, 140, 10);
-        // Two dense columns separated by a 40 px central gutter [480..520) around x = 500.
-        draw_text_block(&mut img, 50, 180, 480, 1260, 8);
-        draw_text_block(&mut img, 520, 180, 950, 1260, 8);
-        // Spanning bottom summary bar (y = 1300..1360 crossing center x = 500).
-        draw_text_block(&mut img, 60, 1300, 940, 1360, 10);
-
-        let cfg = GutterSplitConfig::default();
-        let zones = plan_gutter_zones(&img, 7.5, &cfg);
-        assert_eq!(
-            zones.iter().map(|z| z.zone).collect::<Vec<_>>(),
-            vec![
-                ZoneKind::TopHeader,
-                ZoneKind::Column,
-                ZoneKind::Column,
-                ZoneKind::BottomFooter,
-            ],
-            "expected [TopHeader, Column, Column, BottomFooter], got {zones:?}"
-        );
-
-        let crops = plan_gutter_tiles(&img, 7.5, &cfg);
-        assert_eq!(crops.len(), 4, "expected 4 ordered crops, got {crops:?}");
-        let [top_masthead, left_col, right_col, bottom_summary] = [crops[0], crops[1], crops[2], crops[3]];
-
-        // Top masthead is full-width and encloses [40..140) without vertical slicing.
-        assert_eq!((top_masthead.x, top_masthead.y, top_masthead.width), (0, 0, 1000));
-        assert!(top_masthead.height >= 140 && top_masthead.height <= 180);
-
-        // Columns are left-to-right and bounded vertically between masthead and bottom bar.
-        assert_eq!(left_col.x, 0);
-        assert!(left_col.width > 480 && left_col.width < 1000);
-        assert!(right_col.x < 520 && right_col.x > 0);
-        assert_eq!(right_col.x + right_col.width, 1000);
-        assert!(left_col.x < right_col.x);
-        for col in [left_col, right_col] {
-            assert!(col.y >= 135 && col.y <= 180, "column top {} must clear masthead", col.y);
-            assert!(
-                col.y + col.height <= 1300 && col.y + col.height >= 1260,
-                "column bottom {} must stop before summary bar",
-                col.y + col.height
-            );
-        }
-
-        // Bottom summary bar is full-width and encloses [1300..1360) without vertical slicing.
-        assert_eq!(bottom_summary.x, 0);
-        assert_eq!(bottom_summary.width, 1000);
-        assert!(bottom_summary.y <= 1300 && bottom_summary.y >= 1260);
-        assert_eq!(bottom_summary.y + bottom_summary.height, 1400);
-    }
-
-    #[test]
-    fn header_only_and_footer_only_two_column_pages_emit_three_ordered_crops() {
-        let cfg = GutterSplitConfig::default();
-
-        // Header-only 2-column page -> [TopHeader, Column, Column].
-        let mut header_only = RgbImage::from_pixel(1000, 1400, image::Rgb([250, 250, 248]));
-        draw_text_block(&mut header_only, 60, 40, 940, 140, 10);
-        draw_text_block(&mut header_only, 50, 180, 480, 1340, 8);
-        draw_text_block(&mut header_only, 520, 180, 950, 1340, 8);
-        let h_zones = plan_gutter_zones(&header_only, 7.5, &cfg);
-        assert_eq!(
-            h_zones.iter().map(|z| z.zone).collect::<Vec<_>>(),
-            vec![ZoneKind::TopHeader, ZoneKind::Column, ZoneKind::Column]
-        );
-        assert_eq!(h_zones[1].crop.y + h_zones[1].crop.height, 1400);
-
-        // Footer-only 2-column page -> [Column, Column, BottomFooter].
-        let mut footer_only = RgbImage::from_pixel(1000, 1400, image::Rgb([250, 250, 248]));
-        draw_text_block(&mut footer_only, 50, 80, 480, 1260, 8);
-        draw_text_block(&mut footer_only, 520, 80, 950, 1260, 8);
-        draw_text_block(&mut footer_only, 60, 1300, 940, 1360, 10);
-        let f_zones = plan_gutter_zones(&footer_only, 7.5, &cfg);
-        assert_eq!(
-            f_zones.iter().map(|z| z.zone).collect::<Vec<_>>(),
-            vec![ZoneKind::Column, ZoneKind::Column, ZoneKind::BottomFooter]
-        );
-        assert_eq!(f_zones[0].crop.y, 0);
-    }
-
-    #[test]
-    fn three_column_dense_page_splits_into_three_ordered_crops() {
-        let mut img = RgbImage::from_pixel(1500, 1536, image::Rgb([252, 252, 250]));
-        // Three columns with ~36 px gutters around x=500 and x=1000.
-        draw_text_block(&mut img, 50, 140, 482, 1400, 8);
-        draw_text_block(&mut img, 518, 140, 982, 1400, 8);
-        draw_text_block(&mut img, 1018, 140, 1450, 1400, 8);
-
-        let cfg = GutterSplitConfig::default();
-        let crops = plan_gutter_tiles(&img, 7.2, &cfg);
-        assert_eq!(crops.len(), 3, "expected 3 column tiles, got {crops:?}");
-        assert_eq!(crops[0].x, 0);
-        assert!(crops[0].width >= 482);
-        assert!(crops[1].x <= 518 && crops[1].x + crops[1].width >= 982);
-        assert!(crops[2].x <= 1018 && crops[2].x + crops[2].width == 1500);
-        assert!(crops[0].x < crops[1].x && crops[1].x < crops[2].x);
-    }
-
-    #[test]
-    fn spanning_horizontal_table_rules_reject_vertical_split() {
-        let mut img = RgbImage::from_pixel(1200, 1500, image::Rgb([250, 250, 250]));
-        // Two text columns separated by a center gap, BUT a dense table grid draws
-        // 1-px horizontal rules every 10 px across the entire width (> 6% of rows).
-        draw_text_block(&mut img, 80, 150, 560, 1350, 8);
-        draw_text_block(&mut img, 640, 150, 1120, 1350, 8);
-        for y in (200..1300).step_by(10) {
-            for x in 80..1120 {
-                img.put_pixel(x, y, image::Rgb([30, 30, 30]));
-            }
-        }
-
-        let cfg = GutterSplitConfig::default();
-        let crops = plan_gutter_tiles(&img, 7.5, &cfg);
-        assert!(
-            crops.is_empty(),
-            "spanning horizontal rules must reject vertical split, got {crops:?}"
-        );
-    }
-
-    #[test]
-    fn single_column_ultra_tall_two_section_page_splits_horizontally() {
-        let mut img = RgbImage::from_pixel(1000, 2200, image::Rgb([249, 249, 247]));
-        // Wide single-column content (spans across 50%, so no vertical gutter)
-        // split cleanly around y = 1080..1140 into two stacked sections.
-        draw_text_block(&mut img, 80, 120, 920, 1080, 8);
-        draw_text_block(&mut img, 80, 1140, 920, 2080, 8);
-
-        let cfg = GutterSplitConfig::default();
-        let crops = plan_gutter_tiles(&img, 7.8, &cfg);
-        assert_eq!(crops.len(), 2, "expected 2 horizontal band tiles, got {crops:?}");
-        assert_eq!(crops[0].x, 0);
-        assert_eq!(crops[0].width, 1000);
-        assert_eq!(crops[0].y, 0);
-        assert!(crops[0].height >= 1080);
-        assert_eq!(crops[1].x, 0);
-        assert_eq!(crops[1].width, 1000);
-        assert!(crops[1].y < 1140 && crops[1].y > 0);
-        assert_eq!(crops[1].y + crops[1].height, 2200);
-        assert!(crops[0].y < crops[1].y, "bands must be ordered top-to-bottom");
-    }
-
-    #[test]
-    fn dark_background_and_tiny_images_never_split() {
-        let mut dark = RgbImage::from_pixel(1200, 1500, image::Rgb([35, 35, 40]));
-        for y in 200..1300 {
-            for x in 100..500 {
-                dark.put_pixel(x, y, image::Rgb([240, 240, 240]));
-            }
-            for x in 700..1100 {
-                dark.put_pixel(x, y, image::Rgb([240, 240, 240]));
-            }
-        }
-        let cfg = GutterSplitConfig::default();
-        assert!(plan_gutter_tiles(&dark, 7.5, &cfg).is_empty());
-
-        let tiny = RgbImage::from_pixel(400, 800, image::Rgb([250, 250, 250]));
-        assert!(plan_gutter_tiles(&tiny, 7.5, &cfg).is_empty());
-    }
-
-    #[test]
-    fn should_tile_multicol_page_gates_on_size_gutters_line_height_and_ink() {
-        assert!(should_tile_multicol_page(1200, 1500, 2.0, 9.0, 0.06));
-        assert!(should_tile_multicol_page(900, 900, 3.5, 12.4, 0.055));
-        // Reject too small, too few gutters, legible/non-positive line height, sparse ink, or NaN.
-        assert!(!should_tile_multicol_page(899, 1500, 2.5, 9.0, 0.08));
-        assert!(!should_tile_multicol_page(1200, 899, 2.5, 9.0, 0.08));
-        assert!(!should_tile_multicol_page(1200, 1500, 1.9, 9.0, 0.08));
-        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 12.5, 0.08));
-        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 0.0, 0.08));
-        assert!(!should_tile_multicol_page(1200, 1500, 2.5, 9.0, 0.054));
-        assert!(!should_tile_multicol_page(1200, 1500, f64::NAN, 9.0, 0.08));
-        assert!(!should_tile_multicol_page(1200, 1500, 2.5, f64::INFINITY, 0.08));
-    }
-
-    #[test]
-    fn expected_min_non_ws_chars_separates_sparse_prose_and_dense_multicol() {
-        // Sparse / short / small / non-finite pages must return 0.
-        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.08, 27.9, 0.55), 0);
-        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.08, 40.0, 0.41), 0);
-        assert_eq!(expected_min_non_ws_chars(1200, 1536, 0.054, 40.0, 0.55), 0);
-        assert_eq!(expected_min_non_ws_chars(699, 1200, 0.10, 55.0, 0.65), 0);
-        assert_eq!(expected_min_non_ws_chars(1200, 1536, f64::NAN, 55.0, 0.65), 0);
-
-        // Normal 1-page ~3,200-char prose stays <= 1,400 (< 45% of true chars).
-        let prose_portrait = expected_min_non_ws_chars(1085, 1536, 0.07, 38.0, 0.55);
-        let prose_square = expected_min_non_ws_chars(1536, 1536, 0.07, 38.0, 0.55);
-        assert!(
-            prose_portrait > 0 && prose_portrait <= 1400,
-            "prose_portrait={prose_portrait}"
-        );
-        assert!(prose_square <= 1400, "prose_square={prose_square}");
-
-        // 6-column ~13,692-char newspaper yields >= 5,500 while staying well below 13,692.
-        let news_min = expected_min_non_ws_chars(1000, 1400, 0.10, 55.0, 0.65);
-        let news_std = expected_min_non_ws_chars(1100, 1536, 0.10, 55.0, 0.65);
-        let news_heavy = expected_min_non_ws_chars(1200, 1536, 0.14, 75.0, 0.78);
-        assert!((5500..13_692).contains(&news_min), "news_min={news_min}");
-        assert!((5500..13_692).contains(&news_std), "news_std={news_std}");
-        assert!((5500..11_000).contains(&news_heavy), "news_heavy={news_heavy}");
-    }
-}
+mod tests;

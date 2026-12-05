@@ -11,11 +11,17 @@ use serde::{Deserialize, Serialize};
 /// first-resize pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Crop {
+    /// Left coordinate of the kept rectangle in first-resize pixels.
     pub x: u32,
+    /// Top coordinate of the kept rectangle in first-resize pixels.
     pub y: u32,
+    /// Width of the kept rectangle in first-resize pixels.
     pub width: u32,
+    /// Height of the kept rectangle in first-resize pixels.
     pub height: u32,
+    /// Width of the full first-resized page this crop was cut from.
     pub first_width: u32,
+    /// Height of the full first-resized page this crop was cut from.
     pub first_height: u32,
 }
 
@@ -81,6 +87,8 @@ const BEZEL_MAX_DIV: u32 = 7;
 const BEZEL_MEAN_DROP: u8 = 40;
 /// Per-pixel luma drop below paper background used to count dark bezel pixels.
 const BEZEL_DARK_DROP: u8 = 48;
+/// Hard ceiling on dark bezel luma so light/medium-gray header boxes (`luma >= 115`) are never peeled.
+const BEZEL_MAX_LUMA: u8 = 115;
 /// Minimum percentage of dark pixels on a border line to classify it as bezel.
 const BEZEL_MIN_DARK_PCT: u64 = 35;
 /// Consecutive light-paper lines (`< 2%` ink) required inward of a bezel to confirm a moat.
@@ -89,6 +97,16 @@ const BEZEL_MOAT_RUN: usize = 4;
 const BEZEL_MOAT_MAX_INK_PCT: u64 = 2;
 /// Maximum anti-aliased transition lines tolerated between a dark bezel and its light moat.
 const BEZEL_MAX_TRANSITION: usize = 2;
+/// Maximum luma drop below paper background still treated as bright reverse-video foreground ink.
+const REVERSE_VIDEO_BRIGHT_DROP: u8 = 25;
+/// Minimum per-mille (`1.5%`) of bright foreground pixels in a dark strip to suspect reverse-video text.
+const REVERSE_VIDEO_MIN_BRIGHT_MILLE: u64 = 15;
+/// Minimum adjacent pixel luma jump (`|luma[i] - luma[i - 1]|`) counted as a sharp glyph stroke edge.
+const REVERSE_VIDEO_EDGE_STEP: u8 = 70;
+/// Minimum sharp dark-bright transitions on a single row/column to count as a glyph-bearing line.
+const REVERSE_VIDEO_MIN_TRANSITIONS: usize = 6;
+/// Minimum rows or columns with `>= REVERSE_VIDEO_MIN_TRANSITIONS` transitions to reject bezel peeling.
+const REVERSE_VIDEO_MIN_LINES: usize = 3;
 
 /// The content of a first-resized page (light background, dark ink) padded by
 /// `pad` pixels and clamped to the page, or `None` when the page stays whole.
@@ -177,14 +195,26 @@ pub fn margin_crop_adaptive(first: &RgbImage, pad: u32) -> Option<Crop> {
         return None;
     }
 
-    let left_peel = detect_edge_bezel(w, max_bx, |step| col_line_class(&luma_buf, w, step, cy0, cy1, core_bg));
-    let right_peel = detect_edge_bezel(w, max_bx, |step| {
+    let mut left_peel = detect_edge_bezel(w, max_bx, |step| col_line_class(&luma_buf, w, step, cy0, cy1, core_bg));
+    if left_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, left_peel, h, core_bg) {
+        left_peel = 0;
+    }
+    let mut right_peel = detect_edge_bezel(w, max_bx, |step| {
         col_line_class(&luma_buf, w, w - 1 - step, cy0, cy1, core_bg)
     });
-    let top_peel = detect_edge_bezel(h, max_by, |step| row_line_class(&luma_buf, w, step, cx0, cx1, core_bg));
-    let bottom_peel = detect_edge_bezel(h, max_by, |step| {
+    if right_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, w - right_peel, 0, w, h, core_bg) {
+        right_peel = 0;
+    }
+    let mut top_peel = detect_edge_bezel(h, max_by, |step| row_line_class(&luma_buf, w, step, cx0, cx1, core_bg));
+    if top_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, w, top_peel, core_bg) {
+        top_peel = 0;
+    }
+    let mut bottom_peel = detect_edge_bezel(h, max_by, |step| {
         row_line_class(&luma_buf, w, h - 1 - step, cx0, cx1, core_bg)
     });
+    if bottom_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, h - bottom_peel, w, h, core_bg) {
+        bottom_peel = 0;
+    }
 
     let x0 = left_peel as u32;
     let x1 = width.saturating_sub(right_peel as u32);
@@ -292,7 +322,7 @@ fn classify_bezel_moat(sum: u64, dark_count: u64, ink_count: u64, span_len: u64,
     if span_len == 0 {
         return (false, false);
     }
-    let mean_limit = bg.saturating_sub(BEZEL_MEAN_DROP) as u64;
+    let mean_limit = bg.saturating_sub(BEZEL_MEAN_DROP).min(BEZEL_MAX_LUMA) as u64;
     let is_bezel = sum < span_len * mean_limit || dark_count * 100 >= span_len * BEZEL_MIN_DARK_PCT;
     let is_moat = ink_count * 100 < span_len * BEZEL_MOAT_MAX_INK_PCT;
     (is_bezel, is_moat)
@@ -300,7 +330,7 @@ fn classify_bezel_moat(sum: u64, dark_count: u64, ink_count: u64, span_len: u64,
 
 /// Classify row `y` across `[x0..x1)` as `(is_dark_bezel, is_light_moat)`.
 fn row_line_class(luma_buf: &[u8], width: usize, y: usize, x0: usize, x1: usize, bg: u8) -> (bool, bool) {
-    let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP);
+    let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP).min(BEZEL_MAX_LUMA);
     let ink_64 = bg.saturating_sub(INK_CONTRAST);
     let mut sum = 0u64;
     let mut dark_count = 0u64;
@@ -319,7 +349,7 @@ fn row_line_class(luma_buf: &[u8], width: usize, y: usize, x0: usize, x1: usize,
 
 /// Classify column `x` across `[y0..y1)` as `(is_dark_bezel, is_light_moat)`.
 fn col_line_class(luma_buf: &[u8], width: usize, x: usize, y0: usize, y1: usize, bg: u8) -> (bool, bool) {
-    let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP);
+    let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP).min(BEZEL_MAX_LUMA);
     let ink_64 = bg.saturating_sub(INK_CONTRAST);
     let mut sum = 0u64;
     let mut dark_count = 0u64;
@@ -335,6 +365,72 @@ fn col_line_class(luma_buf: &[u8], width: usize, x: usize, y0: usize, y1: usize,
         }
     }
     classify_bezel_moat(sum, dark_count, ink_count, (y1 - y0) as u64, bg)
+}
+
+/// Return `true` when candidate dark strip `[x0..x1) x [y0..y1)` contains
+/// reverse-video bright foreground glyph strokes (`>= 1.5%` pixels with
+/// `luma >= core_bg - 25` and `>= 3` rows or columns exhibiting `>= 6` sharp
+/// `|luma[i] - luma[i - 1]| >= 70` transitions), protecting dark title banners
+/// such as `"INVOICE #94821"` while still peeling uniform/noisy dark scanner
+/// bezels and bezels with a single straight reflection streak (`<= 2` transitions).
+fn strip_has_reverse_video_text(
+    luma_buf: &[u8],
+    width: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    core_bg: u8,
+) -> bool {
+    if x1 <= x0 || y1 <= y0 {
+        return false;
+    }
+    let area = ((x1 - x0) as u64) * ((y1 - y0) as u64);
+    let bright_thresh = core_bg.saturating_sub(REVERSE_VIDEO_BRIGHT_DROP);
+    let mut bright_pixels = 0u64;
+    let mut active_rows = 0usize;
+
+    for y in y0..y1 {
+        let row = &luma_buf[y * width + x0..y * width + x1];
+        let mut row_transitions = 0usize;
+        for (i, &v) in row.iter().enumerate() {
+            if v >= bright_thresh {
+                bright_pixels += 1;
+            }
+            if i > 0 && v.abs_diff(row[i - 1]) >= REVERSE_VIDEO_EDGE_STEP {
+                row_transitions += 1;
+            }
+        }
+        if row_transitions >= REVERSE_VIDEO_MIN_TRANSITIONS {
+            active_rows += 1;
+        }
+    }
+    if bright_pixels * 1000 < area * REVERSE_VIDEO_MIN_BRIGHT_MILLE {
+        return false;
+    }
+    if active_rows >= REVERSE_VIDEO_MIN_LINES {
+        return true;
+    }
+
+    let mut active_cols = 0usize;
+    for x in x0..x1 {
+        let mut col_transitions = 0usize;
+        let mut prev = luma_buf[y0 * width + x];
+        for y in (y0 + 1)..y1 {
+            let cur = luma_buf[y * width + x];
+            if cur.abs_diff(prev) >= REVERSE_VIDEO_EDGE_STEP {
+                col_transitions += 1;
+            }
+            prev = cur;
+        }
+        if col_transitions >= REVERSE_VIDEO_MIN_TRANSITIONS {
+            active_cols += 1;
+            if active_cols >= REVERSE_VIDEO_MIN_LINES {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Detect how many contiguous outer lines (up to `max_bezel`, followed by a
@@ -586,5 +682,67 @@ mod tests {
             image::Rgb([if text { 240 } else { 30 }; 3])
         });
         assert_eq!(margin_crop_adaptive(&dark, 24), None);
+    }
+
+    #[test]
+    fn adaptive_margin_crop_protects_reverse_video_banners_and_gray_headers_while_peeling_bezels() {
+        // 1. Dark scanner bezel WITH a single bright specular reflection line (<= 2 transitions)
+        // around a white page MUST still be peeled.
+        let mut bezel_with_glint = page(800, 1000, (92, 92, 708, 908));
+        for y in 0..1000u32 {
+            for x in 0..800u32 {
+                if !(12..788).contains(&x) || !(12..988).contains(&y) {
+                    let glint = (x == 400 && y < 12) || (y == 500 && x < 12);
+                    let c = if glint { [248, 248, 248] } else { [16, 16, 18] };
+                    bezel_with_glint.put_pixel(x, y, image::Rgb(c));
+                }
+            }
+        }
+        assert_eq!(
+            margin_crop_adaptive(&bezel_with_glint, 24),
+            crop(68, 68, 664, 864, 800, 1000),
+            "dark scanner bezel with single reflection line must still be peeled"
+        );
+
+        // 2. Dark reverse-video title banner (y = 0..56, dark navy/black) containing white
+        // glyph-like character strokes ("INVOICE #94821") above a white gap (56..140) + body
+        // text (140..700) + generous bottom white margin (700..1000) MUST NOT be peeled!
+        let mut invoice = page(800, 1000, (80, 140, 720, 700));
+        for y in 0..56u32 {
+            for x in 0..800u32 {
+                invoice.put_pixel(x, y, image::Rgb([18, 22, 32]));
+            }
+        }
+        // Render 12 white character-like glyph boxes across x = 48..288, y = 14..42.
+        for glyph_idx in 0..12u32 {
+            let gx = 48 + glyph_idx * 20;
+            for y in 14..42u32 {
+                for dx in 0..12u32 {
+                    let stroke = !(3..9).contains(&dx) || (14..17).contains(&y) || (26..29).contains(&y);
+                    if stroke {
+                        invoice.put_pixel(gx + dx, y, image::Rgb([248, 248, 248]));
+                    }
+                }
+            }
+        }
+        let invoice_crop = margin_crop_adaptive(&invoice, 24).expect("bottom blank margin should crop");
+        assert_eq!(
+            invoice_crop.y, 0,
+            "reverse-video top header banner must NOT be guillotined: {invoice_crop:?}"
+        );
+        assert_eq!(Some(invoice_crop), crop(0, 0, 800, 724, 800, 1000));
+
+        // 3. Medium-gray header box (luma = 130 >= 115) above white gap + body text MUST NOT be peeled.
+        let mut gray_header = page(800, 1000, (80, 140, 720, 700));
+        for y in 0..52u32 {
+            for x in 0..800u32 {
+                gray_header.put_pixel(x, y, image::Rgb([130, 130, 130]));
+            }
+        }
+        let gray_crop = margin_crop_adaptive(&gray_header, 24).expect("bottom blank margin should crop");
+        assert_eq!(
+            gray_crop.y, 0,
+            "medium-gray header box (luma >= 115) must never be peeled as a bezel: {gray_crop:?}"
+        );
     }
 }

@@ -1,0 +1,426 @@
+//! Unit tests for `falcon-ocr` CLI configuration, `DeferredEscalation` isolation,
+//! `split_exact` batch eligibility, and `PageSlot` error flushing.
+use std::{path::PathBuf, time::Instant};
+
+use clap::Parser;
+use falcon_ocr::{
+    AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline,
+    auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
+    book::{Sink, Summary},
+    model::WeightsSource,
+    quant::Profile,
+};
+
+use crate::{
+    Cli, Command, apply_mode_defaults,
+    cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings},
+    compute_split_exact,
+    deferred_escalate::deferred_escalation,
+    runner_config,
+};
+
+fn parse(arguments: &[&str]) -> Cli {
+    Cli::try_parse_from(std::iter::once("falcon-ocr").chain(arguments.iter().copied())).unwrap()
+}
+
+/// Every `run` flag that changes a page or the pipeline reaches the
+/// options, the pipeline or the runner configuration: a flag dropped on
+/// the way would change the output without an error.
+#[test]
+fn run_flags_reach_the_options_the_pipeline_and_the_config() {
+    let cli = parse(&[
+        "--batch-size",
+        "3",
+        "--decode-threads",
+        "1",
+        "run",
+        "page.png",
+        "--max-new-tokens",
+        "24",
+        "--min-dimension",
+        "32",
+        "--max-dimension",
+        "auto",
+        "--crop-margins=40",
+        "--pipeline",
+        "--prefill-threads",
+        "1",
+    ]);
+    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    assert_eq!(
+        (options.max_new_tokens, options.fit_budget, options.min_dimension),
+        (24, false, 32)
+    );
+    assert_eq!((options.max_dimension, options.route), (1536, true));
+    assert_eq!(options.crop_margins, Some(40));
+    assert_eq!(
+        pipeline,
+        Some(Pipeline {
+            prefill_threads: Some(1)
+        })
+    );
+    assert_eq!(adaptive, None);
+    let config = runner_config(&cli).unwrap();
+    assert_eq!((config.batch_size, config.decode_threads), (3, DecodeThreads::Fixed(1)));
+    // Defaults: the fitted budget, no crop, no pipeline, one page at a time.
+    let cli = parse(&["run", "page.png", "--max-dimension", "1024"]);
+    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    assert_eq!((options.max_new_tokens, options.fit_budget), (8192, true));
+    assert_eq!(
+        (options.max_dimension, options.route, options.crop_margins),
+        (1024, false, None)
+    );
+    assert_eq!(pipeline, None);
+    assert_eq!(adaptive, None);
+    assert_eq!(runner_config(&cli).unwrap().batch_size, 1);
+    // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
+    // second pool from the decode team; --progress toggles per-page updates.
+    let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
+    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    assert_eq!(options.crop_margins, Some(24));
+    assert_eq!(pipeline, Some(Pipeline::default()));
+    assert_eq!(adaptive, None);
+    assert!(matches!(cli.command, Command::Run { progress: true, .. }));
+    // --adaptive enables adaptive routing, crop-margins=24, and pipelined prefill.
+    let cli = parse(&["run", "page.png", "--adaptive", "--prefill-threads", "4"]);
+    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    assert_eq!(options.max_dimension, 1536);
+    assert!(options.route);
+    assert_eq!(options.route_policy, falcon_ocr::RoutePolicy::Adaptive);
+    assert_eq!(options.crop_margins, Some(24));
+    assert_eq!(
+        pipeline,
+        Some(Pipeline {
+            prefill_threads: Some(4)
+        })
+    );
+    assert_eq!(
+        adaptive,
+        Some(AdaptivePipeline {
+            pipeline: Pipeline {
+                prefill_threads: Some(4)
+            },
+            crop_margins: Some(24),
+        })
+    );
+    // --adaptive --no-crop-margins disables margin cropping cleanly, while
+    // conflicting --max-dimension values are rejected instead of clobbered.
+    let cli = parse(&["run", "page.png", "--adaptive", "--no-crop-margins"]);
+    let (options, _, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    assert_eq!(options.crop_margins, None);
+    assert_eq!(adaptive.unwrap().crop_margins, None);
+    for dim in ["1024", "auto"] {
+        let conflict = parse(&["run", "page.png", "--adaptive", "--max-dimension", dim]);
+        assert!(run_settings(&conflict.command).is_err(), "{dim}");
+    }
+    assert!(run_settings(&parse(&["doctor"]).command).unwrap().is_none());
+}
+
+#[test]
+fn adaptive_escalate_defaults_routed_margin_floor_to_three() {
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--adaptive"]))
+            .unwrap()
+            .tuning
+            .routed_margin_floor,
+        None
+    );
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--escalate"]))
+            .unwrap()
+            .tuning
+            .routed_margin_floor,
+        None
+    );
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--adaptive", "--escalate"]))
+            .unwrap()
+            .tuning
+            .routed_margin_floor,
+        Some(3.0)
+    );
+    assert_eq!(
+        runner_config(&parse(&[
+            "--tune",
+            "routed-margin-floor=1.5",
+            "run",
+            "page.png",
+            "--adaptive",
+            "--escalate"
+        ]))
+        .unwrap()
+        .tuning
+        .routed_margin_floor,
+        Some(1.5)
+    );
+    assert_eq!(
+        runner_config(&parse(&[
+            "--tune",
+            "routed-margin-floor=0",
+            "run",
+            "page.png",
+            "--adaptive",
+            "--escalate"
+        ]))
+        .unwrap()
+        .tuning
+        .routed_margin_floor,
+        Some(0.0)
+    );
+}
+
+#[test]
+fn adaptive_escalate_defaults_strict_digits_to_ten() {
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--adaptive"]))
+            .unwrap()
+            .tuning
+            .strict_digits,
+        None
+    );
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--escalate"]))
+            .unwrap()
+            .tuning
+            .strict_digits,
+        None
+    );
+    assert_eq!(
+        runner_config(&parse(&["run", "page.png", "--adaptive", "--escalate"]))
+            .unwrap()
+            .tuning
+            .strict_digits,
+        Some(10)
+    );
+    assert_eq!(
+        runner_config(&parse(&[
+            "--tune",
+            "strict-digits=6",
+            "run",
+            "page.png",
+            "--adaptive",
+            "--escalate"
+        ]))
+        .unwrap()
+        .tuning
+        .strict_digits,
+        Some(6)
+    );
+    assert_eq!(
+        runner_config(&parse(&[
+            "--tune",
+            "strict-digits=0",
+            "run",
+            "page.png",
+            "--adaptive",
+            "--escalate"
+        ]))
+        .unwrap()
+        .tuning
+        .strict_digits,
+        Some(0)
+    );
+}
+
+#[test]
+fn w4_mode_defaults_draft_confidence_to_point_four_five() {
+    let cli_w4 = parse(&["--mode", "w4", "run", "page.png"]);
+    let mut cfg_w4 = runner_config(&cli_w4).unwrap();
+    apply_mode_defaults(&mut cfg_w4, Some(Mode::W4), cli_w4.runner.draft_confidence.is_none());
+    assert!((cfg_w4.draft_confidence - 0.45).abs() < 1e-6);
+
+    let cli_explicit = parse(&["--mode", "w4", "--draft-confidence", "0.30", "run", "page.png"]);
+    let mut cfg_explicit = runner_config(&cli_explicit).unwrap();
+    apply_mode_defaults(
+        &mut cfg_explicit,
+        Some(Mode::W4),
+        cli_explicit.runner.draft_confidence.is_none(),
+    );
+    assert!((cfg_explicit.draft_confidence - 0.30).abs() < 1e-6);
+
+    let cli_fast = parse(&["--mode", "fast", "run", "page.png"]);
+    let mut cfg_fast = runner_config(&cli_fast).unwrap();
+    apply_mode_defaults(
+        &mut cfg_fast,
+        Some(Mode::Fast),
+        cli_fast.runner.draft_confidence.is_none(),
+    );
+    assert!((cfg_fast.draft_confidence - 0.35).abs() < 1e-6);
+}
+
+#[test]
+fn deferred_escalation_isolates_draft_head_and_kv_layers_across_rungs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join(DRAFT_HEAD_FILE), b"stock-fp32-head").unwrap();
+    std::fs::write(root.join(DRAFT_HEAD_W4_FILE), b"w4-qat-head").unwrap();
+
+    let fast_plan = WeightsPlan {
+        allow_unverified_weights: false,
+        source: WeightsSource::Packed {
+            path: root.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+        },
+        mode: Some(Mode::Fast),
+        profile: Profile::W8_BODY_KV_Q8,
+    };
+    let near_plan = WeightsPlan {
+        allow_unverified_weights: false,
+        source: WeightsSource::Packed {
+            path: root.join("falcon-ocr-v1.5-int16-g64.safetensors"),
+        },
+        mode: Some(Mode::NearExact),
+        profile: Profile::W16_BODY_KV_Q16,
+    };
+
+    let cli = parse(&["--mode", "w4", "run", "page.png", "--adaptive", "--escalate"]);
+    let mut base_cfg = runner_config(&cli).unwrap();
+    // Simulate a W4 QAT `kv_q8_layers` mask leaking into `base_cfg` without `--tune kv-layers`:
+    // `DeferredEscalation` must still clear `kv_q8_layers = 0` on both `Fast` and `NearExact`,
+    // select `DRAFT_HEAD_FILE` (NEVER `DRAFT_HEAD_W4_FILE`), and restore `draft_confidence = 0.35`.
+    base_cfg.tuning.kv_q8_layers = (1 << 13) | (1 << 14) | (1 << 16);
+
+    let esc = deferred_escalation(
+        Some(fast_plan.clone()),
+        near_plan.clone(),
+        Some(Mode::W4),
+        &base_cfg,
+        root,
+        root,
+        false,
+        None,
+        false,
+        false,
+        true,
+    );
+    assert!(esc.stock_draft_head.is_none());
+
+    for (label, rung_plan) in [("fast", &fast_plan), ("near-exact", &near_plan)] {
+        let cfg = esc.rung_config(rung_plan, 4);
+        assert_eq!(
+            cfg.draft_head.as_deref(),
+            Some(root.join(DRAFT_HEAD_FILE).as_path()),
+            "{label} rung must receive DRAFT_HEAD_FILE, never DRAFT_HEAD_W4_FILE"
+        );
+        assert_ne!(
+            cfg.draft_head.as_deref(),
+            Some(root.join(DRAFT_HEAD_W4_FILE).as_path()),
+            "{label} rung must NEVER receive DRAFT_HEAD_W4_FILE"
+        );
+        assert!((cfg.draft_confidence - 0.35).abs() < 1e-6, "{label}");
+        assert_eq!(cfg.tuning.kv_q8_layers, 0, "{label}");
+        assert_eq!(cfg.tuning.strict_digits, None, "{label}");
+    }
+
+    // With ONLY `DRAFT_HEAD_W4_FILE` on disk, `Fast` and `NearExact` leave `draft_head: None`.
+    std::fs::remove_file(root.join(DRAFT_HEAD_FILE)).unwrap();
+    assert_eq!(esc.rung_config(&fast_plan, 2).draft_head, None);
+    assert_eq!(esc.rung_config(&near_plan, 2).draft_head, None);
+
+    // Explicit `--tune kv-layers=2` on W4 is cleared on incompatible `Fast` (`Kv::Q8`)
+    // and preserved on compatible `NearExact` (`Kv::Q16`).
+    let explicit_kv_cfg = runner_config(&parse(&[
+        "--mode",
+        "w4",
+        "--tune",
+        "kv-layers=2",
+        "run",
+        "page.png",
+        "--escalate",
+    ]))
+    .unwrap();
+    assert_eq!(explicit_kv_cfg.tuning.kv_q8_layers, 1 << 2);
+    let esc_explicit_kv = deferred_escalation(
+        Some(fast_plan.clone()),
+        near_plan.clone(),
+        Some(Mode::W4),
+        &explicit_kv_cfg,
+        root,
+        root,
+        false,
+        None,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(esc_explicit_kv.rung_config(&fast_plan, 2).tuning.kv_q8_layers, 0);
+    assert_eq!(esc_explicit_kv.rung_config(&near_plan, 2).tuning.kv_q8_layers, 1 << 2);
+}
+
+#[test]
+fn split_exact_stays_enabled_for_adaptive_and_batches_up_to_max_rows() {
+    for args in [
+        &["--mode", "exact", "run", "page.png"][..],
+        &["--mode", "exact", "run", "page.png", "--adaptive"],
+        &["--mode", "exact", "--batch-size", "12", "run", "page.png"],
+        &["--mode", "exact", "--batch-size", "auto", "doctor"],
+    ] {
+        let (_, split_exact) = compute_split_exact(&parse(args));
+        assert!(split_exact, "expected split_exact=true for {args:?}");
+    }
+    for args in [
+        &["trace", "--fixture", "f.safetensors", "--output", "o.safetensors"][..],
+        &["pack", "--output", "o.safetensors"],
+        &["--cache-layout", "expanded", "run", "page.png"],
+        &["--weight-layout", "phase-packed", "run", "page.png"],
+        &["--batch-size", "13", "run", "page.png"],
+    ] {
+        let (_, split_exact) = compute_split_exact(&parse(args));
+        assert!(!split_exact, "expected split_exact=false for {args:?}");
+    }
+}
+
+#[test]
+fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
+    let dummy_result = |text: &str| -> OcrResult {
+        serde_json::from_value(serde_json::json!({
+            "text": text, "token_ids": [11], "finish_reason": "eos", "width": 64, "height": 64,
+            "input_tokens": 16, "output_tokens": 1, "precision": "w4-body-kv-q4r", "backend": "avx2",
+            "mode": "w4", "teacher_forced": false,
+            "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": 0.0,
+                        "decode_ms": 0.0, "total_ms": 1.0, "time_to_first_token_ms": 0.0}
+        }))
+        .unwrap()
+    };
+    let p0 = PathBuf::from("p0.png");
+    let p1 = PathBuf::from("p1.png");
+    let p2 = PathBuf::from("p2.png");
+    let p3 = PathBuf::from("p3.png");
+    let todo = vec![(0, &p0), (1, &p1), (2, &p2), (3, &p3)];
+
+    // Page 0 Ready, Page 1 NeedsEscalation, Page 2 Ready, Page 3 failed (`!keep_going`):
+    // Page 0 flushes (`done = 1`), Pages 1 and 2 count as buffered Pass-1 (`buffered = 2`),
+    // leaving `not_run = 0` when Page 3 failed (`failed = 1`).
+    let mut slots = vec![
+        Some(PageSlot::Ready(dummy_result("zero"))),
+        Some(PageSlot::NeedsEscalation(dummy_result("one"))),
+        Some(PageSlot::Ready(dummy_result("two"))),
+        None,
+    ];
+    let mut next_emit = 0_usize;
+    let mut summary = Summary {
+        failed: 1,
+        ..Summary::default()
+    };
+    let mut out_buf = Vec::new();
+    {
+        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        flush_leading_slots(
+            &mut slots,
+            &mut next_emit,
+            &todo,
+            &mut sink,
+            &mut summary,
+            Instant::now(),
+            false,
+            false,
+        )
+        .unwrap();
+    }
+    assert_eq!(next_emit, 1);
+    assert_eq!(summary.done, 1);
+    let out_str = String::from_utf8(out_buf).unwrap();
+    assert!(out_str.contains("\"path\":\"p0.png\"") && !out_str.contains("p2.png"));
+    let buffered = count_buffered_pass1(&slots, next_emit);
+    assert_eq!(buffered, 2);
+    assert_eq!(todo.len().saturating_sub(summary.done + summary.failed + buffered), 0);
+}

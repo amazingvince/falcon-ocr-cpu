@@ -421,8 +421,8 @@ impl Runner {
                 .model
                 .forward(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase)?;
             let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
-            let probe_digits = self.probes_digits() && !trace.enabled();
-            let (token, first_margin) = if (early && self.repetition_stop) || probe_digits {
+            let digit_cap = (!trace.enabled()).then(|| self.digit_probe_cap()).flatten();
+            let (token, first_margin) = if (early && self.repetition_stop) || digit_cap.is_some() {
                 let (tok, m) = argmax_and_margin(logits)?;
                 (tok, Some(m))
             } else {
@@ -433,7 +433,7 @@ impl Runner {
             let mut generation = Generation::new(budget, self.repetition_stop);
             generation.set_early_routed_stop(early && self.repetition_stop);
             generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
-            generation.set_probe_digits(probe_digits);
+            generation.set_probe_digits_limit(digit_cap);
             let finished = generation.push_with_margin(token, first_margin, &stops);
             states.push(BatchState {
                 width: input.prepared.width,
@@ -569,16 +569,22 @@ pub(super) type Planned = (Route, Option<RgbImage>);
 /// A prepared page's model input: its patches, its prompt and the time its
 /// preparation took.
 pub(super) struct BatchInput {
+    /// Prepared image patches and spatial coordinates.
     pub(super) prepared: PreparedImage,
+    /// Prompt token IDs.
     pub(super) tokens: Vec<u32>,
+    /// File decode duration in milliseconds.
     pub(super) image_decode_ms: f64,
+    /// Image resize, cropping, and patch preparation duration in milliseconds.
     pub(super) preprocessing_ms: f64,
 }
 
 /// A page read and prepared for the model (`Runner::prepare_path`): its
 /// input at the maximum dimension it runs at, and its route when routed.
 pub(super) struct PreparedPage {
+    /// Prepared model input and timings.
     pub(super) input: BatchInput,
+    /// Computed route and optional full-cap fallback image.
     pub(super) route: Option<Planned>,
 }
 impl PreparedPage {
@@ -589,13 +595,22 @@ impl PreparedPage {
             .map_or_else(|| options.clone(), |(route, _)| options.at_route(route))
     }
 }
+/// Per-request decode state inside a fixed cohort batch.
 struct BatchState {
+    /// Prepared input width in pixels.
     width: usize,
+    /// Prepared input height in pixels.
     height: usize,
+    /// Applied margin crop, if any.
     crop: Option<Crop>,
+    /// Number of blank patches pruned, if pruning was active.
     pruned_patches: Option<usize>,
+    /// Prompt + image patch token count.
     input_tokens: usize,
+    /// Active token accumulator, repetition detector, and margin tracker.
     generation: Generation,
+    /// True once this cohort member has emitted a stop token or reached `budget`.
     finished: bool,
+    /// Accumulated stage timings in milliseconds.
     timings: Timings,
 }

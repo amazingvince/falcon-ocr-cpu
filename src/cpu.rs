@@ -42,6 +42,7 @@ pub fn physical_cores() -> usize {
 }
 
 #[cfg(windows)]
+/// Query per-core efficiency classes across all Windows processor groups.
 fn windows_core_efficiency_classes() -> Option<Vec<u8>> {
     const RELATION_PROCESSOR_CORE: u32 = 0;
     unsafe extern "system" {
@@ -79,34 +80,66 @@ fn windows_core_efficiency_classes() -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
+/// Detect physical core count on Windows.
 fn detect() -> Option<usize> {
     windows_core_efficiency_classes().map(|classes| classes.len())
 }
 
+/// Whether a Linux sysfs `cpuN` directory represents an online logical CPU.
 #[cfg(target_os = "linux")]
+fn cpu_is_online(cpu_dir: &std::path::Path) -> bool {
+    std::fs::read_to_string(cpu_dir.join("online")).map_or(true, |s| s.trim() != "0")
+}
+
+/// Scale online physical core count proportionally when cgroup CPU quota or
+/// process affinity exposes fewer logical CPUs (`visible_logical`) than the
+/// host's online logical CPUs (`online_logical`).
+#[cfg(any(target_os = "linux", test))]
+fn scale_physical_for_affinity(online_physical: usize, online_logical: usize, visible_logical: usize) -> usize {
+    let visible = visible_logical.max(1);
+    if online_physical == 0 || online_logical == 0 {
+        return visible;
+    }
+    if visible >= online_logical {
+        return online_physical.min(visible).max(1);
+    }
+    (visible * online_physical).div_ceil(online_logical).clamp(1, visible)
+}
+
+#[cfg(target_os = "linux")]
+/// Detect physical core count on Linux, skipping offline CPUs and scaling
+/// proportionally under container CPU affinity/cgroup limits.
 fn detect() -> Option<usize> {
     let mut cores = std::collections::HashSet::new();
+    let mut online_logical = 0_usize;
     for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) || name.len() == 3 {
             continue;
         }
-        let topology = entry.path().join("topology");
+        let cpu_path = entry.path();
+        if !cpu_is_online(&cpu_path) {
+            continue;
+        }
+        online_logical += 1;
+        let topology = cpu_path.join("topology");
         let read = |file: &str| std::fs::read_to_string(topology.join(file)).ok();
         if let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) {
             cores.insert((package.trim().to_owned(), core.trim().to_owned()));
         }
     }
-    (!cores.is_empty()).then_some(cores.len())
+    (!cores.is_empty()).then(|| scale_physical_for_affinity(cores.len(), online_logical, logical_cpus()))
 }
 
 #[cfg(target_os = "macos")]
+/// Detect physical core count on macOS.
 fn detect() -> Option<usize> {
     sysctl_i32(c"hw.physicalcpu")
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Fallback physical core detector on unsupported OS targets.
 fn detect() -> Option<usize> {
     None
 }
@@ -119,6 +152,7 @@ pub fn performance_cores() -> Option<usize> {
 }
 
 #[cfg(windows)]
+/// Detect performance cores on hybrid Windows CPUs.
 fn detect_performance() -> Option<usize> {
     let classes = windows_core_efficiency_classes()?;
     let top = *classes.iter().max()?;
@@ -129,20 +163,36 @@ fn detect_performance() -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
+/// Detect performance cores on hybrid Linux CPUs, skipping offline entries and
+/// scaling proportionally under container affinity/cgroup limits.
 fn detect_performance() -> Option<usize> {
+    let online_list = std::fs::read_to_string("/sys/devices/system/cpu/online")
+        .ok()
+        .map(|list| parse_cpu_list(&list));
+    let online_logical = online_list.as_ref().map_or(0, Vec::len);
     // Intel hybrid CPUs list the P-cores under the core PMU; Arm DynamIQ
     // systems expose a capacity per CPU. Either way, count physical cores
-    // among the fastest CPUs.
+    // among the fastest online CPUs.
     let cpus: Vec<usize> = match std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
-        Ok(list) => parse_cpu_list(&list),
+        Ok(list) => parse_cpu_list(&list)
+            .into_iter()
+            .filter(|&cpu| cpu_is_online(std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}"))))
+            .collect(),
         Err(_) => {
-            let candidates: Vec<usize> = std::fs::read_to_string("/sys/devices/system/cpu/online")
-                .or_else(|_| std::fs::read_to_string("/sys/devices/system/cpu/present"))
-                .map(|list| parse_cpu_list(&list))
-                .unwrap_or_else(|_| (0..logical_cpus() * 2).collect());
+            let candidates: Vec<usize> = online_list
+                .or_else(|| {
+                    std::fs::read_to_string("/sys/devices/system/cpu/present")
+                        .ok()
+                        .map(|list| parse_cpu_list(&list))
+                })
+                .unwrap_or_else(|| (0..logical_cpus() * 2).collect());
             let mut capacities = Vec::new();
             for cpu in candidates {
-                let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpu_capacity");
+                let cpu_dir = format!("/sys/devices/system/cpu/cpu{cpu}");
+                if !cpu_is_online(std::path::Path::new(&cpu_dir)) {
+                    continue;
+                }
+                let path = format!("{cpu_dir}/cpu_capacity");
                 if let Ok(text) = std::fs::read_to_string(path)
                     && let Ok(cap) = text.trim().parse::<u64>()
                 {
@@ -168,7 +218,16 @@ fn detect_performance() -> Option<usize> {
             cores.insert((package.trim().to_owned(), core.trim().to_owned()));
         }
     }
-    (!cores.is_empty()).then_some(cores.len())
+    if cores.is_empty() {
+        return None;
+    }
+    let visible = logical_cpus();
+    let scaled = if online_logical > 0 && visible < online_logical {
+        (cores.len() * visible).div_ceil(online_logical).max(1)
+    } else {
+        cores.len()
+    };
+    Some(scaled)
 }
 
 /// CPUs in a sysfs list such as `0-7,16-23`.
@@ -189,6 +248,7 @@ fn parse_cpu_list(list: &str) -> Vec<usize> {
 }
 
 #[cfg(target_os = "macos")]
+/// Detect Apple Silicon performance cores (`perflevel0`).
 fn detect_performance() -> Option<usize> {
     // Apple silicon reports its performance level 0 (P-cores) separately.
     (sysctl_i32(c"hw.nperflevels")? > 1)
@@ -197,6 +257,7 @@ fn detect_performance() -> Option<usize> {
 }
 
 #[cfg(target_os = "macos")]
+/// Read a positive 32-bit integer `sysctlbyname` entry on macOS.
 fn sysctl_i32(name: &std::ffi::CStr) -> Option<usize> {
     unsafe extern "C" {
         fn sysctlbyname(
@@ -223,6 +284,7 @@ fn sysctl_i32(name: &std::ffi::CStr) -> Option<usize> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Fallback performance-core detector on unsupported OS targets.
 fn detect_performance() -> Option<usize> {
     None
 }
@@ -238,17 +300,28 @@ pub fn available_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(windows)]
+/// Query total and available physical RAM on Windows via `GlobalMemoryStatusEx`.
 fn memory_info() -> Option<(u64, u64)> {
+    /// Win32 `MEMORYSTATUSEX` layout.
     #[repr(C)]
     struct MemoryStatusEx {
+        /// Structure size in bytes.
         dw_length: u32,
+        /// Approximate percentage of physical memory in use.
         dw_memory_load: u32,
+        /// Total physical memory in bytes.
         ull_total_phys: u64,
+        /// Available physical memory in bytes.
         ull_avail_phys: u64,
+        /// Total page-file commit limit in bytes.
         ull_total_page_file: u64,
+        /// Available page-file commit headroom in bytes.
         ull_avail_page_file: u64,
+        /// Total user-mode virtual address space in bytes.
         ull_total_virtual: u64,
+        /// Unreserved/uncommitted user-mode virtual address space in bytes.
         ull_avail_virtual: u64,
+        /// Always zero.
         ull_avail_extended_virtual: u64,
     }
     unsafe extern "system" {
@@ -284,8 +357,30 @@ fn apply_cgroup_memory_limit(total: u64, avail: u64, cg_limit: Option<u64>, cg_u
     (limit, avail.min(cg_avail).min(limit))
 }
 
+/// Extract relative cgroup v2 (`0::<subpath>`) and cgroup v1 memory
+/// (`N:memory:<subpath>`) subpaths from `/proc/self/cgroup` content.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_self_cgroup(text: &str) -> (Option<String>, Option<String>) {
+    let mut v2_subpath = None;
+    let mut v1_mem_subpath = None;
+    for line in text.lines() {
+        let mut parts = line.trim().splitn(3, ':');
+        let (Some(id), Some(controllers), Some(raw_path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let subpath = raw_path.trim_start_matches('/').to_owned();
+        if id == "0" && controllers.is_empty() {
+            v2_subpath = Some(subpath);
+        } else if controllers.split(',').any(|c| c == "memory") {
+            v1_mem_subpath = Some(subpath);
+        }
+    }
+    (v2_subpath, v1_mem_subpath)
+}
+
 #[cfg(target_os = "linux")]
-fn read_cgroup_u64(path: &str) -> Option<u64> {
+/// Parse a positive integer cgroup limit/usage file, returning `None` for `"max"`.
+fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
     let raw = std::fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("max") {
@@ -295,6 +390,53 @@ fn read_cgroup_u64(path: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
+/// Resolve the tightest active cgroup v2 or v1 memory `(limit, usage)` for this
+/// process, checking `/proc/self/cgroup` leaf-to-root subpaths before root
+/// `/sys/fs/cgroup/memory.max`.
+fn detect_cgroup_memory() -> (Option<u64>, Option<u64>) {
+    let (v2_sub, v1_sub) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .map_or((None, None), |text| parse_proc_self_cgroup(&text));
+    let v2_root = std::path::Path::new("/sys/fs/cgroup");
+    let mut best_v2: Option<(u64, Option<u64>)> = None;
+    let mut inspect_v2 = |dir: &std::path::Path| {
+        if let Some(lim) = read_cgroup_u64(&dir.join("memory.max"))
+            && best_v2.is_none_or(|(prev, _)| lim < prev)
+        {
+            best_v2 = Some((lim, read_cgroup_u64(&dir.join("memory.current"))));
+        }
+    };
+    if let Some(sub) = v2_sub.as_deref().filter(|s| !s.is_empty()) {
+        let mut rel = std::path::Path::new(sub);
+        loop {
+            inspect_v2(&v2_root.join(rel));
+            let Some(parent) = rel.parent() else { break };
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            rel = parent;
+        }
+    }
+    inspect_v2(v2_root);
+    if let Some((lim, usage)) = best_v2 {
+        return (Some(lim), usage);
+    }
+
+    let v1_root = std::path::Path::new("/sys/fs/cgroup/memory");
+    if let Some(sub) = v1_sub.as_deref().filter(|s| !s.is_empty()) {
+        let dir = v1_root.join(sub);
+        if let Some(lim) = read_cgroup_u64(&dir.join("memory.limit_in_bytes")) {
+            return (Some(lim), read_cgroup_u64(&dir.join("memory.usage_in_bytes")));
+        }
+    }
+    (
+        read_cgroup_u64(&v1_root.join("memory.limit_in_bytes")),
+        read_cgroup_u64(&v1_root.join("memory.usage_in_bytes")),
+    )
+}
+
+#[cfg(target_os = "linux")]
+/// Query total and available physical RAM on Linux, clamping to active cgroups.
 fn memory_info() -> Option<(u64, u64)> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let mut total_kb = None;
@@ -315,19 +457,13 @@ fn memory_info() -> Option<(u64, u64)> {
     }
     let total = total_kb?.checked_mul(1024)?;
     let avail = avail_kb.or(free_kb)?.checked_mul(1024)?.min(total);
-    // Respect cgroup v2 or cgroup v1 container memory caps when active.
-    let (cg_limit, cg_usage) = match read_cgroup_u64("/sys/fs/cgroup/memory.max") {
-        Some(lim) => (Some(lim), read_cgroup_u64("/sys/fs/cgroup/memory.current")),
-        None => (
-            read_cgroup_u64("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
-            read_cgroup_u64("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
-        ),
-    };
+    let (cg_limit, cg_usage) = detect_cgroup_memory();
     let (total, avail) = apply_cgroup_memory_limit(total, avail, cg_limit, cg_usage);
     (total > 0).then_some((total, avail))
 }
 
 #[cfg(target_os = "macos")]
+/// Query total and reclaimable RAM on macOS via `hw.memsize` and `host_statistics64`.
 fn memory_info() -> Option<(u64, u64)> {
     unsafe extern "C" {
         fn sysctlbyname(
@@ -357,11 +493,13 @@ fn memory_info() -> Option<(u64, u64)> {
     }
     static HOST_PORT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let page_size = sysctl_i32(c"vm.pagesize").unwrap_or(16384) as u64;
+    // SAFETY: `mach_host_self` takes no arguments and returns the process's Mach host port.
     let host = *HOST_PORT.get_or_init(|| unsafe { mach_host_self() });
     // `HOST_VM_INFO64 = 4`, `HOST_VM_INFO64_COUNT = 38` (`vm_statistics64`):
     // word 0 is `free_count` and word 2 is `inactive_count`.
     let mut vm_info = [0_u32; 64];
     let mut count: u32 = 38;
+    // SAFETY: `vm_info` has 64 `u32` words (>= `count = 38`), matching `HOST_VM_INFO64`.
     let vm_ok = unsafe { host_statistics64(host, 4, vm_info.as_mut_ptr(), &mut count) };
     if vm_ok == 0 && count >= 4 {
         let reclaimable_pages = u64::from(vm_info[0]) + u64::from(vm_info[2]);
@@ -372,23 +510,28 @@ fn memory_info() -> Option<(u64, u64)> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+/// Fallback memory detector on unsupported OS targets.
 fn memory_info() -> Option<(u64, u64)> {
     None
 }
 
 /// Memory read bandwidth, GB/s per pass: `bytes` of memory (touched first)
 /// summed by `threads` threads, `passes` times.
-pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> Vec<f64> {
+pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> anyhow::Result<Vec<f64>> {
+    use anyhow::Context as _;
     use rayon::prelude::*;
     let words = (bytes / 8).max(1);
-    let data: Vec<u64> = (0..words as u64).collect();
+    let mut data: Vec<u64> = Vec::new();
+    data.try_reserve_exact(words)
+        .context("allocate bandwidth probe buffer")?;
+    data.extend(0..words as u64);
     let threads = threads.max(1);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()
-        .expect("bandwidth probe pool");
+        .context("build bandwidth probe thread pool")?;
     let chunk = words.div_ceil(threads * 4).max(1024);
-    (0..passes)
+    Ok((0..passes)
         .map(|_| {
             let started = std::time::Instant::now();
             let total = pool.install(|| {
@@ -407,14 +550,14 @@ pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> Vec<f
             std::hint::black_box(total);
             (words * 8) as f64 / started.elapsed().as_secs_f64() / 1e9
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn bandwidth_probe_returns_one_positive_figure_per_pass() {
-        let passes = super::read_bandwidth_gb_s(8 << 20, 2, 3);
+        let passes = super::read_bandwidth_gb_s(8 << 20, 2, 3).unwrap();
         assert_eq!(passes.len(), 3);
         assert!(passes.iter().all(|&g| g.is_finite() && g > 0.0), "{passes:?}");
     }
@@ -450,6 +593,27 @@ mod tests {
         assert_eq!(
             super::apply_cgroup_memory_limit(64 * gib, 48 * gib, Some(8 * gib), Some(3 * gib)),
             (8 * gib, 5 * gib)
+        );
+    }
+
+    #[test]
+    fn affinity_scaling_and_proc_self_cgroup_parsing_preserve_container_topology() {
+        // 32C/64T 2-way SMT host with an 8-vCPU container keeps SMT (`4 < 8`).
+        assert_eq!(super::scale_physical_for_affinity(32, 64, 8), 4);
+        assert_eq!(super::scale_physical_for_affinity(32, 64, 1), 1);
+        assert_eq!(super::scale_physical_for_affinity(32, 64, 64), 32);
+        // Non-SMT host (`32 == 32`) keeps `physical == visible_logical` (`8 == 8`).
+        assert_eq!(super::scale_physical_for_affinity(32, 32, 8), 8);
+
+        let v2 = "0::/user.slice/user-1000.slice/session-2.scope\n";
+        assert_eq!(
+            super::parse_proc_self_cgroup(v2),
+            (Some("user.slice/user-1000.slice/session-2.scope".to_owned()), None)
+        );
+        let v1 = "11:cpuset:/kubepods/burstable/pod123\n6:cpu,memory:/kubepods/burstable/pod123\n";
+        assert_eq!(
+            super::parse_proc_self_cgroup(v1),
+            (None, Some("kubepods/burstable/pod123".to_owned()))
         );
     }
 

@@ -462,6 +462,7 @@ fn a_resume_with_other_options_warns() {
         margin64: None,
         expected_min_chars: None,
         multicol_tile: false,
+        gutter_rescued: false,
     });
     let routed_text = record_line(Path::new("r.png"), 0, Ok(&routed_page), Some(&std_routed)).unwrap() + "\n";
     let routed_existing = scan_output(&routed_text);
@@ -1064,4 +1065,163 @@ fn a_resume_with_other_runner_choices_warns() {
     let other_weights = same_weights.with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
     let warning = resume_warning(&existing, &other_weights).expect("different weights_sha256 must warn");
     assert!(warning.contains("weights deadbeefcafe"), "{warning}");
+}
+
+/// Wrap a JSON record value with serialized `options` so `scan_output` parses `Settings`.
+fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
+    let mut obj = record.as_object().unwrap().clone();
+    obj.insert("options".to_owned(), serde_json::to_value(options).unwrap());
+    format!("{}\n", Value::Object(obj))
+}
+
+#[test]
+fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
+    let adaptive = GenerationOptions {
+        fit_budget: true,
+        route: true,
+        route_policy: RoutePolicy::Adaptive,
+        crop_margins: Some(24),
+        ..GenerationOptions::default()
+    };
+    let w4_plan = serde_json::json!({
+        "mode": "w4",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q4r",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "overlay_sha256": "w4qat00112233",
+        "tuning": {"kv_q8_layers": 3, "routed_margin_floor": 3.0, "strict_digits": 10}
+    });
+    let fast_plan = serde_json::json!({
+        "mode": "fast",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q8",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "overlay_sha256": "fastgptq9988",
+        "tuning": {"kv_q8_layers": 0}
+    });
+    let near_plan = serde_json::json!({
+        "mode": "near-exact",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q16",
+        "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 0}
+    });
+
+    let rec_w4_eos = serde_json::json!({
+        "path": "p1.png", "text": "ok", "mode": "w4", "precision": "w4-body-kv-q4r",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 768, "score_768": 0.9, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": w4_plan
+    });
+    let rec_w4_to_fast = serde_json::json!({
+        "path": "p2.png", "text": "ok", "mode": "fast", "precision": "w8-body-kv-q8",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": fast_plan,
+        "escalated_from": {
+            "mode": "w4", "finish_reason": "repetition", "output_tokens": 120, "total_ms": 50.0,
+            "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+        }
+    });
+    let rec_w4_to_near = serde_json::json!({
+        "path": "p3.png", "text": "ok", "mode": "near-exact", "precision": "w16-body-kv-q16",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": near_plan,
+        "escalated_from": {
+            "mode": "w4", "finish_reason": "repetition", "output_tokens": 140, "total_ms": 60.0,
+            "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+        }
+    });
+
+    let text = [
+        line_with_options(&rec_w4_eos, &adaptive),
+        line_with_options(&rec_w4_to_fast, &adaptive),
+        line_with_options(&rec_w4_to_near, &adaptive),
+    ]
+    .concat();
+    let existing = scan_output(&text);
+    assert_eq!(existing.done.len(), 3);
+    assert_eq!((existing.unescalated, existing.unescalated_w4), (0, 0));
+    assert_eq!(escalation_warning(&existing), None);
+
+    let w4_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("w4qat00112233"),
+        &adaptive,
+        Kernels::from_plan(&w4_plan),
+        true,
+    );
+    assert_eq!(resume_warning(&existing, &w4_this), None);
+
+    // Changing `strict_digits` or `routed_margin_floor` warns on the W4 record with `--tune` flags.
+    let mut changed_plan = w4_plan.clone();
+    changed_plan["tuning"]["strict_digits"] = 6.into();
+    changed_plan["tuning"]["routed_margin_floor"] = 1.5.into();
+    let changed_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("w4qat00112233"),
+        &adaptive,
+        Kernels::from_plan(&changed_plan),
+        true,
+    );
+    let tune_warn = resume_warning(&existing, &changed_this).expect("changed strict_digits/floor must warn");
+    assert!(tune_warn.contains("--tune routed-margin-floor=1.5"), "{tune_warn}");
+    assert!(tune_warn.contains("--tune strict-digits=6"), "{tune_warn}");
+
+    // Display ignores `final_mode`, and disabling `--escalate` warns only on escalated pages.
+    let no_escalate = Run {
+        escalate: false,
+        ..w4_this.clone()
+    };
+    let warning = resume_warning(&existing, &no_escalate).expect("disabling --escalate must warn");
+    assert!(warning.contains("escalated from w4"), "{warning}");
+    assert!(!warning.contains(" in w4 ("), "{warning}");
+
+    // Changing W4 overlay warns on all 3 records.
+    let other_overlay = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("different0000"),
+        &adaptive,
+        Kernels::from_plan(&w4_plan),
+        true,
+    );
+    let warning = resume_warning(&existing, &other_overlay).expect("changed W4 overlay must warn");
+    assert!(
+        warning.contains("1 in w4 (") && warning.contains("escalated from w4"),
+        "{warning}"
+    );
+
+    // Unescalated W4 `strict_digits` and `premature_eos` records are counted in `Existing`
+    // and surface via `escalation_warning` when resuming with `--escalate`.
+    let unesc_digits = serde_json::json!({
+        "path": "p_digits.png", "text": "<table><tr><td>12.34</td></tr></table>",
+        "mode": "w4", "precision": "w4-body-kv-q4r", "finish_reason": "eos",
+        "low_margin_digits": 11, "plan": w4_plan
+    });
+    let unesc_eos = serde_json::json!({
+        "path": "p_short.png", "text": "Column one only",
+        "mode": "w4", "precision": "w4-body-kv-q4r", "finish_reason": "eos",
+        "route": {"max_dimension": 1280, "expected_min_chars": 4000},
+        "plan": w4_plan
+    });
+    let unesc_scan =
+        scan_output(&(line_with_options(&unesc_digits, &adaptive) + &line_with_options(&unesc_eos, &adaptive)));
+    assert_eq!(
+        (
+            unesc_scan.unescalated,
+            unesc_scan.unescalated_w4,
+            unesc_scan.unescalated_eos
+        ),
+        (2, 2, 2)
+    );
+    let esc_warn = escalation_warning(&unesc_scan).expect("unescalated W4 EOS triggers must warn");
+    assert!(esc_warn.contains("2 w4-mode records"), "{esc_warn}");
 }

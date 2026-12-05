@@ -161,6 +161,16 @@ fn generation_and_runner_options_reject_invalid_values() {
         .validate(),
         "batch_size must be positive",
     );
+    error_contains(
+        RunnerConfig {
+            threads: 1,
+            batch_size: 13,
+            backend: Backend::Scalar,
+            ..RunnerConfig::reference()
+        }
+        .validate(),
+        "batch_size must be in 1..=12",
+    );
 }
 
 #[test]
@@ -414,6 +424,55 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
     let output = run("--crop-margins=wide");
     assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
     assert_cli_error(output, "--crop-margins");
+
+    // Pre-model-load validation rejects `--batch-size 13` and invalid `--adaptive` flag combinations.
+    let cases = FileCases::new();
+    let valid = cases.valid.to_str().unwrap();
+    let no_model = temporary.path().join("no-model");
+    for (global, run_args, expected) in [
+        (
+            &["--batch-size", "13"][..],
+            &[valid][..],
+            "batch_size must be in 1..=12",
+        ),
+        (
+            &[],
+            &[valid, "--adaptive", "--max-dimension", "auto"],
+            "--adaptive already selects --max-dimension adaptive",
+        ),
+        (
+            &[],
+            &[valid, "--adaptive", "--crop-margins=768"],
+            "crop_margins padding 768 must be below 768",
+        ),
+        (
+            &[],
+            &[valid, "--adaptive", "--escalate"],
+            "this run is near-exact already",
+        ),
+        (
+            &["--mode", "exact"],
+            &[valid, "--adaptive", "--escalate"],
+            "this run is exact already",
+        ),
+    ] {
+        let out = cli()
+            .arg("--model")
+            .arg(&no_model)
+            .args(global)
+            .arg("run")
+            .args(run_args)
+            .output()
+            .unwrap();
+        assert_cli_error(out, expected);
+    }
+    let doc_over = cli()
+        .arg("--model")
+        .arg(&no_model)
+        .args(["--batch-size", "13", "doctor"])
+        .output()
+        .unwrap();
+    assert_cli_error(doc_over, "batch_size must be in 1..=12");
 }
 
 fn model_directory() -> PathBuf {

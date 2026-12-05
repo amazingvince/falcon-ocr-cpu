@@ -23,7 +23,7 @@ pub struct RunnerArgs {
     /// AVX2 panels. `scalar` is for debugging [default: auto].
     #[arg(long, value_enum, global = true)]
     pub backend: Option<Backend>,
-    /// Requests decoded jointly: `1..=8`, or `auto` to size concurrency from
+    /// Requests decoded jointly: `1..=12`, or `auto` to size concurrency from
     /// this host's CPU cores, available RAM, and model footprint [default: 1;
     /// `auto` under `run --adaptive`].
     #[arg(long, global = true)]

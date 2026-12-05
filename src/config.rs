@@ -25,6 +25,7 @@ pub enum Backend {
     #[default]
     #[serde(alias = "avx512")]
     Auto,
+    /// Portable scalar fallback kernels, used for debugging and parity checks.
     Scalar,
     /// 8-lane FP32 attention and verification kernels, with AVX2 panels.
     /// The `gemm` crate dispatches independently for FP32 projection matrices.
@@ -37,7 +38,9 @@ pub enum Backend {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum CacheLayout {
+    /// Duplicated KV heads matching the full query-head count.
     Expanded,
+    /// Compact GQA layout (sixteen prefix K heads, eight generated K and V heads).
     #[default]
     Compact,
 }
@@ -45,6 +48,7 @@ pub enum CacheLayout {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum WeightLayout {
+    /// Standard unpacked tensor storage without extra copies.
     #[default]
     Unpacked,
     /// Experimental shared phase packing for AVX2 batch decode with 2–8 live rows.
@@ -73,8 +77,10 @@ pub enum HeadMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum ExpMode {
+    /// Platform-exact `expf` matching recorded CPU reference traces.
     #[default]
     Exact,
+    /// Portable vector polynomial `exp` approximation.
     Fast,
 }
 
@@ -94,26 +100,47 @@ impl Backend {
 /// Only the pinned Falcon-OCR v1.5 architecture passes [`Self::validate`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelConfig {
+    /// Hidden state width (`768`).
     pub dim: usize,
+    /// Transformer block count (`22`).
     pub n_layers: usize,
+    /// Query attention head count (`16`).
     pub n_heads: usize,
+    /// Per-head feature dimension (`64`).
     pub head_dim: usize,
+    /// Grouped key/value head count (`8`).
     pub n_kv_heads: usize,
+    /// Vocabulary size (`65536`).
     pub vocab_size: usize,
+    /// SwiGLU intermediate feed-forward width (`2304`).
     pub ffn_dim: usize,
+    /// RMSNorm epsilon (`1e-5`).
     pub norm_eps: f32,
+    /// Maximum context sequence length (`16384`).
     pub max_seq_len: usize,
+    /// Rotary embedding base frequency (`10000.0`).
     pub rope_theta: f32,
+    /// Image RGB channel count (`3`).
     pub channel_size: usize,
+    /// Spatial patch side in pixels (`16`).
     pub spatial_patch_size: usize,
+    /// Temporal patch length (`1`).
     pub temporal_patch_size: usize,
+    /// End-of-sequence token ID (`11`).
     pub eos_id: u32,
+    /// Image patch placeholder token ID (`227`).
     pub img_id: u32,
+    /// Image CLS special token ID (`244`).
     pub image_cls_token_id: u32,
+    /// Image register 1 token ID (`245`).
     pub image_reg_1_token_id: u32,
+    /// Image register 2 token ID (`246`).
     pub image_reg_2_token_id: u32,
+    /// Image register 3 token ID (`247`).
     pub image_reg_3_token_id: u32,
+    /// Image register 4 token ID (`248`).
     pub image_reg_4_token_id: u32,
+    /// End-of-image boundary token ID (`230`).
     pub img_end_id: u32,
 }
 
@@ -172,10 +199,12 @@ impl ModelConfig {
 /// Page resizing, cropping, routing and output-token budget for recognition.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GenerationOptions {
+    /// Minimum shorter-side pixel bound applied during initial page resize.
     pub min_dimension: u32,
     /// The processor's resolution cap; with `route`, the cap the router
     /// starts from and falls back to (`router::CAP`).
     pub max_dimension: u32,
+    /// Maximum number of generated output tokens per page.
     pub max_new_tokens: usize,
     /// Lower `max_new_tokens` to what the context leaves after the input
     /// instead of failing (the result reports `budget_clamped`). Off by
@@ -317,7 +346,9 @@ impl GenerationOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DecodeThreads {
+    /// Automatically benchmark and select the smallest saturating decode team.
     Auto,
+    /// Fixed decode spin-team thread count.
     Fixed(usize),
     /// As many threads as the prefill pool.
     Pool,
@@ -349,7 +380,7 @@ impl std::fmt::Display for DecodeThreads {
     }
 }
 
-/// `--batch-size`: a fixed continuous-batch concurrency (`1..=8`), or `auto`
+/// `--batch-size`: a fixed continuous-batch concurrency (`1..=12`), or `auto`
 /// to choose a host-aware batch size from physical/performance cores, SIMD
 /// width, model memory footprint, available RAM, and input page count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,8 +388,12 @@ impl std::fmt::Display for DecodeThreads {
 pub enum BatchSize {
     /// Automatically size concurrency to the host's CPU cores, RAM, and workload.
     Auto,
-    /// Explicit batch size (`1..=8`).
+    /// Explicit batch size (`1..=12`).
     Fixed(usize),
+}
+impl BatchSize {
+    /// Maximum supported continuous-batch concurrency (`MAX_ROWS`).
+    pub const MAX: usize = crate::head_screen::MAX_ROWS;
 }
 impl std::str::FromStr for BatchSize {
     type Err = String;
@@ -386,8 +421,11 @@ impl std::fmt::Display for BatchSize {
 /// 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaxDimension {
+    /// Explicit pixel cap on the longer side (a multiple of 16).
     Fixed(u32),
+    /// Standard `{768, 1024, 1536}` resolution router.
     Auto,
+    /// Adaptive `{768, 1024, 1280, 1536}` resolution and patch-pruning router.
     Adaptive,
 }
 impl MaxDimension {
@@ -433,7 +471,9 @@ impl std::fmt::Display for MaxDimension {
 /// pay. Single pages with a split KV cache only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Speculation {
+    /// Maximum drafted tokens verified per step (`1..=7`).
     pub max_draft: usize,
+    /// Minimum matching n-gram prefix length (`>= 1`).
     pub min_match: usize,
 }
 impl Default for Speculation {
@@ -546,6 +586,11 @@ impl RunnerConfig {
     /// drafting, cache-chunk or decode-team settings.
     pub fn validate(&self) -> Result<()> {
         ensure!(self.batch_size > 0, "batch_size must be positive");
+        ensure!(
+            self.batch_size <= crate::head_screen::MAX_ROWS,
+            "batch_size must be in 1..={}",
+            crate::head_screen::MAX_ROWS
+        );
         self.backend.simd().validate().map_err(anyhow::Error::msg)?;
         ensure!(
             self.tuning.split_chunks.is_none_or(|chunks| (1..=4).contains(&chunks)),
@@ -695,6 +740,22 @@ mod tests {
         assert_eq!("pool".parse::<DecodeThreads>().unwrap(), DecodeThreads::Pool);
         assert_eq!("12".parse::<DecodeThreads>().unwrap(), DecodeThreads::Fixed(12));
         assert!("0".parse::<DecodeThreads>().is_err());
+        RunnerConfig {
+            batch_size: crate::head_screen::MAX_ROWS,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+        let over_cap = RunnerConfig {
+            batch_size: crate::head_screen::MAX_ROWS + 1,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(
+            over_cap.to_string().contains("batch_size must be in 1..="),
+            "{over_cap}"
+        );
     }
     #[test]
     fn phase_packing_is_opt_in_and_rejects_incompatible_dispatch() {

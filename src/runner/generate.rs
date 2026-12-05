@@ -77,11 +77,6 @@ impl Generation {
     pub(super) fn set_low_confidence_floor(&mut self, floor: f32) {
         self.low_confidence_floor = floor;
     }
-    /// Enable full-page logit-margin probing for digit confidence tracking.
-    pub(super) fn set_probe_digits(&mut self, enabled: bool) {
-        self.probe_digits = enabled;
-        self.digit_probe_cap = u32::MAX;
-    }
     /// Enable full-page logit-margin probing for digit confidence tracking,
     /// short-circuiting once `low_margin_digits` reaches `cap`.
     pub(super) fn set_probe_digits_limit(&mut self, limit: Option<u32>) {
@@ -391,7 +386,7 @@ mod tests {
 
         // `recorded_low_margin_digits` is only populated when `probe_digits` is enabled.
         assert_eq!(generation.recorded_low_margin_digits(), None);
-        generation.set_probe_digits(true);
+        generation.set_probe_digits_limit(Some(u32::MAX));
         assert!(generation.probes_margin());
         assert_eq!(generation.recorded_low_margin_digits(), Some(2));
     }

@@ -20,14 +20,23 @@ const ROUNDS: usize = 3;
 const TOLERANCE: f64 = 0.02;
 
 /// Candidate decode team sizes, ascending: half, three quarters and all of
-/// the physical cores, plus the midpoint towards the logical CPU count on SMT
-/// machines. Every size is at most `limit` (the prefill pool size).
+/// the physical cores (plus `[8, 16, 24]` anchors on `> 16`-core servers so
+/// memory-bound decode never starts at 48+ spin threads), plus the midpoint
+/// towards the logical CPU count on SMT machines. Every size is at most
+/// `limit` (the prefill pool size).
 pub(crate) fn candidate_sizes(physical: usize, logical: usize, limit: usize) -> Vec<usize> {
     // Fractions of an explicit worker budget remain useful when the host has
     // many more cores than the caller can use. Clamping only the final sizes
     // would collapse every candidate to the same team.
     let physical = physical.clamp(1, limit.max(1));
     let mut sizes = vec![(physical / 2).max(1), (physical * 3 / 4).max(1), physical];
+    if physical > 16 {
+        for fixed in [8, 16, 24] {
+            if fixed < physical {
+                sizes.push(fixed);
+            }
+        }
+    }
     if logical > physical {
         sizes.push((physical + logical) / 2);
     }
@@ -56,7 +65,8 @@ pub(crate) fn auto_candidates(host: &crate::auto::HostInfo, limit: usize, specul
         sizes.dedup();
     }
     let physical = host.physical_cores.min(limit);
-    let start = sizes.iter().position(|&s| s >= physical).unwrap_or(sizes.len() - 1);
+    let start_target = physical.min(24);
+    let start = sizes.iter().position(|&s| s >= start_target).unwrap_or(sizes.len() - 1);
     (sizes, start)
 }
 
@@ -150,6 +160,7 @@ impl std::fmt::Display for TuneReport {
 
 /// Decode-team timing samples and the choice made from comparable row counts.
 pub(crate) struct Tuner {
+    /// Candidate team sizes in ascending order.
     sizes: Vec<usize>,
     /// The largest team the choice may take ([`Tuner::limit`]).
     max: usize,
@@ -160,13 +171,18 @@ pub(crate) struct Tuner {
     /// rows in one step, and a step's cost depends on how many rows ran, so
     /// candidates are compared at one row count ([`Tuner::comparable`]).
     samples: Vec<Vec<(usize, f64)>>,
+    /// Per-candidate speculative verification step times in milliseconds.
     verify_samples: Vec<Vec<f64>>,
+    /// Index in `sizes` used during initial warm-up steps.
     start: usize,
+    /// Total recorded steps so far (warm-up included).
     steps: usize,
+    /// Chosen candidate index in `sizes`, once settled.
     chosen: Option<usize>,
     /// Index of the fastest candidate within [`TOLERANCE`] across all measured
     /// candidates regardless of `max`.
     unconstrained: Option<usize>,
+    /// Cached summary report of the settled choice.
     report: Option<TuneReport>,
     /// `take_report` handed the report out.
     reported: bool,
@@ -417,7 +433,7 @@ pub(crate) fn median(values: &[f64]) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     if v.is_empty() {
         f64::NAN
-    } else if v.len() % 2 == 1 {
+    } else if !v.len().is_multiple_of(2) {
         v[v.len() / 2]
     } else {
         (v[v.len() / 2 - 1] + v[v.len() / 2]) / 2.0
@@ -434,6 +450,7 @@ mod tests {
         assert_eq!(candidate_sizes(8, 8, 8), vec![4, 6, 8]);
         assert_eq!(candidate_sizes(16, 32, 12), vec![6, 9, 12]);
         assert_eq!(candidate_sizes(96, 192, 8), vec![4, 6, 8]);
+        assert_eq!(candidate_sizes(64, 128, 128), vec![8, 16, 24, 32, 48, 64, 96]);
         assert_eq!(candidate_sizes(1, 1, 1), vec![1]);
     }
 
@@ -460,6 +477,11 @@ mod tests {
         };
         assert_eq!(auto_candidates(&hybrid, 20, false), (vec![6, 7, 10, 14, 17], 3));
         assert_eq!(auto_candidates(&hybrid, 20, true), (vec![6, 10, 14, 17], 2));
+        // 64-core server keeps [16, 24, 32] in its speculative candidate set and starts at 24.
+        assert_eq!(
+            auto_candidates(&host(64, 128), 128, true),
+            (vec![16, 24, 32, 48, 64, 96], 1)
+        );
     }
 
     #[test]

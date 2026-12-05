@@ -1301,4 +1301,33 @@ fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
         )
         .is_err()
     );
+
+    // 5. Non-zero `routed_margin_floor` and `strict_digits` appear in `Resolved::Display`,
+    //    while zero / None stay omitted; `doctor --probe` respects explicit `config.threads`.
+    let tuned_cfg = RunnerConfig {
+        threads: 2,
+        tuning: Tuning::from_pairs(["routed-margin-floor=2.5", "strict-digits=10"]).unwrap(),
+        ..RunnerConfig::default()
+    };
+    let probed = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&bf16_dense),
+            ..Default::default()
+        },
+        &tuned_cfg,
+        false,
+        true,
+    )
+    .unwrap();
+    let plan_str = probed.plan.unwrap().to_string();
+    assert!(plan_str.contains("routed margin floor 2.5"), "{plan_str}");
+    assert!(plan_str.contains("strict digits 10"), "{plan_str}");
+    let probe_rep = probed.probe.unwrap();
+    assert!(probe_rep.threads <= 2 && probe_rep.threads >= 1, "{probe_rep:?}");
+    assert!(
+        (16 << 20..=512 << 20).contains(&probe_rep.bytes),
+        "probe bytes={}",
+        probe_rep.bytes
+    );
 }

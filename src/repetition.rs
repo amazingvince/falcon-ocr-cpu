@@ -39,6 +39,12 @@ pub(crate) const MIN_WINDOW: usize = 256;
 /// full dense `1536` safety-net fallback, cutting runaway routed loops early.
 pub(crate) const EARLY_ROUTED_WINDOW: usize = 128;
 /// Longest repeated cycle eligible for [`EARLY_ROUTED_WINDOW`].
+///
+/// Because exact stopping requires `max(min_win, MIN_REPEATS * period)` tokens
+/// (`MIN_REPEATS = 4`), enabling `early_routed` yields three regimes:
+/// - periods `1..=32` stop at [`EARLY_ROUTED_WINDOW`] (`128` tokens),
+/// - periods `33..=63` stop at `4 * period` (`132..=252` tokens), and
+/// - periods `>= 64` keep the standard `max(256, 4 * period)` window.
 pub(crate) const EARLY_ROUTED_MAX_PERIOD: usize = 64;
 /// Minimum number of whole cycles in the window.
 pub(crate) const MIN_REPEATS: usize = 4;
@@ -56,7 +62,9 @@ const HISTORY: usize = 2 * MAX_PERIOD + 1;
 /// state.
 #[derive(Clone, Debug)]
 pub(crate) struct RepetitionStop {
+    /// Consecutive exact-token match counts indexed by period `1..=MAX_PERIOD`.
     runs: Vec<u32>,
+    /// Arithmetic counting-loop detector over tokenized digit runs.
     counting: CountingLoop,
 }
 
@@ -148,6 +156,7 @@ struct CountingLoop {
 }
 
 impl CountingLoop {
+    /// Allocate zeroed symbol-history and per-period run buffers.
     fn new() -> Self {
         Self {
             history: vec![Symbol::default(); HISTORY],

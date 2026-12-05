@@ -142,8 +142,11 @@ pub(super) type Prefetch = mpsc::SyncSender<(usize, Result<PreparedPage>)>;
 
 /// A page after its prefill, with what its result still needs.
 struct Staged {
+    /// Prefilled KV session and initial token.
     prefilled: Prefilled,
+    /// Computed route and optional full-cap fallback image.
     route: Option<Planned>,
+    /// File decode duration in milliseconds.
     image_decode_ms: f64,
 }
 

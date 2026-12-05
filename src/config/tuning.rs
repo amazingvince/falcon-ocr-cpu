@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefillBf16 {
+    /// Disable BF16 prefill attention and use FP32 attention tiles.
     Off,
+    /// Enable BF16 prefill attention on supported AVX512-BF16 hosts.
     #[default]
     Attention,
 }
@@ -50,6 +52,7 @@ pub enum PrefillSoftmax {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftKv {
+    /// Unquantized 32-bit floating-point draft-head KV cache.
     F32,
     /// Int8 with one scale per 64 values: a quarter of the bytes per draft
     /// step, acceptance within 0.5 point of FP32, and faster page totals

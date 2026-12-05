@@ -20,13 +20,21 @@ use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune, router::RouteP
 /// the margin crop and blank-patch pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Settings {
+    /// Requested output token cap.
     pub max_new_tokens: usize,
+    /// Whether `max_new_tokens` was automatically fitted to the remaining context window.
     pub fit_budget: bool,
+    /// Minimum shorter-side pixel bound.
     pub min_dimension: u32,
+    /// Maximum longer-side pixel bound (or `router::CAP` when routed).
     pub max_dimension: u32,
+    /// Whether resolution routing was active.
     pub route: bool,
+    /// Active routing policy (`Standard` or `Adaptive`).
     pub route_policy: RoutePolicy,
+    /// Blank-margin crop padding in pixels, if enabled.
     pub crop_margins: Option<u32>,
+    /// Explicit blank-patch pruning mode, if enabled.
     pub prune_patches: Option<BlankPatchPrune>,
 }
 
@@ -87,9 +95,11 @@ impl Settings {
 /// pinned decode exp and the image decoder.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Kernels {
+    /// Whether the degenerate repetition-loop detector was enabled.
     pub repetition_stop: bool,
     /// `plan.repetition_counting`; false for a plan written before it.
     pub repetition_counting: bool,
+    /// Prefill vector `exp` mode (`"fast"` or `"exact"`).
     pub exp: String,
     /// `fp32`, `fp32-static`, `bf16`, `bf16-static`, `neon` or `scalar`.
     pub attention: String,
@@ -100,12 +110,17 @@ pub struct Kernels {
     /// VNNI and AVX2 kernels agree bitwise), `bf16` for the removed BF16
     /// panels that older records name, `fp32` for every other kernel.
     pub projection: String,
+    /// Explicit `--tune decode-exp` override, if any.
     pub decode_exp: Option<bool>,
     /// Layers sealed at Q8 in a Q16 or Q4Rot cache (`kv-layers`).
     pub kv_q8_layers: u64,
     /// Effective chunks of the split-cache scan, including the mode's
     /// default; `None` for a compact cache or an unrecorded cache kind.
     pub split_chunks: Option<u64>,
+    /// Active early `margin64` confidence floor (`f32::to_bits`), when `> 0.0`.
+    pub routed_margin_floor: Option<u32>,
+    /// Active W4 digit-margin escalation threshold, when `> 0` on a W4 plan.
+    pub strict_digits: Option<u32>,
     /// The decoder named by the build, when the plan records it.
     pub image_decoder: Option<String>,
 }
@@ -130,6 +145,18 @@ impl Kernels {
             // Compact caches do not seal a prefix or use this knob.
             _ => None,
         };
+        let routed_margin_floor = knob("routed_margin_floor")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .map(f32::to_bits);
+        let is_w4 = plan.get("mode").and_then(Value::as_str) == Some("w4")
+            || plan.get("kv_cache").and_then(Value::as_str) == Some("q4r");
+        let strict_digits = is_w4
+            .then(|| knob("strict_digits").and_then(Value::as_u64))
+            .flatten()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0);
         Some(Self {
             repetition_stop: plan.get("repetition_stop")?.as_bool()?,
             repetition_counting: plan
@@ -143,6 +170,8 @@ impl Kernels {
             decode_exp: knob("decode_fast_exp").and_then(Value::as_bool),
             kv_q8_layers: knob("kv_q8_layers").and_then(Value::as_u64).unwrap_or(0),
             split_chunks,
+            routed_margin_floor,
+            strict_digits,
             image_decoder: plan.get("image_decoder").and_then(Value::as_str).map(str::to_owned),
         })
     }
@@ -174,6 +203,13 @@ impl Kernels {
         }
         if let Some(chunks) = self.split_chunks {
             flags.push(format!("--tune split-chunks={chunks}"));
+        }
+        if let Some(bits) = self.routed_margin_floor {
+            let floor = f32::from_bits(bits);
+            flags.push(format!("--tune routed-margin-floor={floor}"));
+        }
+        if let Some(digits) = self.strict_digits {
+            flags.push(format!("--tune strict-digits={digits}"));
         }
         if let Some(decoder) = &self.image_decoder {
             flags.push(format!("image decoder: {decoder}"));
@@ -220,6 +256,7 @@ fn projection_flag(projection: &str) -> Option<String> {
 /// How a page ran, as far as `--resume` compares records with a run.
 #[derive(Clone, Debug, Default)]
 pub struct Run {
+    /// Mode label the page started in (`"exact"`, `"near-exact"`, `"fast"`, or `"w4"`).
     pub mode: Option<String>,
     /// The weights the page ran with: for an escalated record, the fast
     /// attempt's (`escalated_from.precision`), since its near-exact rerun
@@ -330,6 +367,10 @@ impl Run {
                     let rerun =
                         std::mem::replace(&mut expected.escalation_attention, kernels.escalation_attention.clone());
                     if self.escalated {
+                        // Escalated reruns execute unrouted stock Fast/NearExact models,
+                        // where Pass-1 `routed_margin_floor` and W4 `strict_digits` do not apply.
+                        expected.routed_margin_floor = kernels.routed_margin_floor;
+                        expected.strict_digits = kernels.strict_digits;
                         if self.final_mode.as_deref() == Some("fast") && run.mode.as_deref() == Some("w4") {
                             // Rung 1 (Fast) of the W4 ladder shares W4's BF16
                             // attention and INT16 projections, while W4 QAT's
@@ -453,12 +494,59 @@ pub struct Existing {
     /// object with a `path`): a file that holds one is not an output, and
     /// is not appended to.
     pub foreign: Option<usize>,
-    /// Successful fast-mode or w4-mode records that the repetition stop ended
-    /// and that were not reread in near-exact mode (a run without `--escalate`,
-    /// or an escalation that failed).
+    /// Successful fast-mode or w4-mode records that would escalate under
+    /// `--escalate` (repetition stops, or W4 `strict_digits` / `premature_eos`
+    /// records) and that were not reread in a higher mode.
     pub unescalated: usize,
     /// Subset of `unescalated` originating from `w4` mode, for accurate messaging.
     pub unescalated_w4: usize,
+    /// Subset of `unescalated` triggered on W4 `eos` records (`strict_digits` or `premature_eos`).
+    pub unescalated_eos: usize,
+}
+
+/// Whether an unescalated `Mode::W4` `Eos` JSON record would trigger `--escalate`
+/// via optical `expected_min_chars` or `strict_digits` low-margin digit counts.
+fn w4_eos_record_would_escalate(record: &Map<String, Value>) -> bool {
+    let text_str = record.get("text").and_then(Value::as_str).unwrap_or_default();
+    let route = record.get("route");
+    if route
+        .and_then(|r| r.get("expected_min_chars"))
+        .and_then(Value::as_u64)
+        .is_some_and(|min_c| (crate::runner::count_non_ws_chars(text_str) as u64) < min_c)
+    {
+        return true;
+    }
+    let Some(digits) = record
+        .get("low_margin_digits")
+        .and_then(Value::as_u64)
+        .and_then(|d| u32::try_from(d).ok())
+    else {
+        return false;
+    };
+    let plan_strict = record
+        .get("plan")
+        .and_then(|p| p.get("tuning"))
+        .and_then(|t| t.get("strict_digits"))
+        .and_then(Value::as_u64);
+    if plan_strict == Some(0) {
+        return false;
+    }
+    let threshold = plan_strict.and_then(|n| u32::try_from(n).ok()).unwrap_or(10);
+    let out_toks = record.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let ascii_digits = text_str.bytes().filter(u8::is_ascii_digit).count();
+    let tabular = text_str.contains("<table") || (out_toks >= 96 && ascii_digits >= 24);
+    if tabular && digits >= threshold {
+        return true;
+    }
+    let formula = text_str.contains("$$") || text_str.contains("\\frac") || text_str.contains("\\sum");
+    let margin64 = route
+        .and_then(|r| r.get("margin64"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+    threshold >= 8
+        && digits >= threshold.saturating_sub(2).max(1)
+        && margin64.is_some_and(|m| m < 7.0)
+        && (tabular || formula)
 }
 
 impl Existing {
@@ -479,13 +567,17 @@ impl Existing {
         let original = |key: &str| attempt.map_or_else(|| record.get(key), |attempt| attempt.get(key));
         let mode = original("mode").and_then(Value::as_str);
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-        if attempt.is_none()
-            && matches!(mode, Some("fast" | "w4"))
-            && record.get("finish_reason").and_then(Value::as_str) == Some("repetition")
-        {
-            self.unescalated += 1;
-            if mode == Some("w4") {
+        if attempt.is_none() && matches!(mode, Some("fast" | "w4")) {
+            let reason = record.get("finish_reason").and_then(Value::as_str);
+            if reason == Some("repetition") {
+                self.unescalated += 1;
+                if mode == Some("w4") {
+                    self.unescalated_w4 += 1;
+                }
+            } else if mode == Some("w4") && reason == Some("eos") && w4_eos_record_would_escalate(record) {
+                self.unescalated += 1;
                 self.unescalated_w4 += 1;
+                self.unescalated_eos += 1;
             }
         }
         let settings = record
@@ -699,9 +791,9 @@ pub fn this_run(
     }
 }
 
-/// A warning for a `--resume --escalate` run whose output holds fast-mode
-/// records that the repetition stop ended without an escalation: their
-/// pages count as done, so this run does not reread them.
+/// A warning for a `--resume --escalate` run whose output holds fast-mode or
+/// w4-mode records eligible for escalation that were not reread: their pages
+/// count as done, so this run does not reread them.
 pub fn escalation_warning(existing: &Existing) -> Option<String> {
     (existing.unescalated > 0).then(|| {
         let label = match (existing.unescalated - existing.unescalated_w4, existing.unescalated_w4) {
@@ -709,11 +801,19 @@ pub fn escalation_warning(existing: &Existing) -> Option<String> {
             (0, _) => "w4-mode",
             _ => "fast/w4-mode",
         };
-        format!(
-            "the output holds {} {label} records that the repetition stop ended and that were not reread in \
-             near-exact mode; --resume skips their pages, --escalate does not reach them",
-            existing.unescalated
-        )
+        if existing.unescalated_eos == 0 {
+            format!(
+                "the output holds {} {label} records that the repetition stop ended and that were not reread in \
+                 near-exact mode; --resume skips their pages, --escalate does not reach them",
+                existing.unescalated
+            )
+        } else {
+            format!(
+                "the output holds {} {label} records eligible for escalation that were not reread; \
+                 --resume skips their pages, --escalate does not reach them",
+                existing.unescalated
+            )
+        }
     })
 }
 
@@ -755,122 +855,3 @@ pub fn resume_warning(existing: &Existing, this: &Run) -> Option<String> {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod ladder_tests {
-    use super::*;
-
-    /// Wrap a JSON record string with serialized `options` so `scan_output` parses `Settings`.
-    fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
-        let mut obj = record.as_object().unwrap().clone();
-        obj.insert("options".to_owned(), serde_json::to_value(options).unwrap());
-        format!("{}\n", Value::Object(obj))
-    }
-
-    #[test]
-    fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
-        let adaptive = GenerationOptions {
-            fit_budget: true,
-            route: true,
-            route_policy: RoutePolicy::Adaptive,
-            crop_margins: Some(24),
-            ..GenerationOptions::default()
-        };
-        let w4_plan = serde_json::json!({
-            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
-            "kv_cache": "q4r",
-            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
-            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
-            "overlay_sha256": "w4qat00112233",
-            "tuning": {"kv_q8_layers": 3}
-        });
-        let fast_plan = serde_json::json!({
-            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
-            "kv_cache": "q8",
-            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
-            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
-            "overlay_sha256": "fastgptq9988",
-            "tuning": {"kv_q8_layers": 0}
-        });
-        let near_plan = serde_json::json!({
-            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
-            "kv_cache": "q16",
-            "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
-            "tuning": {"kv_q8_layers": 0}
-        });
-
-        let rec_w4_eos = serde_json::json!({
-            "path": "p1.png", "text": "ok", "mode": "w4", "precision": "w4-body-kv-q4r",
-            "finish_reason": "eos",
-            "route": {"max_dimension": 768, "score_768": 0.9, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
-            "plan": w4_plan
-        });
-        let rec_w4_to_fast = serde_json::json!({
-            "path": "p2.png", "text": "ok", "mode": "fast", "precision": "w8-body-kv-q8",
-            "finish_reason": "eos",
-            "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
-            "plan": fast_plan,
-            "escalated_from": {
-                "mode": "w4", "finish_reason": "repetition", "output_tokens": 120, "total_ms": 50.0,
-                "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
-                "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
-            }
-        });
-        let rec_w4_to_near = serde_json::json!({
-            "path": "p3.png", "text": "ok", "mode": "near-exact", "precision": "w16-body-kv-q16",
-            "finish_reason": "eos",
-            "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
-            "plan": near_plan,
-            "escalated_from": {
-                "mode": "w4", "finish_reason": "repetition", "output_tokens": 140, "total_ms": 60.0,
-                "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
-                "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
-            }
-        });
-
-        let text = [
-            line_with_options(&rec_w4_eos, &adaptive),
-            line_with_options(&rec_w4_to_fast, &adaptive),
-            line_with_options(&rec_w4_to_near, &adaptive),
-        ]
-        .concat();
-        let existing = scan_output(&text);
-        assert_eq!(existing.done.len(), 3);
-        assert_eq!((existing.unescalated, existing.unescalated_w4), (0, 0));
-        assert_eq!(escalation_warning(&existing), None);
-
-        let w4_this = this_run(
-            Some(Mode::W4),
-            "w4-body-kv-q4r",
-            Some("w4qat00112233"),
-            &adaptive,
-            Kernels::from_plan(&w4_plan),
-            true,
-        );
-        assert_eq!(resume_warning(&existing, &w4_this), None);
-
-        // Display ignores `final_mode`, and disabling `--escalate` warns only on escalated pages.
-        let no_escalate = Run {
-            escalate: false,
-            ..w4_this.clone()
-        };
-        let warning = resume_warning(&existing, &no_escalate).expect("disabling --escalate must warn");
-        assert!(warning.contains("escalated from w4"), "{warning}");
-        assert!(!warning.contains(" in w4 ("), "{warning}");
-
-        // Changing W4 overlay warns on all 3 records.
-        let other_overlay = this_run(
-            Some(Mode::W4),
-            "w4-body-kv-q4r",
-            Some("different0000"),
-            &adaptive,
-            Kernels::from_plan(&w4_plan),
-            true,
-        );
-        let warning = resume_warning(&existing, &other_overlay).expect("changed W4 overlay must warn");
-        assert!(
-            warning.contains("1 in w4 (") && warning.contains("escalated from w4"),
-            "{warning}"
-        );
-    }
-}

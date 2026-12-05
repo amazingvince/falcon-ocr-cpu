@@ -236,7 +236,7 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 24,
+        max_new_tokens: 128,
         ..Default::default()
     };
     let cropped = GenerationOptions {
@@ -335,7 +335,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 24,
+        max_new_tokens: 128,
         ..Default::default()
     };
     let runs = [(&options, &pages[..]), (&routed, &routed_pages[..])];
@@ -465,18 +465,18 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
     }
 }
 
-/// `--batch-size 8 --pipeline` over seven long pages while short and medium
-/// pages join and leave the eighth row: the active count crosses the
-/// batched-draft threshold in both directions while the long pages speculate,
-/// so feature rows a tree step recorded must be consumed before the next
-/// plain step's forward.
+/// `--batch-size 12 --pipeline` over eleven long pages while short and medium
+/// pages join and leave the twelfth row: the active count crosses the
+/// batched-draft threshold (`MAX_ROWS = 12`) in both directions while the long
+/// pages speculate, so feature rows a tree step recorded must be consumed
+/// before the next plain step's forward.
 #[test]
 #[ignore = "requires the published packed files in artifacts/packed and corpus v3 pages"]
 fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
     let packed = Path::new("artifacts/packed");
     let corpus = |id: &str| PathBuf::from(format!("artifacts/corpus/v3/{id}/canonical-rgb.png"));
     let smoke = PathBuf::from("artifacts/reference/smoke-fp32/canonical-rgb.png");
-    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 7];
+    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 11];
     for id in [
         "539f9422d3c1a563",
         "696f39cdc7378704",
@@ -520,11 +520,15 @@ fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
         })
         .collect();
     drop(sequential);
-    let batched = Runner::new(model, packed, config(8)).unwrap();
+    let batched = Runner::new(model, packed, config(12)).unwrap();
     let actual = collect(|on_page| {
         batched
             .recognize_files_pipelined(&paths, &options, &Pipeline::default(), on_page)
             .unwrap()
     });
-    assert_same_pages("near-exact, pipelined, batch 8 across 7<->8 rows", &actual, &expected);
+    assert_same_pages(
+        "near-exact, pipelined, batch 12 across 11<->12 rows",
+        &actual,
+        &expected,
+    );
 }

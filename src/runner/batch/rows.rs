@@ -18,22 +18,31 @@ use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session},
     preprocess::{Crop, prepare_first_cropped_pruned},
-    router::{self, RoutePolicy, RoutedAttempt},
+    router::{RoutePolicy, RoutedAttempt},
     trace::{NoTrace, Trace},
 };
 
 /// A page prefilled for a row (`Runner::prefill_row`).
 pub(super) struct Started {
+    /// Sealed transformer KV session.
     session: Session,
+    /// Token accumulator seeded with the first prefill token.
     generation: Generation,
     /// It ended at its first token (a stop token, or a budget of one).
     finished: bool,
+    /// Computed route and optional full-cap fallback image.
     route: Option<Planned>,
+    /// Prepared input width in pixels.
     width: usize,
+    /// Prepared input height in pixels.
     height: usize,
+    /// Applied margin crop, if any.
     crop: Option<Crop>,
+    /// Count of blank patches pruned, if pruning was active.
     pruned_patches: Option<usize>,
+    /// Prompt + image patch token count.
     input_tokens: usize,
+    /// True when `max_new_tokens` was clamped to fit `max_seq_len`.
     budget_clamped: bool,
     /// The preparation and prefill stages.
     timings: Timings,
@@ -41,28 +50,43 @@ pub(super) struct Started {
 
 /// Per-page speculative decoding state carried across joint batch steps.
 struct RowSpec {
+    /// Per-page n-gram drafter.
     ngram: crate::draft::NgramDrafter,
+    /// Trained draft-head KV state when drafting with `DraftHead`.
     head_state: Option<crate::draft_head::DraftState>,
     /// Verified tokens whose target features sit in `session.features`
     /// (`fed[r]` is the output of feature row `fed_rows[r]`).
     fed: Vec<u32>,
+    /// Feature row indices in `session.features` matching `fed`.
     fed_rows: Vec<usize>,
+    /// Proposed draft tree for the upcoming joint verification step.
     tree: crate::draft_head::DraftTree,
+    /// Reusable buffer for linear n-gram draft proposals.
     draft_buf: Vec<u32>,
 }
 
 /// A page in its row: everything but its session, which [`Rows`] keeps
 /// with the others for the joint step.
 pub(super) struct Row {
+    /// Index into `Rows::sessions`.
     session: usize,
+    /// Token accumulator, repetition detector, and margin tracker.
     generation: Generation,
+    /// Computed route and optional full-cap fallback image.
     route: Option<Planned>,
+    /// Prepared input width in pixels.
     width: usize,
+    /// Prepared input height in pixels.
     height: usize,
+    /// Applied margin crop, if any.
     crop: Option<Crop>,
+    /// Count of blank patches pruned, if pruning was active.
     pruned_patches: Option<usize>,
+    /// Prompt + image patch token count.
     input_tokens: usize,
+    /// True when `max_new_tokens` was clamped to fit `max_seq_len`.
     budget_clamped: bool,
+    /// Preparation and prefill timings.
     timings: Timings,
     /// When its first joint step started.
     decoding: Option<Instant>,
@@ -74,23 +98,33 @@ pub(super) struct Row {
 /// The runner's [`Engine`]: rows of pages from `feed`, decoded jointly on
 /// the runner's pool and decode team.
 pub(super) struct Rows<'r, F> {
+    /// Owning runner.
     runner: &'r Runner,
+    /// Base generation options requested by the caller.
     options: &'r GenerationOptions,
+    /// Page feed supplying prepared/prefilled inputs.
     feed: F,
+    /// Vocabulary stop-token IDs.
     stops: Vec<u32>,
+    /// True when decoding uses the INT8 screened vocabulary head.
     screen: bool,
     /// Every started page's session, in start order; a finished page's
     /// cache is released and its empty session stays so indices hold.
     sessions: Vec<Session>,
     /// Each page's row while it decodes.
     rows: Vec<Option<Row>>,
+    /// Shared multi-row decode workspace.
     batch: BatchWorkspace,
     /// Scratch of one step: the fed tokens, the sessions, the selections,
     /// optional margins, and per-row probe flags.
     tokens: Vec<u32>,
+    /// Active session indices for the current joint step.
     indices: Vec<usize>,
+    /// Selected greedy token IDs for the current plain step.
     selected: Vec<u32>,
+    /// Optional `L_top1 - L_top2` margins for the current plain step.
     margins: Vec<Option<f32>>,
+    /// Per-row margin-probe flags for the current plain step.
     probe_rows: Vec<bool>,
     /// The result of the page that ran alone.
     alone: Option<(usize, OcrResult)>,
@@ -100,19 +134,26 @@ pub(super) struct Rows<'r, F> {
     /// Reusable multi-page scratch for batched [`crate::draft_head::DraftHead`]
     /// updates and root drafting.
     draft_batch: crate::draft_head::BatchDraftScratch,
+    /// Optional `--tune phases=1` batch-draft profiler.
     draft_profile: Option<DraftProfile>,
+    /// Step-level trace observer.
     trace: &'r mut dyn Trace,
 }
 
+/// Diagnostic counters printed when `--tune phases=1` is active on batched decode.
 #[derive(Default)]
 struct DraftProfile {
+    /// Joint speculative decode steps executed.
     steps: usize,
+    /// Active page-steps summed across `steps`.
     page_steps: usize,
+    /// Root draft-head evaluations executed.
     head_roots: usize,
     /// All non-root verification rows, including competing siblings.
     proposed: usize,
     /// Matching children on verified paths, excluding the target's bonus token.
     matched: usize,
+    /// Cumulative wall time spent proposing trees.
     drafting: std::time::Duration,
 }
 
@@ -336,11 +377,6 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     /// Turn a finished [`Row`] into its [`OcrResult`], attaching any recorded
     /// route and adding any prior safety-net attempt's time.
     fn finalize_row(&self, row: Row) -> Result<OcrResult> {
-        if self.runner.speculation.is_some()
-            && let Some(mut history) = self.runner.document_history()
-        {
-            history.push_page(&row.generation.tokens);
-        }
         let has_safety_net = row.route.as_ref().is_some_and(|(route, _)| route.safety_net.is_some());
         let mut timings = row.timings;
         timings.decode_ms = row
@@ -437,9 +473,23 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         {
             if self.options.route_policy == RoutePolicy::Adaptive && reason == FinishReason::Eos {
                 let text = self.runner.tokenizer.decode(&row.generation.tokens)?;
-                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, &text)
+                super::super::needs_safety_net_rerun(
+                    route,
+                    self.options,
+                    row.crop.is_some(),
+                    row.budget_clamped,
+                    reason,
+                    &text,
+                )
             } else {
-                super::super::needs_safety_net_rerun(route, self.options, row.crop.is_some(), reason, "")
+                super::super::needs_safety_net_rerun(
+                    route,
+                    self.options,
+                    row.crop.is_some(),
+                    row.budget_clamped,
+                    reason,
+                    "",
+                )
             }
         } else {
             false
@@ -456,14 +506,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 output_tokens: row.generation.len(),
                 total_ms: attempt_total_ms,
             });
-            let rerun_opts = if self.options.route_policy == RoutePolicy::Adaptive {
-                GenerationOptions {
-                    crop_margins: None,
-                    ..self.options.dense_cap()
-                }
-            } else {
-                self.options.at(router::CAP)
-            };
+            let rerun_opts = super::super::safety_net_rerun_options(self.options);
             // Drop the decode spin team only for the brief prefill of `capped`.
             self.team = None;
             let keep_for_gutter =
@@ -495,33 +538,34 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             let mut finished_rerun = self.rows[page].take().context("a finished rerun has a row")?;
             self.sessions[finished_rerun.session].retire_cache();
             let gutter_capped = finished_rerun.route.as_mut().and_then(|(_, capped)| capped.take());
-            let result = self.finalize_row(finished_rerun)?;
-            let result = match (gutter_capped, result.route.clone()) {
-                (Some(capped), Some(route)) => {
+            let mut result = self.finalize_row(finished_rerun)?;
+            if let (Some(capped), Some(mut route)) = (gutter_capped, result.route.take()) {
+                result =
                     self.runner
-                        .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
-                }
-                _ => result,
-            };
+                        .try_multicol_gutter_rescue(&capped, result, &mut route, self.options, &mut NoTrace)?;
+                result.route = Some(route);
+            }
+            self.runner.record_document_page(&result, self.trace);
             return Ok(FinishOutcome::Done(result));
         }
 
         let gutter_capped = row.route.as_mut().and_then(|(_, capped)| capped.take());
-        let result = self.finalize_row(row)?;
-        let result = match (gutter_capped, result.route.clone()) {
-            (Some(capped), Some(route))
-                if self.options.route_policy == RoutePolicy::Adaptive
-                    && route.multicol_tile
-                    && (result.finish_reason == FinishReason::Repetition
-                        || (result.finish_reason == FinishReason::Eos
-                            && super::super::has_premature_eos(&route, &result.text))) =>
+        let mut result = self.finalize_row(row)?;
+        if let (Some(capped), Some(mut route)) = (gutter_capped, result.route.take()) {
+            if self.options.route_policy == RoutePolicy::Adaptive
+                && route.multicol_tile
+                && (result.finish_reason == FinishReason::Repetition
+                    || (result.finish_reason == FinishReason::Eos
+                        && super::super::has_premature_eos(&route, &result.text)))
             {
                 self.team = None;
-                self.runner
-                    .try_multicol_gutter_rescue(&capped, result, &route, self.options, &mut NoTrace)?
+                result =
+                    self.runner
+                        .try_multicol_gutter_rescue(&capped, result, &mut route, self.options, &mut NoTrace)?;
             }
-            _ => result,
-        };
+            result.route = Some(route);
+        }
+        self.runner.record_document_page(&result, self.trace);
         Ok(FinishOutcome::Done(result))
     }
 
@@ -533,6 +577,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
 }
 
 impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
+    /// Execute one joint decode or speculative tree-verification step across `pages`.
     fn step_inner(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<(usize, f64)> {
         let now = Instant::now();
         self.tokens.clear();

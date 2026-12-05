@@ -114,6 +114,7 @@ pub const LAYOUT_FEATURES: [&str; 30] = [
 ];
 const ASPECT: usize = 2;
 const GRAY_MEAN: usize = 4;
+const GRAY_STD: usize = 5;
 const INK_RATIO: usize = 6;
 const SATURATION: usize = 8;
 const ROW_COVERAGE: usize = 10;
@@ -131,6 +132,9 @@ const V_RULE_RATIO: usize = 28;
 /// Feature index of `row_cell_gaps` in [`LAYOUT_FEATURES`].
 const ROW_CELL_GAPS: usize = 29;
 
+/// Minimum mean luma required for adaptive routing/pruning (aligned with `SCAN_SAFE_MIN_MEDIAN_LUMA = 85`).
+const DARK_PAGE_MEAN_FLOOR: f64 = 85.0;
+
 const ANALYSIS: u32 = 1024;
 const INK: u8 = 160;
 const DARK: u8 = 80;
@@ -147,15 +151,17 @@ fn gray(page: &RgbImage) -> Vec<u8> {
     page.as_raw().chunks_exact(3).map(luma).collect()
 }
 
+/// Median of a non-empty sorted `u64` slice.
 fn median(sorted: &[u64]) -> f64 {
     let n = sorted.len();
-    if n % 2 == 1 {
+    if !n.is_multiple_of(2) {
         sorted[n / 2] as f64
     } else {
         (sorted[n / 2 - 1] + sorted[n / 2]) as f64 / 2.0
     }
 }
 
+/// Linearly interpolated 10th percentile of a non-empty sorted `u64` slice.
 fn percentile10(sorted: &[u64]) -> f64 {
     let position = 0.1 * (sorted.len() - 1) as f64;
     let low = position as usize;
@@ -163,6 +169,7 @@ fn percentile10(sorted: &[u64]) -> f64 {
     sorted[low] as f64 + (sorted[high] - sorted[low]) as f64 * (position - low as f64)
 }
 
+/// Population standard deviation from `(count, sum, sum_of_squares)`.
 fn std(count: u64, sum: u64, squares: u64) -> f64 {
     let mean = sum as f64 / count as f64;
     (squares as f64 / count as f64 - mean * mean).max(0.0).sqrt()
@@ -197,6 +204,9 @@ fn resample_loss(page: &[u8], width: u32, height: u32, ink_count: u64, size: u32
 /// The page-resolution passes run beside the analysis-image pass (rayon).
 pub fn statistics(page: &RgbImage) -> Statistics {
     let (width, height) = page.dimensions();
+    if width == 0 || height == 0 {
+        return [0.0; FEATURES.len()];
+    }
     let page_gray = gray(page);
     let ((analysis, saturation), native) = rayon::join(
         || rayon::join(|| analysis_statistics(&page_gray, width, height), || saturation(page)),
@@ -220,6 +230,9 @@ pub fn statistics(page: &RgbImage) -> Statistics {
 /// add `col_gutter_valleys`, `h_rule_ratio`, `v_rule_ratio`, and `row_cell_gaps`.
 pub fn layout_statistics(page: &RgbImage) -> LayoutStatistics {
     let (width, height) = page.dimensions();
+    if width == 0 || height == 0 {
+        return [0.0; LAYOUT_FEATURES.len()];
+    }
     let page_gray = gray(page);
     let ((analysis, saturation), native) = rayon::join(
         || {
@@ -255,6 +268,9 @@ fn saturation(page: &RgbImage) -> f64 {
             }
             samples += 1;
         }
+    }
+    if samples == 0 {
+        return 0.0;
     }
     total as f64 / samples as f64
 }
@@ -516,19 +532,28 @@ fn native_statistics(page: &[u8], width: u32, height: u32) -> [f64; 6] {
     ]
 }
 
+/// Decision-tree node inside a GBDT [`Model`].
 enum Node {
+    /// Terminal leaf additive logit contribution.
     Leaf(f64),
     /// `x[feature] <= threshold` goes left.
     Split {
+        /// Index into [`FEATURES`] or [`LAYOUT_FEATURES`].
         feature: usize,
+        /// Split threshold compared via `<=`.
         threshold: f64,
+        /// Child node index when `x[feature] <= threshold`.
         left: usize,
+        /// Child node index when `x[feature] > threshold`.
         right: usize,
     },
 }
 
+/// Binary gradient-boosted decision tree ensemble.
 struct Model {
+    /// Prior log-odds baseline added before tree leaf values.
     baseline: f64,
+    /// Ordered decision trees summed in scikit-learn order.
     trees: Vec<Vec<Node>>,
 }
 
@@ -557,25 +582,35 @@ impl Model {
     }
 }
 
+/// Deserialized JSON container for embedded GBDT router models.
 #[derive(Deserialize)]
 struct ModelFile {
+    /// Schema version (`2` for standard router, `3` or `4` for W4 router).
     version: u32,
+    /// Resolution cap at which features were extracted (`1536`).
     cap: u32,
+    /// Ordered feature names expected by every model in `models`.
     features: Vec<String>,
+    /// Named GBDT heads keyed by resolution or tier name.
     models: std::collections::BTreeMap<String, RawModel>,
 }
 
+/// Raw serialized GBDT model inside [`ModelFile`].
 #[derive(Deserialize)]
 struct RawModel {
+    /// Initial log-odds bias.
     baseline: f64,
+    /// Trees encoded as compact `[leaf]` or `[feature, threshold, left, right]` arrays.
     trees: Vec<Vec<Vec<f64>>>,
 }
 
+/// Parsed standard two-head (`768`, `1024`) router models.
 struct Trees {
     /// In `SIZES` order.
     models: Vec<Model>,
 }
 
+/// Parse and validate one [`RawModel`] against `num_features`.
 fn parse_model(raw: &RawModel, num_features: usize) -> Result<Model> {
     let mut trees = Vec::with_capacity(raw.trees.len());
     for tree in &raw.trees {
@@ -610,6 +645,7 @@ fn parse_model(raw: &RawModel, num_features: usize) -> Result<Model> {
     })
 }
 
+/// Parse and validate the embedded standard `trees.json` file.
 fn parse(json: &str) -> Result<Trees> {
     let file: ModelFile = serde_json::from_str(json).context("parsing the router trees")?;
     ensure!(file.version == 2 && file.cap == CAP, "unsupported router trees");
@@ -632,11 +668,13 @@ const W4_TIER_KEYS: [&str; 6] = [
     "1536_safe",
 ];
 
+/// Parsed six-head W4 adaptive router models (`trees_w4.json`).
 struct W4Trees {
     /// Six binary GBDTs in [`W4_TIER_KEYS`] order.
     models: [Model; 6],
 }
 
+/// Parse and validate a v3 (26-feature) or v4 (30-feature) `trees_w4.json` payload.
 fn parse_w4(json: &str) -> Result<W4Trees> {
     let file: ModelFile = serde_json::from_str(json).context("parsing the W4 router trees")?;
     ensure!(file.cap == CAP, "unsupported W4 router trees");
@@ -657,11 +695,13 @@ fn parse_w4(json: &str) -> Result<W4Trees> {
     })
 }
 
+/// Lazily initialized singleton for the embedded standard router trees.
 fn trees() -> &'static Trees {
     static TREES: OnceLock<Trees> = OnceLock::new();
     TREES.get_or_init(|| parse(include_str!("trees.json")).expect("the embedded router trees are valid"))
 }
 
+/// Lazily initialized singleton for the embedded W4 adaptive router trees.
 fn w4_trees() -> &'static W4Trees {
     static TREES: OnceLock<W4Trees> = OnceLock::new();
     TREES.get_or_init(|| parse_w4(include_str!("trees_w4.json")).expect("the embedded W4 router trees are valid"))
@@ -674,9 +714,11 @@ pub struct Route {
     pub max_dimension: u32,
     /// Raw (logit) scores of the 768 and 1024 models; routable when >= 0.
     pub score_768: f64,
+    /// Raw (logit) score of the 1024 model; routable when >= 0.
     pub score_1024: f64,
     /// Median text-line height in pixels of the capped page.
     pub line_height_px: f64,
+    /// Wall-clock milliseconds spent computing router statistics.
     pub statistics_ms: f64,
     /// Blank-patch pruning chosen by the adaptive router for this page, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -697,15 +739,40 @@ pub struct Route {
     /// sub-page gutter tiling if full-page `CAP` still truncates early at `Eos`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multicol_tile: bool,
+    /// Set when full-page `CAP` output truncated below `expected_min_chars`
+    /// and the page was rescued via adaptive sub-page gutter tiling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gutter_rescued: bool,
 }
 
 /// The routed run that the safety net replaced.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoutedAttempt {
+    /// Target maximum dimension used on the replaced routed attempt.
     pub max_dimension: u32,
+    /// Stop reason that triggered the `CAP` safety-net rerun.
     pub finish_reason: crate::runner::FinishReason,
+    /// Generated token count of the replaced routed attempt.
     pub output_tokens: usize,
+    /// Wall-clock milliseconds spent on the replaced routed attempt.
     pub total_ms: f64,
+}
+
+/// Conservative fallback [`Route`] returned for degenerate zero-dimension images.
+fn empty_route() -> Route {
+    Route {
+        max_dimension: CAP,
+        score_768: 0.0,
+        score_1024: 0.0,
+        line_height_px: 0.0,
+        statistics_ms: 0.0,
+        prune_patches: None,
+        safety_net: None,
+        margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
+        gutter_rescued: false,
+    }
 }
 
 /// A routed page's result that the safety net reruns at `CAP` (dense).
@@ -720,6 +787,9 @@ pub fn needs_rerun(route: &Route, finish_reason: crate::runner::FinishReason) ->
 
 /// Choose the resolution for a page after the first resize at `CAP`.
 pub fn route(page: &RgbImage) -> Route {
+    if page.width() == 0 || page.height() == 0 {
+        return empty_route();
+    }
     let started = std::time::Instant::now();
     let x = statistics(page);
     let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
@@ -735,11 +805,12 @@ pub fn route(page: &RgbImage) -> Route {
         margin64: None,
         expected_min_chars: None,
         multicol_tile: false,
+        gutter_rescued: false,
     }
 }
 
 /// Promote `chosen` up through `[768, 1024, 1280, CAP]` when downscaling
-/// `(width, height)` to `chosen` would shrink the shorter side below the
+/// `(width, height)` to `chosen` would truncate the shorter side below the
 /// 16-pixel patch size (`aligned_dimensions` minimum).
 pub(crate) fn promote_tier_for_min_patch_side(chosen: u32, width: u32, height: u32) -> u32 {
     let long = width.max(height);
@@ -754,8 +825,9 @@ pub(crate) fn promote_tier_for_min_patch_side(chosen: u32, width: u32, height: u
         if long <= tier {
             return tier;
         }
-        let scaled_short = ((short as f64 * (tier as f64 / long as f64)).round() as u32).max(1);
-        if scaled_short >= 16 {
+        let (bw, bh) = crate::preprocess::bounded_dimensions(width, height, 1, tier);
+        let int_short = (u64::from(short) * u64::from(tier)) / u64::from(long);
+        if bw >= 16 && bh >= 16 && int_short >= 16 {
             return tier;
         }
     }
@@ -769,10 +841,11 @@ pub(crate) fn promote_tier_for_min_patch_side(chosen: u32, width: u32, height: u
 /// When `crop_margins` is `Some(pad)` and a margin crop exists on `page`,
 /// effective line heights are computed against the cropped content box's
 /// longer side (matching crop-first preparation), so pages with wide white
-/// margins keep sharper text at lower target dimensions. When `explicit_prune`
-/// is `Some(_)`, that pruning mode is preserved; otherwise the adaptive policy
-/// picks `Aggressive`, `Safe`, or `None` per page based on visual density,
-/// color saturation, and small-blob/resampling-loss guards.
+/// margins keep sharper text at lower target dimensions. When `mode == Some(Mode::W4)`,
+/// `explicit_prune` (if `Some`) or the adaptive policy's per-page choice
+/// (`Aggressive`, `Safe`, `ScanSafe`, or `None`) is returned; when
+/// `mode != Some(Mode::W4)`, `prune_patches` is always `None` because stock
+/// weights were trained on contiguous 2D patch grids without interior holes.
 pub fn route_adaptive(
     page: &RgbImage,
     mode: Option<Mode>,
@@ -791,11 +864,14 @@ pub(crate) fn route_adaptive_with_crop(
     crop: Option<crate::preprocess::Crop>,
     explicit_prune: Option<BlankPatchPrune>,
 ) -> Route {
+    if page.width() == 0 || page.height() == 0 {
+        return empty_route();
+    }
     let started = std::time::Instant::now();
     let stats = layout_statistics(page);
     let line = stats[LINE_HEIGHT_PX];
     let content_long = crop.map_or_else(|| stats[0].max(stats[1]), |crop| crop.width.max(crop.height) as f64);
-    let (max_dimension, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
+    let (raw_dim, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
         let std_scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&stats[..FEATURES.len()])).collect();
         let w4 = w4_trees();
         let w4_scores: [f64; 6] = std::array::from_fn(|i| w4.models[i].raw(&stats));
@@ -803,11 +879,17 @@ pub(crate) fn route_adaptive_with_crop(
         (dim, prune, std_scores[0], std_scores[1])
     } else {
         let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&stats[..FEATURES.len()])).collect();
-        let (dim, prune) = choose_adaptive(&stats, &scores, content_long);
-        (dim, prune, scores[0], scores[1])
+        let (dim, _prune) = choose_adaptive(&stats, &scores, content_long);
+        // Stock Exact/NearExact/Fast weights were trained on contiguous 2D patch grids without interior holes.
+        (dim, None, scores[0], scores[1])
     };
-    let prune_patches = explicit_prune.or(adaptive_prune);
     let (pw, ph) = page.dimensions();
+    let max_dimension = promote_tier_for_min_patch_side(raw_dim, pw, ph);
+    let prune_patches = if mode == Some(Mode::W4) {
+        explicit_prune.or(adaptive_prune)
+    } else {
+        None
+    };
     let multicol_tile = should_tile_multicol_page(pw, ph, stats[COL_GUTTER_VALLEYS], line, stats[INK_RATIO]);
     let raw_min_chars = expected_min_non_ws_chars(pw, ph, stats[INK_RATIO], stats[LINES], stats[ROW_COVERAGE]);
     let adj_min_chars = if multicol_tile {
@@ -829,17 +911,24 @@ pub(crate) fn route_adaptive_with_crop(
         margin64: None,
         expected_min_chars,
         multicol_tile,
+        gutter_rescued: false,
     }
+}
+
+/// Estimate a lower-bounded 75th-percentile paper luma from `(gray_mean, gray_std)`.
+#[inline]
+fn estimated_gray_p75(x: &LayoutStatistics) -> f64 {
+    x[GRAY_MEAN] + 0.6745 * x[GRAY_STD]
 }
 
 /// Returns `true` when optical layout statistics indicate ruled tables,
 /// borderless tabular grids, or multi-column layouts (calibrated against
-/// empirical 440-page layout percentiles so prose word-gaps and single
-/// header underlines do not trigger table floors).
+/// empirical 440-page layout percentiles so prose word-gaps, single header
+/// underlines, and medium-gray `120..160` background scans do not trigger table floors).
 fn is_tabular_or_multicol(x: &LayoutStatistics) -> bool {
-    let non_inverted_bg = x[GRAY_MEAN] >= 120.0;
+    let non_inverted_bg = x[GRAY_MEAN] >= 120.0 && estimated_gray_p75(x) >= 176.0 && x[INK_RATIO] < 0.65;
     (non_inverted_bg && x[H_RULE_RATIO] >= 0.030 && x[V_RULE_RATIO] >= 0.008)
-        || x[COL_GUTTER_VALLEYS] >= 3.0
+        || (x[INK_RATIO] < 0.65 && x[COL_GUTTER_VALLEYS] >= 3.0)
         || (non_inverted_bg && x[ROW_CELL_GAPS] >= 8.5)
 }
 
@@ -865,18 +954,15 @@ fn guard_tabular_prune(tabular: bool, prune: Option<BlankPatchPrune>) -> Option<
 }
 
 /// Select the default 16-px-halo blank-patch pruning mode for `x`:
-/// - `Safe` on bright white paper (`GRAY_MEAN >= 200`, non-slide),
-/// - `ScanSafe` on gray/shaded/noisy scans (`90 <= GRAY_MEAN < 200`) and
-///   non-tabular colorful slides (`slide_like && !tabular`),
-/// - `None` on inverted/dark backgrounds (`GRAY_MEAN < 90`) or colored slide tables.
-fn default_halo_prune(x: &LayoutStatistics, tabular: bool) -> Option<BlankPatchPrune> {
+/// - `None` on inverted/dark backgrounds (`GRAY_MEAN < 85`) or landscape colorful slides (`ASPECT > 1.15 && SATURATION > 15`),
+/// - `Safe` on clean bright low-saturation paper (`GRAY_MEAN >= 200 && SATURATION <= 15`),
+/// - `ScanSafe` on portrait high-saturation pages (`SATURATION > 15`) and gray/tinted scans (`85 <= GRAY_MEAN < 200`).
+fn default_halo_prune(x: &LayoutStatistics) -> Option<BlankPatchPrune> {
     let gray_mean = x[GRAY_MEAN];
     let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
-    if gray_mean < 90.0 {
+    if gray_mean < DARK_PAGE_MEAN_FLOOR || slide_like {
         None
-    } else if slide_like {
-        (!tabular).then_some(BlankPatchPrune::ScanSafe)
-    } else if gray_mean >= 200.0 {
+    } else if gray_mean >= 200.0 && x[SATURATION] <= 15.0 {
         Some(BlankPatchPrune::Safe)
     } else {
         Some(BlankPatchPrune::ScanSafe)
@@ -893,7 +979,7 @@ fn choose_w4_adaptive(
     std_scores: &[f64],
     content_long: f64,
 ) -> (u32, Option<BlankPatchPrune>) {
-    if x[GRAY_MEAN] < 90.0 {
+    if x[GRAY_MEAN] < DARK_PAGE_MEAN_FLOOR {
         return (CAP, None);
     }
     let pw = w4_scores.map(sigmoid);
@@ -907,7 +993,7 @@ fn choose_w4_adaptive(
     let clean_prose = !dense_or_math && !slide_like && x[SATURATION] < 12.0 && x[GRAY_MEAN] >= 200.0;
     let tabular = is_tabular_or_multicol(x);
     let min_dim = tabular_min_dimension(x);
-    let halo_prune = default_halo_prune(x, tabular);
+    let halo_prune = default_halo_prune(x);
 
     if min_dim <= 768 && pw[0] >= 0.52 && p768_std >= 0.50 && eff_line(768) >= 9.0 && !slide_like && !dense_or_math {
         return (768, halo_prune);
@@ -924,20 +1010,20 @@ fn choose_w4_adaptive(
     if pw[4] >= 0.26 && p1024_std >= 0.30 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
         return (1280, halo_prune);
     }
-    let allow_cap_prune = pw[5] >= 0.24 || (!tabular && (slide_like || x[GRAY_MEAN] < 200.0));
+    let allow_cap_prune = pw[5] >= 0.24 || (!tabular && (x[GRAY_MEAN] < 200.0 || x[SATURATION] > 15.0));
     let prune = allow_cap_prune.then_some(halo_prune).flatten();
     (CAP, prune)
 }
 
+/// Logistic sigmoid converting raw log-odds score into `[0, 1]` probability.
 fn sigmoid(logit: f64) -> f64 {
     1.0 / (1.0 + (-logit).exp())
 }
 
 /// Adaptive 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning
-/// policy for FP32 / W16 / W8 modes, calibrated on `router-dev` (389 English
-/// OmniDocBench pages).
+/// policy calibrated on `router-dev` (389 English OmniDocBench pages).
 fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (u32, Option<BlankPatchPrune>) {
-    if x[GRAY_MEAN] < 90.0 {
+    if x[GRAY_MEAN] < DARK_PAGE_MEAN_FLOOR {
         return (CAP, None);
     }
     let p768 = sigmoid(scores[0]);
@@ -952,8 +1038,7 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
     let small_blobs = x[SMALL_BLOBS];
     let loss_1024 = x[LOSS_1024];
 
-    // Landscape colorful slides/charts degrade disproportionately at 1280;
-    // keep them at 1024 (when confident) or 1536 with chroma-guarded ScanSafe.
+    // Landscape colorful slides/charts stay unpruned (`None`) and skip 1280.
     let slide_like = aspect > 1.15 && saturation > 15.0;
     // Dense formulas, tiny subscripts/footnotes, tight tables, or dark/low-contrast
     // scans avoid aggressive (no-halo) pruning and keep higher pixel resolution.
@@ -961,7 +1046,7 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
     let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
     let tabular = is_tabular_or_multicol(x);
     let min_dim = tabular_min_dimension(x);
-    let halo_prune = default_halo_prune(x, tabular);
+    let halo_prune = default_halo_prune(x);
 
     if min_dim <= 768 && p768 >= 0.55 && eff_line(768) >= LINE_FLOOR_PX && !slide_like {
         return (768, halo_prune);
@@ -1000,515 +1085,4 @@ fn choose(scores: &[f64], line: f64, long_side: f64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The synthetic page of tests/generate_router_fixtures.py.
-    pub(crate) fn synthetic(width: u32, height: u32, seed: u32) -> RgbImage {
-        let pitch = 18 + 5 * seed;
-        let glyph = 9 + 3 * seed;
-        RgbImage::from_fn(width, height, |x, y| {
-            let paper = (250 - (x * 7 + y * 13 + seed) % 6) as u8;
-            if (20..60).contains(&y) && (x / 40) % 2 == 0 {
-                return image::Rgb([200, 40 + (seed * 30) as u8, 40]);
-            }
-            let text = (60..width.saturating_sub(60)).contains(&x) && (80..height.saturating_sub(80)).contains(&y);
-            let gutter = seed == 2 && x.abs_diff(width / 2) < 20;
-            if text && !gutter && (y - 80) % pitch < glyph {
-                let (row, col) = ((y - 80) / pitch, (x - 60) / 7);
-                let blank = (col + row * 3) % 11 == 0;
-                if !blank && (x * 31 + y * 17 + row * 7 + col * 13 + seed) % 23 < 11 {
-                    let v = (20 + (x + y) % 30) as u8;
-                    return image::Rgb([v, v, v + (seed as u8) * 10]);
-                }
-            }
-            image::Rgb([paper, paper, paper])
-        })
-    }
-
-    fn fixtures() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../tests/fixtures/router.json")).unwrap()
-    }
-
-    fn check(case: &serde_json::Value, page: &RgbImage) {
-        let name = case["name"].as_str().unwrap();
-        let got = statistics(page);
-        let want: Vec<f64> = case["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap())
-            .collect();
-        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(g.to_bits(), w.to_bits(), "{name}: {} = {g}, Python {w}", FEATURES[i]);
-        }
-        let r = route(page);
-        assert_eq!(
-            r.score_768.to_bits(),
-            case["raw_768"].as_f64().unwrap().to_bits(),
-            "{name}"
-        );
-        assert_eq!(
-            r.score_1024.to_bits(),
-            case["raw_1024"].as_f64().unwrap().to_bits(),
-            "{name}"
-        );
-        assert_eq!(r.max_dimension as u64, case["route"].as_u64().unwrap(), "{name}");
-    }
-
-    #[test]
-    fn statistics_and_scores_match_python_on_synthetic_pages() {
-        let fixtures = fixtures();
-        let cases = fixtures["synthetic"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let n = |k: &str| case[k].as_u64().unwrap() as u32;
-            check(case, &synthetic(n("width"), n("height"), n("seed")));
-        }
-    }
-
-    #[cfg(feature = "turbojpeg")]
-    #[test]
-    fn statistics_and_scores_match_python_on_decoded_files() {
-        let fixtures = fixtures();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
-        for case in fixtures["files"].as_array().unwrap() {
-            let (source, _) = crate::preprocess::decode_file(&root.join(case["name"].as_str().unwrap())).unwrap();
-            check(case, &source.first_resize(64, CAP).unwrap());
-        }
-    }
-
-    #[test]
-    fn routes_are_distinct_on_the_fixtures() {
-        // The fixtures exercise every outcome, so the parity test covers each branch.
-        let fixtures = fixtures();
-        let routes: std::collections::BTreeSet<u64> = fixtures["synthetic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["route"].as_u64().unwrap())
-            .collect();
-        assert!(routes.len() >= 2, "{routes:?}");
-    }
-
-    #[test]
-    fn a_route_does_not_depend_on_the_pool() {
-        // The page reader of a pipelined run routes on a one-thread pool of
-        // its own, other runs on the runner's pool.
-        let page = synthetic(1100, 1536, 1);
-        let on = |threads: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| (statistics(&page), route(&page)))
-        };
-        let (want_statistics, want) = on(1);
-        for threads in [2, 3, 7] {
-            let (statistics, mut got) = on(threads);
-            let bits = |x: &Statistics| x.map(f64::to_bits);
-            assert_eq!(bits(&statistics), bits(&want_statistics), "{threads} threads");
-            got.statistics_ms = want.statistics_ms;
-            assert_eq!(got, want, "{threads} threads");
-        }
-    }
-
-    #[test]
-    fn choice_takes_the_smallest_routable_size_above_the_line_floor() {
-        // 16-px lines on a 1536-px page: 8 px at 768, 10.7 px at 1024.
-        assert_eq!(choose(&[0.0, 1.0], 16.0, 1536.0), 768);
-        assert_eq!(choose(&[-0.1, 1.0], 16.0, 1536.0), 1024);
-        assert_eq!(choose(&[-0.1, -0.1], 16.0, 1536.0), CAP);
-        // 15-px lines fall under the floor at 768 but not at 1024.
-        assert_eq!(choose(&[2.0, -0.1], 15.0, 1536.0), CAP);
-        assert_eq!(choose(&[2.0, 2.0], 15.0, 1536.0), 1024);
-        // A page already smaller than the target keeps its lines.
-        assert_eq!(choose(&[2.0, 2.0], 8.0, 700.0), 768);
-        assert_eq!(choose(&[2.0, 2.0], 7.9, 700.0), CAP);
-    }
-
-    #[test]
-    fn embedded_trees_parse() {
-        let t = trees();
-        assert_eq!(t.models.len(), SIZES.len());
-        assert!(t.models.iter().all(|m| !m.trees.is_empty()));
-        let w4 = w4_trees();
-        assert_eq!(w4.models.len(), W4_TIER_KEYS.len());
-        assert!(w4.models.iter().all(|m| !m.trees.is_empty()));
-    }
-
-    #[test]
-    fn feature_index_constants_match_feature_names() {
-        assert_eq!(&LAYOUT_FEATURES[..FEATURES.len()], &FEATURES);
-        assert_eq!(FEATURES[ASPECT], "aspect");
-        assert_eq!(FEATURES[GRAY_MEAN], "gray_mean");
-        assert_eq!(FEATURES[INK_RATIO], "ink");
-        assert_eq!(FEATURES[SATURATION], "saturation");
-        assert_eq!(FEATURES[ROW_COVERAGE], "row_coverage");
-        assert_eq!(FEATURES[LINES], "lines");
-        assert_eq!(FEATURES[LINE_HEIGHT_P10], "line_height_p10");
-        assert_eq!(FEATURES[LINE_HEIGHT_PX], "line_height_px");
-        assert_eq!(FEATURES[SMALL_BLOBS], "small_blobs");
-        assert_eq!(FEATURES[LOSS_1024], "loss_1024");
-        assert_eq!(LAYOUT_FEATURES[COL_GUTTER_VALLEYS], "col_gutter_valleys");
-        assert_eq!(LAYOUT_FEATURES[H_RULE_RATIO], "h_rule_ratio");
-        assert_eq!(LAYOUT_FEATURES[V_RULE_RATIO], "v_rule_ratio");
-        assert_eq!(LAYOUT_FEATURES[ROW_CELL_GAPS], "row_cell_gaps");
-    }
-
-    #[test]
-    fn adaptive_policy_routes_tiers_guards_and_safety_net() {
-        let mut clean = [0.0; LAYOUT_FEATURES.len()];
-        clean[0] = 1100.0;
-        clean[1] = 1536.0;
-        clean[ASPECT] = 1100.0 / 1536.0;
-        clean[GRAY_MEAN] = 245.0;
-        clean[SATURATION] = 2.0;
-        clean[LINE_HEIGHT_P10] = 0.008;
-        clean[LINE_HEIGHT_PX] = 22.0;
-        clean[SMALL_BLOBS] = 0.2;
-        clean[LOSS_1024] = 12.0;
-
-        // Tier 0: confident clean large-text page routes to 768 + Safe.
-        assert_eq!(
-            choose_adaptive(&clean, &[1.0, 1.5], 1536.0),
-            (768, Some(BlankPatchPrune::Safe))
-        );
-        // Tier 1: confident clean page at 1024 gets Aggressive pruning.
-        assert_eq!(
-            choose_adaptive(&clean, &[-0.2, 1.0], 1536.0),
-            (1024, Some(BlankPatchPrune::Aggressive))
-        );
-        // Tier 2: borderline 1024 clean prose lands on 1280 + Aggressive.
-        assert_eq!(
-            choose_adaptive(&clean, &[-1.0, 0.0], 1536.0),
-            (1280, Some(BlankPatchPrune::Aggressive))
-        );
-        // Landscape colorful non-tabular slide skips 1280 and uses chroma-guarded ScanSafe at CAP.
-        let mut slide = clean;
-        slide[ASPECT] = 1.33;
-        slide[SATURATION] = 24.0;
-        assert_eq!(
-            choose_adaptive(&slide, &[-1.0, 0.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::ScanSafe))
-        );
-        // Dense light-background formula/tiny-blob page keeps Safe halo pruning (never Aggressive),
-        // medium-gray scans use ScanSafe, and inverted dark pages stay 100% Dense.
-        let mut math = clean;
-        math[SMALL_BLOBS] = 1.4;
-        math[LOSS_1024] = 52.0;
-        assert_eq!(
-            choose_adaptive(&math, &[-1.0, 0.0], 1536.0),
-            (1280, Some(BlankPatchPrune::Safe))
-        );
-        assert_eq!(
-            choose_adaptive(&math, &[-2.0, -1.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::Safe))
-        );
-        let mut gray_scan = math;
-        gray_scan[GRAY_MEAN] = 150.0;
-        assert_eq!(
-            choose_adaptive(&gray_scan, &[-2.0, -1.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::ScanSafe))
-        );
-        let mut inverted = math;
-        inverted[GRAY_MEAN] = 60.0;
-        assert_eq!(choose_adaptive(&inverted, &[-2.0, -1.0], 1536.0), (CAP, None));
-        // Safety net triggers even at CAP when adaptive pruning was applied.
-        let pruned_cap = Route {
-            max_dimension: CAP,
-            score_768: -2.0,
-            score_1024: -1.0,
-            line_height_px: 14.0,
-            statistics_ms: 5.0,
-            prune_patches: Some(BlankPatchPrune::Safe),
-            safety_net: None,
-            margin64: None,
-            expected_min_chars: None,
-            multicol_tile: false,
-        };
-        assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::Repetition));
-        assert!(needs_rerun(&pruned_cap, crate::runner::FinishReason::LowConfidence));
-        assert!(!needs_rerun(&pruned_cap, crate::runner::FinishReason::Eos));
-    }
-
-    #[test]
-    fn w4_adaptive_policy_routes_all_six_tiers_and_guards() {
-        let mut clean = [0.0; LAYOUT_FEATURES.len()];
-        clean[0] = 1100.0;
-        clean[1] = 1536.0;
-        clean[ASPECT] = 1100.0 / 1536.0;
-        clean[GRAY_MEAN] = 245.0;
-        clean[SATURATION] = 2.0;
-        clean[LINE_HEIGHT_P10] = 0.008;
-        clean[LINE_HEIGHT_PX] = 22.0;
-        clean[SMALL_BLOBS] = 0.2;
-        clean[LOSS_1024] = 12.0;
-
-        // 1. High-confidence 768_safe.
-        assert_eq!(
-            choose_w4_adaptive(&clean, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.5, 1.0], 1536.0),
-            (768, Some(BlankPatchPrune::Safe))
-        );
-        // 2. 1024_agg on clean prose when 768 head is below 0.80.
-        assert_eq!(
-            choose_w4_adaptive(&clean, &[0.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.0, 0.5], 1536.0),
-            (1024, Some(BlankPatchPrune::Aggressive))
-        );
-        // 3. 1024_safe when dense_or_math blocks Aggressive.
-        let mut math = clean;
-        math[SMALL_BLOBS] = 1.3;
-        assert_eq!(
-            choose_w4_adaptive(&math, &[2.0, 2.0, 2.0, 2.0, 2.0, 2.0], &[0.5, 0.5], 1536.0),
-            (1024, Some(BlankPatchPrune::Safe))
-        );
-        // 4. 1280_agg on clean prose when 1024 heads are low.
-        assert_eq!(
-            choose_w4_adaptive(&clean, &[-2.0, -2.0, -2.0, 2.0, 2.0, 2.0], &[-1.0, 0.0], 1536.0),
-            (1280, Some(BlankPatchPrune::Aggressive))
-        );
-        // 5. 1280_safe when dense_or_math blocks Aggressive.
-        assert_eq!(
-            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, 2.0, 2.0, 2.0], &[-1.0, -0.4], 1536.0),
-            (1280, Some(BlankPatchPrune::Safe))
-        );
-        // 6. 1536_safe vs 1536 dense fallback vs ScanSafe on gray scans & non-tabular slides.
-        assert_eq!(
-            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, -2.0, -2.0, 1.0], &[-2.0, -2.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::Safe))
-        );
-        assert_eq!(
-            choose_w4_adaptive(&math, &[-2.0, -2.0, -2.0, -2.0, -2.0, -2.0], &[-2.0, -2.0], 1536.0),
-            (CAP, None)
-        );
-        let mut gray_scan = math;
-        gray_scan[GRAY_MEAN] = 155.0;
-        assert_eq!(
-            choose_w4_adaptive(&gray_scan, &[-2.0, -2.0, -2.0, -2.0, -2.0, -2.0], &[-2.0, -2.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::ScanSafe))
-        );
-        let mut inverted = math;
-        inverted[GRAY_MEAN] = 55.0;
-        assert_eq!(
-            choose_w4_adaptive(&inverted, &[2.0; 6], &[2.0, 2.0], 1536.0),
-            (CAP, None)
-        );
-        let mut slide = clean;
-        slide[ASPECT] = 1.35;
-        slide[SATURATION] = 25.0;
-        assert_eq!(
-            choose_w4_adaptive(&slide, &[2.0, 2.0, -2.0, 2.0, 2.0, 2.0], &[1.0, -2.0], 1536.0),
-            (CAP, Some(BlankPatchPrune::ScanSafe))
-        );
-    }
-
-    #[test]
-    fn layout_statistics_base_26_match_statistics_bit_for_bit() {
-        for (w, h, seed) in [(1187, 1536, 0), (1536, 1086, 1), (1200, 1553, 2), (700, 950, 1)] {
-            let page = synthetic(w, h, seed);
-            let base = statistics(&page);
-            let layout = layout_statistics(&page);
-            for i in 0..FEATURES.len() {
-                assert_eq!(
-                    base[i].to_bits(),
-                    layout[i].to_bits(),
-                    "mismatch at feature {i} ({}) for {w}x{h}-{seed}",
-                    FEATURES[i]
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn tabular_and_multicol_guards_on_synthetic_tables() {
-        // 1. Synthetic ruled table: horizontal rules, vertical column borders, and cell text.
-        let ruled = RgbImage::from_fn(1100, 1536, |x, y| {
-            let in_box = (80..1020).contains(&x) && (120..1360).contains(&y);
-            if in_box {
-                let h_rule = (y - 120) % 60 < 3;
-                let v_rule =
-                    x == 80 || x == 81 || x == 380 || x == 381 || x == 680 || x == 681 || x == 1018 || x == 1019;
-                if h_rule || v_rule {
-                    return image::Rgb([20, 20, 20]);
-                }
-                let in_cell_text = ((y - 120) % 60 >= 18 && (y - 120) % 60 < 34)
-                    && ((110..260).contains(&x) || (410..560).contains(&x) || (710..880).contains(&x));
-                if in_cell_text && (x + y) % 3 != 0 {
-                    return image::Rgb([30, 30, 30]);
-                }
-            }
-            image::Rgb([252, 252, 252])
-        });
-        let ruled_stats = layout_statistics(&ruled);
-        assert!(
-            ruled_stats[H_RULE_RATIO] >= 0.008,
-            "expected h_rule_ratio >= 0.008, got {}",
-            ruled_stats[H_RULE_RATIO]
-        );
-        assert!(
-            ruled_stats[V_RULE_RATIO] >= 0.006,
-            "expected v_rule_ratio >= 0.006, got {}",
-            ruled_stats[V_RULE_RATIO]
-        );
-        assert!(is_tabular_or_multicol(&ruled_stats));
-
-        let (dim_a, prune_a) = choose_adaptive(&ruled_stats, &[2.0, 2.0], 1536.0);
-        assert_ne!(dim_a, 768);
-        assert_ne!(prune_a, Some(BlankPatchPrune::Aggressive));
-        assert_eq!(prune_a, Some(BlankPatchPrune::Safe));
-
-        let (dim_w4, prune_w4) = choose_w4_adaptive(&ruled_stats, &[2.0; 6], &[2.0, 2.0], 1536.0);
-        assert_ne!(dim_w4, 768);
-        assert_ne!(prune_w4, Some(BlankPatchPrune::Aggressive));
-        assert_eq!(prune_w4, Some(BlankPatchPrune::Safe));
-
-        // 2. Synthetic borderless multi-column financial table (wide column gutters + row cell gaps).
-        let borderless = RgbImage::from_fn(1100, 1536, |x, y| {
-            let in_rows = (120..1380).contains(&y) && (y - 120) % 44 < 22;
-            let in_col = (80..260).contains(&x)
-                || (380..540).contains(&x)
-                || (660..810).contains(&x)
-                || (910..1020).contains(&x);
-            if in_rows && in_col && (x * 5 + y * 3) % 7 < 4 {
-                return image::Rgb([25, 25, 25]);
-            }
-            image::Rgb([252, 252, 252])
-        });
-        let borderless_stats = layout_statistics(&borderless);
-        assert!(
-            borderless_stats[COL_GUTTER_VALLEYS] >= 2.0,
-            "expected col_gutter_valleys >= 2.0, got {}",
-            borderless_stats[COL_GUTTER_VALLEYS]
-        );
-        assert!(
-            borderless_stats[ROW_CELL_GAPS] >= 1.8,
-            "expected row_cell_gaps >= 1.8, got {}",
-            borderless_stats[ROW_CELL_GAPS]
-        );
-        assert!(is_tabular_or_multicol(&borderless_stats));
-
-        let (dim_a, prune_a) = choose_adaptive(&borderless_stats, &[2.0, 2.0], 1536.0);
-        assert!(dim_a >= 1024 && dim_a != 768);
-        assert_eq!(prune_a, Some(BlankPatchPrune::Safe));
-
-        let (dim_w4, prune_w4) = choose_w4_adaptive(&borderless_stats, &[2.0; 6], &[2.0, 2.0], 1536.0);
-        assert!(dim_w4 >= 1024 && dim_w4 != 768);
-        assert_eq!(prune_w4, Some(BlankPatchPrune::Safe));
-
-        // 3. Dense small-blob or small-line tabular page floors at 1280; colored slide gets None pruning.
-        let mut dense_table = [0.0; LAYOUT_FEATURES.len()];
-        dense_table[0] = 1100.0;
-        dense_table[1] = 1536.0;
-        dense_table[ASPECT] = 1100.0 / 1536.0;
-        dense_table[GRAY_MEAN] = 245.0;
-        dense_table[SATURATION] = 2.0;
-        dense_table[LINE_HEIGHT_P10] = 0.008;
-        dense_table[LINE_HEIGHT_PX] = 20.0;
-        dense_table[SMALL_BLOBS] = 1.15;
-        dense_table[LOSS_1024] = 12.0;
-        dense_table[H_RULE_RATIO] = 0.04;
-        dense_table[V_RULE_RATIO] = 0.02;
-        assert_eq!(
-            choose_adaptive(&dense_table, &[2.0, 2.0], 1536.0),
-            (1280, Some(BlankPatchPrune::Safe))
-        );
-        assert_eq!(
-            choose_w4_adaptive(&dense_table, &[2.0; 6], &[2.0, 2.0], 1536.0),
-            (1280, Some(BlankPatchPrune::Safe))
-        );
-
-        let mut colored_slide_table = dense_table;
-        colored_slide_table[SMALL_BLOBS] = 0.15;
-        colored_slide_table[ASPECT] = 1.35;
-        colored_slide_table[SATURATION] = 25.0;
-        assert_eq!(choose_adaptive(&colored_slide_table, &[2.0, 2.0], 1536.0), (1024, None));
-        assert_eq!(
-            choose_w4_adaptive(&colored_slide_table, &[2.0; 6], &[2.0, 2.0], 1536.0),
-            (1024, None)
-        );
-    }
-
-    #[test]
-    fn parse_w4_supports_v3_and_v4_models() {
-        let tier_json = r#"{"baseline": 0.0, "trees": [[[29, 1.5, 1, 2], [0.5], [-0.5]]]}"#;
-        let models: serde_json::Map<String, serde_json::Value> = W4_TIER_KEYS
-            .iter()
-            .map(|&k| (k.to_string(), serde_json::from_str(tier_json).unwrap()))
-            .collect();
-        let v4_json = serde_json::json!({
-            "version": 4,
-            "cap": CAP,
-            "features": LAYOUT_FEATURES,
-            "models": models,
-        })
-        .to_string();
-        let parsed = parse_w4(&v4_json).expect("v4 30-feature W4 model should parse");
-        let mut x = [0.0; LAYOUT_FEATURES.len()];
-        x[ROW_CELL_GAPS] = 1.0;
-        assert_eq!(parsed.models[0].raw(&x), 0.5);
-        x[ROW_CELL_GAPS] = 2.0;
-        assert_eq!(parsed.models[0].raw(&x), -0.5);
-
-        // Version 3 cannot reference feature index 29.
-        let v3_bad = serde_json::json!({
-            "version": 3,
-            "cap": CAP,
-            "features": FEATURES,
-            "models": models,
-        })
-        .to_string();
-        assert!(parse_w4(&v3_bad).is_err());
-    }
-
-    #[test]
-    fn promote_tier_prevents_sub_16px_downscale() {
-        // 1536 x 20 cropped strip: 768 -> 10px (<16), 1024 -> 13px (<16), 1280 -> 17px (>=16).
-        assert_eq!(promote_tier_for_min_patch_side(768, 1536, 20), 1280);
-        assert_eq!(promote_tier_for_min_patch_side(1024, 1536, 20), 1280);
-        assert_eq!(promote_tier_for_min_patch_side(1280, 1536, 20), 1280);
-        // 1536 x 16 cropped strip: only 1536 keeps short side >= 16px.
-        assert_eq!(promote_tier_for_min_patch_side(768, 1536, 16), CAP);
-        // Normal page stays at chosen tier.
-        assert_eq!(promote_tier_for_min_patch_side(768, 1100, 1536), 768);
-    }
-
-    #[test]
-    #[ignore = "timing probe"]
-    fn statistics_breakdown() {
-        let page = synthetic(1187, 1536, 0);
-        let g = gray(&page);
-        let time = |label: &str, f: &mut dyn FnMut()| {
-            let started = std::time::Instant::now();
-            for _ in 0..10 {
-                f();
-            }
-            eprintln!("{label}: {:.2} ms", started.elapsed().as_secs_f64() * 100.0);
-        };
-        time("gray", &mut || _ = std::hint::black_box(gray(&page)));
-        time("analysis", &mut || {
-            _ = std::hint::black_box(resize_gray(&g, 1187, 1536, 791, 1024, Filter::Bilinear))
-        });
-        time("loss 1024", &mut || {
-            _ = std::hint::black_box(resample_loss(&g, 1187, 1536, 1, 1024))
-        });
-        time("loss 768", &mut || {
-            _ = std::hint::black_box(resample_loss(&g, 1187, 1536, 1, 768))
-        });
-        time("down 768", &mut || {
-            _ = std::hint::black_box(resize_gray(&g, 1187, 1536, 593, 768, Filter::Bicubic))
-        });
-        time("statistics", &mut || _ = std::hint::black_box(statistics(&page)));
-        time("trees", &mut || {
-            _ = std::hint::black_box(trees().models[0].raw(&statistics(&page)))
-        });
-    }
-
-    #[test]
-    #[ignore = "timing probe"]
-    fn statistics_profile() {
-        let page = synthetic(1187, 1536, 0);
-        let _ = route(&page);
-        let started = std::time::Instant::now();
-        for _ in 0..10 {
-            std::hint::black_box(route(&page));
-        }
-        eprintln!("route: {:.2} ms", started.elapsed().as_secs_f64() * 100.0);
-    }
-}
+mod tests;
