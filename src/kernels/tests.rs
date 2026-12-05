@@ -55,7 +55,7 @@ fn fused_glu_is_bitwise_linear_then_gate() {
             *w = [f32::NAN, 0.0, -0.0, -3.0][i % 4];
         }
         for simd in implementations() {
-            for rows in 1..=8 {
+            for rows in 1..=12 {
                 let input = values(rows * in_dim, 11 + rows as u32);
                 let mut packed = vec![0.0; rows * 2 * ffn_dim];
                 linear_with_simd(&input, rows, in_dim, &weights, 2 * ffn_dim, &mut packed, simd);
@@ -71,10 +71,10 @@ fn fused_glu_is_bitwise_linear_then_gate() {
             }
         }
     }
-    let mut unused = vec![0.0; 9];
+    let mut unused = vec![0.0; 13];
     assert!(!linear_glu_with_simd(
-        &values(9 * 4, 1),
-        9,
+        &values(13 * 4, 1),
+        13,
         4,
         &values(2 * 4, 2),
         1,
@@ -110,7 +110,7 @@ fn multi_row_linear_is_bitwise_single_row() {
     for (in_dim, out_dim) in [(768, 64), (1024, 37), (65, 19), (7, 5)] {
         let weights = values(out_dim * in_dim, 41);
         for simd in implementations() {
-            for rows in 2..=8 {
+            for rows in 2..=12 {
                 let input = values(rows * in_dim, 53 + rows as u32);
                 let mut multi = vec![f32::NAN; rows * out_dim];
                 linear_with_simd(&input, rows, in_dim, &weights, out_dim, &mut multi, simd);
@@ -441,9 +441,14 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
             outputs.push(logits);
             let mut scratch = crate::head_screen::HeadScratch::default();
             scratch.reserve(&screened);
-            let chosen = match screened.select(last, &head, Simd::Auto, dot_kernel(Simd::Auto.resolved()), &mut scratch)
-            {
-                crate::head_screen::Screened::Token { token, candidates } => [token as f32, candidates as f32],
+            let chosen = match screened.select(
+                last,
+                crate::head_screen::HeadWeights::F32(&head),
+                Simd::Auto,
+                dot_kernel(Simd::Auto.resolved()),
+                &mut scratch,
+            ) {
+                crate::head_screen::Screened::Token { token, candidates, .. } => [token as f32, candidates as f32],
                 crate::head_screen::Screened::Fallback { candidates } => [-1.0, candidates as f32],
             };
             outputs.push(chosen.to_vec());

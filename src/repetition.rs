@@ -35,6 +35,17 @@ use crate::tokenizer::DIGIT_ZERO;
 pub(crate) const MAX_PERIOD: usize = 128;
 /// Minimum periodic window, in tokens.
 pub(crate) const MIN_WINDOW: usize = 256;
+/// Shorter periodic window used only on routed/pruned attempts that have a
+/// full dense `1536` safety-net fallback, cutting runaway routed loops early.
+pub(crate) const EARLY_ROUTED_WINDOW: usize = 128;
+/// Longest repeated cycle eligible for [`EARLY_ROUTED_WINDOW`].
+///
+/// Because exact stopping requires `max(min_win, MIN_REPEATS * period)` tokens
+/// (`MIN_REPEATS = 4`), enabling `early_routed` yields three regimes:
+/// - periods `1..=32` stop at [`EARLY_ROUTED_WINDOW`] (`128` tokens),
+/// - periods `33..=63` stop at `4 * period` (`132..=252` tokens), and
+/// - periods `>= 64` keep the standard `max(256, 4 * period)` window.
+pub(crate) const EARLY_ROUTED_MAX_PERIOD: usize = 64;
 /// Minimum number of whole cycles in the window.
 pub(crate) const MIN_REPEATS: usize = 4;
 /// Minimum whole cycles in a counting window: leave 100-item answer sheets
@@ -51,7 +62,9 @@ const HISTORY: usize = 2 * MAX_PERIOD + 1;
 /// state.
 #[derive(Clone, Debug)]
 pub(crate) struct RepetitionStop {
+    /// Consecutive exact-token match counts indexed by period `1..=MAX_PERIOD`.
     runs: Vec<u32>,
+    /// Arithmetic counting-loop detector over tokenized digit runs.
     counting: CountingLoop,
 }
 
@@ -66,18 +79,32 @@ impl RepetitionStop {
 
     /// Call once after each token is appended to `generated`. Returns true
     /// when the newest tokens form a loop long enough to stop.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn push(&mut self, generated: &[u32]) -> bool {
+        self.push_with_early_routed(generated, false)
+    }
+
+    /// [`Self::push`] with an optional shorter exact-cycle stop window
+    /// ([`EARLY_ROUTED_WINDOW`]) for routed/pruned attempts that carry a full
+    /// dense `1536` safety-net fallback.
+    pub(crate) fn push_with_early_routed(&mut self, generated: &[u32], early_routed: bool) -> bool {
         let Some((&last, earlier)) = generated.split_last() else {
             return false;
         };
-        let exact = self.exact(last, earlier);
+        let exact = self.exact_with_early(last, earlier, early_routed);
         let cycles = self.counting.push(last, earlier.len());
         exact || cycles >= MIN_COUNT_REPEATS
     }
 
     /// The exact rule: true when `last` closes a periodic window long enough
     /// to stop.
+    #[cfg(test)]
     fn exact(&mut self, last: u32, earlier: &[u32]) -> bool {
+        self.exact_with_early(last, earlier, false)
+    }
+
+    /// The exact rule, optionally using [`EARLY_ROUTED_WINDOW`] on short cycles.
+    fn exact_with_early(&mut self, last: u32, earlier: &[u32], early_routed: bool) -> bool {
         let mut stop = false;
         for p in 1..=MAX_PERIOD.min(earlier.len()) {
             let run = &mut self.runs[p];
@@ -86,7 +113,12 @@ impl RepetitionStop {
             } else {
                 0
             };
-            stop |= *run as usize + p >= MIN_WINDOW.max(MIN_REPEATS * p);
+            let min_win = if early_routed && p <= EARLY_ROUTED_MAX_PERIOD {
+                EARLY_ROUTED_WINDOW
+            } else {
+                MIN_WINDOW
+            };
+            stop |= *run as usize + p >= min_win.max(MIN_REPEATS * p);
         }
         stop
     }
@@ -124,6 +156,7 @@ struct CountingLoop {
 }
 
 impl CountingLoop {
+    /// Allocate zeroed symbol-history and per-period run buffers.
     fn new() -> Self {
         Self {
             history: vec![Symbol::default(); HISTORY],

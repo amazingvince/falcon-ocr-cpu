@@ -57,10 +57,13 @@ use decode::{
 };
 use seal::{KvIsa, push_unique_tail, seal_records};
 
-/// Elements per (group, position) record and their offsets.
+/// Elements per (group, position) record.
 const RECORD: usize = 160;
+/// Offset of the 32-element shared temporal key half within a prefix record.
 const TEMPORAL: usize = 0;
+/// Offsets of the two heads' 32-element spatial key halves within a prefix record.
 const SPATIAL: [usize; 2] = [32, 64];
+/// Offset of the 64-element shared value vector within a prefix record.
 const VALUE: usize = 96;
 /// Elements per (group, generated position) tail record: `[K 64 | V 64]`.
 const TAIL_RECORD: usize = 128;
@@ -68,13 +71,13 @@ const TAIL_RECORD: usize = 128;
 const Q8_SCALES: usize = RECORD / 32;
 /// Online-softmax tile, identical to the compact decode kernel.
 const TILE: usize = 128;
+/// Maximum supported GQA KV groups (`n_kv_heads`).
 const MAX_GROUPS: usize = 8;
+/// Maximum position chunks per KV group in split decode attention.
 const MAX_CHUNKS: usize = 4;
 /// Query rows of one verification step (the last token plus drafts).
-pub(crate) const MAX_ROWS: usize = 8;
-/// Rotation of the 32-element blocks of a prefix record, of a tail record
-/// (both `[T | S.. | V_lo | V_hi]`), of a key head and of a value or output
-/// head.
+pub(crate) const MAX_ROWS: usize = crate::head_screen::MAX_ROWS;
+/// Rotation of the 32-element blocks of a prefix record (`[T | S0 | S1 | V_lo | V_hi]`).
 const RECORD_BLOCKS: [Block; RECORD / BLOCK] = [
     Block::Temporal,
     Block::Spatial,
@@ -82,8 +85,11 @@ const RECORD_BLOCKS: [Block; RECORD / BLOCK] = [
     Block::ValueLow,
     Block::ValueHigh,
 ];
+/// Rotation of the 32-element blocks of a tail record (`[T | S | V_lo | V_hi]`).
 const TAIL_BLOCKS: [Block; TAIL_RECORD / BLOCK] = [Block::Temporal, Block::Spatial, Block::ValueLow, Block::ValueHigh];
+/// Rotation block kinds of the two 32-element halves of a 64-wide key or query head.
 const KEY_HALVES: [Block; 2] = [Block::Temporal, Block::Spatial];
+/// Rotation block kinds of the two 32-element halves of a 64-wide value or output head.
 const VALUE_HALVES: [Block; 2] = [Block::ValueLow, Block::ValueHigh];
 
 /// The rotated half of [`SplitPrefix::in_storage_basis`]: the rotated
@@ -101,24 +107,32 @@ fn rotated_basis<const N: usize>(q: &[f32], output: &mut [f32], decode: impl FnO
     each_block(output, &VALUE_HALVES, rotation::unrotate);
 }
 
+/// Backing storage for split-prefix or generated-tail KV records.
 #[derive(Debug)]
 enum Records {
+    /// Uncompressed 32-bit floating-point elements.
     F32(Vec<f32>),
     /// 8-bit codes, one BF16 scale per 32 elements (the codes are computed
     /// against the stored scale, so it is exact).
     Q8 {
+        /// Symmetric `i8` quantized codes.
         codes: Vec<i8>,
+        /// Per-32-element BF16 scales stored as raw `u16` bits.
         scales: Vec<u16>,
     },
     /// 16-bit codes, one BF16 scale per 32 elements (prefix and tail).
     Q16 {
+        /// Symmetric `i16` quantized codes.
         codes: Vec<i16>,
+        /// Per-32-element BF16 scales stored as raw `u16` bits.
         scales: Vec<u16>,
     },
     /// 4-bit codes in -7..=7, two per byte (element `2i` in the low nibble),
     /// one BF16 scale per 32 elements.
     Q4 {
+        /// Packed signed 4-bit nibble pairs (`2i` low, `2i + 1` high).
         codes: Vec<u8>,
+        /// Per-32-element BF16 scales stored as raw `u16` bits.
         scales: Vec<u16>,
     },
 }
@@ -126,9 +140,13 @@ enum Records {
 /// Element format of split records ([`Records`]' variants).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
+    /// 32-bit float records.
     F32,
+    /// 16-bit integer records with BF16 block scales.
     Q16,
+    /// 8-bit integer records with BF16 block scales.
     Q8,
+    /// 4-bit integer records with BF16 block scales.
     Q4,
 }
 
@@ -136,7 +154,9 @@ enum Format {
 /// every 32-element block is rotated first (`rotation`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Storage {
+    /// Element quantization format of each record block.
     format: Format,
+    /// Whether 32-element Walsh-Hadamard sign rotation is applied before encoding.
     rotated: bool,
 }
 
@@ -158,16 +178,22 @@ impl Storage {
 
 /// Sealed group-major prefix records and generated tail records for decode.
 pub(crate) struct SplitPrefix {
+    /// Sealed group-major prefix records (`[kv_heads][prefix_len]` of [`RECORD`] elements).
     records: Records,
+    /// Number of sealed prefix positions.
     prefix_len: usize,
+    /// Number of query attention heads (`2 * kv_heads`).
     heads: usize,
+    /// Number of KV groups (`n_kv_heads`).
     kv_heads: usize,
     /// Position chunks per group; 1 keeps the compact kernel's exact rounding.
     chunks: usize,
     /// Generated positions, `[group][tail_capacity]` records of
     /// [`TAIL_RECORD`] elements in the prefix's storage format.
     tail: Records,
+    /// Maximum number of generated tail positions per KV group.
     tail_capacity: usize,
+    /// Number of generated tail positions currently stored.
     tail_len: usize,
     /// x86: the softmax uses the portable polynomial exp (the NEON kernels'
     /// exp) instead of the platform-exact one (see [`default_fast_exp`]).
@@ -198,6 +224,7 @@ fn default_chunks(format: Format, requested: Option<usize>) -> usize {
         })
 }
 
+/// Divides unnormalized value accumulator `out` by `denominator` and applies the attention sink gate.
 #[inline]
 fn normalize_sink(out: &mut [f32], max: f32, denominator: f32, sink_logit: f32) {
     if denominator == 0.0 {
@@ -212,6 +239,7 @@ fn normalize_sink(out: &mut [f32], max: f32, denominator: f32, sink_logit: f32) 
 }
 
 impl Records {
+    /// Total allocated capacity in bytes of codes and scales.
     fn bytes(&self) -> usize {
         match self {
             Records::F32(d) => d.capacity() * 4,
@@ -256,17 +284,25 @@ impl Records {
     }
 }
 
+/// Initial [`Partial`] scratch capacity covering `MAX_ROWS * MAX_GROUPS * MAX_CHUNKS`.
 const MAX_VERIFY_PARTS: usize = MAX_ROWS * MAX_GROUPS * MAX_CHUNKS;
 
 thread_local! {
+    /// Reusable per-thread [`Partial`] buffer for multi-row and batched split-KV decode.
     static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Validates causal topological masks for `rows` tree nodes (`1..=MAX_ROWS`):
-/// node `r` must attend to itself (`bit r == 1`) and never to a later node
-/// (`(m >> (r + 1)) == 0`). Returns `true` when `masks` is a linear chain.
+/// Validates causal topological masks for `rows` tree nodes (`1..=8`,
+/// [`crate::draft_head::MAX_TREE`]): node `r` must attend to itself (`bit r == 1`)
+/// and never to a later node (`(m >> (r + 1)) == 0`). Returns `true` when
+/// `masks` is a linear chain.
 #[inline]
 fn validate_tree_masks(rows: usize, masks: &[u8]) -> bool {
+    assert!(
+        (1..=8).contains(&masks.len()) && masks.len() == rows,
+        "tree masks length {} must match rows {rows} in 1..=8",
+        masks.len()
+    );
     let mut linear = true;
     for (r, &m) in masks.iter().enumerate() {
         assert!(
@@ -341,6 +377,7 @@ impl SplitPrefix {
         Self::seal_with_simd(k, v, prefix_len, capacity, c, storage, chunks, Simd::Auto)
     }
 
+    /// Seal a compact prefix into `storage` using `simd` for block quantization.
     #[allow(clippy::too_many_arguments)]
     fn seal_with_simd(
         k: &[f32],
@@ -456,6 +493,7 @@ impl SplitPrefix {
         self.tail_len += 1;
     }
 
+    /// Override the chunk partition count in unit tests (`1..=MAX_CHUNKS`).
     #[cfg(test)]
     fn with_chunks(mut self, chunks: usize) -> Self {
         assert!((1..=MAX_CHUNKS).contains(&chunks));
@@ -479,6 +517,7 @@ impl SplitPrefix {
         self.tail.value(TAIL_RECORD, group * self.tail_capacity + index, offset)
     }
 
+    /// Reconstruct dequantized `(keys, values)` prefix tensors for unit tests.
     #[cfg(test)]
     fn dequantized_compact(&self) -> (Vec<f32>, Vec<f32>) {
         let (p, groups) = (self.prefix_len, self.kv_heads);
@@ -513,6 +552,7 @@ impl SplitPrefix {
         });
     }
 
+    /// Evaluates `decode` in the cache's stored basis, rotating queries and unrotating outputs when `self.rotated`.
     fn in_storage_basis<const N: usize>(&self, q: &[f32], output: &mut [f32], decode: impl FnOnce(&[f32], &mut [f32])) {
         if !self.rotated {
             return decode(q, output);
@@ -660,7 +700,7 @@ impl SplitPrefix {
     fn attention_pairs(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
         let groups = self.kv_heads;
         let tiles = total_len.div_ceil(TILE);
-        let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+        let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
         let tiles_per_chunk = tiles.div_ceil(chunks);
         let mut parts = [Partial::EMPTY; MAX_GROUPS * MAX_CHUNKS];
         let shared = crate::team::SharedMut::new(&mut parts[..groups * chunks]);
@@ -798,7 +838,7 @@ impl SplitPrefix {
         simd: Simd,
     ) {
         let width = self.heads * 64;
-        assert!((1..=MAX_ROWS).contains(&rows) && rows <= self.tail_len.max(1));
+        assert!((1..=crate::draft_head::MAX_TREE).contains(&rows) && rows <= self.tail_len.max(1));
         assert_eq!(masks.len(), rows);
         assert_eq!(q.len(), rows * width);
         assert_eq!(output.len(), q.len());
@@ -809,6 +849,7 @@ impl SplitPrefix {
         });
     }
 
+    /// [`SplitPrefix::attention_decode_tree`] in the records' stored basis.
     fn tree_stored(&self, q: &[f32], rows: usize, masks: &[u8], sinks: &[f32], output: &mut [f32], simd: Simd) {
         let width = self.heads * 64;
         let last = self.prefix_len + self.tail_len;
@@ -844,6 +885,7 @@ impl SplitPrefix {
         }
     }
 
+    /// Portable per-head tree decode attention over `base` shared positions plus `ancestors`.
     fn attention_generic_tree(
         &self,
         q: &[f32],
@@ -1032,6 +1074,7 @@ impl SplitPrefix {
         }
     }
 
+    /// Vector path for speculative tree verification over `rows` nodes (`masks`).
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)]
     fn attention_pairs_tree(
@@ -1056,7 +1099,7 @@ impl SplitPrefix {
         }
         let partition = |total: usize| {
             let tiles = total.div_ceil(TILE);
-            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
             (chunks, tiles.div_ceil(chunks))
         };
         let mut assigned = [false; MAX_ROWS];
@@ -1135,6 +1178,7 @@ impl SplitPrefix {
         });
     }
 
+    /// [`SplitPrefix::attention_decode_rows`] in the records' stored basis.
     fn rows_stored(&self, q: &[f32], rows: usize, sinks: &[f32], output: &mut [f32], simd: Simd) {
         let width = self.heads * 64;
         let last = self.prefix_len + self.tail_len;
@@ -1163,6 +1207,7 @@ impl SplitPrefix {
         }
     }
 
+    /// Vector path for linear-chain verification over the last `rows` cached positions.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)]
     fn attention_pairs_rows(&self, q: &[f32], rows: usize, last: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
@@ -1170,7 +1215,7 @@ impl SplitPrefix {
         let groups = self.kv_heads;
         let partition = |total: usize| {
             let tiles = total.div_ceil(TILE);
-            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
             (chunks, tiles.div_ceil(chunks))
         };
         let total = |r: usize| last + 1 + r - rows;
@@ -1289,7 +1334,7 @@ impl SplitPrefix {
                 let mut total_tasks = 0_usize;
                 for r in 0..rows {
                     let tiles = total_lens[r].div_ceil(TILE);
-                    let chunks = caches[r].chunks.clamp(1, MAX_CHUNKS).min(tiles);
+                    let chunks = caches[r].chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
                     row_chunks[r] = chunks;
                     row_tpc[r] = tiles.div_ceil(chunks);
                     row_offsets[r] = total_tasks;
@@ -1416,20 +1461,26 @@ impl SplitPrefix {
             for p in 0..pages {
                 let cache = caches[p];
                 let n = row_counts[p];
-                assert!((1..=MAX_ROWS).contains(&n) && n <= cache.tail_len.max(1));
+                assert!((1..=crate::draft_head::MAX_TREE).contains(&n));
                 row_off[p] = off;
                 let last = cache.prefix_len + cache.tail_len;
-                let base = last - n;
-                page_base[p] = base;
                 page_linear[p] = validate_tree_masks(n, &masks[off..off + n]);
-                for i in 0..n {
-                    let (anc, count) = unpack_mask(masks[off + i]);
-                    ancestors[off + i] = anc;
-                    row_totals[off + i] = base + count;
+                if n == 1 {
+                    page_base[p] = last;
+                    row_totals[off] = last;
+                } else {
+                    assert!(n <= cache.tail_len, "tree rows {n} exceed tail_len {}", cache.tail_len);
+                    let base = last - n;
+                    page_base[p] = base;
+                    for i in 0..n {
+                        let (anc, count) = unpack_mask(masks[off + i]);
+                        ancestors[off + i] = anc;
+                        row_totals[off + i] = base + count;
+                    }
                 }
                 let partition = |total: usize| {
                     let tiles = total.div_ceil(TILE);
-                    let chunks = cache.chunks.clamp(1, MAX_CHUNKS).min(tiles);
+                    let chunks = cache.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
                     (chunks, tiles.div_ceil(chunks))
                 };
                 let key = partition(row_totals[off]);

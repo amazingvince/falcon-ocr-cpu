@@ -28,38 +28,58 @@ const IDLE_SPIN: Duration = Duration::from_millis(2);
 /// One published parallel loop; lives on the caller's stack until every
 /// worker has finished with it.
 struct Job {
+    /// Erased pointer to the caller's task closure (`0..tasks`).
     task: *const (dyn Fn(usize) + Sync),
+    /// Number of task indices to execute.
     tasks: usize,
 }
 
+/// Shared synchronization state between a [`Team`] publisher and its workers.
 struct Shared {
+    /// Monotonic epoch incremented to publish each new [`Job`].
     epoch: AtomicU64,
+    /// Pointer to the active stack-allocated [`Job`].
     job: AtomicPtr<Job>,
+    /// Next unclaimed task index in `0..tasks`.
     next: AtomicUsize,
+    /// Number of worker threads still participating in the current epoch.
     pending: AtomicUsize,
+    /// Shutdown signal set when [`Team`] drops.
     stop: AtomicBool,
+    /// Set if any worker caught a panic during the current epoch.
     panicked: AtomicBool,
+    /// First panic payload captured from a worker thread.
     panic: Mutex<Option<Box<dyn Any + Send>>>,
+    /// Per-worker parked flag (`true` while parked after [`IDLE_SPIN`]).
     sleeping: Vec<AtomicBool>,
+    /// Worker [`Thread`] handles used to unpark sleeping workers.
     threads: OnceLock<Vec<Thread>>,
 }
 
 /// Decode-loop executor whose participant count includes the calling thread.
 pub(crate) struct Team {
+    /// Shared epoch and work-claiming state.
     shared: Arc<Shared>,
+    /// Spawned persistent worker join handles (`size - 1` threads).
     workers: Vec<JoinHandle<()>>,
+    /// Total participant count including the calling thread.
     size: usize,
     /// One caller at a time; a concurrent caller falls back to Rayon.
     busy: Mutex<()>,
 }
 
+/// Thread-local entry for an active [`Team::enter`] guard.
 #[derive(Clone)]
 struct ActiveTeam {
+    /// Unique monotonic guard identifier supporting non-LIFO drops.
     id: u64,
+    /// Shared team state kept alive even if [`Entered`] is forgotten.
     shared: Arc<Shared>,
+    /// Participant count of this team.
     size: usize,
 }
 
+/// Monotonic counter assigning unique IDs to [`Entered`] guards.
 static NEXT_ENTER_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -74,7 +94,9 @@ thread_local! {
 
 /// Makes the team the current thread's executor until dropped.
 pub(crate) struct Entered<'a> {
+    /// Unique identifier matching the [`ActiveTeam`] entry on `ACTIVE`.
     id: u64,
+    /// Exclusive lock preventing concurrent callers from sharing this [`Team`].
     _busy: MutexGuard<'a, ()>,
 }
 impl Drop for Entered<'_> {
@@ -145,6 +167,7 @@ impl Team {
 }
 
 impl Shared {
+    /// Publish `task(0..tasks)` to the spinning workers, participate on the caller, and join.
     fn run(&self, size: usize, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
         let worker_count = size.saturating_sub(1);
         if worker_count == 0 || tasks <= 1 || self.stop.load(Ordering::Acquire) {
@@ -167,9 +190,13 @@ impl Shared {
         // Declared after `job` so it drops before `job`: even if the caller's
         // `run_tasks` unwinds, every worker finishes reading `job` before the
         // stack frame leaves.
+        /// Drop guard ensuring all workers release `job` before `run`'s stack frame exits.
         struct WaitWorkers<'a> {
+            /// Shared team state being drained.
             shared: &'a Shared,
+            /// Total tasks in the published job.
             tasks: usize,
+            /// Whether the caller finished `run_tasks` without panicking.
             completed: bool,
         }
         impl Drop for WaitWorkers<'_> {
@@ -250,6 +277,7 @@ fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUs
     }
 }
 
+/// Persistent spin-with-park loop run by each spawned decode worker thread.
 fn worker(shared: &Shared, index: usize) {
     let mut seen = 0_u64;
     loop {
@@ -279,6 +307,7 @@ fn worker(shared: &Shared, index: usize) {
         // SAFETY: the publisher keeps `job` and its closure alive until
         // `pending` reaches zero, which requires this worker's decrement.
         let job = unsafe { &*shared.job.load(Ordering::Acquire) };
+        // SAFETY: `job.task` points to the caller's live `dyn Fn(usize) + Sync` until `pending == 0`.
         let task = unsafe { &*job.task };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_tasks(job.tasks, task, Some(&shared.next));
@@ -347,11 +376,14 @@ impl<T> SharedMut<T> {
     pub(crate) fn ptr(&self) -> *mut T {
         self.0
     }
+    /// Borrow `[start..start + len)` mutably from the shared base pointer.
+    ///
     /// # Safety
     /// `start + len` must lie inside the original slice and no other task may
     /// access the range concurrently.
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn slice(&self, start: usize, len: usize) -> &mut [T] {
+        // SAFETY: caller guarantees `start + len` is in bounds and uniquely borrowed by this task.
         unsafe { std::slice::from_raw_parts_mut(self.0.add(start), len) }
     }
 }

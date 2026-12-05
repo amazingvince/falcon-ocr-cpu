@@ -111,10 +111,7 @@ fn options(max_new_tokens: usize) -> GenerationOptions {
         max_new_tokens,
         min_dimension: 64,
         max_dimension: 1536,
-        fit_budget: false,
-        route: false,
-        crop_margins: None,
-        prune_patches: None,
+        ..GenerationOptions::default()
     }
 }
 
@@ -199,10 +196,7 @@ fn exact_mode_under_the_automatic_config_matches_the_gpu_smoke_tokens() {
                 max_dimension: metadata["max_dimension"].as_u64().unwrap() as u32,
                 min_dimension: metadata["min_dimension"].as_u64().unwrap() as u32,
                 max_new_tokens: metadata["max_new_tokens"].as_u64().unwrap() as usize,
-                fit_budget: false,
-                route: false,
-                crop_margins: None,
-                prune_patches: None,
+                ..GenerationOptions::default()
             },
         )
         .unwrap();
@@ -240,10 +234,7 @@ fn near_exact_and_fast_reproduce_the_recorded_journal_tokens() {
                     max_new_tokens: fixture.max_new_tokens,
                     min_dimension: fixture.min_dimension,
                     max_dimension: fixture.max_dimension,
-                    fit_budget: false,
-                    route: false,
-                    crop_margins: None,
-                    prune_patches: None,
+                    ..GenerationOptions::default()
                 },
             )
             .unwrap();
@@ -268,6 +259,25 @@ fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
     assert_eq!(model.profile(), fixture.profile);
     assert_eq!(model.overlay_sha256(), fixture.overlay_sha256.as_deref());
 
+    // Verify `write_packed` on a freshly loaded slim W4 file (before `Runner::new`
+    // builds its lazy screen) reproduces the published W4 header and tensor SHA-256 bit-for-bit.
+    let dir = tempfile::tempdir().unwrap();
+    let repacked = dir.path().join(Mode::W4.packed_file_name().unwrap());
+    model.write_packed(&repacked).unwrap();
+    let (ours, theirs) = (safetensors_metadata(&repacked), safetensors_metadata(&published));
+    for key in [
+        "format",
+        "profile",
+        "weight_bits",
+        "tensors_sha256",
+        "source_sha256",
+        "w4_artifact_sha256",
+        "kv_q8_layers",
+    ] {
+        assert_eq!(ours[key], theirs[key], "w4 packed metadata {key}");
+    }
+    let reloaded = Arc::new(Model::load_packed(&repacked, true).unwrap());
+
     let head_cfg = with_default_draft_head(RunnerConfig::default(), Path::new(PACKED_DIR), Some(Mode::W4), false);
     assert_eq!(head_cfg.drafter, Drafter::Head);
     assert_eq!(
@@ -287,24 +297,6 @@ fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
         (1 << 13) | (1 << 14) | (1 << 16)
     );
 
-    // Verify `write_packed` reproduces the published W4 header and tensor SHA-256 bit-for-bit.
-    let dir = tempfile::tempdir().unwrap();
-    let repacked = dir.path().join(Mode::W4.packed_file_name().unwrap());
-    model.write_packed(&repacked).unwrap();
-    let (ours, theirs) = (safetensors_metadata(&repacked), safetensors_metadata(&published));
-    for key in [
-        "format",
-        "profile",
-        "weight_bits",
-        "tensors_sha256",
-        "source_sha256",
-        "w4_artifact_sha256",
-        "kv_q8_layers",
-    ] {
-        assert_eq!(ours[key], theirs[key], "w4 packed metadata {key}");
-    }
-    let reloaded = Arc::new(Model::load_packed(&repacked, true).unwrap());
-
     let planned = serde_json::to_value(spec_runner.resolved().prefill).unwrap();
     let planned_kinds = prefill_kinds(&spec_runner, &planned);
     let recorded_kinds = prefill_kinds(&spec_runner, &fixture.prefill);
@@ -316,10 +308,7 @@ fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
         max_new_tokens: fixture.max_new_tokens,
         min_dimension: fixture.min_dimension,
         max_dimension: fixture.max_dimension,
-        fit_budget: false,
-        route: false,
-        crop_margins: None,
-        prune_patches: None,
+        ..Default::default()
     };
     let image = image::open(&fixture.page).unwrap().to_rgb8();
     let mut probe = SpeculationProbe::default();
@@ -447,15 +436,15 @@ fn w4_direct_overlay_pack_and_reload_produce_identical_tokens() {
     assert_eq!(rep_packed.quantized_weight_payload_bytes, 118_849_536);
     assert_eq!(
         rep_packed.logical_decode_weight_scan_bytes,
-        118_849_536 + 65_536 * 768 * 4
+        118_849_536 + 65_536 * 768 * 2
     );
     assert_eq!(
         rep_direct.logical_decode_weight_scan_bytes,
-        rep_packed.logical_decode_weight_scan_bytes
+        118_849_536 + 65_536 * 768 * 4
     );
 
     let cfg = RunnerConfig {
-        decode_threads: DecodeThreads::Fixed(8),
+        decode_threads: DecodeThreads::Fixed(8.min(falcon_ocr::cpu::logical_cpus())),
         speculation: None,
         ..RunnerConfig::default()
     };

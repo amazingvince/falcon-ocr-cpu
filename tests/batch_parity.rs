@@ -236,7 +236,7 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 24,
+        max_new_tokens: 128,
         ..Default::default()
     };
     let cropped = GenerationOptions {
@@ -335,7 +335,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 24,
+        max_new_tokens: 128,
         ..Default::default()
     };
     let runs = [(&options, &pages[..]), (&routed, &routed_pages[..])];
@@ -393,21 +393,90 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                 assert_same_pages(&format!("{mode}, pipelined, batch {size}"), &actual, expected);
             }
         }
+
+        // Adaptive pipeline + non-blocking safety-net re-queue + narrow post-crop
+        // strip (<16 px downscale tier promotion) parity across b=1, cohort, and
+        // pipelined b=2.
+        let mut strip_img = RgbImage::from_pixel(1536, 400, image::Rgb([255, 255, 255]));
+        for y in 192..210 {
+            for x in 16..1520 {
+                if (x / 7 + y) % 3 == 0 {
+                    strip_img.put_pixel(x, y, image::Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let strip_path = save(&format!("adaptive-strip-{mode}.png"), &strip_img);
+        let adaptive_pages = [routed_pages[0].clone(), strip_path, routed_pages[1].clone()];
+        let adaptive_cfg = falcon_ocr::AdaptivePipeline {
+            pipeline: Pipeline {
+                prefill_threads: Some(2),
+            },
+            crop_margins: Some(0),
+        };
+        let adaptive_opts = adaptive_cfg.apply(&GenerationOptions {
+            max_new_tokens: 24,
+            ..Default::default()
+        });
+        let seq_adp = Runner::new(model.clone(), packed, config(1)).unwrap();
+        let adp_expected: Vec<OcrResult> = adaptive_pages
+            .iter()
+            .map(|p| seq_adp.recognize_file(p, &adaptive_opts).unwrap())
+            .collect();
+        assert!(
+            adp_expected[1].crop.is_some() || adp_expected[1].route.as_ref().is_some_and(|r| r.safety_net.is_some()),
+            "narrow strip must either stay cropped or retry uncropped via safety_net"
+        );
+        drop(seq_adp);
+
+        let adp_runner = Runner::new(
+            model.clone(),
+            packed,
+            RunnerConfig {
+                threads: 8,
+                decode_threads: DecodeThreads::Fixed(4),
+                ..config(2)
+            },
+        )
+        .unwrap();
+        let actual_adp = collect(|on_page| {
+            adp_runner
+                .recognize_files_adaptive(
+                    &adaptive_pages,
+                    &GenerationOptions {
+                        max_new_tokens: 24,
+                        ..Default::default()
+                    },
+                    &adaptive_cfg,
+                    on_page,
+                )
+                .unwrap()
+        });
+        assert_same_pages(
+            &format!("{mode}, adaptive pipeline, batch 2"),
+            &actual_adp,
+            &adp_expected,
+        );
+        let actual_cohort = adp_runner.recognize_files(&adaptive_pages, &adaptive_opts).unwrap();
+        assert_same_pages(
+            &format!("{mode}, adaptive cohort, batch 2"),
+            &actual_cohort,
+            &adp_expected,
+        );
     }
 }
 
-/// `--batch-size 8 --pipeline` over seven long pages while short and medium
-/// pages join and leave the eighth row: the active count crosses the
-/// batched-draft threshold in both directions while the long pages speculate,
-/// so feature rows a tree step recorded must be consumed before the next
-/// plain step's forward.
+/// `--batch-size 12 --pipeline` over eleven long pages while short and medium
+/// pages join and leave the twelfth row: the active count crosses the
+/// batched-draft threshold (`MAX_ROWS = 12`) in both directions while the long
+/// pages speculate, so feature rows a tree step recorded must be consumed
+/// before the next plain step's forward.
 #[test]
 #[ignore = "requires the published packed files in artifacts/packed and corpus v3 pages"]
 fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
     let packed = Path::new("artifacts/packed");
     let corpus = |id: &str| PathBuf::from(format!("artifacts/corpus/v3/{id}/canonical-rgb.png"));
     let smoke = PathBuf::from("artifacts/reference/smoke-fp32/canonical-rgb.png");
-    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 7];
+    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 11];
     for id in [
         "539f9422d3c1a563",
         "696f39cdc7378704",
@@ -451,11 +520,15 @@ fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
         })
         .collect();
     drop(sequential);
-    let batched = Runner::new(model, packed, config(8)).unwrap();
+    let batched = Runner::new(model, packed, config(12)).unwrap();
     let actual = collect(|on_page| {
         batched
             .recognize_files_pipelined(&paths, &options, &Pipeline::default(), on_page)
             .unwrap()
     });
-    assert_same_pages("near-exact, pipelined, batch 8 across 7<->8 rows", &actual, &expected);
+    assert_same_pages(
+        "near-exact, pipelined, batch 12 across 11<->12 rows",
+        &actual,
+        &expected,
+    );
 }

@@ -107,6 +107,10 @@ fn bad_inputs_fail_before_the_model_loads() {
         &case.run(&["--batch-size", "0"], &[valid]),
         "batch_size must be positive",
     );
+    assert_error(
+        &case.run(&["--batch-size", "13"], &[valid]),
+        "batch_size must be in 1..=12",
+    );
 }
 
 #[test]
@@ -142,8 +146,28 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
         assert_eq!(output.status.code(), Some(2), "clap rejects {run:?}");
         assert_error(&output, missing);
     }
-    // The pipeline works with batches.
+    // The pipeline works with batches, and --adaptive rejects conflicting --max-dimension.
     assert_error(&case.run(&["--batch-size", "2"], &[valid, "--pipeline"]), NO_MODEL);
+    assert_error(
+        &case.run(&[], &[valid, "--adaptive", "--max-dimension", "1024"]),
+        "--adaptive already selects --max-dimension adaptive",
+    );
+    assert_error(
+        &case.run(&[], &[valid, "--adaptive", "--max-dimension", "auto"]),
+        "--adaptive already selects --max-dimension adaptive",
+    );
+    assert_error(
+        &case.run(&[], &[valid, "--adaptive", "--crop-margins=768"]),
+        "crop_margins padding 768 must be below 768",
+    );
+    assert_error(
+        &case.run(&[], &[valid, "--adaptive", "--escalate"]),
+        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
+    );
+    assert_error(
+        &case.run(&["--mode", "exact"], &[valid, "--adaptive", "--escalate"]),
+        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is exact already",
+    );
     // The second pool has at least one thread and at most the runner's.
     for threads in ["0", "5"] {
         assert_error(
@@ -204,13 +228,17 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
 }
 
 /// A header-only kernel-ready file of `profile`: enough for the weights
-/// resolution, which reads no tensors.
+/// resolution and `ModelFacts::from_plan`, which read no tensors.
 fn fabricate_packed(path: &Path, profile: &str) {
     let data = [0u8; 4];
     let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &data).unwrap();
     let metadata = [
         ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT.to_owned()),
         ("profile".to_owned(), profile.to_owned()),
+        (
+            "config".to_owned(),
+            include_str!("fixtures/model-config.json").to_owned(),
+        ),
     ]
     .into();
     safetensors::serialize_to_file(vec![("t", view)], Some(metadata), path).unwrap();
@@ -231,11 +259,17 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
         "--escalate needs a near-exact model",
     );
     fabricate_packed(&models.join("falcon-ocr-v1.5-int16-g64.safetensors"), "w16-body-kv-q16");
+    // Missing escalation `tokenizer.json` is rejected up front before Pass 1 loads.
+    assert_error(
+        &case.run_with(&models, &["--mode", "fast"], &[valid, "--escalate"]),
+        "--escalate needs tokenizer.json for the near-exact model",
+    );
+    fs::write(models.join("tokenizer.json"), b"{}").unwrap();
     // The output file is neither created nor repaired when the check fails.
     let output = case.path("out.jsonl");
     assert_error(
         &case.run_with(&models, &[], &[valid, "--escalate", "--output", arg(&output)]),
-        "--escalate rereads fast-mode pages in near-exact mode; this run is near-exact already",
+        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
     );
     assert!(!output.exists());
     // A research KV cache makes fast mode a research profile, which is not
@@ -260,6 +294,43 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     assert_error(
         &case.run_with(&models, &["--mode", "fast", "--kv-cache", "q8"], &[valid, "--escalate"]),
         "packed metadata source_sha256 missing",
+    );
+    // For W4 `--escalate`, a corrupt `fast` file on disk fails up front rather than mid-run.
+    let w4_path = models.join("falcon-ocr-v1.5-int4-qat-g32.safetensors");
+    let w4_view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
+    safetensors::serialize_to_file(
+        vec![("layers.0.attention.wo.__qweight", w4_view)],
+        Some(std::collections::HashMap::from([
+            ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT_W4.to_owned()),
+            ("profile".to_owned(), "w4-body-kv-q4r".to_owned()),
+            ("weight_bits".to_owned(), "4".to_owned()),
+            ("group_size".to_owned(), "32".to_owned()),
+            (
+                "config".to_owned(),
+                include_str!("fixtures/model-config.json").to_owned(),
+            ),
+        ])),
+        &w4_path,
+    )
+    .unwrap();
+    fs::write(
+        models.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+        b"corrupt-header",
+    )
+    .unwrap();
+    assert_error(
+        &case.run_with(&models, &["--mode", "w4"], &[valid, "--escalate"]),
+        "--escalate fast model",
+    );
+    // When `fast` weights are simply absent, W4 `--escalate` notes direct escalation to `near-exact`.
+    fs::remove_file(models.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors")).unwrap();
+    let stderr = assert_error(
+        &case.run_with(&models, &["--mode", "w4"], &[valid, "--escalate"]),
+        "packed metadata source_sha256 missing",
+    );
+    assert!(
+        stderr.contains("note: no fast-mode weights found; --escalate will escalate w4 pages directly to near-exact"),
+        "{stderr}"
     );
 }
 
@@ -395,6 +466,43 @@ fn text_output_warns_when_the_repetition_stop_ends_a_page() {
 }
 
 #[test]
+#[ignore = "requires the published W4 and draft head in artifacts/packed"]
+fn dense_adaptive_pages_keep_their_routes_across_batch_sizes() {
+    let case = Case::new();
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
+    let page = case.path("dense.png");
+    image::RgbImage::from_pixel(128, 128, image::Rgb([16; 3]))
+        .save(&page)
+        .unwrap();
+    for batch in ["1", "2"] {
+        let out = case.path(&format!("dense-{batch}.jsonl"));
+        let neighbor = falcon_ocr::book::held_path(&out);
+        fs::write(&neighbor, "private notes").unwrap();
+        let result = case.run_with(
+            &packed,
+            &["--mode", "w4", "--threads", "2", "--batch-size", batch],
+            &[
+                "--adaptive",
+                "--max-new-tokens",
+                "2",
+                "--output",
+                arg(&out),
+                arg(&page),
+                arg(&page),
+            ],
+        );
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let lines = fs::read_to_string(out).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        for line in lines.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["route"]["max_dimension"], 1536);
+        }
+        assert_eq!(fs::read_to_string(neighbor).unwrap(), "private notes");
+    }
+}
+
+#[test]
 #[ignore = "requires the published near-exact and fast files in artifacts/packed"]
 fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let case = Case::new();
@@ -433,6 +541,42 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         (Some(second), Some(1))
     );
     assert_eq!(resumed[1]["token_ids"], resumed[0]["token_ids"], "the same image");
+    // The second page finished behind a queued page before an interruption.
+    // Only its held record is needed to append it to the output.
+    fs::write(&output, &written).unwrap();
+    fs::write(case.path("book.jsonl.held"), format!("{}\n", resumed[1])).unwrap();
+    fs::remove_file(second).unwrap();
+    let stderr = run(&[first, second]);
+    assert!(stderr.contains("took over 1 finished page"), "{stderr}");
+    assert_eq!(
+        records(&fs::read_to_string(&output).unwrap())[1]["text"],
+        resumed[1]["text"]
+    );
+    assert!(!case.path("book.jsonl.held").exists());
+    // A separate page failure does not keep a sidecar whose own page was written.
+    fs::write(&output, &written).unwrap();
+    let held = case.path("book.jsonl.held");
+    fs::write(&held, format!("{}\n", resumed[1])).unwrap();
+    let cut = case.write("cut.png", &fs::read(first).unwrap()[..24]);
+    let result = case.run_with(
+        &packed,
+        &[],
+        &[
+            second,
+            arg(&cut),
+            "--keep-going",
+            "--resume",
+            "--max-new-tokens",
+            "8",
+            "--output",
+            arg(&output),
+        ],
+    );
+    assert!(!result.status.success());
+    let partial = records(&fs::read_to_string(&output).unwrap());
+    assert_eq!(partial[1]["path"], second);
+    assert!(partial[2]["error"].is_string());
+    assert!(!held.exists());
     // An escalated page stays skipped with either policy, but resuming
     // without --escalate must disclose that later loops would run otherwise.
     let mut escalated = resumed[0].clone();

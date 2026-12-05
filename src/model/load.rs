@@ -42,11 +42,17 @@ const W4G32_ASYM_FORMAT: &str = "falcon-ocr-w4g32-asym-v1";
 const W4G32_ASYM_V2_FORMAT: &str = "falcon-ocr-w4g32-asym-v2";
 
 /// Deployment policy and actual streamed tensor bytes of a mixed QAT body.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QatOverlayFacts {
+    /// Bitmask of transformer layers using 8-bit KV cache instead of Q4Rot.
     pub kv_q8_layers: u32,
+    /// Total byte payload of the body linear matrices.
     pub body_bytes: usize,
+    /// Whether any body matrix uses 8-bit (`W8G64`) quantization.
     pub has_w8: bool,
+    /// Total byte payload of `tok_embeddings` when known from a packed W4 header or model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedding_bytes: Option<usize>,
 }
 
 impl QatOverlayFacts {
@@ -56,6 +62,7 @@ impl QatOverlayFacts {
         Self::parse(&super::packed::safetensors_header(path)?, layers)
     }
 
+    /// Parse QAT overlay metadata and body byte counts from a parsed safetensors header.
     fn parse(header: &serde_json::Map<String, serde_json::Value>, layers: usize) -> Result<Self> {
         let meta = header.get("__metadata__").context("missing W4 overlay metadata")?;
         ensure!(
@@ -84,6 +91,7 @@ impl QatOverlayFacts {
                 &[".qweight", ".scales", ".zeros", ".w8_codes", ".w8_scales"],
             ),
             has_w8: header.keys().any(|k| k.ends_with(".w8_codes")),
+            embedding_bytes: None,
         })
     }
 }
@@ -96,12 +104,15 @@ impl Model {
 
     /// Loads an unverified local checkpoint (for QAT experiments): accepts both
     /// FP32 and BF16 `model.safetensors` without enforcing the pinned v1.5
-    /// SHA-256 digests, while still enforcing all structural and tensor-set
-    /// contracts. BF16 tensors are upcast losslessly to FP32 in owned RAM.
+    /// SHA-256 digests, while still enforcing all structural, tensor-set, and
+    /// weight-finiteness contracts. BF16 tensors are upcast losslessly to FP32
+    /// in owned RAM.
     pub fn load_unverified(dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_checkpoint(dir.as_ref(), false)
     }
 
+    /// Load a checkpoint directory, enforcing pinned SHA-256 digests when
+    /// `verified` or validating weight finiteness when `!verified`.
     fn load_checkpoint(dir: &Path, verified: bool) -> Result<Self> {
         let config_bytes = std::fs::read(dir.join("config.json"))?;
         if verified {
@@ -136,8 +147,11 @@ impl Model {
                     "{name}: expected F32, found {:?}",
                     tensor.dtype()
                 );
-                let _: &[f32] = bytemuck::try_cast_slice(tensor.data())
+                let slice: &[f32] = bytemuck::try_cast_slice(tensor.data())
                     .map_err(|e| anyhow::anyhow!("unaligned tensor {name}: {e}"))?;
+                if !verified {
+                    ensure!(slice.iter().all(|x| x.is_finite()), "{name}: non-finite F32 weight");
+                }
                 let start = tensor.data().as_ptr() as usize - map.as_ptr() as usize;
                 weights.insert(
                     name,
@@ -145,8 +159,8 @@ impl Model {
                         tensor.shape().to_vec(),
                         Weight {
                             range: start..start + tensor.data().len(),
-                            owned: None,
                             quantized: None,
+                            bf16: false,
                         },
                     ),
                 );
@@ -158,13 +172,16 @@ impl Model {
                     Dtype::F32 => {
                         ensure!(tensor.data().len().is_multiple_of(4), "{name}: truncated F32 tensor");
                         for chunk in tensor.data().chunks_exact(4) {
-                            owned_words.push(u32::from_le_bytes(chunk.try_into().unwrap()));
+                            let bits = u32::from_le_bytes(chunk.try_into().unwrap());
+                            ensure!(f32::from_bits(bits).is_finite(), "{name}: non-finite F32 weight");
+                            owned_words.push(bits);
                         }
                     }
                     Dtype::BF16 => {
                         ensure!(tensor.data().len().is_multiple_of(2), "{name}: truncated BF16 tensor");
                         for chunk in tensor.data().chunks_exact(2) {
                             let bits = u16::from_le_bytes(chunk.try_into().unwrap());
+                            ensure!((bits & 0x7F80) != 0x7F80, "{name}: non-finite BF16 weight");
                             owned_words.push((bits as u32) << 16);
                         }
                     }
@@ -177,8 +194,8 @@ impl Model {
                         tensor.shape().to_vec(),
                         Weight {
                             range: start_word * 4..end_word * 4,
-                            owned: None,
                             quantized: None,
+                            bf16: false,
                         },
                     ),
                 );
@@ -190,7 +207,7 @@ impl Model {
             Ok(w)
         };
         let c = &config;
-        let embedding = take("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
+        let embedding = super::EmbeddingWeight::Dense(take("tok_embeddings.weight", &[c.vocab_size, c.dim])?);
         let projector = take("img_projector.weight", &[c.dim, c.patch_dim()])?;
         let norm = take("norm.weight", &[c.dim])?;
         let output = take("output.weight", &[c.vocab_size, c.dim])?;
@@ -267,17 +284,26 @@ impl Model {
     /// outputs than FP32 arithmetic on the original weights. Copies the
     /// checkpoint into memory; call before any W8 overlay or screened head.
     pub fn round_weights_to_bf16(&mut self) {
-        let bytes = self.map.bytes();
-        let mut words = vec![0u32; bytes.len().div_ceil(4)];
-        bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
-        let ranges = [&self.embedding, &self.projector, &self.norm, &self.output, &self.golden]
+        let mut words = self.map.to_words();
+        let emb_range = match &self.embedding {
+            super::EmbeddingWeight::Dense(w) if !w.bf16 => Some(w.range.clone()),
+            _ => None,
+        };
+        let ranges = emb_range
             .into_iter()
+            .chain(
+                [&self.projector, &self.norm, &self.output, &self.golden]
+                    .into_iter()
+                    .filter(|w| !w.bf16)
+                    .map(|w| w.range.clone()),
+            )
             .chain(
                 self.layers
                     .iter()
-                    .flat_map(|l| [&l.qkv, &l.wo, &l.w13, &l.w2, &l.sinks]),
+                    .flat_map(|l| [&l.qkv, &l.wo, &l.w13, &l.w2, &l.sinks])
+                    .filter(|w| !w.bf16)
+                    .map(|w| w.range.clone()),
             )
-            .map(|w| w.range.clone())
             .collect::<Vec<_>>();
         for range in ranges {
             debug_assert!(range.start % 4 == 0 && range.end % 4 == 0);
@@ -288,19 +314,27 @@ impl Model {
         self.map = Store::Owned(words);
     }
 
-    /// Round `tok_embeddings.weight` and `output.weight` to BF16 precision (kept
-    /// as widened FP32 in `owned`), matching the BF16 storage [`Model::write_packed`]
-    /// emits for `MixedW4` so direct `--w4-artifact` runs and packed W4 runs use
-    /// bit-identical effective weights and screened heads.
+    /// Round `tok_embeddings.weight` and `output.weight` to BF16 precision
+    /// (kept as rounded FP32), matching the BF16 storage
+    /// [`Model::write_packed`] emits for `MixedW4` so direct `--w4-artifact`
+    /// runs and packed W4 runs use bit-identical effective weights and
+    /// screened heads. Only these two tensors are copied ([`Store::put`]):
+    /// the rest of a mapped checkpoint stays in its file.
     pub(super) fn round_w4_embedding_and_head_to_bf16(&mut self) {
-        let round = |src: &[f32]| -> Arc<[f32]> {
-            src.iter()
-                .map(|&x| f32::from_bits(round_bf16_bits(x.to_bits())))
-                .collect::<Vec<_>>()
-                .into()
+        let Self {
+            map, embedding, output, ..
+        } = self;
+        let embedding = match embedding {
+            super::EmbeddingWeight::Dense(weight) => Some(weight),
+            super::EmbeddingWeight::Int8G64 { .. } => None,
         };
-        self.embedding.owned = Some(round(self.w(&self.embedding)));
-        self.output.owned = Some(round(self.w(&self.output)));
+        for weight in embedding.into_iter().chain([output]).filter(|weight| !weight.bf16) {
+            let rounded: Vec<u32> = bytemuck::cast_slice::<u8, u32>(map.slice(weight.range.clone()))
+                .iter()
+                .map(|&bits| round_bf16_bits(bits))
+                .collect();
+            map.put(&mut weight.range, &rounded);
+        }
     }
 
     /// Overwrite optional QAT-updated non-body tensors (`img_projector.weight`,
@@ -315,65 +349,60 @@ impl Model {
         if !any_present {
             return Ok(());
         }
-        let mut words = match &self.map {
-            Store::Owned(w) => w.clone(),
-            Store::Mapped(_) => {
-                let bytes = self.map.bytes();
-                let mut w = vec![0u32; bytes.len().div_ceil(4)];
-                bytemuck::cast_slice_mut::<u32, u8>(&mut w)[..bytes.len()].copy_from_slice(bytes);
-                w
+        // The words of one overlay tensor, widened to FP32 bits.
+        let read = |key: &str, expected_shape: &[usize]| -> Result<Option<Vec<u32>>> {
+            if !has(key) {
+                return Ok(None);
             }
-        };
-        let copy_tensor =
-            |words: &mut [u32], key: &str, range: std::ops::Range<usize>, expected_shape: &[usize]| -> Result<()> {
-                if !has(key) {
-                    return Ok(());
+            let t = tensors.tensor(key)?;
+            ensure!(
+                t.shape() == expected_shape,
+                "{key}: shape {:?}, expected {expected_shape:?}",
+                t.shape()
+            );
+            let len: usize = expected_shape.iter().product();
+            let words: Vec<u32> = match t.dtype() {
+                Dtype::F32 => {
+                    ensure!(t.data().len() == len * 4, "{key}: byte length mismatch");
+                    t.data()
+                        .chunks_exact(4)
+                        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect()
                 }
-                let t = tensors.tensor(key)?;
-                ensure!(
-                    t.shape() == expected_shape,
-                    "{key}: shape {:?}, expected {expected_shape:?}",
-                    t.shape()
-                );
-                let dst = &mut words[range.start / 4..range.end / 4];
-                match t.dtype() {
-                    Dtype::F32 => {
-                        ensure!(t.data().len() == dst.len() * 4, "{key}: byte length mismatch");
-                        for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(4)) {
-                            let bits = u32::from_le_bytes(chunk.try_into().unwrap());
-                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
-                            *slot = bits;
-                        }
-                    }
-                    Dtype::BF16 => {
-                        ensure!(t.data().len() == dst.len() * 2, "{key}: byte length mismatch");
-                        for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(2)) {
-                            let bits = (u16::from_le_bytes(chunk.try_into().unwrap()) as u32) << 16;
-                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
-                            *slot = bits;
-                        }
-                    }
-                    other => anyhow::bail!("{key}: expected F32 or BF16, found {other:?}"),
+                Dtype::BF16 => {
+                    ensure!(t.data().len() == len * 2, "{key}: byte length mismatch");
+                    t.data()
+                        .chunks_exact(2)
+                        .map(|chunk| (u16::from_le_bytes(chunk.try_into().unwrap()) as u32) << 16)
+                        .collect()
                 }
-                Ok(())
+                other => anyhow::bail!("{key}: expected F32 or BF16, found {other:?}"),
             };
+            ensure!(
+                words.iter().all(|&bits| f32::from_bits(bits).is_finite()),
+                "{key}: non-finite value in overlay"
+            );
+            Ok(Some(words))
+        };
+        // Every tensor is read and checked before the first one is replaced.
         let c = &self.config;
-        copy_tensor(
-            &mut words,
-            "img_projector.weight",
-            self.projector.range.clone(),
-            &[c.dim, c.patch_dim()],
-        )?;
-        copy_tensor(&mut words, "norm.weight", self.norm.range.clone(), &[c.dim])?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            copy_tensor(
-                &mut words,
-                &format!("layers.{i}.attention.sinks"),
-                layer.sinks.range.clone(),
-                &[c.n_heads],
-            )?;
+        let projector = read("img_projector.weight", &[c.dim, c.patch_dim()])?;
+        let norm = read("norm.weight", &[c.dim])?;
+        let sinks = (0..c.n_layers)
+            .map(|i| read(&format!("layers.{i}.attention.sinks"), &[c.n_heads]))
+            .collect::<Result<Vec<_>>>()?;
+        // These tensors are small: only they are copied ([`Store::put`]).
+        if let Some(words) = projector {
+            self.map.put(&mut self.projector.range, &words);
         }
-        self.map = Store::Owned(words);
+        if let Some(words) = norm {
+            self.map.put(&mut self.norm.range, &words);
+        }
+        for (layer, words) in self.layers.iter_mut().zip(sinks) {
+            if let Some(words) = words {
+                self.map.put(&mut layer.sinks.range, &words);
+            }
+        }
         Ok(())
     }
 
@@ -414,6 +443,7 @@ impl Model {
         Self::load_profile_checked(dir, profile, artifact, keep_fp32, weights_bf16, true)
     }
 
+    /// Shared implementation of checkpoint plus optional overlay or RTN profile loading.
     fn load_profile_checked(
         dir: impl AsRef<Path>,
         profile: crate::quant::Profile,
@@ -600,15 +630,7 @@ impl Model {
     /// Weight storage of this model (`falcon-ocr-eval` reports it).
     pub fn memory_report(&self) -> MemoryReport {
         let qbytes = |w: &Weight| w.quantized.as_ref().map_or(0, |q| q.payload_bytes());
-        let effective = |w: &Weight| {
-            if let Some(q) = &w.quantized {
-                q.payload_bytes()
-            } else if let Some(owned) = &w.owned {
-                std::mem::size_of_val(&owned[..])
-            } else {
-                w.range.len()
-            }
-        };
+        let effective = |w: &Weight| w.quantized.as_ref().map_or(w.range.len(), |q| q.payload_bytes());
         let body = |f: &dyn Fn(&Weight) -> usize| {
             self.layers
                 .iter()
@@ -617,7 +639,7 @@ impl Model {
         };
         MemoryReport {
             profile: self.profile,
-            source_mapping_bytes: self.map.bytes().len(),
+            source_mapping_bytes: self.map.len(),
             quantized_weight_payload_bytes: body(&qbytes),
             logical_decode_weight_scan_bytes: body(&effective) + effective(&self.output),
             quantize_ms: self.quantize_ms,
@@ -629,8 +651,10 @@ impl Model {
 /// Weight storage of a loaded model.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MemoryReport {
+    /// Weight and KV storage profile of the loaded model.
     pub profile: crate::quant::Profile,
-    /// Bytes of the mapped (or owned) checkpoint or kernel-ready file.
+    /// Bytes of the mapped (or owned) checkpoint or kernel-ready file, and
+    /// of the tensors kept beside a mapping in place of its own.
     pub source_mapping_bytes: usize,
     /// Bytes of quantized body codes, scales and exception columns.
     pub quantized_weight_payload_bytes: usize,
@@ -638,6 +662,7 @@ pub struct MemoryReport {
     pub logical_decode_weight_scan_bytes: usize,
     /// Time quantizing at load or importing the overlay took.
     pub quantize_ms: f64,
+    /// SHA-256 digest of the imported weight overlay, if any.
     pub overlay_sha256: Option<String>,
 }
 
@@ -711,6 +736,7 @@ fn check_w4_overlay_source(source: Option<&str>) -> Result<()> {
 /// `allow_w8`) plus optional non-body tensors (`img_projector.weight`,
 /// `norm.weight`, `layers.{i}.attention.sinks`).
 fn check_w4_overlay_tensors(names: &[&str], layers: usize, allow_w8: bool) -> Result<()> {
+    /// Recognized W4G32 and mixed-precision W8G64 tensor suffixes.
     const SUFFIXES: [&str; 5] = [".qweight", ".scales", ".zeros", ".w8_codes", ".w8_scales"];
     let bases: Vec<String> = (0..layers)
         .flat_map(|i| super::packed::BODY.map(|name| format!("layers.{i}.{name}")))
@@ -938,248 +964,4 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 }
 
 #[cfg(test)]
-mod bf16_round_tests {
-    #[test]
-    fn rounds_like_bf16_conversion() {
-        use super::round_bf16_bits;
-        for x in [1.0f32, -2.5, 1.0e-3, 3.375, 65504.0, -1.0e-30, 0.0, -0.0, 7.1234e5] {
-            let expected = half::bf16::from_f32(x).to_f32();
-            assert_eq!(f32::from_bits(round_bf16_bits(x.to_bits())), expected, "{x}");
-        }
-        // Ties go to even: 1 + 2^-8 lies halfway between 1 and 1 + 2^-7.
-        let tie = f32::from_bits(0x3F80_8000);
-        assert_eq!(f32::from_bits(round_bf16_bits(tie.to_bits())), 1.0);
-        assert!(f32::from_bits(round_bf16_bits(f32::NAN.to_bits())).is_nan());
-    }
-}
-
-#[cfg(test)]
-mod overlay_tests {
-    use super::*;
-
-    /// A verified W4 load needs the overlay's `source_sha256`, and it must be
-    /// the pinned checkpoint's: an overlay that omits the key is refused
-    /// rather than waved through.
-    #[test]
-    fn w4_overlay_source_digest_is_required_and_must_match() {
-        check_w4_overlay_source(Some(WEIGHTS_SHA256)).unwrap();
-        let missing = check_w4_overlay_source(None).unwrap_err().to_string();
-        assert!(missing.contains("lacks source_sha256"), "{missing}");
-        assert!(missing.contains("--allow-unverified-weights"), "{missing}");
-        let other = check_w4_overlay_source(Some("00")).unwrap_err().to_string();
-        assert!(other.contains("source_sha256 mismatch"), "{other}");
-    }
-
-    #[test]
-    fn overlay_tensor_sets_are_checked_by_name() {
-        let matrices = body_matrix_names(2);
-        assert_eq!(matrices.len(), 8);
-        assert_eq!(matrices[7], "layers.1.feed_forward.w2.weight");
-        let full: Vec<String> = matrices
-            .iter()
-            .flat_map(|m| [format!("{m}.__w8_codes"), format!("{m}.__w8_scales")])
-            .collect();
-        let check = |names: &[String], partial: bool, exceptions: bool| {
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            check_overlay_tensors(&names, &matrices, partial, exceptions).map_err(|e| e.to_string())
-        };
-        assert!(check(&full, false, false).is_ok() && check(&full, false, true).is_ok());
-        // Only a partial overlay may omit matrices, and only whole ones.
-        assert!(
-            check(&full[2..], false, false)
-                .unwrap_err()
-                .contains("not marked partial")
-        );
-        assert!(check(&full[2..], true, false).is_ok() && check(&[], true, false).is_ok());
-        assert!(check(&full[1..], true, false).unwrap_err().contains("only one of"));
-        for extra in [
-            "layers.2.attention.wo.weight.__w8_codes",
-            "output.weight",
-            "layers.0.x.__w8_scales",
-        ] {
-            let names = [full.clone(), vec![extra.to_owned()]].concat();
-            assert!(
-                check(&names, false, true).unwrap_err().contains("unexpected tensor"),
-                "{extra}"
-            );
-        }
-        // Exception columns: format v2 only, with their values, beside codes.
-        let w2 = &matrices[3];
-        let exceptions = [format!("{w2}.__w8_exc_cols"), format!("{w2}.__w8_exc_vals")];
-        let names = [full.clone(), exceptions.to_vec()].concat();
-        assert!(check(&names, false, true).is_ok());
-        assert!(check(&names, false, false).unwrap_err().contains(W8_FORMAT_EXCEPTIONS));
-        assert!(
-            check(&names[..names.len() - 1], false, true)
-                .unwrap_err()
-                .contains("need their values")
-        );
-        let orphan = [full[8..].to_vec(), exceptions.to_vec()].concat();
-        assert!(check(&orphan, true, true).unwrap_err().contains("need their values"));
-    }
-
-    #[test]
-    fn overlay_exceptions_read_columns_and_values() {
-        use safetensors::tensor::TensorView;
-        let columns: Vec<u8> = [3i32, 9].iter().flat_map(|c| c.to_le_bytes()).collect();
-        let values: Vec<u8> = [1.5f32, -2.0, 0.25, 8.0, 3.0, -0.5]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let bytes = safetensors::serialize(
-            [
-                (
-                    "m.__w8_exc_cols",
-                    TensorView::new(Dtype::I32, vec![2], &columns).unwrap(),
-                ),
-                (
-                    "m.__w8_exc_vals",
-                    TensorView::new(Dtype::F32, vec![3, 2], &values).unwrap(),
-                ),
-                (
-                    "f.__w8_exc_cols",
-                    TensorView::new(Dtype::F32, vec![2], &columns).unwrap(),
-                ),
-                (
-                    "f.__w8_exc_vals",
-                    TensorView::new(Dtype::F32, vec![3, 2], &values).unwrap(),
-                ),
-            ],
-            None,
-        )
-        .unwrap();
-        let tensors = SafeTensors::deserialize(&bytes).unwrap();
-        let (columns, values) = overlay_exceptions(&tensors, "m", 3).unwrap().unwrap();
-        assert_eq!(columns, [3, 9]);
-        assert_eq!(values, [1.5, -2.0, 0.25, 8.0, 3.0, -0.5]);
-        assert!(overlay_exceptions(&tensors, "absent", 3).unwrap().is_none());
-        assert!(overlay_exceptions(&tensors, "m", 2).is_err(), "values shape");
-        assert!(overlay_exceptions(&tensors, "f", 3).is_err(), "columns dtype");
-    }
-
-    /// One matrix imported from small v1 and v2 overlays: v2 carries its
-    /// exception columns into every weight the products read.
-    #[test]
-    fn overlay_matrices_import_codes_scales_and_exception_columns() {
-        use safetensors::tensor::TensorView;
-        let (output, input) = (4, 128);
-        let mut codes: Vec<i8> = (0..output * input).map(|i| (i % 11) as i8 - 5).collect();
-        for row in 0..output {
-            codes[row * input + 3] = 0;
-            codes[row * input + 70] = 0;
-        }
-        let f32_bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
-        let values: Vec<f32> = (0..output * 2).map(|i| 100.0 + i as f32).collect();
-        let overlay = |codes: &[i8], exceptions: bool| {
-            let mut tensors = vec![
-                (
-                    "m.__w8_codes",
-                    Dtype::I8,
-                    vec![output, input],
-                    codes.iter().map(|&c| c as u8).collect(),
-                ),
-                ("m.__w8_scales", Dtype::F32, vec![output, 2], f32_bytes(&[0.25; 8])),
-            ];
-            if exceptions {
-                let columns = [3i32, 70].iter().flat_map(|c| c.to_le_bytes()).collect();
-                tensors.push(("m.__w8_exc_cols", Dtype::I32, vec![2], columns));
-                tensors.push(("m.__w8_exc_vals", Dtype::F32, vec![output, 2], f32_bytes(&values)));
-            }
-            let views = tensors
-                .iter()
-                .map(|(name, dtype, shape, data)| (*name, TensorView::new(*dtype, shape.clone(), data).unwrap()));
-            safetensors::serialize(views, None).unwrap()
-        };
-        let import = |bytes: &[u8], name: &str, shape: (usize, usize), partial: bool| {
-            overlay_matrix(&SafeTensors::deserialize(bytes).unwrap(), name, shape, 64, partial)
-        };
-        let (v1, v2) = (overlay(&codes, false), overlay(&codes, true));
-        let plain = import(&v1, "m", (output, input), false).unwrap().unwrap();
-        assert!(plain.exception_columns().is_empty());
-        let exact = import(&v2, "m", (output, input), false).unwrap().unwrap();
-        assert_eq!(exact.exception_columns(), &[3, 70]);
-        let mut row = vec![0.0; input];
-        for r in 0..output {
-            exact.dequantize_row(r, &mut row);
-            assert_eq!((row[3], row[70]), (values[2 * r], values[2 * r + 1]));
-            assert_eq!(row[4], codes[r * input + 4] as f32 * 0.25);
-            plain.dequantize_row(r, &mut row);
-            assert_eq!((row[3], row[70]), (0.0, 0.0));
-        }
-        // Partial overlays may leave a matrix out; shapes and exceptions are checked.
-        assert!(import(&v1, "absent", (output, input), true).unwrap().is_none());
-        assert!(import(&v1, "absent", (output, input), false).is_err());
-        assert!(import(&v1, "m", (output, 2 * input), false).is_err());
-        codes[70] = 1;
-        let error = import(&overlay(&codes, true), "m", (output, input), false).unwrap_err();
-        assert!(format!("{error:#}").contains("exception columns of m"), "{error:#}");
-    }
-
-    #[test]
-    fn mixed_v2_overlay_loads_w8g64_and_w4g32_matrices() {
-        use safetensors::tensor::TensorView;
-        let (out_dim, in_dim) = (32, 64);
-        let w8_codes: Vec<u8> = (0..out_dim * in_dim).map(|i| ((i % 15) as i8 - 7) as u8).collect();
-        let w8_scales: Vec<u8> = vec![0.125f32; out_dim]
-            .into_iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let w4_qweight: Vec<u8> = vec![0xA3u8; out_dim * (in_dim / 2)];
-        let bf16_bytes = |v: f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
-        let w4_scales: Vec<u8> = (0..out_dim * (in_dim / 32)).flat_map(|_| bf16_bytes(0.25)).collect();
-        let w4_zeros: Vec<u8> = (0..out_dim * (in_dim / 32)).flat_map(|_| bf16_bytes(-1.0)).collect();
-        let bytes = safetensors::serialize(
-            [
-                (
-                    "layers.5.attention.wqkv.w8_codes",
-                    TensorView::new(Dtype::I8, vec![out_dim, in_dim], &w8_codes).unwrap(),
-                ),
-                (
-                    "layers.5.attention.wqkv.w8_scales",
-                    TensorView::new(Dtype::F32, vec![out_dim, 1], &w8_scales).unwrap(),
-                ),
-                (
-                    "layers.0.attention.wqkv.qweight",
-                    TensorView::new(Dtype::U8, vec![out_dim, in_dim / 2], &w4_qweight).unwrap(),
-                ),
-                (
-                    "layers.0.attention.wqkv.scales",
-                    TensorView::new(Dtype::BF16, vec![out_dim, in_dim / 32], &w4_scales).unwrap(),
-                ),
-                (
-                    "layers.0.attention.wqkv.zeros",
-                    TensorView::new(Dtype::BF16, vec![out_dim, in_dim / 32], &w4_zeros).unwrap(),
-                ),
-            ],
-            None,
-        )
-        .unwrap();
-        let st = SafeTensors::deserialize(&bytes).unwrap();
-        let q8 = overlay_w4g32_matrix(&st, "layers.5.attention.wqkv.weight", (out_dim, in_dim)).unwrap();
-        assert_eq!(q8.bits(), 8);
-        assert!(q8.fits_i16_panels());
-        let q4 = overlay_w4g32_matrix(&st, "layers.0.attention.wqkv.weight", (out_dim, in_dim)).unwrap();
-        assert_eq!(q4.bits(), 4);
-        assert!(q4.fits_i16_panels());
-        let mut row = vec![0.0f32; in_dim];
-        q4.dequantize_row(0, &mut row);
-        assert_eq!(row[0], 3.0 * 0.25 - 1.0);
-        assert_eq!(row[16], 10.0 * 0.25 - 1.0);
-    }
-}
-
-#[cfg(test)]
-mod glob_tests {
-    #[test]
-    fn glob_matches_names() {
-        use super::glob_match;
-        let name = "layers.3.feed_forward.w2.weight";
-        assert!(glob_match(name, name));
-        assert!(glob_match("layers.3.*", name));
-        assert!(glob_match("*.w2.weight", name));
-        assert!(glob_match("layers.*.feed_forward.*", name));
-        assert!(!glob_match("layers.30.*", name));
-        assert!(!glob_match("*.w13.weight", name));
-        assert!(!glob_match("layers.3", name));
-    }
-}
+mod tests;

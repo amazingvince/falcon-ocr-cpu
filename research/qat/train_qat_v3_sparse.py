@@ -197,7 +197,7 @@ def forward_sparse_hidden_and_feats(
             )
         else:
             kv_mode = 2 if i in wrapper.kv_q8_layers else 1
-            w_mode = 3 if i in wrapper.w8_layers else 1
+            w_mode = wrapper.weight_modes[i]
             h = tq._compiled_student_layer_split(
                 h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
                 cos_all, sin_all, prompt_len, prefill_mask, decode_mask,

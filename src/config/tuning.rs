@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefillBf16 {
+    /// Disable BF16 prefill attention and use FP32 attention tiles.
     Off,
+    /// Enable BF16 prefill attention on supported AVX512-BF16 hosts.
     #[default]
     Attention,
 }
@@ -50,6 +52,7 @@ pub enum PrefillSoftmax {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DraftKv {
+    /// Unquantized 32-bit floating-point draft-head KV cache.
     F32,
     /// Int8 with one scale per 64 values: a quarter of the bytes per draft
     /// step, acceptance within 0.5 point of FP32, and faster page totals
@@ -65,7 +68,7 @@ pub enum DraftKv {
 /// 16- and 8-bit bodies, `split_chunks` and `decode_fast_exp`, which change
 /// the rounding of split-cache decode attention, and `kv_q8_layers`, which
 /// selects Q8 storage for chosen layers' caches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Tuning {
     /// BF16 prefill attention of 8-bit models on AVX512-BF16 CPUs.
@@ -98,9 +101,11 @@ pub struct Tuning {
     /// to this many tokens before trying again (1, 2, 4, ... tokens); 0 tries
     /// at every token.
     pub draft_backoff: usize,
-    /// The draft head attends to at most this many newest verified
-    /// positions (0: all).
-    pub draft_window: usize,
+    /// Optional override for the draft head's verified-position window
+    /// (`None`: use the loaded head's metadata `draft_window` or `0` = all;
+    /// `Some(0)`: disable windowing; `Some(N)`: attend to at most the newest `N`
+    /// verified base positions).
+    pub draft_window: Option<usize>,
     /// Storage of the draft head's keys and values.
     pub draft_kv: DraftKv,
     /// The draft head stops when the product of its chain's probabilities
@@ -112,6 +117,14 @@ pub struct Tuning {
     /// the default: polynomial for 8-bit caches (and the rotated research
     /// caches) under `ExpMode::Fast` (fast mode), exact otherwise.
     pub decode_fast_exp: Option<bool>,
+    /// Minimum mean `L_top1 - L_top2` logit margin over the first 64 tokens of
+    /// an adaptive routed attempt (`0.0` or `None` disables early
+    /// `FinishReason::LowConfidence` reruns).
+    pub routed_margin_floor: Option<f32>,
+    /// Minimum count of low-margin (`L_top1 - L_top2 < 1.25`) digit tokens on
+    /// a `Mode::W4` tabular page before `--escalate` rereads it in `Mode::Fast`
+    /// (`0` or `None` disables full-page digit-margin probing).
+    pub strict_digits: Option<u32>,
 }
 impl Default for Tuning {
     /// The accepted configuration: for 8-bit bodies BF16 attention with the
@@ -129,10 +142,12 @@ impl Default for Tuning {
             phases: false,
             prefill_profile: false,
             draft_backoff: 0,
-            draft_window: 0,
+            draft_window: None,
             draft_kv: DraftKv::default(),
             draft_path_gate: false,
             decode_fast_exp: None,
+            routed_margin_floor: None,
+            strict_digits: None,
         }
     }
 }
@@ -142,7 +157,8 @@ impl Tuning {
     /// `prefill-softmax-fp32=online|static`, `split-chunks=1..4`,
     /// `phases=true|false`, `prefill-profile=true|false`, `draft-backoff=N`,
     /// `draft-window=N`, `draft-kv=f32|q8`, `draft-gate=token|path`,
-    /// `decode-exp=exact|fast`, `kv-layers=0,3`).
+    /// `decode-exp=exact|fast`, `routed-margin-floor=F`, `strict-digits=N`,
+    /// `kv-layers=0,3`).
     pub fn set(&mut self, pair: &str) -> Result<()> {
         let (key, value) = pair
             .split_once('=')
@@ -207,9 +223,11 @@ impl Tuning {
                     .with_context(|| format!("tuning knob draft-backoff: `{value}`"))?;
             }
             "draft-window" => {
-                self.draft_window = value
-                    .parse()
-                    .with_context(|| format!("tuning knob draft-window: `{value}`"))?;
+                self.draft_window = Some(
+                    value
+                        .parse()
+                        .with_context(|| format!("tuning knob draft-window: `{value}`"))?,
+                );
             }
             "draft-kv" => {
                 self.draft_kv = match value {
@@ -232,10 +250,26 @@ impl Tuning {
                     _ => bail!("tuning knob decode-exp: expected exact or fast, got `{value}`"),
                 }
             }
+            "routed-margin-floor" => {
+                let floor: f32 = value
+                    .parse()
+                    .with_context(|| format!("tuning knob routed-margin-floor: `{value}`"))?;
+                ensure!(
+                    floor.is_finite() && floor >= 0.0,
+                    "tuning knob routed-margin-floor: expected a finite non-negative float, got `{value}`"
+                );
+                self.routed_margin_floor = Some(floor);
+            }
+            "strict-digits" => {
+                let threshold: u32 = value
+                    .parse()
+                    .with_context(|| format!("tuning knob strict-digits: `{value}`"))?;
+                self.strict_digits = Some(threshold);
+            }
             _ => bail!(
                 "unknown tuning knob `{key}` (prefill-bf16, prefill-projections, prefill-softmax, \
                  prefill-softmax-fp32, split-chunks, phases, prefill-profile, draft-backoff, draft-window, draft-kv, \
-                 draft-gate, decode-exp, kv-layers)"
+                 draft-gate, decode-exp, routed-margin-floor, strict-digits, kv-layers)"
             ),
         }
         Ok(())
@@ -310,6 +344,7 @@ mod tests {
             kv_q8_layers: 1 << 13 | 1 << 14 | 1 << 16,
             body_bytes: 0,
             has_w8: false,
+            embedding_bytes: None,
         });
         for kv in [Kv::Q4Rot, Kv::Q16] {
             let mut tuning = Tuning::default();
@@ -344,10 +379,15 @@ mod tests {
             "draft-kv=f32",
             "draft-gate=path",
             "decode-exp=fast",
+            "routed-margin-floor=1.25",
+            "strict-digits=6",
             "kv-layers=0,3,31",
         ])
         .unwrap();
         assert_eq!(tuning.decode_fast_exp, Some(true));
+        assert_eq!(tuning.routed_margin_floor, Some(1.25));
+        assert_eq!(tuning.strict_digits, Some(6));
+        assert_eq!(Tuning::from_pairs(["strict-digits=0"]).unwrap().strict_digits, Some(0));
         assert_eq!(tuning.kv_q8_layers, 1 | 1 << 3 | 1 << 31);
         assert!(tuning.set("kv-layers=1,32").is_err());
         assert_eq!(Tuning::kv_layer_list(tuning.kv_q8_layers), "0,3,31");
@@ -357,7 +397,8 @@ mod tests {
         assert!(tuning.check_kv_layers(Kv::Q8, 32).is_err());
         assert!(tuning.check_kv_layers(Kv::Compact, 32).is_err());
         assert!(Tuning::default().check_kv_layers(Kv::Compact, 22).is_ok());
-        assert_eq!((tuning.draft_window, tuning.draft_kv), (256, DraftKv::F32));
+        assert_eq!((tuning.draft_window, tuning.draft_kv), (Some(256), DraftKv::F32));
+        assert_eq!(Tuning::from_pairs(["draft-window=0"]).unwrap().draft_window, Some(0));
         assert!(tuning.draft_path_gate);
         assert_eq!(tuning.prefill_bf16, PrefillBf16::Off);
         assert_eq!(tuning.prefill_projections, PrefillProjections::Fp32);
@@ -376,6 +417,8 @@ mod tests {
         assert_eq!(defaults.prefill_projections, PrefillProjections::I16);
         assert_eq!(defaults.prefill_softmax, PrefillSoftmax::Static);
         assert_eq!(defaults.prefill_softmax_fp32, None);
+        assert_eq!(defaults.draft_window, None);
+        assert_eq!(defaults.strict_digits, None);
         // A plan written before the FP32 knob reads as the default; one
         // written while the knob had a fixed default keeps its value.
         let older: Tuning = serde_json::from_str(r#"{"prefill_softmax":"online"}"#).unwrap();
@@ -401,6 +444,10 @@ mod tests {
             "kv-layers=32",
             "kv-layers=-1",
             "kv-layers=0k",
+            "routed-margin-floor=-0.5",
+            "routed-margin-floor=nan",
+            "strict-digits=-1",
+            "strict-digits=abc",
             "unknown=1",
             "phases",
         ] {

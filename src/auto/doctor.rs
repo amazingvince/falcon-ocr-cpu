@@ -17,12 +17,16 @@ use crate::config::{HeadMode, RunnerConfig};
 /// One file `doctor` looked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStatus {
+    /// Checked file path.
     pub path: PathBuf,
+    /// Whether `path` exists as a regular file.
     pub present: bool,
+    /// File length in bytes when `present` is true.
     pub bytes: Option<u64>,
 }
 
 impl FileStatus {
+    /// Inspect `path` on disk without opening or reading its contents.
     fn of(path: PathBuf) -> Self {
         let bytes = std::fs::metadata(&path).ok().filter(|m| m.is_file()).map(|m| m.len());
         Self {
@@ -36,24 +40,34 @@ impl FileStatus {
 /// The model and tokenizer files inspected by `doctor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Files {
+    /// Explicit `--model-file` path when requested.
     pub model_file: Option<FileStatus>,
     /// The kernel-ready FP32 file used by exact mode.
     pub packed_exact: FileStatus,
+    /// The kernel-ready INT16 file used by near-exact mode.
     pub packed_near_exact: FileStatus,
+    /// The kernel-ready INT8 GPTQ file used by fast mode.
     pub packed_fast: FileStatus,
+    /// The kernel-ready INT4 QAT file used by experimental w4 mode.
     #[serde(default = "missing_packed_w4")]
     pub packed_w4: FileStatus,
+    /// Upstream FP32 `model.safetensors` checkpoint.
     pub checkpoint: FileStatus,
+    /// Quantization overlay (`w8-gptq.safetensors` or explicit `--w8-artifact` / `--w4-artifact`).
     pub overlay: FileStatus,
+    /// `tokenizer.json` resolved for the active weights.
     pub tokenizer: FileStatus,
+    /// Published speculative draft head resolved for the active mode.
     #[serde(default = "missing_draft_head")]
     pub draft_head: FileStatus,
 }
 
+/// Default `serde` fallback when deserializing older reports without `packed_w4`.
 fn missing_packed_w4() -> FileStatus {
     FileStatus::of(PathBuf::from(Mode::W4.packed_file_name().unwrap_or_default()))
 }
 
+/// Default `serde` fallback when deserializing older reports without `draft_head`.
 fn missing_draft_head() -> FileStatus {
     FileStatus::of(PathBuf::from(DRAFT_HEAD_FILE))
 }
@@ -61,17 +75,22 @@ fn missing_draft_head() -> FileStatus {
 /// `doctor --load`: the model was loaded and its screened head built.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoadReport {
+    /// Wall-clock milliseconds spent loading weights and building the screened head.
     pub load_ms: f64,
+    /// Allocated byte size of the INT8 screened vocabulary head.
     pub screened_head_bytes: usize,
 }
 
 /// `doctor --probe`: memory read bandwidth and the decode floor it implies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProbeReport {
+    /// Buffer size streamed per pass in bytes.
     pub bytes: usize,
+    /// Worker threads used by the bandwidth probe.
     pub threads: usize,
     /// GB/s of each pass.
     pub gb_per_s: Vec<f64>,
+    /// Median read bandwidth across passes in GB/s.
     pub median_gb_per_s: f64,
     /// Milliseconds the plan's per-token weight and head bytes take at the
     /// median bandwidth: no decode step can be faster.
@@ -81,20 +100,24 @@ pub struct ProbeReport {
 /// What `doctor` reports.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Doctor {
+    /// Detected CPU topology and SIMD capabilities.
     pub host: HostInfo,
+    /// Status of candidate model, overlay, tokenizer, and draft-head files.
     pub files: Files,
     /// The plan for the request, when its weights were found.
     pub plan: Option<Resolved>,
     /// Why there is no plan, or what the plan could not read (an overlay
     /// whose header is unreadable: its exception columns are not counted).
     pub error: Option<String>,
+    /// Optional model-load timing report (`--load`).
     pub load: Option<LoadReport>,
+    /// Optional memory-bandwidth probe report (`--probe`).
     pub probe: Option<ProbeReport>,
 }
 
 /// What `auto` would do for `request` and `config` on this host, without
-/// reading tensors unless `load`; `probe` measures memory bandwidth (512 MB,
-/// five passes on the physical cores).
+/// reading tensors unless `load`; `probe` measures memory bandwidth (up to
+/// 512 MiB capped to a quarter of available RAM, five passes).
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
     config.validate()?;
     let host = HostInfo::detect().clone();
@@ -151,12 +174,21 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             })
         }
     };
-    let probe = probe.then(|| {
-        let bytes = 512 << 20;
-        let threads = host.physical_cores;
-        let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5);
+    let probe = if probe {
+        const MIN_PROBE_BYTES: u64 = 16 << 20;
+        const MAX_PROBE_BYTES: u64 = 512 << 20;
+        let bytes = crate::cpu::available_memory_bytes().map_or(MAX_PROBE_BYTES, |avail| {
+            (avail / 4).clamp(MIN_PROBE_BYTES, MAX_PROBE_BYTES)
+        }) as usize;
+        let threads = if config.threads == 0 {
+            host.physical_cores
+        } else {
+            host.physical_cores.min(config.threads)
+        }
+        .max(1);
+        let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5)?;
         let median_gb_per_s = crate::tune::median(&gb_per_s);
-        ProbeReport {
+        Some(ProbeReport {
             bytes,
             threads,
             decode_floor_ms: plan
@@ -164,8 +196,10 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 .map(|p| (p.bytes.weights_per_token + p.bytes.head_per_token) as f64 / (median_gb_per_s * 1e9) * 1e3),
             gb_per_s,
             median_gb_per_s,
-        }
-    });
+        })
+    } else {
+        None
+    };
     Ok(Doctor {
         host,
         files,

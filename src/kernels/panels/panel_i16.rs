@@ -51,6 +51,7 @@ pub(crate) enum Isa {
 impl Isa {
     /// Whether this CPU runs the kernel.
     pub(crate) fn available(self) -> bool {
+        /// Cached `(avx512vnni, avx2_and_fma)` host feature flags.
         static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
         let (vnni, avx2) = *FEATURES.get_or_init(|| {
             (
@@ -69,12 +70,17 @@ impl Isa {
 /// Packed weights: codes as INT16 pairs `[panel][k / 2][nr][2]` and scales
 /// `[panel][k / 64][nr]`, plus FP32 exception weights
 /// `[panel][columns][nr]`.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub(crate) struct Panels {
+    /// Columns per packed panel (`16` or `32`).
     nr: usize,
+    /// Interleaved INT16 weight code pairs (`[panel][k / 2][nr][2]`).
     codes: Vec<i16>,
+    /// Per-64-group FP32 weight scales (`[panel][k / 64][nr]`).
     scales: Vec<f32>,
+    /// Sorted ascending FP32 exception input column indices.
     columns: Vec<i32>,
+    /// Packed FP32 exception weights (`[panel][columns.len()][nr]`).
     values: Vec<f32>,
 }
 
@@ -121,58 +127,113 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
     let groups32 = k / 32;
     let groups64 = k / GROUP;
     assert_eq!(sz.len(), n * groups32);
-    const W10_QMAX: f32 = 1020.0;
     out.nr = NR;
     out.columns.clear();
     out.values.clear();
     out.codes.resize(n * k, 0);
     out.scales.resize(n * groups64, 0.0);
     let row_bytes = k / 2;
+    #[cfg(target_arch = "x86_64")]
+    let avx2_fma = Isa::Avx2.available();
     out.codes
         .par_chunks_mut(NR * k)
         .zip(out.scales.par_chunks_mut(NR * groups64))
         .enumerate()
         .for_each(|(panel, (dst, sdst))| {
-            let mut w = [0.0f32; GROUP];
-            for col in 0..NR {
-                let row = panel * NR + col;
-                let row_p = &packed[row * row_bytes..(row + 1) * row_bytes];
-                let row_sz = &sz[row * groups32..(row + 1) * groups32];
-                for g64 in 0..groups64 {
-                    for half in 0..2 {
-                        let g32 = g64 * 2 + half;
-                        let word = row_sz[g32];
-                        let scale = f32::from_bits((word & 0xFFFF) << 16);
-                        let zero = f32::from_bits(word & 0xFFFF_0000);
-                        let bytes = &row_p[g32 * 16..(g32 + 1) * 16];
-                        let dst_w = &mut w[half * 32..(half + 1) * 32];
-                        for j in 0..16 {
-                            let b = bytes[j];
-                            dst_w[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
-                            dst_w[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
-                        }
-                    }
-                    let mut absmax = 0.0f32;
-                    for &v in &w {
-                        assert!(v.is_finite(), "nonfinite W4G32 weight in INT16 panel pack");
-                        absmax = absmax.max(v.abs());
-                    }
-                    let scale64 = if absmax == 0.0 {
-                        0.0
-                    } else {
-                        (absmax / W10_QMAX).max(f32::from_bits(1))
-                    };
-                    sdst[g64 * NR + col] = scale64;
-                    let inv = if scale64 > 0.0 { 1.0 / scale64 } else { 0.0 };
-                    for p in 0..PAIRS {
-                        let kp = g64 * PAIRS + p;
-                        let off = kp * (2 * NR) + col * 2;
-                        dst[off] = (w[2 * p] * inv).round_ties_even().clamp(-W10_QMAX, W10_QMAX) as i16;
-                        dst[off + 1] = (w[2 * p + 1] * inv).round_ties_even().clamp(-W10_QMAX, W10_QMAX) as i16;
-                    }
+            #[cfg(target_arch = "x86_64")]
+            if avx2_fma {
+                // SAFETY: `Isa::Avx2.available()` verified `avx2` and `fma`.
+                unsafe {
+                    pack_u4g32_panel_avx2::<NR>(panel, groups32, groups64, row_bytes, packed, sz, dst, sdst);
+                }
+                return;
+            }
+            pack_u4g32_panel::<NR>(panel, groups32, groups64, row_bytes, packed, sz, dst, sdst);
+        });
+}
+
+/// Dequantize and repack one `NR`-column panel of `W4G32-Asym` weights into
+/// 10-bit (`[-1020, 1020]`) group-64 INT16 pairs and FP32 scales.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn pack_u4g32_panel<const NR: usize>(
+    panel: usize,
+    groups32: usize,
+    groups64: usize,
+    row_bytes: usize,
+    packed: &[u8],
+    sz: &[u32],
+    dst: &mut [i16],
+    sdst: &mut [f32],
+) {
+    /// Maximum 10-bit signed weight code magnitude (`64 * 32767 * 1020 < i32::MAX`).
+    const W10_QMAX: f32 = 1020.0;
+    let mut w = [0.0f32; GROUP];
+    let mut q64 = [0_i16; GROUP];
+    for col in 0..NR {
+        let row = panel * NR + col;
+        let row_p = &packed[row * row_bytes..(row + 1) * row_bytes];
+        let row_sz = &sz[row * groups32..(row + 1) * groups32];
+        for g64 in 0..groups64 {
+            for half in 0..2 {
+                let g32 = g64 * 2 + half;
+                let word = row_sz[g32];
+                let scale = f32::from_bits((word & 0xFFFF) << 16);
+                let zero = f32::from_bits(word & 0xFFFF_0000);
+                assert!(
+                    scale.is_finite() && zero.is_finite() && 15.0_f32.mul_add(scale, zero).is_finite(),
+                    "nonfinite W4G32 weight in INT16 panel pack"
+                );
+                let bytes = &row_p[g32 * 16..(g32 + 1) * 16];
+                let dst_w = &mut w[half * 32..(half + 1) * 32];
+                for j in 0..16 {
+                    let b = bytes[j];
+                    dst_w[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
+                    dst_w[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
                 }
             }
-        });
+            let mut absmax = 0.0f32;
+            for &v in &w {
+                absmax = absmax.max(v.abs());
+            }
+            let scale64 = if absmax == 0.0 {
+                0.0
+            } else {
+                (absmax / W10_QMAX).max(f32::from_bits(1))
+            };
+            sdst[g64 * NR + col] = scale64;
+            let inv = if scale64 > 0.0 { 1.0 / scale64 } else { 0.0 };
+            for (dst_q, &v) in q64.iter_mut().zip(&w) {
+                *dst_q = (v * inv).round_ties_even().clamp(-W10_QMAX, W10_QMAX) as i16;
+            }
+            for p in 0..PAIRS {
+                let kp = g64 * PAIRS + p;
+                let off = kp * (2 * NR) + col * 2;
+                dst[off] = q64[2 * p];
+                dst[off + 1] = q64[2 * p + 1];
+            }
+        }
+    }
+}
+
+/// [`pack_u4g32_panel`] compiled with AVX2 and FMA enabled.
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn pack_u4g32_panel_avx2<const NR: usize>(
+    panel: usize,
+    groups32: usize,
+    groups64: usize,
+    row_bytes: usize,
+    packed: &[u8],
+    sz: &[u32],
+    dst: &mut [i16],
+    sdst: &mut [f32],
+) {
+    pack_u4g32_panel::<NR>(panel, groups32, groups64, row_bytes, packed, sz, dst, sdst);
 }
 
 /// Pack FP32 exception weights from `[n][columns]` into
@@ -218,7 +279,9 @@ pub(crate) fn gemm<const NR: usize>(
 
 /// The packed panels and the kernel that multiplies them.
 struct I16Panels<'a, const NR: usize> {
+    /// Packed INT16 weight panels and optional exception columns.
     panels: &'a Panels,
+    /// Selected integer dot-product ISA (`Vnni`, `Avx2`, or `Scalar`).
     isa: Isa,
 }
 

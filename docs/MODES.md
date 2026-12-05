@@ -791,6 +791,44 @@ number "6-7" where the whole pages read "could" and "6".
 [DEVELOPMENT.md](DEVELOPMENT.md) describes how to compare cropped and whole
 pages on a book before choosing this option.
 
+### Adaptive routing and pipeline (experimental)
+
+`run --max-dimension adaptive` (`RoutePolicy::Adaptive`) and the shorthand
+`run --adaptive` (which also enables `--crop-margins=24`, `--pipeline` and
+`--batch-size auto`; pass `--no-crop-margins` to keep full margins) select an
+experimental 4-tier `{768, 1024, 1280, 1536}` router paired (in `--mode w4`, or
+when `--prune-patches` is explicitly set) with per-page
+[`safe`/`scan-safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
+
+- **Bezel-peeling & crop-first scale awareness:** when margin cropping is
+  active, dark scanner bezels (`<= 12%` per side, `mean_luma < 85`) and blank
+  margins are trimmed on the `1536`-capped page before downscaling to the
+  chosen tier so wide borders do not consume the target pixel budget. If
+  downscaling a narrow cropped strip would shrink its shorter side below 16
+  pixels, the tier is promoted automatically so patch alignment never fails.
+- **Early routed loop abort, structural/optical safety net & gutter rescue:**
+  adaptive attempts carrying a dense `1536` fallback use a 128-token
+  exact-cycle repetition window (periods `<= 64`) plus unclosed-table and
+  optical premature-`Eos` checks uniformly across single-page, pipelined,
+  cohort and batched runs, retrying at `1536` dense (and 3-zone multi-column
+  gutter tiling when needed) without blocking remaining batch slots. Under
+  `run --adaptive --escalate`, queued pages escalate in two auto-batched phases
+  (`Mode::Fast` -> `Mode::NearExact`) after the primary `w4` pass.
+- **Experimental provenance:** in `--mode w4`, `route_adaptive` evaluates the
+  832-page QAT-disjoint regret GBDT (`src/router/trees_w4.json`) with optical
+  slide/table/math/dark-background guards (keeping sparse slides unpruned and
+  leaving stock `exact`/`near-exact`/`fast` modes on contiguous 2D grids unless
+  `--prune-patches` is passed); see
+  [Adaptive Pipeline Results](../research/adaptive-pipeline/RESULTS.md) for
+  V4 -> V5 -> V5.2 development benchmarks (on all 118 `english-gate-118` pages
+  at `8,192` token cap, `w4 --adaptive` reached `13.53%` raw / `12.99%`
+  normalized CER at `1,283.8 p/h` and `2,853` mean input tokens vs `13.89%` /
+  `13.46%` at `368.1 p/h` and `6,807` tokens for uncropped `1536` `near-exact`,
+  which scores `13.36%` unmasked / `12.58%` figure-masked on `check_heldout.py`'s
+  117-EOS `4,096`-cap gate; `--backend avx2` reached `1,004.2 p/h`, `-21.8%` vs
+  AVX-512 `--adaptive`; and the 150-page `v5_holdout_150` holdout reached
+  `20.40%` / `18.61%` `--escalate` vs `near-exact`'s `22.65%`).
+
 ## Experimental 4-bit QAT mode
 
 `--mode w4` (`w4-body-kv-q4r`) is an experimental quantization-aware-trained
@@ -803,8 +841,9 @@ pages on a book before choosing this option.
   `sinks`. The published standalone packed file
   `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`323 MB`, `322,564,128` bytes,
   `falcon-ocr-kernel-w4-v1`) stores `tok_embeddings.weight` and `output.weight`
-  in `BF16` (widened losslessly to FP32 at load, building the INT8 head screen
-  lazily on demand), stamps `w4_artifact_sha256`, and records
+  in zero-copy `BF16` (mapped directly without widening to FP32, building the
+  INT8 head screen lazily in parallel on demand), stamps `w4_artifact_sha256`,
+  and records
   `kv_q8_layers = "13,14,16"`. Round-to-nearest 4-bit quantization is refused
   (`--allow-rtn` is an error under `--mode w4`); `w4` requires either
   `falcon-ocr-v1.5-int4-qat-g32.safetensors` or the hidden research
@@ -875,28 +914,29 @@ loop rate.
 
 ## Blank-patch pruning (experimental)
 
-`run --prune-patches safe|aggressive` (`GenerationOptions::prune_patches`, off
-by default) drops uniform light-background 16 × 16 image patches after the
-second resize while preserving each surviving patch's exact 2D spatial RoPE
-`[h, w]` coordinates (`preprocess::prepare_resized_rgb_pruned`). Like
-`--crop-margins` and `--max-dimension auto`, it **changes model input and
-output**, is refused for tensor traces and teacher scoring, and records
-`pruned_patches` on each `OcrResult` (`null` when disabled, `0` when the page
-has a dark background `bg < 160` or every patch carries ink, and the dropped
-patch count otherwise) plus `prune_patches` in `--resume` option checks.
+`run --prune-patches safe|scan-safe|aggressive`
+(`GenerationOptions::prune_patches`, off by default) drops uniform
+light-background or flat-scan 16 × 16 image patches after the second resize
+while preserving each surviving patch's exact 2D spatial RoPE `[h, w]`
+coordinates (`preprocess::prepare_resized_rgb_pruned`). Like `--crop-margins`
+and `--max-dimension auto`, it **changes model input and output**, is refused
+for tensor traces and teacher scoring, and records `pruned_patches` on each
+`OcrResult` (`null` when disabled, `0` when the page has a dark background or
+every patch carries ink, and the dropped patch count otherwise) plus
+`prune_patches` in `--resume` option checks.
 
-Using the 256-bin BT.601 luma histogram's 90th percentile `bg` (`bg >= 160`),
-a patch is marked as ink when `min_luma <= bg - 24` or
-`max_luma - min_luma >= 24`:
-
-- `safe` keeps a 1-patch Chebyshev halo around every ink patch plus a regular
-  `stride = 4` spatial anchor grid (~25% fewer image patches on typical book
-  pages). Note that edge blank patches outside the halo and off the stride-4
-  anchor grid can be pruned as well as interior blank regions.
+- `safe` (`bg = p90 >= 160`, ink when `min_luma <= bg - 24` or
+  `max_luma - min_luma >= 24`) keeps a 1-patch Chebyshev halo around every ink
+  patch plus a regular `stride = 4` spatial anchor grid (~25% fewer image
+  patches on typical book pages).
+- `scan-safe` (`p50 >= 85`, `2 × 2` box-summed luminance and opponent-chroma
+  `R - G` / `B - G` gradients plus IQR spread bounds) prunes noisy gray or
+  tinted scan margins while keeping a 1-patch halo and `stride = 4` spatial
+  anchors over text and colored table cells.
 - `aggressive` keeps ink patches with zero halo plus a `stride = 3` spatial
   anchor grid (~42% fewer patches); stock unpruned checkpoints degrade
-  substantially under `aggressive`, so pair `aggressive` only with sparse-QAT
-  weights (`research/qat/train_qat_v3_sparse.py`).
+  substantially under interior patch pruning, so pair pruning only with
+  sparse-QAT weights (`research/qat/`).
 
 ## Loops and the repetition stop
 
@@ -1009,9 +1049,9 @@ INT16 means scaled integer codes, not FP16 or BF16. GPTQ INT8 describes
 this runner's group-64 quantizer, not a GGUF encoding. The `exact`,
 `near-exact` and `fast` files retain FP32 embeddings, vocabulary head, norms,
 projector and sinks, plus the precomputed INT8 head screen and its bounds; the
-`w4` file stores `BF16` embeddings and vocabulary head (widened to FP32 at load,
-with the INT8 head screen built on demand) alongside FP32 norms, projector and
-sinks. These are runner-specific model files, not
+published `323 MB` `w4` file stores zero-copy `BF16` embeddings and vocabulary
+head (`kv_q8_layers = "13,14,16"`) and rebuilds its exact INT8 head screen in
+parallel on demand (~8 ms). These are runner-specific model files, not
 Transformers checkpoints.
 
 FP32 body tensors use `falcon-ocr-kernel-fp32-v1`, with `weight_bits=32`
@@ -1089,10 +1129,11 @@ blocks are nearly Gaussian except the temporal key halves of late layers.
 None of the three uses holds up: `q8r` would gain fast mode a few percent of
 KL at no measurable decode cost; on near-exact's weights `q8r` decodes 21%
 faster per token (7% with the draft head), but an 8-bit cache, rotated or
-not, flips 18 times where `q16` flips once; and `q4r` (whose 4-bit codes
-unpack via 512-bit vector shifts in `load32_wide` on AVX-512 and byte-nibble
-unpack to the 8-bit loads on 8-lane paths) was 15% slower per token than `q8`
-in the 7700X run and multiplies fast mode's flips by 5 and its KL by 30
+not, flips 18 times where `q16` flips once; and `q4r` (whose 4-bit codes now
+unpack via 512-bit vector shifts in `load64_wide`/`load32_wide` on AVX-512 and
+`Simd::load_i4_32` on AVX2 and NEON, whereas the earlier 7700X run unpacked
+bytes to 8-bit loads on 8-lane paths) was 15% slower per token than `q8`
+in that 7700X run and multiplies fast mode's flips by 5 and its KL by 30
 ([PERFORMANCE.md](PERFORMANCE.md#kv-caches-and-exception-columns) has the
 timing). The profiles stay for research.
 

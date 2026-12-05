@@ -50,11 +50,13 @@ mod tune;
 
 pub use auto::{HostInfo, Mode, Resolved};
 pub use config::{
-    Backend, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode, MaxDimension,
-    ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning, WeightLayout,
+    Backend, BatchSize, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode,
+    MaxDimension, ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning,
+    WeightLayout,
 };
-pub use model::{Model, WeightsSource};
-pub use runner::{FinishReason, OcrResult, Pipeline, Runner, Timings};
+pub use model::{Model, PACKED_FORMAT, PACKED_FORMAT_W4, WeightsSource};
+pub use router::RoutePolicy;
+pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Runner, Timings};
 pub use tune::TuneReport;
 
 /// Weight and KV-cache storage profiles and integer codecs.

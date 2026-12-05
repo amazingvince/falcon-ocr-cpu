@@ -1,9 +1,6 @@
 //! Decode attention over the split cache: record stores, the per-group
 //! kernels and their `#[target_feature]` entries.
-use super::{
-    MAX_ROWS, SPATIAL, TEMPORAL, TILE, VALUE,
-    codec::{bf16_f32, nibble},
-};
+use super::{MAX_ROWS, SPATIAL, TEMPORAL, TILE, VALUE, codec::bf16_f32};
 
 /// Safe softmax shift when an entire block's non-NaN scores are `-inf`:
 /// subtracting `0.0` leaves `-inf` as `-inf` (`exp(-inf) = 0`) and `NaN` as
@@ -33,9 +30,13 @@ pub(super) trait PairKernel {
 
 /// [`pair_rows`] over several query rows of one (group, chunk).
 pub(super) struct RowsKernel<'a, 'b> {
+    /// Per-row decode spans sharing `group`, `prefix_len`, and `tail_base`.
     pub(super) spans: &'a [Span<'b>],
+    /// Per-row online-softmax partial accumulators written in place.
     pub(super) parts: &'a mut [Partial],
+    /// Whether to use the polynomial softmax exponential on x86_64.
     pub(super) fast_exp: bool,
+    /// Whether to dispatch the 16-lane AVX-512F + VL row kernel.
     pub(super) wide: bool,
 }
 impl PairKernel for RowsKernel<'_, '_> {
@@ -66,9 +67,13 @@ impl PairKernel for RowsKernel<'_, '_> {
 /// [`pair_tree_tail_entry`] for the remaining non-shared tail tile(s) of
 /// several tree-verification query rows of one (group, chunk).
 pub(super) struct TreeTailKernel<'a, 'b> {
+    /// Per-row tree-tail continuation spans and ancestor maps.
     pub(super) trees: &'a [TreeTailSpan<'b>],
+    /// Per-row online-softmax partial accumulators updated in place.
     pub(super) parts: &'a mut [Partial],
+    /// Whether to use the polynomial softmax exponential on x86_64.
     pub(super) fast_exp: bool,
+    /// Whether to dispatch the 16-lane AVX-512F + VL tree-tail kernel.
     pub(super) wide: bool,
 }
 impl PairKernel for TreeTailKernel<'_, '_> {
@@ -87,8 +92,11 @@ impl PairKernel for TreeTailKernel<'_, '_> {
 /// Unnormalized online-softmax state of both heads of one group over a span.
 #[derive(Clone, Copy)]
 pub(super) struct Partial {
+    /// Unnormalized 64-wide weighted value sum for each of the two GQA heads.
     pub(super) out: [[f32; 64]; 2],
+    /// Running maximum score for each of the two GQA heads.
     pub(super) max: [f32; 2],
+    /// Running softmax denominator for each of the two GQA heads.
     pub(super) denominator: [f32; 2],
 }
 impl Partial {
@@ -104,13 +112,19 @@ impl Partial {
 /// (prefix records below `prefix_len`, tail records after) against the
 /// queries of its two heads.
 pub(super) struct Span<'a> {
+    /// Number of sealed prefix positions per group.
     pub(super) prefix_len: usize,
+    /// Zero-based KV group index.
     pub(super) group: usize,
     /// First tail record of the group.
     pub(super) tail_base: usize,
+    /// Inclusive starting logical KV position of this chunk.
     pub(super) start: usize,
+    /// Exclusive ending logical KV position of this chunk.
     pub(super) end: usize,
+    /// 64-element query slice for head `2 * group`.
     pub(super) q0: &'a [f32],
+    /// 64-element query slice for head `2 * group + 1`.
     pub(super) q1: &'a [f32],
 }
 
@@ -119,23 +133,31 @@ pub(super) struct Span<'a> {
 /// physical KV position `logical`; logical positions `>= base` read
 /// `base + ancestors[logical - base]`.
 pub(super) struct TreeTailSpan<'a> {
+    /// Logical position range and GQA query pair.
     pub(super) span: Span<'a>,
+    /// First physical KV position belonging to the speculative tree.
     pub(super) base: usize,
+    /// Ancestor offsets relative to `base` in ascending order.
     pub(super) ancestors: [u8; MAX_ROWS],
 }
 
 /// Offsets of the key halves and the value inside a record.
 #[derive(Clone, Copy)]
 struct Layout {
+    /// Element offset of the 32-wide shared temporal key half.
     pub(super) temporal: usize,
+    /// Element offsets of the two 32-wide spatial key halves.
     pub(super) spatial: [usize; 2],
+    /// Element offset of the 64-wide shared value vector.
     pub(super) value: usize,
 }
+/// Element offsets within a 160-element sealed prefix record.
 const PREFIX: Layout = Layout {
     temporal: TEMPORAL,
     spatial: SPATIAL,
     value: VALUE,
 };
+/// Element offsets within a 128-element generated tail record.
 const TAIL: Layout = Layout {
     temporal: 0,
     spatial: [32, 32],
@@ -178,6 +200,41 @@ pub(super) trait RecordStore {
     /// `offset..offset + 32` must be in bounds of the store.
     #[cfg(target_arch = "x86_64")]
     unsafe fn load32_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 2];
+
+    /// Sixty-four consecutive decoded `f32` values from `record` starting at
+    /// `offset` as four AVX-512 vectors.
+    ///
+    /// # Safety
+    /// The calling function must enable `avx2` and `avx512f`, and `record` and
+    /// `offset..offset + 64` must be in bounds of the store.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load64_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 4] {
+        // SAFETY: `avx2` and `avx512f` are enabled and `offset..offset + 64` fits `record`.
+        unsafe {
+            let [a0, a1] = self.load32_wide(record, offset);
+            let [a2, a3] = self.load32_wide(record, offset + 32);
+            [a0, a1, a2, a3]
+        }
+    }
+
+    /// Thirty-two decoded `f32` values at `offset` from each of two records
+    /// (`rec0`, `rec1`), as two pairs of AVX-512 vectors.
+    ///
+    /// # Safety
+    /// The calling function must enable `avx2` and `avx512f`, and `rec0`,
+    /// `rec1`, and `offset..offset + 32` must be in bounds of the store.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load32_pair_wide(
+        &self,
+        rec0: usize,
+        rec1: usize,
+        offset: usize,
+    ) -> ([std::arch::x86_64::__m512; 2], [std::arch::x86_64::__m512; 2]) {
+        // SAFETY: `avx2` and `avx512f` are enabled and `offset..offset + 32` fits both `rec0` and `rec1`.
+        unsafe { (self.load32_wide(rec0, offset), self.load32_wide(rec1, offset)) }
+    }
 }
 
 /// Uncompressed FP32 split-cache record store of width `W`.
@@ -205,6 +262,22 @@ impl<const W: usize> RecordStore for F32Rec<'_, W> {
         unsafe {
             let p = self.0.as_ptr().add(record * W + offset);
             [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))]
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load64_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 4] {
+        use std::arch::x86_64::*;
+        debug_assert!((record + 1) * W <= self.0.len() && offset + 64 <= W);
+        // SAFETY: `avx512f` is enabled and `record * W + offset + 64 <= self.0.len()`.
+        unsafe {
+            let p = self.0.as_ptr().add(record * W + offset);
+            [
+                _mm512_loadu_ps(p),
+                _mm512_loadu_ps(p.add(16)),
+                _mm512_loadu_ps(p.add(32)),
+                _mm512_loadu_ps(p.add(48)),
+            ]
         }
     }
 }
@@ -270,12 +343,69 @@ macro_rules! scaled_records {
                     ]
                 }
             }
+
+            #[cfg(target_arch = "x86_64")]
+            #[inline(always)]
+            unsafe fn load64_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 4] {
+                use crate::simd::QCode;
+                use std::arch::x86_64::*;
+                let at = record * W + offset;
+                debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= self.codes.len() && offset + 64 <= W);
+                // SAFETY: `avx512f` is enabled, `at + 64 <= self.codes.len()`, and
+                // `at / 32 + 1 < self.scales.len()`.
+                unsafe {
+                    let block = at / 32;
+                    let s0 = _mm512_set1_ps(bf16_f32(*self.scales.get_unchecked(block)));
+                    let s1 = _mm512_set1_ps(bf16_f32(*self.scales.get_unchecked(block + 1)));
+                    let codes = self.codes.as_ptr().add(at);
+                    [
+                        _mm512_mul_ps(<$code_ty as QCode>::load16_avx512(codes), s0),
+                        _mm512_mul_ps(<$code_ty as QCode>::load16_avx512(codes.add(16)), s0),
+                        _mm512_mul_ps(<$code_ty as QCode>::load16_avx512(codes.add(32)), s1),
+                        _mm512_mul_ps(<$code_ty as QCode>::load16_avx512(codes.add(48)), s1),
+                    ]
+                }
+            }
         }
     };
 }
 
 scaled_records!(Q8Rec, load_i8, i8);
 scaled_records!(Q16Rec, load_i16, i16);
+
+/// Unpacks 32 packed nibble bytes (`64` signed 4-bit codes, low nibble first)
+/// into four 16-lane AVX-512 `f32` vectors, multiplying the low 32 lanes by
+/// `scale0` and the high 32 lanes by `scale1`.
+///
+/// # Safety
+/// The calling function must enable `avx2` and `avx512f`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn unpack_q4x64_avx512(
+    raw: std::arch::x86_64::__m256i,
+    scale0: f32,
+    scale1: f32,
+) -> [std::arch::x86_64::__m512; 4] {
+    use std::arch::x86_64::*;
+    // SAFETY: register-only `avx2` and `avx512f` nibble unpacking and conversion.
+    unsafe {
+        let hi_mask = _mm256_set1_epi8(0xF0_u8 as i8);
+        let evens = _mm256_and_si256(_mm256_slli_epi16(raw, 4), hi_mask);
+        let odds = _mm256_and_si256(raw, hi_mask);
+        let lo = _mm256_unpacklo_epi8(evens, odds);
+        let hi = _mm256_unpackhi_epi8(evens, odds);
+        let s0 = _mm512_set1_ps(scale0);
+        let s1 = _mm512_set1_ps(scale1);
+        let cvt =
+            |v: __m128i, s: __m512| _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_cvtepi8_epi32(v), 4)), s);
+        [
+            cvt(_mm256_castsi256_si128(lo), s0),
+            cvt(_mm256_castsi256_si128(hi), s0),
+            cvt(_mm256_extracti128_si256::<1>(lo), s1),
+            cvt(_mm256_extracti128_si256::<1>(hi), s1),
+        ]
+    }
+}
 
 /// Symmetric 4-bit nibble-packed split-cache record store of width `W` with BF16 block scales.
 pub(super) struct Q4Rec<'a, const W: usize> {
@@ -292,10 +422,8 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
         // SAFETY: `at / 2 + 4 <= self.codes.len()`, `at / 32 < self.scales.len()`,
         // and `S` is enabled by the caller.
         unsafe {
-            let bytes = self.codes.as_ptr().add(at / 2).cast::<[u8; 4]>().read_unaligned();
-            let codes: [i8; 8] = std::array::from_fn(|i| nibble(bytes[i / 2], i % 2));
             S::mul(
-                S::load_i8(codes.as_ptr()),
+                S::load_i4_8(self.codes.as_ptr().add(at / 2)),
                 S::splat(bf16_f32(*self.scales.get_unchecked(at / 32))),
             )
         }
@@ -307,19 +435,8 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
         // SAFETY: `at / 2 + 16 <= self.codes.len()`, `at / 32 < self.scales.len()`,
         // and `S` is enabled by the caller.
         unsafe {
-            let bytes = self.codes.as_ptr().add(at / 2).cast::<[u8; 16]>().read_unaligned();
-            let mut codes = [0_i8; 32];
-            for (i, code) in codes.iter_mut().enumerate() {
-                *code = nibble(bytes[i / 2], i % 2);
-            }
-            let scale = S::splat(bf16_f32(*self.scales.get_unchecked(at / 32)));
-            let codes = codes.as_ptr();
-            [
-                S::mul(S::load_i8(codes), scale),
-                S::mul(S::load_i8(codes.add(8)), scale),
-                S::mul(S::load_i8(codes.add(16)), scale),
-                S::mul(S::load_i8(codes.add(24)), scale),
-            ]
+            let scale = bf16_f32(*self.scales.get_unchecked(at / 32));
+            S::load_i4_32(self.codes.as_ptr().add(at / 2), scale)
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -341,6 +458,54 @@ impl<const W: usize> RecordStore for Q4Rec<'_, W> {
             let c1 = _mm512_cvtepi32_ps(_mm512_srai_epi32(_mm512_cvtepi8_epi32(hi16), 4));
             let scale = _mm512_set1_ps(bf16_f32(*self.scales.get_unchecked(at / 32)));
             [_mm512_mul_ps(c0, scale), _mm512_mul_ps(c1, scale)]
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load64_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 4] {
+        use std::arch::x86_64::*;
+        let at = record * W + offset;
+        debug_assert!(at.is_multiple_of(32) && (record + 1) * W <= 2 * self.codes.len() && offset + 64 <= W);
+        // SAFETY: `avx2` and `avx512f` are enabled, `at / 2 + 32 <= self.codes.len()`,
+        // and `at / 32 + 1 < self.scales.len()`.
+        unsafe {
+            let raw = _mm256_loadu_si256(self.codes.as_ptr().add(at / 2).cast());
+            let block = at / 32;
+            unpack_q4x64_avx512(
+                raw,
+                bf16_f32(*self.scales.get_unchecked(block)),
+                bf16_f32(*self.scales.get_unchecked(block + 1)),
+            )
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load32_pair_wide(
+        &self,
+        rec0: usize,
+        rec1: usize,
+        offset: usize,
+    ) -> ([std::arch::x86_64::__m512; 2], [std::arch::x86_64::__m512; 2]) {
+        use std::arch::x86_64::*;
+        let at0 = rec0 * W + offset;
+        let at1 = rec1 * W + offset;
+        debug_assert!(
+            at0.is_multiple_of(32)
+                && at1.is_multiple_of(32)
+                && (rec0 + 1) * W <= 2 * self.codes.len()
+                && (rec1 + 1) * W <= 2 * self.codes.len()
+        );
+        // SAFETY: `avx2` and `avx512f` are enabled, `at0 / 2 + 16` and `at1 / 2 + 16`
+        // fit `self.codes`, and both block scales fit `self.scales`.
+        unsafe {
+            let raw0 = _mm_loadu_si128(self.codes.as_ptr().add(at0 / 2).cast());
+            let raw1 = _mm_loadu_si128(self.codes.as_ptr().add(at1 / 2).cast());
+            let [a0, a1, b0, b1] = unpack_q4x64_avx512(
+                _mm256_set_m128i(raw1, raw0),
+                bf16_f32(*self.scales.get_unchecked(at0 / 32)),
+                bf16_f32(*self.scales.get_unchecked(at1 / 32)),
+            );
+            ([a0, a1], [b0, b1])
         }
     }
 }
@@ -572,8 +737,8 @@ unsafe fn store_vec64_wide(dst: &mut [f32; 64], v: &[std::arch::x86_64::__m512; 
 /// Loads all 64 value elements of `key` as two pairs of AVX-512 vectors.
 ///
 /// # Safety
-/// `avx512f` must be enabled, and `key` must fit `store` (`< prefix_len`) or
-/// `tail` (`>= prefix_len`).
+/// `avx2` and `avx512f` must be enabled, and `key` must fit `store`
+/// (`< prefix_len`) or `tail` (`>= prefix_len`).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
@@ -583,21 +748,13 @@ unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
     prefix_len: usize,
     tail_base: usize,
     key: usize,
-) -> ([std::arch::x86_64::__m512; 2], [std::arch::x86_64::__m512; 2]) {
-    // SAFETY: `avx512f` is enabled and `key` maps to an in-bounds prefix or tail record.
+) -> [std::arch::x86_64::__m512; 4] {
+    // SAFETY: `avx2` and `avx512f` are enabled and `key` maps to an in-bounds prefix or tail record.
     unsafe {
         if key < prefix_len {
-            let rec = first_record + key;
-            (
-                store.load32_wide(rec, PREFIX.value),
-                store.load32_wide(rec, PREFIX.value + 32),
-            )
+            store.load64_wide(first_record + key, PREFIX.value)
         } else {
-            let rec = tail_base + (key - prefix_len);
-            (
-                tail.load32_wide(rec, TAIL.value),
-                tail.load32_wide(rec, TAIL.value + 32),
-            )
+            tail.load64_wide(tail_base + (key - prefix_len), TAIL.value)
         }
     }
 }
@@ -611,8 +768,7 @@ unsafe fn load_value_wide<R: RecordStore, T: RecordStore>(
 unsafe fn pv2_wide(
     o0: &mut [std::arch::x86_64::__m512; 4],
     o1: &mut [std::arch::x86_64::__m512; 4],
-    [v0, v1]: [std::arch::x86_64::__m512; 2],
-    [v2, v3]: [std::arch::x86_64::__m512; 2],
+    v: [std::arch::x86_64::__m512; 4],
     p0: f32,
     p1: f32,
 ) {
@@ -621,7 +777,7 @@ unsafe fn pv2_wide(
     unsafe {
         let f0 = _mm512_set1_ps(p0);
         let f1 = _mm512_set1_ps(p1);
-        for (c, val) in [v0, v1, v2, v3].into_iter().enumerate() {
+        for (c, val) in v.into_iter().enumerate() {
             o0[c] = _mm512_fmadd_ps(f0, val, o0[c]);
             o1[c] = _mm512_fmadd_ps(f1, val, o1[c]);
         }
@@ -665,12 +821,19 @@ unsafe fn qk2_wide<R: RecordStore>(
     // SAFETY: `avx2` + `avx512f` are enabled and `record` is in bounds of `store`.
     unsafe {
         let zero = _mm512_setzero_ps();
-        let [t0, t1] = store.load32_wide(record, layout.temporal);
+        let ([t0, t1], [s0_0, s0_1]) = if layout.spatial[0] == layout.temporal + 32 {
+            let [t0, t1, s0_0, s0_1] = store.load64_wide(record, layout.temporal);
+            ([t0, t1], [s0_0, s0_1])
+        } else {
+            (
+                store.load32_wide(record, layout.temporal),
+                store.load32_wide(record, layout.spatial[0]),
+            )
+        };
         let mut a0 = _mm512_fmadd_ps(q0[0], t0, zero);
         let mut a1 = _mm512_fmadd_ps(q0[1], t1, zero);
         let mut b0 = _mm512_fmadd_ps(q1[0], t0, zero);
         let mut b1 = _mm512_fmadd_ps(q1[1], t1, zero);
-        let [s0_0, s0_1] = store.load32_wide(record, layout.spatial[0]);
         let [s1_0, s1_1] = if layout.spatial[1] == layout.spatial[0] {
             [s0_0, s0_1]
         } else {
@@ -783,9 +946,8 @@ unsafe fn pair_wide_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: b
                     let (p0, p1) = (logits[0][j], logits[1][j]);
                     denominator[0] += p0;
                     denominator[1] += p1;
-                    let v01 = store.load32_wide(base + j, PREFIX.value);
-                    let v23 = store.load32_wide(base + j, PREFIX.value + 32);
-                    pv2_wide(&mut o0, &mut o1, v01, v23, p0, p1);
+                    let v = store.load64_wide(base + j, PREFIX.value);
+                    pv2_wide(&mut o0, &mut o1, v, p0, p1);
                 }
             } else {
                 for j in 0..len {
@@ -793,8 +955,8 @@ unsafe fn pair_wide_mapped<S: Isa, R: RecordStore, T: RecordStore, const CONT: b
                     let (p0, p1) = (logits[0][j], logits[1][j]);
                     denominator[0] += p0;
                     denominator[1] += p1;
-                    let (v01, v23) = load_value_wide(store, tail, first_record, span.prefix_len, span.tail_base, key);
-                    pv2_wide(&mut o0, &mut o1, v01, v23, p0, p1);
+                    let v = load_value_wide(store, tail, first_record, span.prefix_len, span.tail_base, key);
+                    pv2_wide(&mut o0, &mut o1, v, p0, p1);
                 }
             }
             max = new_max;
@@ -910,6 +1072,7 @@ const SUB: usize = 32;
 /// heads' spatial halves.
 pub(super) const KEY_ROW: usize = 96;
 
+/// Offset and 8-float store stride of sub-tile key slot `j` in `sub_buf`.
 #[inline(always)]
 fn key_slot<const WIDE: bool>(j: usize) -> (usize, usize) {
     #[cfg(target_arch = "x86_64")]
@@ -919,27 +1082,24 @@ fn key_slot<const WIDE: bool>(j: usize) -> (usize, usize) {
     (j * KEY_ROW, 8)
 }
 
-/// Interleaves one 32-element key block of `rec0` and `rec1` into the paired
-/// AVX-512 sub-tile buffer at `dst + 16 * chunk_base`.
+/// Interleaves two 32-float blocks (`a0..a1` from `rec0`, `b0..b1` from `rec1`)
+/// into the paired AVX-512 sub-tile key layout starting at `dst + 16 * chunk_base`.
 ///
 /// # Safety
-/// `avx512f` must be enabled, `rec0`/`rec1` and `offset..offset + 32` must fit
-/// `store`, and `dst` must hold at least `16 * (chunk_base + 4)` floats.
+/// `avx512f` must be enabled, and `dst` must hold at least `16 * (chunk_base + 4)` floats.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn store_paired_block_wide<R: RecordStore>(
-    store: &R,
-    rec0: usize,
-    rec1: usize,
-    offset: usize,
+unsafe fn store_paired32_wide(
+    a0: std::arch::x86_64::__m512,
+    a1: std::arch::x86_64::__m512,
+    b0: std::arch::x86_64::__m512,
+    b1: std::arch::x86_64::__m512,
     dst: *mut f32,
     chunk_base: usize,
 ) {
     use std::arch::x86_64::*;
-    // SAFETY: `avx512f` is enabled, `rec0`/`rec1` fit `store`, and `dst` has room for 64 floats.
+    // SAFETY: `avx512f` is enabled and `dst` is valid for writes over `[16 * chunk_base .. 16 * (chunk_base + 4))`.
     unsafe {
-        let [a0, a1] = store.load32_wide(rec0, offset);
-        let [b0, b1] = store.load32_wide(rec1, offset);
         let p0 = _mm512_castpd_ps(_mm512_shuffle_f64x2::<0x44>(_mm512_castps_pd(a0), _mm512_castps_pd(b0)));
         let p1 = _mm512_castpd_ps(_mm512_shuffle_f64x2::<0xEE>(_mm512_castps_pd(a0), _mm512_castps_pd(b0)));
         let p2 = _mm512_castpd_ps(_mm512_shuffle_f64x2::<0x44>(_mm512_castps_pd(a1), _mm512_castps_pd(b1)));
@@ -951,20 +1111,53 @@ unsafe fn store_paired_block_wide<R: RecordStore>(
     }
 }
 
-/// Decodes and interleaves all three 32-element key halves of `rec0` and `rec1`
-/// into `2 * KEY_ROW` floats at `dst`.
+/// Decodes one 32-element block at `offset` from `rec0` and `rec1` and stores
+/// the interleaved 64-float pair into `dst` at `[16 * chunk_base .. 16 * (chunk_base + 4))`.
 ///
 /// # Safety
-/// `avx512f` must be enabled, `rec0`/`rec1` must fit `store`, and `dst` must
-/// hold at least `2 * KEY_ROW` (`192`) floats.
+/// `avx2` and `avx512f` must be enabled, `rec0`, `rec1`, and `offset..offset + 32`
+/// must fit `store`, and `dst` must be valid for writes over
+/// `[16 * chunk_base .. 16 * (chunk_base + 4))`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn store_paired_block_wide<R: RecordStore>(
+    store: &R,
+    rec0: usize,
+    rec1: usize,
+    offset: usize,
+    dst: *mut f32,
+    chunk_base: usize,
+) {
+    // SAFETY: `avx2` and `avx512f` are enabled, `rec0`/`rec1` and `offset..offset + 32`
+    // fit `store`, and `[16 * chunk_base .. 16 * (chunk_base + 4))` is valid at `dst`.
+    unsafe {
+        let ([a0, a1], [b0, b1]) = store.load32_pair_wide(rec0, rec1, offset);
+        store_paired32_wide(a0, a1, b0, b1, dst, chunk_base);
+    }
+}
+
+/// Decodes and interleaves all three 32-element key halves of `rec0` and `rec1`
+/// into `2 * KEY_ROW` (`192`) floats at `dst`.
+///
+/// # Safety
+/// `avx2` and `avx512f` must be enabled, `rec0`, `rec1`, and `layout`'s key
+/// blocks must fit `store`, and `dst` must be valid for writes of `2 * KEY_ROW`
+/// (`192`) floats.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn decode_key_pair_wide<R: RecordStore>(store: &R, layout: Layout, rec0: usize, rec1: usize, dst: *mut f32) {
     use std::arch::x86_64::*;
-    // SAFETY: `avx512f` is enabled, `rec0`/`rec1` fit `store`, and `16 * 12 == 2 * KEY_ROW`.
+    // SAFETY: `avx2` and `avx512f` are enabled, `rec0`/`rec1` fit `store`, and `16 * 12 == 2 * KEY_ROW`.
     unsafe {
-        store_paired_block_wide(store, rec0, rec1, layout.temporal, dst, 0);
-        store_paired_block_wide(store, rec0, rec1, layout.spatial[0], dst, 4);
+        if layout.spatial[0] == layout.temporal + 32 {
+            let [at0, at1, as0, as1] = store.load64_wide(rec0, layout.temporal);
+            let [bt0, bt1, bs0, bs1] = store.load64_wide(rec1, layout.temporal);
+            store_paired32_wide(at0, at1, bt0, bt1, dst, 0);
+            store_paired32_wide(as0, as1, bs0, bs1, dst, 4);
+        } else {
+            store_paired_block_wide(store, rec0, rec1, layout.temporal, dst, 0);
+            store_paired_block_wide(store, rec0, rec1, layout.spatial[0], dst, 4);
+        }
         if layout.spatial[1] == layout.spatial[0] {
             for c in 0..4 {
                 _mm512_storeu_ps(dst.add(16 * (8 + c)), _mm512_loadu_ps(dst.add(16 * (4 + c))));
@@ -1233,14 +1426,26 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                 #[cfg(target_arch = "x86_64")]
                 if WIDE {
                     use std::arch::x86_64::_mm512_storeu_ps;
-                    for j in 0..width {
-                        let ([v0, v1], [v2, v3]) =
-                            load_value_wide(store, tail, first_record, prefix_len, tail_base, start + sub + j);
-                        let dst = values.as_mut_ptr().add(j * 64);
-                        _mm512_storeu_ps(dst, v0);
-                        _mm512_storeu_ps(dst.add(16), v1);
-                        _mm512_storeu_ps(dst.add(32), v2);
-                        _mm512_storeu_ps(dst.add(48), v3);
+                    if start + sub + width <= prefix_len {
+                        let base = first_record + start + sub;
+                        for j in 0..width {
+                            let [v0, v1, v2, v3] = store.load64_wide(base + j, PREFIX.value);
+                            let dst = values.as_mut_ptr().add(j * 64);
+                            _mm512_storeu_ps(dst, v0);
+                            _mm512_storeu_ps(dst.add(16), v1);
+                            _mm512_storeu_ps(dst.add(32), v2);
+                            _mm512_storeu_ps(dst.add(48), v3);
+                        }
+                    } else {
+                        for j in 0..width {
+                            let [v0, v1, v2, v3] =
+                                load_value_wide(store, tail, first_record, prefix_len, tail_base, start + sub + j);
+                            let dst = values.as_mut_ptr().add(j * 64);
+                            _mm512_storeu_ps(dst, v0);
+                            _mm512_storeu_ps(dst.add(16), v1);
+                            _mm512_storeu_ps(dst.add(32), v2);
+                            _mm512_storeu_ps(dst.add(48), v3);
+                        }
                     }
                 } else {
                     for j in 0..width {
@@ -1401,7 +1606,15 @@ unsafe fn qk2_pair_wide<R: RecordStore>(
     // SAFETY: `avx2` + `avx512f` are enabled and `record` fits `store`.
     unsafe {
         let zero = _mm512_setzero_ps();
-        let [t0, t1] = store.load32_wide(record, layout.temporal);
+        let ([t0, t1], [s0_0, s0_1]) = if layout.spatial[0] == layout.temporal + 32 {
+            let [t0, t1, s0_0, s0_1] = store.load64_wide(record, layout.temporal);
+            ([t0, t1], [s0_0, s0_1])
+        } else {
+            (
+                store.load32_wide(record, layout.temporal),
+                store.load32_wide(record, layout.spatial[0]),
+            )
+        };
         let mut a0 = _mm512_fmadd_ps(q00[0], t0, zero);
         let mut a1 = _mm512_fmadd_ps(q00[1], t1, zero);
         let mut b0 = _mm512_fmadd_ps(q01[0], t0, zero);
@@ -1411,7 +1624,6 @@ unsafe fn qk2_pair_wide<R: RecordStore>(
         let mut d0 = _mm512_fmadd_ps(q11[0], t0, zero);
         let mut d1 = _mm512_fmadd_ps(q11[1], t1, zero);
 
-        let [s0_0, s0_1] = store.load32_wide(record, layout.spatial[0]);
         a0 = _mm512_fmadd_ps(q00[2], s0_0, a0);
         a1 = _mm512_fmadd_ps(q00[3], s0_1, a1);
         c0 = _mm512_fmadd_ps(q10[2], s0_0, c0);
@@ -1575,10 +1787,9 @@ unsafe fn pair2_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
                     denominator[0][1] += p01;
                     denominator[1][0] += p10;
                     denominator[1][1] += p11;
-                    let v01 = store.load32_wide(base + j, PREFIX.value);
-                    let v23 = store.load32_wide(base + j, PREFIX.value + 32);
-                    pv2_wide(&mut o00, &mut o01, v01, v23, p00, p01);
-                    pv2_wide(&mut o10, &mut o11, v01, v23, p10, p11);
+                    let v = store.load64_wide(base + j, PREFIX.value);
+                    pv2_wide(&mut o00, &mut o01, v, p00, p01);
+                    pv2_wide(&mut o10, &mut o11, v, p10, p11);
                 }
             } else {
                 let both = len0.min(len1);
@@ -1589,22 +1800,22 @@ unsafe fn pair2_wide_impl<S: Isa, R: RecordStore, T: RecordStore>(
                     denominator[0][1] += p01;
                     denominator[1][0] += p10;
                     denominator[1][1] += p11;
-                    let (v01, v23) = load_value_wide(store, tail, first_record, prefix_len, tail_base, start + j);
-                    pv2_wide(&mut o00, &mut o01, v01, v23, p00, p01);
-                    pv2_wide(&mut o10, &mut o11, v01, v23, p10, p11);
+                    let v = load_value_wide(store, tail, first_record, prefix_len, tail_base, start + j);
+                    pv2_wide(&mut o00, &mut o01, v, p00, p01);
+                    pv2_wide(&mut o10, &mut o11, v, p10, p11);
                 }
                 for j in both..len {
-                    let (v01, v23) = load_value_wide(store, tail, first_record, prefix_len, tail_base, start + j);
+                    let v = load_value_wide(store, tail, first_record, prefix_len, tail_base, start + j);
                     if j < len0 {
                         let (p0, p1) = (logits[0][0][j], logits[0][1][j]);
                         denominator[0][0] += p0;
                         denominator[0][1] += p1;
-                        pv2_wide(&mut o00, &mut o01, v01, v23, p0, p1);
+                        pv2_wide(&mut o00, &mut o01, v, p0, p1);
                     } else {
                         let (p0, p1) = (logits[1][0][j], logits[1][1][j]);
                         denominator[1][0] += p0;
                         denominator[1][1] += p1;
-                        pv2_wide(&mut o10, &mut o11, v01, v23, p0, p1);
+                        pv2_wide(&mut o10, &mut o11, v, p0, p1);
                     }
                 }
             }

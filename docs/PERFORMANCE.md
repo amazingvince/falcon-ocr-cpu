@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-03. Host, unless a section says otherwise:
+Status: current as of 2026-12-04. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -486,7 +486,8 @@ exception columns' fused multiply-adds cost nothing measurable. In that 7700X
 run (before the AVX-512 `load32_wide` nibble unpack in
 [W4 QAT kernels, AVX-512 wide paths, and batched tree verification](#w4-qat-kernels-avx-512-wide-paths-and-batched-tree-verification)),
 `q4r` streamed fewer bytes than `q8` but unpacked its 4-bit codes to the 8-bit
-loads (`load8`/`load32`), as 8-lane paths still do, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
+loads (`load8`/`load32`), before `Simd::load_i4_32` vectorized 8-lane nibble
+unpacking on AVX2 and NEON, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
 step than `q16`; with the platform exp that its agreement run used, it
 decodes 21% faster without speculation and 7% faster with the draft head.
 The exception-column file had no draft head beside it, so its speculative
@@ -673,8 +674,8 @@ What each comparison shows:
   trims 3.3% off decode attention (`7.97 → 7.71 ms/step`).
 - **AVX-512 vs AVX2 `q4r` decode attention (`fast --kv-cache q4r`):**
   The 512-bit `q4r` decode attention path (wide two-key QK/PV accumulation plus
-  `load32_wide` nibble unpack, against the 8-lane AVX2 QK/PV path and
-  byte-nibble unpack; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
+  `load32_wide` nibble unpack, measured prior to `load64_wide` and 8-lane
+  `Simd::load_i4_32`; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
   decode attention by 17.4% (`3.25 → 2.68 ms/step`), taking
   `fast --kv-cache q4r --speculate 0` decode from `7.85` to `7.32 ms/token`
   (below `fast` `q8`'s `8.28 ms/token`). SIMD `SealIsa` prefix sealing

@@ -68,6 +68,14 @@ impl Scheduler {
     }
 }
 
+/// Outcome of [`Engine::finish`]: either the page produced its final output,
+/// or the engine installed a dense safety-net rerun into the same active slot
+/// so it keeps decoding alongside the rest of the batch without blocking.
+pub(crate) enum FinishOutcome<T> {
+    Done(T),
+    Rerun,
+}
+
 /// The model work that [`drive`] schedules.
 pub(crate) trait Engine {
     type Output;
@@ -80,8 +88,9 @@ pub(crate) trait Engine {
     fn start(&mut self, page: usize, alone: bool) -> Result<bool>;
     /// One joint decode step of `pages`, pushing those that finished.
     fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()>;
-    /// The result of `page`, which finished; its cache is released.
-    fn finish(&mut self, page: usize) -> Result<Self::Output>;
+    /// Finalize `page`, releasing its finished cache and either returning its
+    /// final output or re-queuing a dense safety-net rerun into the same slot.
+    fn finish(&mut self, page: usize) -> Result<FinishOutcome<Self::Output>>;
     /// Release `page`, which failed.
     fn abandon(&mut self, page: usize);
 }
@@ -103,7 +112,7 @@ pub(crate) fn drive<E: Engine>(
         while !emit.has_pending_error()
             && let Some(page) = scheduler.admit(|page| engine.ready(page))
         {
-            let result = match engine.start(page, scheduler.alone()) {
+            let outcome = match engine.start(page, scheduler.alone()) {
                 Ok(true) => continue,
                 Ok(false) => engine.finish(page),
                 Err(error) => {
@@ -111,8 +120,17 @@ pub(crate) fn drive<E: Engine>(
                     Err(error)
                 }
             };
-            scheduler.finish(page);
-            emit.finish(page, result)?;
+            match outcome {
+                Ok(FinishOutcome::Rerun) => continue,
+                Ok(FinishOutcome::Done(output)) => {
+                    scheduler.finish(page);
+                    emit.finish(page, Ok(output))?;
+                }
+                Err(error) => {
+                    scheduler.finish(page);
+                    emit.finish(page, Err(error))?;
+                }
+            }
         }
         active.clear();
         active.extend_from_slice(scheduler.active());
@@ -132,9 +150,17 @@ pub(crate) fn drive<E: Engine>(
         match engine.step(&active, &mut finished) {
             Ok(()) => {
                 for &page in &finished {
-                    scheduler.finish(page);
-                    let result = engine.finish(page);
-                    emit.finish(page, result)?;
+                    match engine.finish(page) {
+                        Ok(FinishOutcome::Rerun) => {}
+                        Ok(FinishOutcome::Done(output)) => {
+                            scheduler.finish(page);
+                            emit.finish(page, Ok(output))?;
+                        }
+                        Err(error) => {
+                            scheduler.finish(page);
+                            emit.finish(page, Err(error))?;
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -223,11 +249,11 @@ mod tests {
             }
             Ok(())
         }
-        fn finish(&mut self, page: usize) -> Result<usize> {
+        fn finish(&mut self, page: usize) -> Result<FinishOutcome<usize>> {
             if self.fail_finish == Some(page) {
                 bail!("page {page} did not finish");
             }
-            Ok(self.decoded[page])
+            Ok(FinishOutcome::Done(self.decoded[page]))
         }
         fn abandon(&mut self, page: usize) {
             self.abandoned.push(page);
@@ -369,5 +395,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn safety_net_rerun_keeps_decoding_inside_the_batch_and_preserves_order() {
+        struct RerunMock {
+            decoded: Vec<usize>,
+            reran: Vec<bool>,
+            log: Vec<Vec<usize>>,
+        }
+        impl Engine for RerunMock {
+            type Output = usize;
+            fn ready(&mut self, _: usize) -> bool {
+                true
+            }
+            fn start(&mut self, _: usize, _: bool) -> Result<bool> {
+                Ok(true)
+            }
+            fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()> {
+                self.log.push(pages.to_vec());
+                for &p in pages {
+                    self.decoded[p] += 1;
+                    // Page 0 triggers a rerun after step 1, then finishes after 2 more steps;
+                    // page 1 finishes after 2 steps and page 2 after 1 step.
+                    let target = match (p, self.reran[p]) {
+                        (0, false) => 1,
+                        (0, true) => 3,
+                        (1, _) => 2,
+                        _ => 1,
+                    };
+                    if self.decoded[p] == target {
+                        finished.push(p);
+                    }
+                }
+                Ok(())
+            }
+            fn finish(&mut self, page: usize) -> Result<FinishOutcome<usize>> {
+                if page == 0 && !self.reran[0] {
+                    self.reran[0] = true;
+                    return Ok(FinishOutcome::Rerun);
+                }
+                Ok(FinishOutcome::Done(self.decoded[page]))
+            }
+            fn abandon(&mut self, _: usize) {}
+        }
+        let mut mock = RerunMock {
+            decoded: vec![0; 3],
+            reran: vec![false; 3],
+            log: Vec::new(),
+        };
+        let mut seen = Vec::new();
+        let mut on_page = |page: usize, result: Result<usize>| {
+            seen.push((page, result.unwrap()));
+            ControlFlow::Continue(())
+        };
+        let flow = drive(&mut mock, 2, 3, &mut Emitter::new(&mut on_page));
+        assert!(flow.is_continue());
+        // Step 1: [0, 1]; page 0 reruns in place without blocking page 1!
+        // Step 2: [0, 1]; page 1 finishes and page 2 joins page 0 on step 3.
+        assert_eq!(mock.log, vec![vec![0, 1], vec![0, 1], vec![0, 2]]);
+        assert_eq!(seen, vec![(0, 3), (1, 2), (2, 1)]);
     }
 }

@@ -448,34 +448,38 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
 #[test]
 fn byte_budget_matches_the_documented_figures() {
     let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
-    let fast = byte_budget(&c, Profile::W8_BODY_KV_Q8, HeadMode::Screened);
+    let fast = byte_budget(&c, Profile::W8_BODY_KV_Q8, HeadMode::Screened, false);
     // 168.7M body parameters as INT8 plus FP32 scales per 64; the INT8
     // screen of the 50.3M-parameter head plus its scales.
     assert_eq!(fast.weights_per_token, 179_232_768);
     assert_eq!(fast.head_per_token, 53_477_376);
     // 22 layers x 8 groups x 170 bytes: 196 MB at the 6,544-token journal page.
     assert_eq!(fast.kv_per_position, 29_920);
-    let near = byte_budget(&c, Profile::W16_BODY_KV_Q16, HeadMode::Screened);
+    let near = byte_budget(&c, Profile::W16_BODY_KV_Q16, HeadMode::Screened, false);
     assert_eq!(near.weights_per_token, 2 * 168_689_664 + 10_543_104);
     assert_eq!(near.kv_per_position, 22 * 8 * 330);
-    let exact = byte_budget(&c, Profile::SPLIT_F32, HeadMode::Full);
+    let exact = byte_budget(&c, Profile::SPLIT_F32, HeadMode::Full, false);
     assert_eq!(exact.weights_per_token, 4 * 168_689_664);
     assert_eq!(exact.head_per_token, 4 * 65536 * 768);
+    assert_eq!(
+        byte_budget(&c, Profile::new(Weights::Int4, Kv::Q4Rot), HeadMode::Full, true).head_per_token,
+        2 * 65536 * 768
+    );
     assert_eq!(exact.kv_per_position, 22 * 8 * 640);
     assert_eq!(
-        byte_budget(&c, Profile::REFERENCE, HeadMode::Full).kv_per_position,
+        byte_budget(&c, Profile::REFERENCE, HeadMode::Full, false).kv_per_position,
         22 * 1536 * 4
     );
     // Rotation adds no bytes; 4-bit codes take half a byte per element.
-    let rotated = byte_budget(&c, Profile::W8_BODY_KV_Q8R, HeadMode::Screened);
+    let rotated = byte_budget(&c, Profile::W8_BODY_KV_Q8R, HeadMode::Screened, false);
     assert_eq!(rotated, fast);
     assert_eq!(
-        byte_budget(&c, Profile::W8_BODY_KV_Q4R, HeadMode::Screened).kv_per_position,
+        byte_budget(&c, Profile::W8_BODY_KV_Q4R, HeadMode::Screened, false).kv_per_position,
         22 * 8 * 90
     );
     // Near-exact with the rotated 8-bit cache at the 6,544-position journal
     // page: 23% fewer bytes per decode step.
-    let cheaper = byte_budget(&c, Profile::W16_BODY_KV_Q8R, HeadMode::Screened);
+    let cheaper = byte_budget(&c, Profile::W16_BODY_KV_Q8R, HeadMode::Screened, false);
     let step = |b: &ByteBudget| b.weights_per_token + b.head_per_token + 6544 * b.kv_per_position;
     let saved = 1.0 - step(&cheaper) as f64 / step(&near) as f64;
     assert!((0.23..0.24).contains(&saved), "{saved}");
@@ -854,6 +858,134 @@ fn escalation_prefill_matches_a_near_exact_runner_across_tuning_choices() {
 }
 
 #[test]
+fn recommend_batch_size_adapts_to_cores_ram_mode_and_pages() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mk_host = |physical: usize, perf: Option<usize>, avx512: bool| HostInfo {
+        os: "test".into(),
+        arch: "x86_64".into(),
+        logical_cpus: physical * 2,
+        physical_cores: physical,
+        smt: true,
+        performance_cores: perf,
+        features: CpuFeatures {
+            avx2: true,
+            avx512f: avx512,
+            ..CpuFeatures::default()
+        },
+    };
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(2, None, false),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(4, None, false),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        2
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(4, None, false),
+            0,
+            Some(Mode::Exact),
+            true,
+            Some(8 * GIB),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(8, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(32 * GIB),
+            Some(50)
+        ),
+        3
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(64 * GIB),
+            Some(118)
+        ),
+        4
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(64, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(128 * GIB),
+            Some(500)
+        ),
+        4
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(64, None, true),
+            0,
+            Some(Mode::W4),
+            false,
+            Some(128 * GIB),
+            Some(500)
+        ),
+        6
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(2 * GIB),
+            Some(50)
+        ),
+        2
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(1536 * 1024 * 1024),
+            Some(50)
+        ),
+        1
+    );
+    assert_eq!(
+        recommend_batch_size(
+            &mk_host(16, None, true),
+            0,
+            Some(Mode::W4),
+            true,
+            Some(64 * GIB),
+            Some(2)
+        ),
+        2
+    );
+}
+
+#[test]
 fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
@@ -1015,5 +1147,187 @@ fn w4_cli_plumbing_accepts_artifact_rejects_rtn_and_reads_packed_w4_facts() {
     assert!(
         unverified_resolved.to_string().contains("[unverified]"),
         "{unverified_resolved}"
+    );
+}
+
+#[test]
+fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
+    use std::io::Write;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let v15_config = include_str!("../../tests/fixtures/model-config.json");
+
+    let write_header = |name: &str, tensors: serde_json::Map<String, serde_json::Value>| {
+        let path = dir.join(name);
+        let meta = serde_json::json!({
+            "format": crate::model::PACKED_FORMAT_W4,
+            "profile": "w4-body-kv-q4r",
+            "weight_bits": "4",
+            "group_size": "32",
+            "config": v15_config,
+        });
+        let mut root = serde_json::Map::new();
+        root.insert("__metadata__".to_owned(), meta);
+        root.extend(tensors);
+        let bytes = serde_json::to_vec(&serde_json::Value::Object(root)).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&bytes).unwrap();
+        path
+    };
+
+    let entry = |dtype: &str, shape: Vec<usize>, start: u64, end: u64| {
+        serde_json::json!({
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [start, end],
+        })
+    };
+
+    // 1. INT8 G=64 with BF16 scales (50,331,648 + 1,572,864 = 51,904,512 bytes) + BF16 head.
+    let i8_bf16 = write_header(
+        "i8-bf16.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("BF16", vec![65536, 12], 50_331_648, 50_331_648 + 1_572_864),
+            ),
+            (
+                "output.weight".to_owned(),
+                entry("BF16", vec![65536, 768], 51_904_512, 51_904_512 + 100_663_296),
+            ),
+        ]),
+    );
+    let report = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&i8_bf16),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    let resolved = report.plan.unwrap();
+    assert_eq!(resolved.bytes.embedding_bytes, Some(51_904_512));
+    assert_eq!(resolved.bytes.head_per_token, 53_477_376);
+
+    // 2. INT8 G=64 with F32 scales (50,331,648 + 3,145,728 = 53,477,376 bytes).
+    let i8_f32 = write_header(
+        "i8-f32.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("F32", vec![65536, 12], 50_331_648, 50_331_648 + 3_145_728),
+            ),
+        ]),
+    );
+    let resolved_f32 = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&i8_f32),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap()
+    .plan
+    .unwrap();
+    assert_eq!(resolved_f32.bytes.embedding_bytes, Some(53_477_376));
+
+    // 3. BF16 dense embedding (100,663,296 bytes).
+    let bf16_dense = write_header(
+        "bf16.safetensors",
+        serde_json::Map::from_iter([(
+            "tok_embeddings.weight".to_owned(),
+            entry("BF16", vec![65536, 768], 0, 100_663_296),
+        )]),
+    );
+    let resolved_bf16 = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&bf16_dense),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap()
+    .plan
+    .unwrap();
+    assert_eq!(resolved_bf16.bytes.embedding_bytes, Some(100_663_296));
+
+    // 4. Conflicting or incomplete tok_embeddings in header is rejected.
+    let both = write_header(
+        "both.safetensors",
+        serde_json::Map::from_iter([
+            (
+                "tok_embeddings.weight".to_owned(),
+                entry("BF16", vec![65536, 768], 0, 100_663_296),
+            ),
+            (
+                "tok_embeddings.qweight".to_owned(),
+                entry("I8", vec![65536, 768], 0, 50_331_648),
+            ),
+            (
+                "tok_embeddings.scales".to_owned(),
+                entry("BF16", vec![65536, 12], 50_331_648, 51_904_512),
+            ),
+        ]),
+    );
+    assert!(
+        doctor(
+            &ModelRequest {
+                model_dir: dir,
+                model_file: Some(&both),
+                ..Default::default()
+            },
+            &RunnerConfig::default(),
+            false,
+            false,
+        )
+        .is_err()
+    );
+
+    // 5. Non-zero `routed_margin_floor` and `strict_digits` appear in `Resolved::Display`,
+    //    while zero / None stay omitted; `doctor --probe` respects explicit `config.threads`.
+    let tuned_cfg = RunnerConfig {
+        threads: 2,
+        tuning: Tuning::from_pairs(["routed-margin-floor=2.5", "strict-digits=10"]).unwrap(),
+        ..RunnerConfig::default()
+    };
+    let probed = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&bf16_dense),
+            ..Default::default()
+        },
+        &tuned_cfg,
+        false,
+        true,
+    )
+    .unwrap();
+    let plan_str = probed.plan.unwrap().to_string();
+    assert!(plan_str.contains("routed margin floor 2.5"), "{plan_str}");
+    assert!(plan_str.contains("strict digits 10"), "{plan_str}");
+    let probe_rep = probed.probe.unwrap();
+    assert!(probe_rep.threads <= 2 && probe_rep.threads >= 1, "{probe_rep:?}");
+    assert!(
+        (16 << 20..=512 << 20).contains(&probe_rep.bytes),
+        "probe bytes={}",
+        probe_rep.bytes
     );
 }

@@ -78,7 +78,7 @@ fn dot_rows_are_bitwise_single_dots() {
         (100, 32),
         (768, 128),
     ] {
-        let x: Vec<f32> = (0..8 * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0).collect();
+        let x: Vec<f32> = (0..12 * k).map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0).collect();
         for bits in [8, 16] {
             let w: Vec<f32> = (0..3 * k).map(|i| ((i * 13 % 89) as f32 - 44.0) / 23.0).collect();
             // Without and with exception columns (first, middle, last).
@@ -90,14 +90,14 @@ fn dot_rows_are_bitwise_single_dots() {
                 let e = q.exception_columns().len();
                 for simd in [crate::kernels::Simd::Auto, crate::kernels::Simd::Scalar] {
                     let (dot, dot_rows) = (q.dot_fn(simd), q.dot_rows_fn(simd));
-                    for rows in 1..=8 {
+                    for rows in 1..=12 {
                         for channel in 0..3 {
-                            let mut values = [f32::NAN; 8];
-                            if !q.rows_dot(dot_rows, &x[..rows * k], rows, channel, &mut values) {
+                            let mut values = [f32::NAN; 12];
+                            if !q.rows_dot(dot_rows, &x[..rows * k], rows, channel, &mut values, simd) {
                                 continue;
                             }
                             for row in 0..rows {
-                                let single = q.row_dot(dot, &x[row * k..(row + 1) * k], channel);
+                                let single = q.row_dot(dot, &x[row * k..(row + 1) * k], channel, simd);
                                 assert_eq!(
                                     values[row].to_bits(),
                                     single.to_bits(),

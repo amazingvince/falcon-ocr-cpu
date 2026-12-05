@@ -32,17 +32,69 @@ pub(crate) fn report_prefill_stage_cycles(enabled: bool) {
     attention::prefill64::report_stage_cycles(enabled);
 }
 
+/// Cached host vector capabilities detected once per process.
+#[derive(Clone, Copy)]
+struct KernelIsa {
+    /// AVX2 and FMA available (x86_64).
+    avx2: bool,
+    /// AVX-512F available (x86_64).
+    avx512f: bool,
+    /// AVX2, FMA, AVX-512F, and AVX-512VL available (x86_64).
+    avx512vl: bool,
+    /// AVX-512F and AVX512-BF16 available (x86_64).
+    avx512bf16: bool,
+    /// AVX-512F, AVX512-BF16, and AVX-512BW available (x86_64).
+    bf16_static: bool,
+}
+
+/// Return the process-cached [`KernelIsa`] feature flags.
+#[inline]
+fn kernel_isa() -> KernelIsa {
+    /// Process-wide cached [`KernelIsa`].
+    static ISA: std::sync::OnceLock<KernelIsa> = std::sync::OnceLock::new();
+    *ISA.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+            let avx512f = std::is_x86_feature_detected!("avx512f");
+            let avx512vl = avx2 && avx512f && std::is_x86_feature_detected!("avx512vl");
+            let avx512bf16 = avx512f && std::is_x86_feature_detected!("avx512bf16");
+            let bf16_static = avx512bf16 && std::is_x86_feature_detected!("avx512bw");
+            KernelIsa {
+                avx2,
+                avx512f,
+                avx512vl,
+                avx512bf16,
+                bf16_static,
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            KernelIsa {
+                avx2: false,
+                avx512f: false,
+                avx512vl: false,
+                avx512bf16: false,
+                bf16_static: false,
+            }
+        }
+    })
+}
+
 /// Whether this CPU runs the BF16 prefill attention (AVX2/FMA, AVX-512F and
 /// AVX512-BF16).
+#[inline]
 pub(crate) fn bf16_available() -> bool {
-    avx2_available() && avx512bf16_available()
+    let isa = kernel_isa();
+    isa.avx2 && isa.avx512bf16
 }
 
 /// Whether the FP32 prefill attention runs the 16-lane AVX-512 tiles: the
 /// `auto` backend on an AVX-512F CPU. The wide tiles match the 8-lane tiles
 /// used by the `avx2` backend bit for bit.
+#[inline]
 pub(crate) fn wide_attention(simd: Simd) -> bool {
-    cfg!(target_arch = "x86_64") && simd == Simd::Auto && avx512_available()
+    simd == Simd::Auto && kernel_isa().avx512f
 }
 
 /// Whether the split cache's single-row and verification decode kernels run
@@ -52,16 +104,9 @@ pub(crate) fn wide_attention(simd: Simd) -> bool {
 /// 8-lane code compiled into the same entries use all 32 vector registers.
 /// `quant::kv`'s dispatch and the plan's "(avx512 decode)" both read this
 /// predicate.
+#[inline]
 pub(crate) fn wide_rows(simd: Simd) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        simd == Simd::Auto && avx2_available() && avx512_available() && std::is_x86_feature_detected!("avx512vl")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = simd;
-        false
-    }
+    simd == Simd::Auto && kernel_isa().avx512vl
 }
 
 /// Prefill projection kernel.
@@ -86,6 +131,7 @@ pub enum PrefillProjection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PrefillAttention {
+    /// Portable scalar FP32 attention.
     Scalar,
     /// 8-lane FP32 tiles.
     Avx2,
@@ -102,6 +148,7 @@ pub enum PrefillAttention {
     /// [`Self::Bf16`] with the static-shift softmax
     /// (`PrefillSoftmax::Static`).
     Bf16Static,
+    /// AArch64 NEON FP32 attention tiles.
     Neon,
 }
 
@@ -135,7 +182,9 @@ impl PrefillAttention {
 /// The prefill kernels a body and CPU get.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PrefillPlan {
+    /// Selected prefill linear projection kernel.
     pub projection: PrefillProjection,
+    /// Selected prefill attention kernel.
     pub attention: PrefillAttention,
 }
 
@@ -143,7 +192,7 @@ impl PrefillPlan {
     /// The softmaxes of one prefill call: the BF16 kernel's (`None` without
     /// BF16 attention) and the FP32 tiles', as planned where the plan's
     /// kernels run (`panel`), else none and the online softmax (traces,
-    /// linear-input captures and prefills of at most 8 rows).
+    /// linear-input captures and prefills of at most 12 rows).
     pub fn softmaxes(&self, panel: bool) -> (Option<crate::config::PrefillSoftmax>, crate::config::PrefillSoftmax) {
         match panel {
             true => (self.attention.bf16_softmax(), self.attention.fp32_softmax()),
@@ -200,7 +249,7 @@ impl std::fmt::Display for PrefillAttention {
 /// attention and VNNI for 4-bit and 8-bit bodies). `avx2` selects the narrower
 /// attention tiles and AVX2 panels. FP32 GEMM dispatches inside the `gemm`
 /// crate.
-/// Traces, linear-input captures and prefills of at most 8 rows take the
+/// Traces, linear-input captures and prefills of at most 12 rows take the
 /// FP32 path with the online softmax regardless.
 pub fn prefill_plan(
     body_bits: Option<u32>,
@@ -296,8 +345,11 @@ fn i16_projection(simd: Simd) -> Option<PrefillProjection> {
 /// AVX512-VNNI its INT16 projections) and to NEON on aarch64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Simd {
+    /// Automatically select the fastest available vector backend on the host CPU.
     Auto,
+    /// Portable scalar FP32 reference arithmetic.
     Scalar,
+    /// x86-64 AVX2 + FMA 8-lane vector arithmetic.
     Avx2,
     /// aarch64 Advanced SIMD (always present on aarch64).
     Neon,
@@ -339,53 +391,33 @@ fn native_vector() -> Simd {
     }
 }
 
+/// Whether x86-64 AVX2 and FMA are available on this CPU.
+#[inline]
 fn avx2_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    kernel_isa().avx2
 }
 
+/// Whether x86-64 AVX-512F is available on this CPU.
+#[cfg(test)]
+#[inline]
 fn avx512_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx512f")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    kernel_isa().avx512f
 }
 
 /// AVX-512F and AVX512-BF16: the `vdpbf16ps` products of the BF16 prefill
 /// attention.
+#[inline]
 fn avx512bf16_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bf16")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    kernel_isa().avx512bf16
 }
 
 /// Whether BF16 static-shift prefill attention (`bf16::static_shift`) runs here.
+#[inline]
 pub(crate) fn bf16_static_available() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        avx512bf16_available() && std::is_x86_feature_detected!("avx512bw")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    kernel_isa().bf16_static
 }
 
+/// Checked `rows * cols` element count, panicking on `usize` overflow.
 #[inline]
 fn elements(rows: usize, cols: usize) -> usize {
     rows.checked_mul(cols).expect("tensor shape overflows usize")
@@ -400,7 +432,7 @@ pub fn linear(input: &[f32], rows: usize, in_dim: usize, weight: &[f32], out_dim
 /// [`linear`] with an explicit GEMV vector implementation.
 ///
 /// `Scalar` also selects a scalar matrix multiplication for numerical debugging.
-/// AVX2/AVX-512 selection controls batches of up to eight rows; larger calls
+/// AVX2/AVX-512 selection controls batches of up to 12 rows; larger calls
 /// use `gemm`, which independently selects supported matrix instructions.
 pub fn linear_with_simd(
     input: &[f32],
@@ -422,7 +454,7 @@ pub fn linear_with_simd(
         out.fill(0.0);
         return;
     }
-    if rows <= 8 {
+    if rows <= 12 {
         if rows > 1
             && let Some(dot_rows) = dot_rows_kernel(simd)
         {
@@ -434,7 +466,7 @@ pub fn linear_with_simd(
                 let start = b * block;
                 let end = (start + block).min(out_dim);
                 let out_ptr = shared.ptr();
-                let mut values = [0.0_f32; 8];
+                let mut values = [0.0_f32; 12];
                 for channel in start..end {
                     dot_rows(
                         input,
@@ -454,7 +486,7 @@ pub fn linear_with_simd(
         }
         let dot = dot_kernel(selected);
         // No packing/allocation on the decode and small-batch paths. This
-        // avoids packing a full weight matrix to multiply only 1-8 vectors.
+        // avoids packing a full weight matrix to multiply only 1-12 vectors.
         // Tasks partition the flattened outputs, exposing channel parallelism
         // even when the number of request rows is smaller than the pool.
         let total = out.len();
@@ -535,7 +567,7 @@ pub fn rms_norm(input: &[f32], out: &mut [f32], width: usize, eps: f32, weight: 
     if let Some(w) = weight {
         assert_eq!(w.len(), width, "RMSNorm affine shape");
     }
-    // Decode-sized inputs (one hidden row, or 16 query/key heads of up to eight
+    // Decode-sized inputs (one hidden row, or 16 query/key heads of up to twelve
     // rows) cost less than waking the pool; each row's arithmetic is identical.
     if input.len() <= RMS_NORM_SERIAL_ELEMENTS {
         for (dst, src) in out.chunks_mut(width).zip(input.chunks(width)) {
@@ -548,6 +580,7 @@ pub fn rms_norm(input: &[f32], out: &mut [f32], width: usize, eps: f32, weight: 
         .for_each(|(dst, src)| rms_norm_row(src, dst, width, eps, weight));
 }
 
+/// Element threshold below which [`rms_norm`] runs serially without waking Rayon.
 const RMS_NORM_SERIAL_ELEMENTS: usize = 16_384;
 
 /// Normalize one row using its pairwise FP32 mean square and optional weight.
@@ -579,7 +612,9 @@ pub(crate) fn rms_scale(src: &[f32], width: usize, eps: f32) -> f32 {
     (sum_squares_pairwise(src) / width as f32 + eps).sqrt().recip()
 }
 
+/// Pairwise FP32 sum of squares with 32-element leaves.
 fn sum_squares_pairwise(input: &[f32]) -> f32 {
+    /// Leaf width for pairwise sum-of-squares reduction.
     const LANES: usize = 32;
     if input.len() > LANES {
         // Balance the tree while retaining full 32-value leaves except at the
@@ -619,7 +654,7 @@ pub(crate) fn squared_relu_glu(gate: f32, up: f32) -> f32 {
 }
 
 /// `linear_with_simd` into interleaved `[gate, up]` channels followed by
-/// `squared_relu_gate`, fused for 1..=8 rows. Each gated value uses the same
+/// `squared_relu_gate`, fused for 1..=12 rows. Each gated value uses the same
 /// per-channel dot product and gate expression as the unfused pair, so the
 /// result is bit-identical while one parallel region replaces two and the
 /// `2 * ffn_dim` intermediate is never written. Returns `false` (and writes
@@ -636,7 +671,7 @@ pub fn linear_glu_with_simd(
     assert_eq!(input.len(), elements(rows, in_dim), "GLU input shape");
     assert_eq!(weight.len(), elements(elements(ffn_dim, 2), in_dim), "GLU weight shape");
     assert_eq!(gated.len(), elements(rows, ffn_dim), "GLU output shape");
-    if rows == 0 || rows > 8 || in_dim == 0 {
+    if rows == 0 || rows > 12 || in_dim == 0 {
         return false;
     }
     if rows > 1
@@ -648,7 +683,7 @@ pub fn linear_glu_with_simd(
             let start = b * block;
             let end = (start + block).min(ffn_dim);
             let out_ptr = shared.ptr();
-            let (mut gates, mut ups) = ([0.0_f32; 8], [0.0_f32; 8]);
+            let (mut gates, mut ups) = ([0.0_f32; 12], [0.0_f32; 12]);
             for channel in start..end {
                 dot_rows(
                     input,
@@ -697,9 +732,9 @@ pub fn linear_glu_with_simd(
 
 /// Dot product of equally sized FP32 slices.
 pub(crate) type Dot = fn(&[f32], &[f32]) -> f32;
-/// Dot product of `rows <= 8` strided FP32 rows with one weight row, bitwise
+/// Dot product of `rows <= 12` strided FP32 rows with one weight row, bitwise
 /// identical to [`Dot`] per row.
-type DotRows = fn(&[f32], usize, usize, &[f32], &mut [f32; 8]);
+type DotRows = fn(&[f32], usize, usize, &[f32], &mut [f32; 12]);
 /// Add a scalar multiple of an FP32 slice to an equally sized slice.
 pub(crate) type Axpy = fn(f32, &[f32], &mut [f32]);
 
@@ -707,34 +742,44 @@ pub(crate) type Axpy = fn(f32, &[f32], &mut [f32]);
 fn dot_rows_kernel(simd: Simd) -> Option<DotRows> {
     #[cfg(target_arch = "x86_64")]
     {
-        static CAPS: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-        let &(has_avx2, has_avx512vl) = CAPS.get_or_init(|| {
-            let avx2 = avx2_available();
-            let vl = avx2 && avx512_available() && std::is_x86_feature_detected!("avx512vl");
-            (avx2, vl)
-        });
+        let isa = kernel_isa();
         let selected = simd.resolved();
-        if selected != Simd::Scalar && has_avx2 {
-            if simd == Simd::Auto && has_avx512vl {
+        if selected != Simd::Scalar && isa.avx2 {
+            if simd == Simd::Auto && isa.avx512vl {
+                // SAFETY: `isa.avx512vl` guarantees AVX2, FMA, AVX-512F, and AVX-512VL; callers pass `rows <= 12`.
                 return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx512vl(x, st, n, b, o) });
             }
+            // SAFETY: `isa.avx2` guarantees AVX2 and FMA; callers pass `rows <= 12`.
             return Some(|x, st, n, b, o| unsafe { x86::dot_rows_avx2(x, st, n, b, o) });
         }
         None
     }
     #[cfg(target_arch = "aarch64")]
     if simd.resolved() == Simd::Neon {
+        // SAFETY: NEON is baseline on aarch64; callers pass `rows <= 12`.
         return Some(|x, st, n, b, o| unsafe { dot_rows_chunked::<crate::simd::Neon>(x, st, n, b, o) });
     }
     #[cfg(not(target_arch = "x86_64"))]
     None
 }
 
+/// Multi-row FP32 dot product chunked into 1..=3-row [`crate::simd::dot_rows`] calls.
+///
+/// # Safety
+/// The calling function must enable `S`'s target features, `rows <= 12`, and
+/// `x` must hold `rows` strided slices of length `b.len()`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
-unsafe fn dot_rows_chunked<S: crate::simd::Simd>(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
-    debug_assert!(rows <= 8);
+unsafe fn dot_rows_chunked<S: crate::simd::Simd>(
+    x: &[f32],
+    stride: usize,
+    rows: usize,
+    b: &[f32],
+    out: &mut [f32; 12],
+) {
+    debug_assert!(rows <= 12);
     let mut r = 0;
+    // SAFETY: `S` is enabled and each strided subslice of `x` covers the remaining rows.
     unsafe {
         while r < rows {
             let x = &x[r * stride..];
@@ -777,6 +822,7 @@ pub(crate) fn dot_kernel(simd: Simd) -> Dot {
 pub(crate) fn axpy_kernel(simd: Simd) -> Axpy {
     match simd {
         #[cfg(target_arch = "x86_64")]
+        // SAFETY: Entry point validated CPU features and equal slice lengths.
         Simd::Avx2 => |a, x, y| unsafe { x86::axpy_avx2(a, x, y) },
         #[cfg(target_arch = "aarch64")]
         // SAFETY: NEON is baseline on aarch64; equal slice lengths.
@@ -786,11 +832,13 @@ pub(crate) fn axpy_kernel(simd: Simd) -> Axpy {
     }
 }
 
+/// Scalar left-to-right FP32 dot product.
 #[inline]
 fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// Scalar FP32 scaled vector addition `y += a * x`.
 #[inline]
 fn axpy_scalar(a: f32, x: &[f32], y: &mut [f32]) {
     for (dst, src) in y.iter_mut().zip(x) {
@@ -798,6 +846,7 @@ fn axpy_scalar(a: f32, x: &[f32], y: &mut [f32]) {
     }
 }
 
+/// x86-64 `#[target_feature]` entry wrappers for FP32 dot and AXPY kernels.
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     /// `simd::dot::<Avx2>` behind the AVX2/FMA target feature: the
@@ -807,15 +856,17 @@ mod x86 {
     /// AVX2 and FMA must be available; the slices must have equal length.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
+        // SAFETY: `avx2` and `fma` are enabled on this function; caller guarantees `a.len() == b.len()`.
         unsafe { crate::simd::dot::<crate::simd::Avx2>(a, b) }
     }
 
     /// Multi-row FP32 dot product under AVX2/FMA (up to 3 rows per pass).
     ///
     /// # Safety
-    /// AVX2 and FMA must be available; `rows <= 8`.
+    /// AVX2 and FMA must be available; `rows <= 12`.
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn dot_rows_avx2(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
+    pub(super) unsafe fn dot_rows_avx2(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 12]) {
+        // SAFETY: `avx2` and `fma` are enabled on this function.
         unsafe { super::dot_rows_chunked::<crate::simd::Avx2>(x, stride, rows, b, out) }
     }
 
@@ -823,12 +874,13 @@ mod x86 {
     /// YMM registers), bitwise identical to `dot_avx2` per row.
     ///
     /// # Safety
-    /// AVX2, FMA, AVX-512F and AVX-512VL must be available; `rows <= 8`.
+    /// AVX2, FMA, AVX-512F and AVX-512VL must be available; `rows <= 12`.
     #[target_feature(enable = "avx2,fma,avx512f,avx512vl")]
-    pub(super) unsafe fn dot_rows_avx512vl(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 8]) {
+    pub(super) unsafe fn dot_rows_avx512vl(x: &[f32], stride: usize, rows: usize, b: &[f32], out: &mut [f32; 12]) {
         use crate::simd::{Avx2, dot_rows};
-        debug_assert!(rows <= 8);
+        debug_assert!(rows <= 12);
         let mut r = 0;
+        // SAFETY: `avx2`, `fma`, `avx512f`, and `avx512vl` are enabled and `rows <= 12`.
         unsafe {
             while r < rows {
                 let x = &x[r * stride..];
@@ -868,6 +920,7 @@ mod x86 {
     /// AVX2 and FMA must be available; the slices must have equal length.
     #[target_feature(enable = "avx2,fma")]
     pub(super) unsafe fn axpy_avx2(a: f32, x: &[f32], y: &mut [f32]) {
+        // SAFETY: `avx2` and `fma` are enabled on this function; caller guarantees `x.len() == y.len()`.
         unsafe { crate::simd::axpy::<crate::simd::Avx2>(a, x, y) }
     }
 
@@ -942,6 +995,7 @@ mod x86 {
         #[target_feature(enable = "avx2,fma")]
         pub(crate) unsafe fn axpy_avx2(a: f32, x: &[f32], y: &mut [f32]) {
             debug_assert_eq!(x.len(), y.len());
+            // SAFETY: `avx2` and `fma` are enabled and `x.len() == y.len()`.
             unsafe {
                 let factor = _mm256_set1_ps(a);
                 let mut i = 0;

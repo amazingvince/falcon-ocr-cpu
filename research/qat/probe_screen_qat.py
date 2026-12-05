@@ -72,11 +72,16 @@ def main():
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--batch", type=int, default=64)
+    parser.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = parser.parse_args()
     torch.manual_seed(20261130)
     torch.set_float32_matmul_precision("highest")
-    if torch.cuda.device_count() != 1 or torch.cuda.get_device_name(0) != "NVIDIA GeForce RTX 5090":
-        raise RuntimeError("expected only the RTX 5090")
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
+    print(f"[probe-screen] active CUDA device: {dev_name}", flush=True)
     with safe_open(str(args.base), framework="pt") as f:
         reference = f.get_tensor("output.weight").float().cuda()
     ids = lambda file: set(json.loads((args.samples / file).read_text()))
