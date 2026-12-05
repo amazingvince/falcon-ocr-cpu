@@ -304,6 +304,7 @@ type RunKey<'a> = (
     &'a Option<String>,
     &'a Option<String>,
     &'a Option<String>,
+    &'a Option<String>,
     bool,
     &'a Option<Settings>,
     &'a Option<Kernels>,
@@ -315,10 +316,14 @@ type RunKey<'a> = (
 impl Run {
     /// Comparison key for [`PartialEq`] and [`Ord`], excluding `final_mode`
     /// so same-rung records and default-constructed test keys group cleanly.
+    /// Every other field [`Run::matches`] reads is part of it, the source
+    /// checkpoint's digest included: [`Existing::runs`] keeps one `Run` for
+    /// each key, so records that ran on other weights must not share one.
     fn key(&self) -> RunKey<'_> {
         (
             &self.mode,
             &self.precision,
+            &self.weights_sha256,
             &self.overlay,
             self.routed,
             &self.settings,

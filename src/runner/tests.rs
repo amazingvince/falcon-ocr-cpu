@@ -305,6 +305,49 @@ fn needs_safety_net_rerun_checks_adaptive_structural_eos_and_small_length_caps()
         FinishReason::Eos,
         &full_cols
     ));
+
+    // A dense multi-column route at `CAP` keeps its capped page for the gutter
+    // rescue without being routed down, pruned or cropped. The early routed
+    // stop is on for it, so a `LowConfidence` stop 64 tokens in must reread
+    // the page: neither the gutter rescue nor escalation handles that stop.
+    let mut multicol_cap = make_route(router::CAP, None);
+    multicol_cap.multicol_tile = true;
+    assert!(needs_safety_net_rerun(
+        &multicol_cap,
+        &adaptive,
+        false,
+        false,
+        FinishReason::LowConfidence,
+        closed
+    ));
+    // Its loops still go to the gutter rescue rather than an identical rerun.
+    assert!(!needs_safety_net_rerun(
+        &multicol_cap,
+        &adaptive,
+        false,
+        false,
+        FinishReason::Repetition,
+        closed
+    ));
+
+    // The early stop needs a dense rerun still ahead of the page: the capped
+    // page is kept and the safety net has not run. The rerun of a multi-column
+    // route keeps the capped page for the gutter rescue only.
+    assert!(has_capped_fallback(Some(&(multicol_cap.clone(), Some(())))));
+    assert!(!has_capped_fallback(Some(&(multicol_cap.clone(), None::<()>))));
+    assert!(!has_capped_fallback(None::<&(Route, Option<()>)>));
+    let mut rerun = multicol_cap;
+    rerun.safety_net = Some(crate::router::RoutedAttempt {
+        max_dimension: router::CAP,
+        finish_reason: FinishReason::LowConfidence,
+        output_tokens: 64,
+        total_ms: 1.0,
+    });
+    assert!(!has_capped_fallback(Some(&(rerun.clone(), Some(())))));
+    assert!(!uses_early_routed_stop(
+        &adaptive,
+        has_capped_fallback(Some(&(rerun, Some(()))))
+    ));
 }
 
 #[test]

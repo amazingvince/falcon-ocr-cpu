@@ -941,7 +941,7 @@ impl Runner {
         let page_options = page.options(options);
         let PreparedPage { input, route } = page;
         let early_routed =
-            super::super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+            super::super::uses_early_routed_stop(options, super::super::has_capped_fallback(route.as_ref()));
         let BatchInput {
             prepared,
             tokens,

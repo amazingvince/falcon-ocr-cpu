@@ -423,4 +423,29 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     let buffered = count_buffered_pass1(&slots, next_emit);
     assert_eq!(buffered, 2);
     assert_eq!(todo.len().saturating_sub(summary.done + summary.failed + buffered), 0);
+
+    // A failed run still rereads its queued pages (`RunJob::run`), which turns
+    // Page 1 into `Ready`: Pages 1 and 2 are then written in input order, up to
+    // the failed Page 3, and nothing completed stays buffered.
+    slots[1] = Some(PageSlot::Ready(dummy_result("one escalated")));
+    let mut out_buf = Vec::new();
+    {
+        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        flush_leading_slots(
+            &mut slots,
+            &mut next_emit,
+            &todo,
+            &mut sink,
+            &mut summary,
+            Instant::now(),
+            false,
+            true,
+        )
+        .unwrap();
+    }
+    assert_eq!((next_emit, summary.done, summary.failed), (3, 3, 1));
+    let out_str = String::from_utf8(out_buf).unwrap();
+    let (one, two) = (out_str.find("p1.png").unwrap(), out_str.find("p2.png").unwrap());
+    assert!(one < two && !out_str.contains("p3.png"), "{out_str}");
+    assert_eq!(count_buffered_pass1(&slots, next_emit), 0);
 }

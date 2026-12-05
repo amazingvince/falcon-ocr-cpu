@@ -66,9 +66,7 @@ impl Runner {
             let requests: Vec<usize> = (first..first + chunk.len()).collect();
             let early_routed: Vec<bool> = routes
                 .iter()
-                .map(|route| {
-                    super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()))
-                })
+                .map(|route| super::uses_early_routed_stop(options, super::has_capped_fallback(route.as_ref())))
                 .collect();
             let outputs = self
                 .pool
@@ -211,9 +209,7 @@ impl Runner {
         let requests: Vec<usize> = pages.iter().map(|&(index, _)| index).collect();
         let early_routed: Vec<bool> = pages
             .iter()
-            .map(|(_, route)| {
-                super::uses_early_routed_stop(options, route.as_ref().is_some_and(|(_, capped)| capped.is_some()))
-            })
+            .map(|(_, route)| super::uses_early_routed_stop(options, super::has_capped_fallback(route.as_ref())))
             .collect();
         let outputs = self
             .pool
@@ -254,8 +250,7 @@ impl Runner {
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
         let page_options = page.options(options);
-        let early_routed =
-            super::uses_early_routed_stop(options, page.route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+        let early_routed = super::uses_early_routed_stop(options, super::has_capped_fallback(page.route.as_ref()));
         let BatchInput {
             prepared,
             tokens,

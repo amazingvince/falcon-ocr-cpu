@@ -341,8 +341,7 @@ impl Runner {
             .context("the page reader stopped")?;
         let staged = page.and_then(|page| {
             let page_options = page.options(options);
-            let early_routed =
-                super::uses_early_routed_stop(options, page.route.as_ref().is_some_and(|(_, capped)| capped.is_some()));
+            let early_routed = super::uses_early_routed_stop(options, super::has_capped_fallback(page.route.as_ref()));
             let BatchInput {
                 prepared,
                 tokens,

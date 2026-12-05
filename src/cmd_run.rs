@@ -438,7 +438,9 @@ impl RunJob {
         let mut slots: Vec<Option<PageSlot>> = (0..todo.len()).map(|_| None).collect();
         let mut next_emit = 0_usize;
         let mut pending_esc: Vec<usize> = Vec::new();
-        {
+        // The output could not be written: nothing more is written to it.
+        let mut write_failed = false;
+        let run_result = {
             let on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&(page, path)) = todo.get(index) else {
                     return ControlFlow::Continue(());
@@ -486,6 +488,7 @@ impl RunJob {
                             self.progress,
                             self.keep_going,
                         ) {
+                            write_failed = true;
                             failure = Some(error.context("write the output"));
                             return ControlFlow::Break(());
                         }
@@ -505,13 +508,14 @@ impl RunJob {
                             self.progress,
                             true,
                         ) {
+                            write_failed = true;
                             failure = Some(write_err.context("write the output"));
                             return ControlFlow::Break(());
                         }
                         ControlFlow::Continue(())
                     }
                     Err(error) => {
-                        let _ = flush_leading_slots(
+                        write_failed |= flush_leading_slots(
                             &mut slots,
                             &mut next_emit,
                             &todo,
@@ -520,7 +524,8 @@ impl RunJob {
                             started,
                             self.progress,
                             false,
-                        );
+                        )
+                        .is_err();
                         summary.failed += 1;
                         failure = Some(error.context(format!("recognize {}", path.display())));
                         ControlFlow::Break(())
@@ -528,29 +533,49 @@ impl RunJob {
                 }
             };
             match (&self.adaptive, &self.pipeline) {
-                (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page)?,
-                (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page)?,
-                (None, None) => runner.recognize_files_streaming(&paths, options, on_page)?,
+                (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
+                (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
+                (None, None) => runner.recognize_files_streaming(&paths, options, on_page),
             }
+        };
+        // A run that stopped outside a page's callback still has its finished
+        // pages buffered in `slots`: they are written below before it fails.
+        if let Err(error) = run_result
+            && failure.is_none()
+        {
+            failure = Some(error);
         }
         // Always flush any contiguous leading Ready pages before checking `failure`.
-        if let Err(error) = flush_leading_slots(
-            &mut slots,
-            &mut next_emit,
-            &todo,
-            &mut sink,
-            &mut summary,
-            started,
-            self.progress,
-            false,
-        ) && failure.is_none()
+        if !write_failed
+            && let Err(error) = flush_leading_slots(
+                &mut slots,
+                &mut next_emit,
+                &todo,
+                &mut sink,
+                &mut summary,
+                started,
+                self.progress,
+                false,
+            )
         {
-            failure = Some(error.context("write the output"));
+            write_failed = true;
+            failure.get_or_insert(error.context("write the output"));
         }
-        if failure.is_none()
+        // A failed page does not undo the pages that finished before it: on a
+        // failed run too, the pages queued for escalation are reread, so that
+        // they and the finished pages held behind them reach the output, as
+        // they did when escalation ran as each page finished. Only an output
+        // that cannot be written leaves them unwritten.
+        if !write_failed
             && !pending_esc.is_empty()
             && let Some(esc) = escalation
         {
+            if failure.is_some() {
+                note!(
+                    "note: the run failed; rereading the {} page(s) queued for escalation so the finished pages are written",
+                    pending_esc.len()
+                );
+            }
             // Free primary model weights, sessions, and spin teams before loading Rung 1 / Rung 2.
             drop(runner);
             let esc_pipeline = self
@@ -559,7 +584,7 @@ impl RunJob {
                 .unwrap_or_default();
             esc.run_batched(&todo, options, &esc_pipeline, &mut slots, &pending_esc);
         }
-        if failure.is_none()
+        if !write_failed
             && let Err(error) = flush_leading_slots(
                 &mut slots,
                 &mut next_emit,
@@ -571,11 +596,11 @@ impl RunJob {
                 true,
             )
         {
-            failure = Some(error.context("write the output"));
+            failure.get_or_insert(error.context("write the output"));
         }
         let buffered = count_buffered_pass1(&slots, next_emit);
         if buffered > 0 {
-            note!("note: {buffered} completed pass-1 page(s) held behind an unescalated page after error");
+            note!("note: {buffered} completed pass-1 page(s) were not written: the output failed");
         }
         summary.seconds = started.elapsed().as_secs_f64();
         summary.not_run = todo.len().saturating_sub(summary.done + summary.failed + buffered);

@@ -121,6 +121,14 @@ pub(super) fn uses_early_routed_stop(options: &GenerationOptions, has_capped_fal
     options.route_policy == RoutePolicy::Adaptive && has_capped_fallback
 }
 
+/// Whether a routed page still has its dense `router::CAP` rerun ahead of it:
+/// the capped page is kept and the safety net has not run yet. A safety-net
+/// rerun keeps the capped page of a multi-column route for the gutter rescue,
+/// but nothing rereads it after an early stop, so it must not enable one.
+pub(super) fn has_capped_fallback<T>(route: Option<&(Route, Option<T>)>) -> bool {
+    route.is_some_and(|(route, capped)| capped.is_some() && route.safety_net.is_none())
+}
+
 /// Whether recognized output ends with an unclosed HTML or LaTeX table block
 /// (`<table>`, `<tbody>`, `\begin{tabular}`, or `\begin{array}`).
 pub(super) fn has_broken_structure(text: &str) -> bool {
@@ -192,10 +200,15 @@ pub(super) fn needs_safety_net_rerun(
     {
         return false;
     }
-    if matches!(
-        reason,
-        FinishReason::Repetition | FinishReason::Length | FinishReason::LowConfidence
-    ) {
+    if reason == FinishReason::LowConfidence {
+        // Only the early routed stop ends a page this way, 64 tokens in, and
+        // it runs only while the capped page is kept for this rerun
+        // (`has_capped_fallback`): always read the page in full. A dense
+        // multi-column route at `CAP` keeps its capped page without being
+        // routed down, pruned or cropped, and nothing else rereads it.
+        return true;
+    }
+    if matches!(reason, FinishReason::Repetition | FinishReason::Length) {
         return router::needs_rerun(route, reason)
             || options.prune_patches.is_some()
             || (options.route_policy == RoutePolicy::Adaptive && was_cropped);

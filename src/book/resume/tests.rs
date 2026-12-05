@@ -1062,9 +1062,42 @@ fn a_resume_with_other_runner_choices_warns() {
     )
     .with_weights_sha256(Some(crate::config::WEIGHTS_SHA256));
     assert_eq!(resume_warning(&existing, &same_weights), None);
-    let other_weights = same_weights.with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
+    let other_weights = same_weights
+        .clone()
+        .with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
     let warning = resume_warning(&existing, &other_weights).expect("different weights_sha256 must warn");
     assert!(warning.contains("weights deadbeefcafe"), "{warning}");
+
+    // Records that differ only in their source checkpoint are counted apart,
+    // whichever comes first: a record of the pinned checkpoint must not stand
+    // for the ones another checkpoint wrote after it.
+    let other_near = crate::auto::ModelFacts {
+        weights_sha256: Some("deadbeefcafebabe0000000000000000".to_owned()),
+        ..near_exact.clone()
+    };
+    let other_plan = crate::Resolved::new(crate::HostInfo::detect(), &config, &other_near, Path::new("model"));
+    let other_record = serde_json::json!({
+        "path": "other.png", "text": "t", "mode": "near-exact",
+        "precision": "w16-body-kv-q16", "plan": other_plan
+    });
+    let (pinned_line, other_line) = (
+        line(&pinned_record.to_string(), &fixed),
+        line(&other_record.to_string(), &fixed),
+    );
+    for text in [
+        format!("{pinned_line}{other_line}{other_line}"),
+        format!("{other_line}{other_line}{pinned_line}"),
+    ] {
+        let existing = scan_output(&text);
+        assert_eq!(existing.runs.len(), 2, "{:?}", existing.runs);
+        let warning = resume_warning(&existing, &same_weights).expect("pages read on other weights must warn");
+        assert!(
+            warning.contains("2 in") && warning.contains("weights deadbeefcafe"),
+            "{warning}"
+        );
+        let warning = resume_warning(&existing, &other_weights).expect("pages read on the pinned weights must warn");
+        assert!(warning.contains("1 in") && !warning.contains("2 in"), "{warning}");
+    }
 }
 
 /// Wrap a JSON record value with serialized `options` so `scan_output` parses `Settings`.
