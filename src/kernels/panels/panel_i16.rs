@@ -51,6 +51,7 @@ pub(crate) enum Isa {
 impl Isa {
     /// Whether this CPU runs the kernel.
     pub(crate) fn available(self) -> bool {
+        /// Cached `(avx512vnni, avx2_and_fma)` host feature flags.
         static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
         let (vnni, avx2) = *FEATURES.get_or_init(|| {
             (
@@ -71,10 +72,15 @@ impl Isa {
 /// `[panel][columns][nr]`.
 #[derive(Default, Debug)]
 pub(crate) struct Panels {
+    /// Columns per packed panel (`16` or `32`).
     nr: usize,
+    /// Interleaved INT16 weight code pairs (`[panel][k / 2][nr][2]`).
     codes: Vec<i16>,
+    /// Per-64-group FP32 weight scales (`[panel][k / 64][nr]`).
     scales: Vec<f32>,
+    /// Sorted ascending FP32 exception input column indices.
     columns: Vec<i32>,
+    /// Packed FP32 exception weights (`[panel][columns.len()][nr]`).
     values: Vec<f32>,
 }
 
@@ -128,7 +134,7 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
     out.scales.resize(n * groups64, 0.0);
     let row_bytes = k / 2;
     #[cfg(target_arch = "x86_64")]
-    let avx2_fma = std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma");
+    let avx2_fma = Isa::Avx2.available();
     out.codes
         .par_chunks_mut(NR * k)
         .zip(out.scales.par_chunks_mut(NR * groups64))
@@ -136,7 +142,7 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
         .for_each(|(panel, (dst, sdst))| {
             #[cfg(target_arch = "x86_64")]
             if avx2_fma {
-                // SAFETY: `avx2` and `fma` feature flags were checked above.
+                // SAFETY: `Isa::Avx2.available()` verified `avx2` and `fma`.
                 unsafe {
                     pack_u4g32_panel_avx2::<NR>(panel, groups32, groups64, row_bytes, packed, sz, dst, sdst);
                 }
@@ -146,6 +152,8 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
         });
 }
 
+/// Dequantize and repack one `NR`-column panel of `W4G32-Asym` weights into
+/// 10-bit (`[-1020, 1020]`) group-64 INT16 pairs and FP32 scales.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn pack_u4g32_panel<const NR: usize>(
@@ -158,6 +166,7 @@ fn pack_u4g32_panel<const NR: usize>(
     dst: &mut [i16],
     sdst: &mut [f32],
 ) {
+    /// Maximum 10-bit signed weight code magnitude (`64 * 32767 * 1020 < i32::MAX`).
     const W10_QMAX: f32 = 1020.0;
     let mut w = [0.0f32; GROUP];
     let mut q64 = [0_i16; GROUP];
@@ -207,6 +216,10 @@ fn pack_u4g32_panel<const NR: usize>(
     }
 }
 
+/// [`pack_u4g32_panel`] compiled with AVX2 and FMA enabled.
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma")]
@@ -266,7 +279,9 @@ pub(crate) fn gemm<const NR: usize>(
 
 /// The packed panels and the kernel that multiplies them.
 struct I16Panels<'a, const NR: usize> {
+    /// Packed INT16 weight panels and optional exception columns.
     panels: &'a Panels,
+    /// Selected integer dot-product ISA (`Vnni`, `Avx2`, or `Scalar`).
     isa: Isa,
 }
 
@@ -594,49 +609,3 @@ unsafe fn kernel_avx2<const NR: usize>(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod unit_tests {
-    use super::*;
-
-    #[test]
-    fn pack_u4g32_avx2_matches_scalar_panel_bitwise() {
-        if !(std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")) {
-            return;
-        }
-        let (n, k) = (64usize, 256usize);
-        let groups32 = k / 32;
-        let groups64 = k / GROUP;
-        let packed: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
-        let sz: Vec<u32> = (0..n * groups32)
-            .map(|g| {
-                let s = (((g * 31 % 97) as f32 + 1.0) / 512.0).to_bits() >> 16;
-                let z = ((((g * 19 % 83) as f32 - 41.0) / 128.0).to_bits()) & 0xFFFF_0000;
-                s | z
-            })
-            .collect();
-
-        let mut fast = Panels::default();
-        pack_u4g32::<NR>(n, k, &packed, &sz, &mut fast);
-
-        let mut scalar_codes = vec![0_i16; n * k];
-        let mut scalar_scales = vec![0.0_f32; n * groups64];
-        for panel in 0..(n / NR) {
-            pack_u4g32_panel::<NR>(
-                panel,
-                groups32,
-                groups64,
-                k / 2,
-                &packed,
-                &sz,
-                &mut scalar_codes[panel * NR * k..(panel + 1) * NR * k],
-                &mut scalar_scales[panel * NR * groups64..(panel + 1) * NR * groups64],
-            );
-        }
-        assert_eq!(fast.codes, scalar_codes);
-        assert_eq!(
-            fast.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            scalar_scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
-        );
-    }
-}

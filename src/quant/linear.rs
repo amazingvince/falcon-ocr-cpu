@@ -67,13 +67,17 @@ fn bf16_up_bits(x: f32) -> u16 {
 /// kernel-ready model file).
 #[derive(Debug)]
 enum Codes {
+    /// Symmetric 8-bit signed codes (`[-127, 127]`).
     I8(crate::buf::Buf<i8>),
+    /// Symmetric 16-bit signed codes (`[-32767, 32767]`).
     I16(crate::buf::Buf<i16>),
     /// Packed 4-bit asymmetric group-32 unsigned codes (`0..=15`) in split-half
     /// layout (`byte j = q[j] | (q[j+16] << 4)`) paired with interleaved BF16
     /// `(scale_low16, zero_high16)` words (`in_dim / 32` per row).
     U4G32Asym {
+        /// Split-half packed 4-bit unsigned nibble pairs (`[out_dim, in_dim / 2]`).
         packed: crate::buf::Buf<u8>,
+        /// Interleaved BF16 `(scale, zero)` 32-bit words (`[out_dim, in_dim / 32]`).
         sz: crate::buf::Buf<u32>,
     },
 }
@@ -119,17 +123,20 @@ impl Exceptions {
     /// `acc` plus the products of `x` with output row `row`'s FP32 weights:
     /// one fused multiply-add per exception column, in ascending column
     /// order. A fused multiply-add rounds once, so the FMA instruction and
-    /// libm's `fmaf` (used where the CPU has no FMA) give the same bits.
+    /// libm's `fmaf` (used where the CPU has no FMA or under `Simd::Scalar`)
+    /// give the same bits.
     #[inline(always)]
-    fn accumulate(&self, x: &[f32], row: usize, acc: f32) -> f32 {
+    fn accumulate(&self, x: &[f32], row: usize, acc: f32, simd: crate::kernels::Simd) -> f32 {
         #[cfg(target_arch = "x86_64")]
-        if self.fma {
+        if simd != crate::kernels::Simd::Scalar && self.fma {
             // SAFETY: FMA was detected when the columns were set.
             return unsafe { exception_fmas_fma(x, &self.columns, self.row(row), acc) };
         }
+        let _ = simd;
         exception_fmas(x, &self.columns, self.row(row), acc)
     }
 
+    /// Total byte size of exception column indices and FP32 values.
     fn bytes(&self) -> usize {
         (self.columns.len() + self.values.len()) * 4
     }
@@ -157,15 +164,21 @@ unsafe fn exception_fmas_fma(x: &[f32], columns: &[i32], values: &[f32], acc: f3
     exception_fmas(x, columns, values, acc)
 }
 
-/// A quantized linear layer with 8- or 16-bit codes and optional exception
+/// A quantized linear layer with 4-, 8-, or 16-bit codes and optional exception
 /// columns.
 #[derive(Debug)]
 pub struct QuantLinear {
+    /// Number of output rows (channels).
     out_dim: usize,
+    /// Number of input columns per row.
     in_dim: usize,
+    /// Number of input columns sharing one scale (and zero point).
     group_size: usize,
+    /// Row-major quantized weight codes (`I8`, `I16`, or `U4G32Asym`).
     codes: Codes,
+    /// Row-major FP32 group scales (`I8` and `I16`; empty for `U4G32Asym`).
     scales: crate::buf::Buf<f32>,
+    /// Optional unquantized FP32 exception columns (`I8` and `I16`).
     exceptions: Option<Box<Exceptions>>,
     /// Lazily populated immutable INT16 prefill panels (`in_dim >= 256`) so
     /// multi-page prefill never repacks static weights per page.
@@ -226,6 +239,7 @@ impl QuantLinear {
         }
         let groups = in_dim.div_ceil(group_size);
         let mut scales = vec![0.0_f32; out_dim * groups];
+        /// Quantize one row of weights into `qmax`-bounded codes and FP32 group scales.
         fn quantize_row(
             row_weights: &[f32],
             row_scales: &mut [f32],
@@ -501,7 +515,9 @@ impl QuantLinear {
 /// Large-M expansion target; decode (1..=32 rows) writes outputs directly.
 #[derive(Default)]
 pub(crate) struct Scratch {
+    /// Reusable FP32 panel or row-major dequantization scratch for large-M GEMM.
     pub dense: Vec<f32>,
+    /// Reusable INT16 prefill panel scratch for narrow (`in_dim < 256`) matrices.
     #[cfg(target_arch = "x86_64")]
     pub i16: crate::kernels::panel_i16::Panels,
 }
@@ -640,6 +656,7 @@ impl QuantLinear {
         Ok(self)
     }
 
+    /// Validate that `columns` is non-empty, strictly ascending, and in `0..in_dim`.
     fn check_exception_columns(&self, columns: &[i32]) -> anyhow::Result<()> {
         ensure!(self.exceptions.is_none(), "exception columns already set");
         ensure!(!columns.is_empty(), "empty exception column set");
@@ -754,16 +771,17 @@ impl QuantLinear {
     /// Same reconstructed weights at every phase. Large-M uses one reusable
     /// dense scratch matrix, never the original full-precision weights.
     ///
-    /// 1..=8 rows compute each output with the FP32 GEMV kernel's exact
-    /// operation sequence over `fl(code * scale)` weights (four phase
-    /// accumulators, the same reduction tree and scalar tail on AVX2; the same
-    /// iterator sum on the scalar path). The result is therefore bitwise equal
-    /// to `kernels::linear_with_simd` on the dequantized matrix, which also
-    /// makes large-M (dequantize, then the same GEMM) consistent by
-    /// construction. NaN/Inf are not scanned here: they propagate exactly as in
-    /// the FP32 graph and are rejected by greedy selection.
+    /// 1..=32 rows (chunked in 1..=12-row passes) compute each output with the
+    /// FP32 GEMV kernel's exact operation sequence over `fl(code * scale)`
+    /// weights (four phase accumulators, the same reduction tree and scalar
+    /// tail on AVX2; the same iterator sum on the scalar path). The result is
+    /// therefore bitwise equal to `kernels::linear_with_simd` on the
+    /// dequantized matrix, which also makes large-M (dequantize, then the same
+    /// GEMM) consistent by construction. NaN/Inf are not scanned here: they
+    /// propagate exactly as in the FP32 graph and are rejected by greedy
+    /// selection.
     ///
-    /// Exception columns: 1..=8 rows add one fused multiply-add per exception
+    /// Exception columns: 1..=32 rows add one fused multiply-add per exception
     /// column, in ascending column order, to the kernel's result over the codes
     /// (which are zero there), with the same scalar code for one row and for
     /// several, so each row stays bitwise its single-row product. That is
@@ -893,8 +911,8 @@ impl QuantLinear {
                 while row0 < rows {
                     let chunk = (rows - row0).min(MAX_SMALL_M_CHUNK);
                     let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
-                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates) {
-                        self.rows_dot(dot_rows, x_chunk, chunk, up_row, &mut ups);
+                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates, simd) {
+                        self.rows_dot(dot_rows, x_chunk, chunk, up_row, &mut ups, simd);
                         for r in 0..chunk {
                             // SAFETY: (row0 + r, i) lies inside `rows * ffn`; disjoint tasks.
                             unsafe {
@@ -904,8 +922,8 @@ impl QuantLinear {
                     } else {
                         for r in 0..chunk {
                             let x = &x_chunk[r * in_dim..(r + 1) * in_dim];
-                            let gate = self.row_dot(dot, x, gate_row);
-                            let up = self.row_dot(dot, x, up_row);
+                            let gate = self.row_dot(dot, x, gate_row, simd);
+                            let up = self.row_dot(dot, x, up_row, simd);
                             // SAFETY: (row0 + r, i) lies inside `rows * ffn`; disjoint tasks.
                             unsafe {
                                 *out.add((row0 + r) * ffn + i) = crate::kernels::squared_relu_glu(gate, up);
@@ -1071,7 +1089,15 @@ impl QuantLinear {
     /// `row_dot` of every row of `input` (`rows <= 12`) with output row
     /// `channel` into `out`, bitwise per row; false if `dot` is `None`.
     #[inline(always)]
-    fn rows_dot(&self, dot: DotRows, input: &[f32], rows: usize, channel: usize, out: &mut [f32]) -> bool {
+    fn rows_dot(
+        &self,
+        dot: DotRows,
+        input: &[f32],
+        rows: usize,
+        channel: usize,
+        out: &mut [f32],
+        simd: crate::kernels::Simd,
+    ) -> bool {
         let (in_dim, groups) = (self.in_dim, self.in_dim.div_ceil(self.group_size));
         match (dot, &self.codes) {
             (DotRows::I8(f), Codes::I8(codes)) => {
@@ -1095,7 +1121,7 @@ impl QuantLinear {
         if let Some(exceptions) = &self.exceptions {
             // The kernel is bitwise `row_dot`'s per row; so is this pass.
             for (row, value) in out[..rows].iter_mut().enumerate() {
-                *value = exceptions.accumulate(&input[row * in_dim..(row + 1) * in_dim], channel, *value);
+                *value = exceptions.accumulate(&input[row * in_dim..(row + 1) * in_dim], channel, *value, simd);
             }
         }
         true
@@ -1103,7 +1129,7 @@ impl QuantLinear {
 
     /// `dot` of `x` with output row `channel`, then the exception columns.
     #[inline(always)]
-    fn row_dot(&self, dot: Dot, x: &[f32], channel: usize) -> f32 {
+    fn row_dot(&self, dot: Dot, x: &[f32], channel: usize, simd: crate::kernels::Simd) -> f32 {
         let (in_dim, groups) = (self.in_dim, self.in_dim.div_ceil(self.group_size));
         let value = match (dot, &self.codes) {
             (Dot::I8(f), Codes::I8(codes)) => {
@@ -1124,7 +1150,7 @@ impl QuantLinear {
             _ => unreachable!("dot kernel selected for another code type"),
         };
         match &self.exceptions {
-            Some(exceptions) => exceptions.accumulate(x, channel, value),
+            Some(exceptions) => exceptions.accumulate(x, channel, value, simd),
             None => value,
         }
     }
@@ -1154,7 +1180,7 @@ impl QuantLinear {
                 while row0 < rows {
                     let chunk = (rows - row0).min(MAX_SMALL_M_CHUNK);
                     let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
-                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, channel, &mut values) {
+                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, channel, &mut values, simd) {
                         for (r, &value) in values[..chunk].iter().enumerate() {
                             write(channel, row0 + r, value);
                         }
@@ -1163,7 +1189,7 @@ impl QuantLinear {
                             write(
                                 channel,
                                 row0 + r,
-                                self.row_dot(dot, &x_chunk[r * in_dim..(r + 1) * in_dim], channel),
+                                self.row_dot(dot, &x_chunk[r * in_dim..(r + 1) * in_dim], channel, simd),
                             );
                         }
                     }

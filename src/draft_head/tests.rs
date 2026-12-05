@@ -21,6 +21,20 @@ fn options(kv: DraftKv, window: usize) -> DraftOptions {
     }
 }
 
+fn test_simds() -> Vec<Simd> {
+    [
+        Simd::Scalar,
+        #[cfg(target_arch = "x86_64")]
+        Simd::Avx2,
+        #[cfg(target_arch = "aarch64")]
+        Simd::Neon,
+        Simd::Auto,
+    ]
+    .into_iter()
+    .filter(|s| s.validate().is_ok())
+    .collect()
+}
+
 /// The vectorized top-1 probability matches the scalar softmax.
 #[test]
 fn top_probability_matches_scalar_softmax() {
@@ -29,7 +43,7 @@ fn top_probability_matches_scalar_softmax() {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let best = logits.iter().position(|&x| x == max).unwrap();
         let p = 1.0 / logits.iter().map(|&x| f64::from(x - max).exp()).sum::<f64>();
-        for simd in [Simd::Scalar, Simd::Auto] {
+        for simd in test_simds() {
             let (b, q) = top_probability(&logits, simd);
             assert_eq!(b, best);
             assert!(
@@ -110,7 +124,7 @@ fn int8_attention_and_window() {
             "f32 window {window}: {}",
             error(&exact, &expected)
         );
-        for simd in [Simd::Scalar, Simd::Auto] {
+        for simd in test_simds() {
             let int8 = run(DraftKv::Q8, window, simd);
             let e = error(&int8, &expected);
             assert!(e < 0.03, "int8 window {window} {simd:?}: {e}");
@@ -354,22 +368,61 @@ fn draft_head_validation_rejects_bad_vocab_and_layers() {
             .is_err()
     );
 
-    // NaN logits must stop drafting even with confidence == 0.0.
+    // NaN logits and NaN K/V rows must stop drafting even with confidence == 0.0
+    // on both F32 and Q8 KV caches.
     let head = make(vec![0, 10, 21], vec![1, 2]);
-    let mut st = DraftState::new(options(DraftKv::F32, 0));
     let nan_features = vec![f32::NAN; 3 * DIM];
     let emb = vec![1.0_f32; DIM];
     let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
-    head.push_rows(&mut st, &[1], |_| &nan_features, &copy_emb, Simd::Scalar)
-        .unwrap();
-    let mut drafted = Vec::new();
-    head.draft(&mut st, 4, &copy_emb, &mut drafted, Simd::Scalar).unwrap();
-    assert!(drafted.is_empty(), "NaN logits must not draft tokens");
+    for kv_mode in [DraftKv::F32, DraftKv::Q8] {
+        let mut st = DraftState::new(options(kv_mode, 0));
+        head.push_rows(&mut st, &[1], |_| &nan_features, &copy_emb, Simd::Scalar)
+            .unwrap();
+        let mut drafted = Vec::new();
+        head.draft(&mut st, 4, &copy_emb, &mut drafted, Simd::Scalar).unwrap();
+        assert!(drafted.is_empty(), "NaN logits must not draft tokens ({kv_mode:?})");
 
-    let mut tree = DraftTree::default();
-    head.draft_tree(&mut st, 7, 7, &copy_emb, &mut tree, Simd::Scalar)
-        .unwrap();
-    assert_eq!(tree.drafted(), 0, "NaN logits must not draft a tree");
+        let mut tree = DraftTree::default();
+        head.draft_tree(&mut st, 7, 7, &copy_emb, &mut tree, Simd::Scalar)
+            .unwrap();
+        assert_eq!(tree.drafted(), 0, "NaN logits must not draft a tree ({kv_mode:?})");
+    }
+
+    // Directly verify `DraftKv::Q8` propagates non-finite K or V rows cleanly
+    // instead of turning `NaN` into `0.0`.
+    let finite_kv = vec![0.25_f32; KV_WIDTH];
+    let mut nan_kv = finite_kv.clone();
+    nan_kv[0] = f32::NAN;
+    for simd in test_simds() {
+        for nan_in_key in [true, false] {
+            let mut st_q8 = DraftState::new(options(DraftKv::Q8, 16));
+            st_q8.kv.push(&finite_kv, &finite_kv);
+            if nan_in_key {
+                st_q8.kv.push(&nan_kv, &finite_kv);
+            } else {
+                st_q8.kv.push(&finite_kv, &nan_kv);
+            }
+            st_q8.len = 2;
+            st_q8.buf.qkv = vec![0.125_f32; QKV];
+            attend(&mut st_q8, 2, simd);
+            assert!(
+                st_q8.buf.attn[..2 * HEAD_DIM].iter().all(|v| v.is_nan()),
+                "Q8 must propagate non-finite {} ({simd:?})",
+                if nan_in_key { "key" } else { "value" }
+            );
+        }
+    }
+
+    // `draft_roots_batch` rejects batches exceeding `MAX_ROWS`.
+    let too_many: Vec<DraftState> = (0..=crate::head_screen::MAX_ROWS)
+        .map(|_| DraftState::new(options(DraftKv::Q8, 0)))
+        .collect();
+    let mut work = BatchDraftScratch::default();
+    let batch_err = head.draft_roots_batch(&too_many, &mut work, Simd::Scalar).unwrap_err();
+    assert!(
+        batch_err.to_string().contains("MAX_ROWS"),
+        "expected MAX_ROWS error, got {batch_err}"
+    );
 }
 
 #[test]
@@ -789,6 +842,26 @@ fn loader_enforces_v1_layer_count_v2_header_count_no_duplicates_and_int8_vs_w4_q
         DraftHead::load(&v2_bad_sink).is_err(),
         "non-numeric draft_sink_tokens must fail"
     );
+    for (label, win, sink) in [
+        ("sink_without_win", "0", "4"),
+        ("sink_gt_half_win", "8", "5"),
+        ("win_lt_two", "1", "0"),
+    ] {
+        let bad_pair = write_fp32_head(
+            &format!("v2_{label}.safetensors"),
+            FORMAT_V2,
+            "2,11,19",
+            &[
+                ("n_feat_layers", "3"),
+                ("draft_window", win),
+                ("draft_sink_tokens", sink),
+            ],
+        );
+        assert!(
+            DraftHead::load(&bad_pair).is_err(),
+            "invalid draft_window={win}, draft_sink_tokens={sink} must fail"
+        );
+    }
 
     // 2. v1 rejects != 3 layers and duplicate layers.
     let v1_four = write_fp32_head("v1_four.safetensors", FORMAT, "0,7,14,21", &[]);
@@ -1409,7 +1482,7 @@ fn sink_pinned_window_attends_over_sinks_and_tail_on_single_and_tree_steps() {
     let max_err = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(u, v)| (u - v).abs()).fold(0.0_f32, f32::max);
 
     for kv in [DraftKv::F32, DraftKv::Q8] {
-        for simd in [Simd::Scalar, Simd::Auto] {
+        for simd in test_simds() {
             let mut st = DraftState::new(options(kv, window)).with_sink_tokens(sink_tokens);
             for t in 0..bases {
                 let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
@@ -1568,5 +1641,297 @@ fn sink_pinned_window_attends_over_sinks_and_tail_on_single_and_tree_steps() {
             bat_trees[1].mask[..bat_trees[1].len]
         );
         assert_eq!(bat_trees[0].tokens[1], tree_a.tokens[1]);
+    }
+}
+
+#[test]
+fn q8_window_1024_sink_4_bitwise_parity_across_scalar_avx2_and_auto() {
+    let simds = test_simds();
+    assert!(simds.contains(&Simd::Scalar) && simds.contains(&Simd::Auto));
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+        assert!(
+            simds.contains(&Simd::Avx2),
+            "Simd::Avx2 must be included on AVX2+FMA x86_64 hosts"
+        );
+    }
+
+    let window = 1024_usize;
+    let sink_tokens = 4_usize;
+    let bases_list = [1_usize, 4, 5, 13, 1023, 1024, 1025, 1037];
+    let max_bases = *bases_list.last().unwrap();
+    let max_chain = super::MAX_TREE - 1;
+
+    let x = |i: usize| ((i.wrapping_mul(7919) % 1009) as f32 - 504.0) / 250.0;
+    let keys: Vec<f32> = (0..max_bases * KV_WIDTH).map(|i| x(3 * i + 1)).collect();
+    let values: Vec<f32> = (0..max_bases * KV_WIDTH).map(|i| x(5 * i + 2)).collect();
+    let queries: Vec<f32> = (0..bases_list.len() * QKV).map(|i| x(7 * i + 3)).collect();
+    let chain_keys_all: Vec<f32> = (0..max_chain * KV_WIDTH).map(|i| x(11 * i + 4)).collect();
+    let chain_values_all: Vec<f32> = (0..max_chain * KV_WIDTH).map(|i| x(13 * i + 5)).collect();
+
+    // 1. Direct `DraftKv::Q8` `attend` (root + speculative tree branch depths up
+    //    to `MAX_TREE - 1`) and batched `attend_roots_batch`: exact `to_bits()`
+    //    equality across `[Simd::Scalar, Simd::Avx2, Simd::Auto]`.
+    let build_q8_state = |bases: usize, q_slice: &[f32]| -> DraftState {
+        let mut st = DraftState::new(options(DraftKv::Q8, window)).with_sink_tokens(sink_tokens);
+        for t in 0..bases {
+            let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
+            st.kv.push(&keys[at.clone()], &values[at]);
+        }
+        st.len = bases;
+        st.query.copy_from_slice(&q_slice[..HEADS * HEAD_DIM]);
+        st.buf.qkv = q_slice.to_vec();
+        st
+    };
+
+    for (idx, &bases) in bases_list.iter().enumerate() {
+        let q_slice = &queries[idx * QKV..(idx + 1) * QKV];
+        for chain in [0_usize, 1, 3, max_chain] {
+            let mut ref_bits: Option<Vec<u32>> = None;
+            for &simd in &simds {
+                let mut st = build_q8_state(bases, q_slice);
+                st.buf.chain_keys.extend_from_slice(&chain_keys_all[..chain * KV_WIDTH]);
+                st.buf
+                    .chain_values
+                    .extend_from_slice(&chain_values_all[..chain * KV_WIDTH]);
+                attend(&mut st, bases, simd);
+                let bits: Vec<u32> = st.buf.attn.iter().map(|v| v.to_bits()).collect();
+                if let Some(expected) = &ref_bits {
+                    assert_eq!(
+                        &bits, expected,
+                        "Q8 attend bitwise mismatch at bases={bases} chain={chain} simd={simd:?}"
+                    );
+                } else {
+                    ref_bits = Some(bits);
+                }
+            }
+        }
+    }
+
+    // Batched root attention across all 8 `bases` values simultaneously.
+    let batch_states: Vec<DraftState> = bases_list
+        .iter()
+        .enumerate()
+        .map(|(idx, &bases)| build_q8_state(bases, &queries[idx * QKV..(idx + 1) * QKV]))
+        .collect();
+    let mut ref_batch_bits: Option<Vec<u32>> = None;
+    for &simd in &simds {
+        let mut work_buf = super::Buffers::default();
+        super::attend::attend_roots_batch(&batch_states, &mut work_buf, simd);
+        let bits: Vec<u32> = work_buf.attn.iter().map(|v| v.to_bits()).collect();
+        if let Some(expected) = &ref_batch_bits {
+            assert_eq!(&bits, expected, "Q8 attend_roots_batch mismatch on {simd:?}");
+        } else {
+            ref_batch_bits = Some(bits);
+        }
+    }
+
+    // 2. Full `DraftHead` tree-step parity (`push_rows` + `draft_roots_batch` +
+    //    `draft_tree` + `draft_trees_global_batch`) across `bases` in
+    //    `[1, 4, 5, 13, 1023, 1024, 1025, 1037]` and `[Scalar, Avx2, Auto]`.
+    let q_lin = |o: usize, i: usize, seed: usize| {
+        let w: Vec<f32> = (0..o * i)
+            .map(|k| (((k * 17 + seed) % 29) as f32 - 14.0) * 0.02)
+            .collect();
+        QuantLinear::quantize(&w, o, i, GROUP).unwrap()
+    };
+    let head = DraftHead {
+        layers: vec![0, 10, 21],
+        fc: q_lin(DIM, 3 * DIM, 1),
+        qkv: q_lin(QKV, 2 * DIM, 2),
+        o: q_lin(DIM, HEADS * HEAD_DIM, 3),
+        w13: q_lin(2 * FFN, DIM, 4),
+        w2: q_lin(DIM, FFN, 5),
+        head: Head::Dense(q_lin(16, DIM, 6)),
+        norm: (0..DIM).map(|i| 0.85 + (i % 11) as f32 * 0.02).collect(),
+        vocab: (100..116).collect(),
+        inv_freq: std::array::from_fn(|i| 10000_f32.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+        draft_window: window,
+        draft_sink_tokens: sink_tokens,
+    };
+    let embs: Vec<[f32; DIM]> = (0..16)
+        .map(|v| std::array::from_fn(|i| ((i * (v + 5) + 3) % 29) as f32 * 0.03 - 0.42))
+        .collect();
+    let copy_emb = |t: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&embs[(t - 100) as usize]);
+    let feat_for = |b: usize| -> Vec<f32> {
+        (0..3 * DIM)
+            .map(|i| ((i * 13 + b * 7) % 31) as f32 * 0.03 - 0.45)
+            .collect()
+    };
+
+    let mut opt = options(DraftKv::Q8, head.resolve_window(None));
+    opt.confidence = 0.0;
+
+    for &bases in &bases_list {
+        let feat = feat_for(bases);
+        let tok = 100 + (bases % 16) as u32;
+        let mut scalar_root: Option<(Vec<f32>, Vec<f32>)> = None;
+        let mut ref_vec_root_h: Option<Vec<u32>> = None;
+        let mut ref_vec_root_lg: Option<Vec<u32>> = None;
+        let mut ref_vec_tree: Option<DraftTree> = None;
+        let mut ref_vec_tree_h: Option<Vec<u32>> = None;
+        let mut ref_vec_tree_lg: Option<Vec<u32>> = None;
+
+        for &simd in &simds {
+            let mut st = head.new_state(opt, bases + 8);
+            for t in 0..(bases - 1) {
+                let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
+                st.kv.push(&keys[at.clone()], &values[at]);
+            }
+            st.len = bases - 1;
+            head.push_rows(&mut st, &[tok], |_| &feat, &copy_emb, simd).unwrap();
+            assert_eq!(st.len, bases);
+
+            let mut work = BatchDraftScratch::default();
+            head.reserve_batch_scratch(&mut work, 1, bases + 8);
+            head.draft_roots_batch(std::slice::from_ref(&st), &mut work, simd)
+                .unwrap();
+            let (rh, rlg) = head.batch_root_outputs(&work, 0);
+            let rh_vec = rh.to_vec();
+            let rlg_vec = rlg.to_vec();
+            let rh_bits: Vec<u32> = rh.iter().map(|v| v.to_bits()).collect();
+            let rlg_bits: Vec<u32> = rlg.iter().map(|v| v.to_bits()).collect();
+
+            let mut tree = DraftTree::default();
+            head.draft_tree(&mut st, 7, 4, &copy_emb, &mut tree, simd).unwrap();
+            assert_eq!(tree.len, super::MAX_TREE, "bases={bases} simd={simd:?}");
+            let th_bits: Vec<u32> = st.buf.tree_hidden.iter().map(|v| v.to_bits()).collect();
+            let tlg_bits: Vec<u32> = st.buf.logits.iter().map(|v| v.to_bits()).collect();
+
+            if simd == Simd::Scalar {
+                scalar_root = Some((rh_vec, rlg_vec));
+                continue;
+            }
+            if let Some((sc_h, sc_lg)) = &scalar_root {
+                let scale_h = sc_h.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
+                let scale_lg = sc_lg.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
+                let max_rel_h = rh_vec
+                    .iter()
+                    .zip(sc_h)
+                    .map(|(a, b)| (a - b).abs() / scale_h)
+                    .fold(0.0_f32, f32::max);
+                let max_rel_lg = rlg_vec
+                    .iter()
+                    .zip(sc_lg)
+                    .map(|(a, b)| (a - b).abs() / scale_lg)
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_rel_h < 1e-4,
+                    "Scalar vs {simd:?} root hidden rel diff {max_rel_h} at bases={bases}"
+                );
+                assert!(
+                    max_rel_lg < 1e-4,
+                    "Scalar vs {simd:?} root logits rel diff {max_rel_lg} at bases={bases}"
+                );
+            }
+            if let Some(exp_rh) = &ref_vec_root_h {
+                assert_eq!(&rh_bits, exp_rh, "root hidden mismatch at bases={bases} {simd:?}");
+                assert_eq!(
+                    &rlg_bits,
+                    ref_vec_root_lg.as_ref().unwrap(),
+                    "root logits mismatch at bases={bases} {simd:?}"
+                );
+                let exp_t = ref_vec_tree.as_ref().unwrap();
+                assert_eq!(
+                    tree.tokens, exp_t.tokens,
+                    "tree tokens mismatch at bases={bases} {simd:?}"
+                );
+                assert_eq!(
+                    tree.parent, exp_t.parent,
+                    "tree parent mismatch at bases={bases} {simd:?}"
+                );
+                assert_eq!(tree.depth, exp_t.depth, "tree depth mismatch at bases={bases} {simd:?}");
+                assert_eq!(tree.mask, exp_t.mask, "tree mask mismatch at bases={bases} {simd:?}");
+                assert_eq!(
+                    &th_bits,
+                    ref_vec_tree_h.as_ref().unwrap(),
+                    "tree_hidden bitwise mismatch at bases={bases} {simd:?}"
+                );
+                assert_eq!(
+                    &tlg_bits,
+                    ref_vec_tree_lg.as_ref().unwrap(),
+                    "tree logits bitwise mismatch at bases={bases} {simd:?}"
+                );
+            } else {
+                ref_vec_root_h = Some(rh_bits);
+                ref_vec_root_lg = Some(rlg_bits);
+                ref_vec_tree = Some(tree);
+                ref_vec_tree_h = Some(th_bits);
+                ref_vec_tree_lg = Some(tlg_bits);
+            }
+        }
+    }
+
+    // At `bases = 1037`, `[4..17)` is evicted while `[0..4)` and `[17..1037)` are active:
+    // verify `draft_trees_global_batch` ignores `[4..17)` on every backend and matches
+    // bitwise across all vector ISAs (`Avx2`, `Neon`, `Auto`).
+    let mut scalar_global_lg: Option<Vec<f32>> = None;
+    let mut ref_global: Option<([DraftTree; 2], Vec<u32>)> = None;
+    for &simd in &simds {
+        let make_page = |b: usize, perturb_evicted: bool| -> DraftState {
+            let mut st = head.new_state(opt, b + 8);
+            for t in 0..(b - 1) {
+                let at = t * KV_WIDTH..(t + 1) * KV_WIDTH;
+                if perturb_evicted && (4..17).contains(&t) {
+                    let alt: Vec<f32> = (0..KV_WIDTH).map(|i| -keys[at.start + i] * 0.5).collect();
+                    st.kv.push(&alt, &alt);
+                } else {
+                    st.kv.push(&keys[at.clone()], &values[at]);
+                }
+            }
+            st.len = b - 1;
+            let feat = feat_for(b);
+            head.push_rows(&mut st, &[100 + (b % 16) as u32], |_| &feat, &copy_emb, simd)
+                .unwrap();
+            st
+        };
+        let mut states = [make_page(1037, false), make_page(1037, true)];
+        let mut work = BatchDraftScratch::default();
+        head.reserve_batch_scratch(&mut work, 2, 1045);
+        head.draft_roots_batch(&states, &mut work, simd).unwrap();
+        let (r0_h, r0_lg) = head.batch_root_outputs(&work, 0);
+        let (r1_h, r1_lg) = head.batch_root_outputs(&work, 1);
+        assert_eq!(
+            r0_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            r1_h.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "evicted [4..17) must not change root hidden ({simd:?})"
+        );
+        assert_eq!(
+            r0_lg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            r1_lg.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "evicted [4..17) must not change root logits ({simd:?})"
+        );
+        let mut trees = [DraftTree::default(), DraftTree::default()];
+        head.draft_trees_global_batch(&mut states, &mut work, &[4, 4], &[4, 4], 8, &copy_emb, &mut trees, simd)
+            .unwrap();
+        assert_eq!(trees[0].len, 5);
+        assert_eq!(trees[0].tokens[1..5], trees[1].tokens[1..5]);
+        assert_eq!(trees[0].mask[..5], trees[1].mask[..5]);
+        if simd == Simd::Scalar {
+            scalar_global_lg = Some(work.buf.logits.clone());
+            continue;
+        }
+        if let Some(sc_lg) = &scalar_global_lg {
+            let scale_lg = sc_lg.iter().fold(1.0_f32, |m, v| m.max(v.abs()));
+            let max_rel_lg = work
+                .buf
+                .logits
+                .iter()
+                .zip(sc_lg)
+                .map(|(a, b)| (a - b).abs() / scale_lg)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_rel_lg < 1e-4,
+                "Scalar vs {simd:?} global batch logits rel diff {max_rel_lg}"
+            );
+        }
+        let work_lg_bits: Vec<u32> = work.buf.logits.iter().map(|v| v.to_bits()).collect();
+        if let Some((exp_trees, exp_lg)) = &ref_global {
+            assert_eq!(trees[0].tokens, exp_trees[0].tokens, "global batch tokens {simd:?}");
+            assert_eq!(trees[1].tokens, exp_trees[1].tokens, "global batch tokens p1 {simd:?}");
+            assert_eq!(&work_lg_bits, exp_lg, "global batch logits bitwise {simd:?}");
+        } else {
+            ref_global = Some((trees, work_lg_bits));
+        }
     }
 }

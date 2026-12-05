@@ -36,12 +36,19 @@ mod tree;
 
 use attend::{Kv, attend_roots_batch};
 
+/// Hidden dimension shared by the target model and draft decoder block.
 const DIM: usize = 768;
+/// Number of query attention heads in the draft decoder block.
 const HEADS: usize = 16;
+/// Number of grouped key/value attention heads in the draft decoder block.
 const KV_HEADS: usize = 8;
+/// Per-head attention dimension.
 const HEAD_DIM: usize = 64;
+/// Intermediate width of the squared-ReLU GLU feed-forward layer.
 const FFN: usize = 2304;
+/// Total width of one key or value vector across all `KV_HEADS`.
 const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
+/// Combined output width of the fused QKV projection.
 const QKV: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
 /// Safetensors metadata format string for unpacked v1 (3-layer concat) draft heads.
 pub(crate) const FORMAT: &str = "falcon-ocr-draft-head-v1";
@@ -51,6 +58,7 @@ pub(crate) const FORMAT_V2: &str = "falcon-ocr-draft-head-v2";
 pub(crate) const PACKED_FORMAT: &str = "falcon-ocr-draft-head-w4g32-v1";
 /// Safetensors metadata format string for prepacked `W4G32-Asym` v2 draft heads.
 pub(crate) const PACKED_FORMAT_V2: &str = "falcon-ocr-draft-head-w4g32-v2";
+/// Symmetric INT8 quantization group size for unpacked FP32 draft heads.
 const GROUP: usize = 64;
 /// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens, bounded by `u8` masks).
 pub(crate) const MAX_TREE: usize = 8;
@@ -100,14 +108,23 @@ impl DraftTree {
 
 /// The loaded head (shared by every page of a runner).
 pub(crate) struct DraftHead {
+    /// Zero-based indices of the target model layers fused by `fc`.
     layers: Vec<usize>,
+    /// Linear fusion projection mapping `layers.len() * DIM` to `DIM`.
     fc: QuantLinear,
+    /// Fused query/key/value projection from `[rms(emb), rms(hidden)]`.
     qkv: QuantLinear,
+    /// Attention output projection from `HEADS * HEAD_DIM` to `DIM`.
     o: QuantLinear,
+    /// Interleaved gate/up feed-forward projection from `DIM` to `2 * FFN`.
     w13: QuantLinear,
+    /// Feed-forward down-projection from `FFN` to `DIM`.
     w2: QuantLinear,
+    /// Output projection over the draft sub-vocabulary.
     head: Head,
+    /// Final RMSNorm scale vector before the draft vocabulary projection.
     norm: Vec<f32>,
+    /// Mapping from draft vocabulary row index to target token ID.
     vocab: Vec<u32>,
     /// Rotary inverse frequencies for the 32 rotated pairs of a 64-wide head.
     inv_freq: [f32; HEAD_DIM / 2],
@@ -125,7 +142,9 @@ pub(crate) struct DraftOptions {
     /// After consecutive attempts that drafted nothing, skip the next 1, 2,
     /// 4, ... (at most this many) tokens; 0 tries at every token.
     pub(crate) backoff: usize,
-    /// Attend to at most this many newest verified positions (0: all).
+    /// Sliding cap on verified base keys (`[0..sinks)` plus the latest
+    /// `window - sinks` base positions; `0` attends to all verified bases).
+    /// In-flight speculative tree branches add up to `MAX_TREE - 1` ephemeral keys.
     pub(crate) window: usize,
     /// Storage of the verified keys and values.
     pub(crate) kv: DraftKv,
@@ -134,16 +153,23 @@ pub(crate) struct DraftOptions {
     pub(crate) path_gate: bool,
 }
 
+/// Draft-vocabulary output projection, either full-rank or low-rank factored.
 enum Head {
+    /// Single dense `vocab.len() x DIM` quantized projection.
     Dense(QuantLinear),
+    /// Two-stage low-rank `down` (`rank x DIM`) then `up` (`vocab.len() x rank`) projection.
     Factored {
+        /// Down-projection from `DIM` into the `rank`-dimensional bottleneck.
         down: QuantLinear,
+        /// Up-projection from `rank` to the draft sub-vocabulary.
         up: QuantLinear,
+        /// Bottleneck width (`rank % GROUP == 0`).
         rank: usize,
     },
 }
 
 impl Head {
+    /// Project `rows` normalized hidden vectors `x` into draft-vocabulary `logits`.
     fn logits_rows(
         &self,
         x: &[f32],
@@ -168,18 +194,27 @@ impl Head {
 /// the fused hidden state, token and query of the newest one.
 #[derive(Default)]
 pub(crate) struct DraftState {
+    /// Confidence, backoff, window, and KV storage settings for this page.
     options: DraftOptions,
     /// Number of initial verified positions pinned when sliding-window attention is active (`0` = disabled).
     pub(crate) sink_tokens: usize,
+    /// Cached keys and values of all verified base positions on this page.
     kv: Kv,
+    /// Number of verified base positions recorded in `kv`.
     len: usize,
+    /// Fused `DIM`-wide hidden state of the newest verified position.
     hidden: Vec<f32>,
+    /// Target token ID of the newest verified position.
     token: u32,
+    /// RoPE-rotated query vector of the newest verified position (`HEADS * HEAD_DIM`).
     query: Vec<f32>,
-    /// Consecutive attempts that drafted nothing, and tokens left to skip.
+    /// Consecutive draft attempts that produced zero drafted tokens.
     failures: u32,
+    /// Remaining decode steps to skip before attempting another draft.
     skip: usize,
+    /// Per-page `QuantLinear` scratch buffer.
     scratch: Scratch,
+    /// Preallocated activation, score, and tree-expansion workspaces.
     buf: Buffers,
 }
 
@@ -223,29 +258,48 @@ impl DraftState {
     }
 }
 
+/// Preallocated activation, attention-score, and tree-branch buffers for [`DraftState`].
 #[derive(Default)]
 struct Buffers {
+    /// Concatenated RMS-normalized target layer features (`rows * n_feat * DIM`).
     fused_in: Vec<f32>,
+    /// Concatenated `[rms(emb), rms(hidden)]` QKV input (`rows * 2 * DIM`).
     a: Vec<f32>,
+    /// Fused query/key/value projection buffer (`rows * QKV`).
     qkv: Vec<f32>,
+    /// Attention output buffer (`rows * HEADS * HEAD_DIM`).
     attn: Vec<f32>,
+    /// Post-block hidden state buffer (`rows * DIM`).
     h: Vec<f32>,
+    /// Running hidden state for linear-chain drafting in tests.
     #[cfg(test)]
     chain_hidden: Vec<f32>,
+    /// Scratch buffer for `o` and `w2` linear projections (`rows * DIM`).
     projected: Vec<f32>,
+    /// RMS-normalized hidden state buffer (`rows * DIM`).
     normed: Vec<f32>,
+    /// Squared-ReLU GLU intermediate buffer (`rows * FFN`).
     gated: Vec<f32>,
+    /// Draft sub-vocabulary logits (`rows * vocab.len()`).
     logits: Vec<f32>,
+    /// Bottleneck intermediate buffer for [`Head::Factored`].
     low: Vec<f32>,
+    /// Ephemeral ancestor keys along the active speculative branch (`<= MAX_TREE * KV_WIDTH`).
     chain_keys: Vec<f32>,
+    /// Ephemeral ancestor values along the active speculative branch (`<= MAX_TREE * KV_WIDTH`).
     chain_values: Vec<f32>,
+    /// Per-node hidden states across the speculative draft tree (`<= MAX_TREE * DIM`).
     tree_hidden: Vec<f32>,
+    /// Per-node keys across the speculative draft tree (`<= MAX_TREE * KV_WIDTH`).
     tree_keys: Vec<f32>,
+    /// Per-node values across the speculative draft tree (`<= MAX_TREE * KV_WIDTH`).
     tree_values: Vec<f32>,
+    /// Attention score workspace (`HEADS * total_keys`).
     scores: Vec<f32>,
 }
 
 impl Buffers {
+    /// Reserve capacity for `rows` active rows, `max_scores` attention scores, and optional tree buffers.
     fn reserve(&mut self, rows: usize, n_feat: usize, vocab: usize, rank: usize, max_scores: usize, tree: bool) {
         self.fused_in.reserve(rows * n_feat * DIM);
         self.a.reserve(rows * 2 * DIM);
@@ -274,10 +328,13 @@ impl Buffers {
 /// root-step drafting across continuous-batching rows.
 #[derive(Default)]
 pub(crate) struct BatchDraftScratch {
+    /// Shared `QuantLinear` scratch space for batched weight passes.
     scratch: Scratch,
+    /// Shared activation and attention buffers across batched pages.
     buf: Buffers,
 }
 
+/// Read an exact-shape `F32` tensor from `tensors` as a native-endian `Vec<f32>`.
 fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     let t = tensors
         .tensor(name)
@@ -294,15 +351,18 @@ fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<
         .collect())
 }
 
+/// Read an `out_dim x in_dim` `F32` tensor and quantize it to INT8 group-`GROUP`.
 fn quantized(tensors: &SafeTensors<'_>, name: &str, out_dim: usize, in_dim: usize) -> Result<QuantLinear> {
     let w = tensor_f32(tensors, name, &[out_dim, in_dim])?;
     QuantLinear::quantize(&w, out_dim, in_dim, GROUP).map_err(|e| anyhow::anyhow!("draft head {name}: {e}"))
 }
 
+/// Apply unweighted RMS normalization (`eps = f32::EPSILON`) to one vector `src` into `dst`.
 fn rms(src: &[f32], dst: &mut [f32]) {
     kernels::rms_norm(src, dst, src.len(), f32::EPSILON, None);
 }
 
+/// Ensure `layers` contains no duplicate target-layer indices.
 fn ensure_distinct_layers(layers: &[usize]) -> Result<()> {
     for (i, &layer) in layers.iter().enumerate() {
         ensure!(
@@ -372,6 +432,14 @@ impl DraftHead {
             .map(|s| s.parse::<usize>().context("invalid draft head draft_sink_tokens"))
             .transpose()?
             .unwrap_or(0);
+        if draft_window == 0 {
+            ensure!(draft_sink_tokens == 0, "draft_sink_tokens requires draft_window > 0");
+        } else {
+            ensure!(
+                draft_window >= 2 && draft_sink_tokens <= draft_window / 2,
+                "invalid draft_window / draft_sink_tokens"
+            );
+        }
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {
@@ -426,7 +494,7 @@ impl DraftHead {
                 Ok(down) => {
                     let rank = down.shape().first().copied().unwrap_or(0);
                     ensure!(
-                        rank > 0 && rank % GROUP == 0,
+                        rank > 0 && rank.is_multiple_of(GROUP),
                         "draft head rank {rank} is not a multiple of {GROUP}"
                     );
                     Head::Factored {
@@ -495,11 +563,13 @@ impl DraftHead {
         override_window.unwrap_or(self.draft_window)
     }
 
+    /// Compute `(sin, cos)` rotary factors for all `HEAD_DIM / 2` pairs at `pos`.
     fn rope_factors(&self, pos: usize) -> [(f32, f32); HEAD_DIM / 2] {
         let p = pos as f32;
         std::array::from_fn(|i| (p * self.inv_freq[i]).sin_cos())
     }
 
+    /// Apply half-split rotary position embedding in place to one `HEAD_DIM` head slice.
     fn apply_rope(x: &mut [f32], factors: &[(f32, f32); HEAD_DIM / 2]) {
         let half = HEAD_DIM / 2;
         for (i, &(sin, cos)) in factors.iter().enumerate() {
@@ -509,6 +579,7 @@ impl DraftHead {
         }
     }
 
+    /// Project `rows` `[rms(emb), rms(hidden)]` inputs through `qkv` and apply Q/K RMSNorm + RoPE.
     #[allow(clippy::too_many_arguments)]
     fn qkv(
         &self,
@@ -659,6 +730,7 @@ impl DraftHead {
         Ok(())
     }
 
+    /// Propose up to `limit` linear chain tokens without updating backoff counters.
     #[cfg(test)]
     fn draft_chain(
         &self,
@@ -856,6 +928,7 @@ impl DraftHead {
         simd: Simd,
     ) -> Result<()> {
         let rows = states.len();
+        ensure!(rows <= crate::head_screen::MAX_ROWS, "batch draft exceeds MAX_ROWS");
         if rows == 0 {
             return Ok(());
         }

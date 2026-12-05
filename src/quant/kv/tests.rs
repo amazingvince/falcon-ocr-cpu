@@ -1687,3 +1687,187 @@ fn tree_mask_rejects_forward_attending_node() {
     // Row 0 cannot attend to future node 1 (`0b11`).
     cache.attention_decode_tree(&q, 2, &[0b11, 0b11], &sinks, &mut out, Simd::Scalar);
 }
+
+#[test]
+fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let qdim = c.query_dim();
+    let groups = c.n_kv_heads;
+    let sinks: Vec<f32> = (0..c.n_heads).map(|h| h as f32 * 0.25 - 1.0).collect();
+    let q1: Vec<f32> = (0..qdim).map(|i| ((i * 7 + 3) % 61) as f32 / 21.0 - 1.4).collect();
+    let q2: Vec<f32> = (0..2 * qdim).map(|i| ((i * 11 + 5) % 53) as f32 / 19.0 - 1.2).collect();
+    let q4: Vec<f32> = (0..4 * qdim).map(|i| ((i * 13 + 7) % 59) as f32 / 23.0 - 1.1).collect();
+
+    let p_live = 16;
+    let g_live = 3;
+    let (k_live, v_live, _) = fixture(&c, p_live, 42);
+    let tk_live: Vec<f32> = (0..g_live * c.kv_dim())
+        .map(|i| ((i * 17 + 3) % 41) as f32 / 57.0 - 0.3)
+        .collect();
+    let tv_live: Vec<f32> = (0..g_live * c.kv_dim())
+        .map(|i| ((i * 19 + 5) % 43) as f32 / 61.0 - 0.3)
+        .collect();
+
+    let empty_records = |format: Format, elems: usize| match format {
+        Format::F32 => Records::F32(vec![0.0; elems]),
+        Format::Q8 => Records::Q8 {
+            codes: vec![0; elems],
+            scales: vec![0; elems / 32],
+        },
+        Format::Q16 => Records::Q16 {
+            codes: vec![0; elems],
+            scales: vec![0; elems / 32],
+        },
+        Format::Q4 => Records::Q4 {
+            codes: vec![0; elems / 2],
+            scales: vec![0; elems / 32],
+        },
+    };
+
+    for storage in storages() {
+        for chunks in [1, 4] {
+            for fast_exp in [false, true] {
+                let mut live = SplitPrefix::seal(&k_live, &v_live, p_live, p_live + g_live, &c, storage, None)
+                    .unwrap()
+                    .with_chunks(chunks)
+                    .with_fast_exp(fast_exp);
+                push_rows(&mut live, &c, &tk_live, &tv_live);
+
+                let mut ref_single: Option<Vec<u32>> = None;
+                let mut ref_rows: Option<Vec<u32>> = None;
+                let mut ref_tree: Option<Vec<u32>> = None;
+                let mut ref_batch: Option<Vec<u32>> = None;
+                let mut ref_batch_trees: Option<Vec<u32>> = None;
+                let mut ref_mixed_empty: Option<Vec<u32>> = None;
+
+                for backend in backends() {
+                    let empty = SplitPrefix {
+                        records: empty_records(storage.format, 0),
+                        prefix_len: 0,
+                        heads: c.n_heads,
+                        kv_heads: groups,
+                        chunks,
+                        tail: empty_records(storage.format, groups * 4 * TAIL_RECORD),
+                        tail_capacity: 4,
+                        tail_len: 0,
+                        fast_exp,
+                        rotated: storage.rotated,
+                        simd: backend,
+                    };
+
+                    let mut out = vec![f32::NAN; qdim];
+                    empty.attention_decode(&q1, 0, &sinks, &mut out, backend);
+                    assert!(
+                        out.iter().all(|x| *x == 0.0),
+                        "attention_decode {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_single {
+                        assert_eq!(&bits, exp, "attention_decode bits {storage:?} {backend:?}");
+                    } else {
+                        ref_single = Some(bits);
+                    }
+
+                    out.fill(f32::NAN);
+                    empty.attention_decode_rows(&q1, 1, &sinks, &mut out, backend);
+                    assert!(
+                        out.iter().all(|x| *x == 0.0),
+                        "attention_decode_rows {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_rows {
+                        assert_eq!(&bits, exp, "attention_decode_rows bits {storage:?} {backend:?}");
+                    } else {
+                        ref_rows = Some(bits);
+                    }
+
+                    out.fill(f32::NAN);
+                    empty.attention_decode_tree(&q1, 1, &[0b1], &sinks, &mut out, backend);
+                    assert!(
+                        out.iter().all(|x| *x == 0.0),
+                        "attention_decode_tree {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out.iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_tree {
+                        assert_eq!(&bits, exp, "attention_decode_tree bits {storage:?} {backend:?}");
+                    } else {
+                        ref_tree = Some(bits);
+                    }
+
+                    let mut out_batch = vec![f32::NAN; 2 * qdim];
+                    SplitPrefix::attention_decode_batch(
+                        &[&empty, &empty],
+                        &q2,
+                        &[0, 0],
+                        &sinks,
+                        &mut out_batch,
+                        backend,
+                    );
+                    assert!(
+                        out_batch.iter().all(|x| *x == 0.0),
+                        "attention_decode_batch empty {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out_batch.iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_batch {
+                        assert_eq!(&bits, exp, "attention_decode_batch bits {storage:?} {backend:?}");
+                    } else {
+                        ref_batch = Some(bits);
+                    }
+
+                    out_batch.fill(f32::NAN);
+                    SplitPrefix::attention_decode_batch_trees(
+                        &[&empty, &empty],
+                        &q2,
+                        &[1, 1],
+                        &[0b1, 0b1],
+                        &sinks,
+                        &mut out_batch,
+                        backend,
+                    );
+                    assert!(
+                        out_batch.iter().all(|x| *x == 0.0),
+                        "attention_decode_batch_trees empty {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out_batch.iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_batch_trees {
+                        assert_eq!(&bits, exp, "attention_decode_batch_trees bits {storage:?} {backend:?}");
+                    } else {
+                        ref_batch_trees = Some(bits);
+                    }
+
+                    // Mixed batch combining an empty (`0 + 0`) page and a live tree page (`3` rows).
+                    let mut out_mixed = vec![f32::NAN; 4 * qdim];
+                    let tree_masks = [0b1_u8, 0b001, 0b011, 0b101];
+                    SplitPrefix::attention_decode_batch_trees(
+                        &[&empty, &live],
+                        &q4,
+                        &[1, 3],
+                        &tree_masks,
+                        &sinks,
+                        &mut out_mixed,
+                        backend,
+                    );
+                    assert!(
+                        out_mixed[..qdim].iter().all(|x| *x == 0.0),
+                        "mixed batch_trees empty slot {storage:?} {backend:?}"
+                    );
+                    let bits: Vec<u32> = out_mixed[..qdim].iter().map(|x| x.to_bits()).collect();
+                    if let Some(exp) = &ref_mixed_empty {
+                        assert_eq!(&bits, exp, "mixed batch_trees empty bits {storage:?} {backend:?}");
+                    } else {
+                        ref_mixed_empty = Some(bits);
+                    }
+                    let mut want_live = vec![f32::NAN; 3 * qdim];
+                    live.attention_decode_tree(&q4[qdim..], 3, &tree_masks[1..], &sinks, &mut want_live, backend);
+                    for (a, b) in out_mixed[qdim..].iter().zip(&want_live) {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "mixed batch_trees live slot {storage:?} {backend:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

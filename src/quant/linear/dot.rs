@@ -3,6 +3,7 @@
 
 use std::sync::OnceLock;
 
+/// Single-row dot product `dot(x, fl(codes * scales))` for symmetric quantized weights.
 type DotQ<C> = fn(&[f32], &[C], &[f32]) -> f32;
 /// `out[r] = dot(x[r * stride..], codes, scales)` for `rows <= 12`, bitwise
 /// the single-row [`DotQ`] per row, decoding the weights once.
@@ -18,17 +19,24 @@ type DotRowsU4G32 = fn(&[f32], usize, usize, &[u8], &[u32], &mut [f32]);
 /// A multi-row dot kernel, where the backend has one.
 #[derive(Clone, Copy)]
 pub(super) enum DotRows {
+    /// Symmetric 8-bit multi-row dot kernel.
     I8(DotRowsQ<i8>),
+    /// Symmetric 16-bit multi-row dot kernel.
     I16(DotRowsQ<i16>),
+    /// Asymmetric 4-bit group-32 multi-row dot kernel.
     U4G32(DotRowsU4G32),
+    /// No multi-row kernel (`Simd::Scalar` evaluates per-row dots).
     None,
 }
 
 /// The single-row dot kernel, selected once per matrix.
 #[derive(Clone, Copy)]
 pub(super) enum Dot {
+    /// Symmetric 8-bit single-row dot kernel.
     I8(DotQ<i8>),
+    /// Symmetric 16-bit single-row dot kernel.
     I16(DotQ<i16>),
+    /// Asymmetric 4-bit group-32 single-row dot kernel.
     U4G32(DotU4G32),
 }
 
@@ -36,18 +44,24 @@ pub(super) enum Dot {
 /// detected once per process and respecting explicit `Simd` overrides.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuantIsa {
+    /// 16-lane AVX-512F + AVX2/FMA implementation.
     #[cfg(target_arch = "x86_64")]
     Avx512,
+    /// 8-lane AVX2/FMA implementation.
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// AArch64 NEON implementation.
     #[cfg(target_arch = "aarch64")]
     Neon,
+    /// Scalar sequential reference implementation.
     Scalar,
 }
 
 impl QuantIsa {
+    /// Detect and cache the highest supported host vector ISA once per process.
     #[inline]
     fn host() -> Self {
+        /// Cached host [`QuantIsa`] level.
         static HOST: OnceLock<QuantIsa> = OnceLock::new();
         *HOST.get_or_init(|| {
             #[cfg(target_arch = "x86_64")]
@@ -68,6 +82,7 @@ impl QuantIsa {
         })
     }
 
+    /// Resolve an explicit `Simd` selection against [`Self::host`].
     #[inline]
     fn for_simd(simd: crate::kernels::Simd) -> Self {
         match simd {
@@ -115,6 +130,11 @@ pub(super) fn fill_row<C: crate::simd::QCode>(
     }
 }
 
+/// Dequantize one row of symmetric `C` codes into `output` using 8-lane `S`.
+///
+/// # Safety
+/// The calling function must enable `S`'s target features, `group > 0`, and
+/// `codes.len() == output.len()`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn fill_row_simd<S: crate::simd::Simd, C: crate::simd::QCode>(
@@ -123,6 +143,7 @@ unsafe fn fill_row_simd<S: crate::simd::Simd, C: crate::simd::QCode>(
     group: usize,
     output: &mut [f32],
 ) {
+    // SAFETY: `S` is enabled and `i + 8 <= code_chunk.len() == out_chunk.len()`.
     unsafe {
         for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
             let s = S::splat(scale);
@@ -142,16 +163,26 @@ unsafe fn fill_row_simd<S: crate::simd::Simd, C: crate::simd::QCode>(
     }
 }
 
+/// AVX2 wrapper for [`fill_row_simd`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `group > 0`, and `codes.len() == output.len()`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,fma")]
 unsafe fn fill_row_avx2<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { fill_row_simd::<crate::simd::Avx2, C>(codes, scales, group, output) }
 }
 
+/// 16-lane AVX-512F dequantization of one symmetric `C` weight row into `output`.
+///
+/// # Safety
+/// The CPU must support `avx512f`, `group > 0`, and `codes.len() == output.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 unsafe fn fill_row_avx512<C: crate::simd::QCode>(codes: &[C], scales: &[f32], group: usize, output: &mut [f32]) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx512f` is enabled and `i + 16 <= code_chunk.len() == out_chunk.len()`.
     unsafe {
         for ((code_chunk, &scale), out_chunk) in codes.chunks(group).zip(scales).zip(output.chunks_mut(group)) {
             let s = _mm512_set1_ps(scale);
@@ -176,23 +207,29 @@ pub(super) fn select_dot<C: crate::simd::QCode>(group: usize, simd: crate::kerne
     match QuantIsa::for_simd(simd) {
         #[cfg(target_arch = "x86_64")]
         QuantIsa::Avx512 => match group {
-            // SAFETY (all): `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             32 => |x, c, s| unsafe { dot_q_avx512::<C, 32>(x, c, s) },
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             64 => |x, c, s| unsafe { dot_q_avx512::<C, 64>(x, c, s) },
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             _ => |x, c, s| unsafe { dot_q_avx512::<C, 128>(x, c, s) },
         },
         #[cfg(target_arch = "x86_64")]
         QuantIsa::Avx2 => match group {
-            // SAFETY (all): `QuantIsa::Avx2` guarantees AVX2/FMA.
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2` and `fma`.
             32 => |x, c, s| unsafe { dot_q_avx2::<C, 32>(x, c, s) },
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2` and `fma`.
             64 => |x, c, s| unsafe { dot_q_avx2::<C, 64>(x, c, s) },
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2` and `fma`.
             _ => |x, c, s| unsafe { dot_q_avx2::<C, 128>(x, c, s) },
         },
         #[cfg(target_arch = "aarch64")]
         QuantIsa::Neon => match group {
-            // SAFETY (all): NEON is baseline on aarch64.
+            // SAFETY: NEON is baseline on `aarch64`.
             32 => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 32>(x, c, s) },
+            // SAFETY: NEON is baseline on `aarch64`.
             64 => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 64>(x, c, s) },
+            // SAFETY: NEON is baseline on `aarch64`.
             _ => |x, c, s| unsafe { crate::simd::dot_q::<crate::simd::Neon, C, 128>(x, c, s) },
         },
         QuantIsa::Scalar => match group {
@@ -212,23 +249,29 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
         // weight block in two loads and fit all 1..=12 rows in 2..=24 ZMM
         // accumulators, bitwise identical to `dot_rows_avx2`.
         QuantIsa::Avx512 => Some(match group {
-            // SAFETY (all): `QuantIsa::Avx512` guarantees AVX2/FMA/AVX512F.
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             32 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 32>(x, st, n, c, s, o) },
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             64 => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 64>(x, st, n, c, s, o) },
+            // SAFETY: `QuantIsa::Avx512` guarantees `avx2`, `fma`, and `avx512f`.
             _ => |x, st, n, c, s, o| unsafe { dot_rows_avx512::<C, 128>(x, st, n, c, s, o) },
         }),
         #[cfg(target_arch = "x86_64")]
         QuantIsa::Avx2 => Some(match group {
-            // SAFETY (all): `QuantIsa::Avx2` guarantees AVX2/FMA.
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2` and `fma`.
             32 => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 32>(x, st, n, c, s, o) },
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2`, `fma`, and in-bounds operands via `dot_rows`.
             64 => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 64>(x, st, n, c, s, o) },
+            // SAFETY: `QuantIsa::Avx2` guarantees `avx2` and `fma`.
             _ => |x, st, n, c, s, o| unsafe { dot_rows_avx2::<C, 128>(x, st, n, c, s, o) },
         }),
         #[cfg(target_arch = "aarch64")]
         QuantIsa::Neon => Some(match group {
-            // SAFETY (all): NEON is baseline on aarch64.
+            // SAFETY: NEON is baseline on `aarch64`.
             32 => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 32>(x, st, n, c, s, o) },
+            // SAFETY: NEON is baseline on `aarch64`.
             64 => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 64>(x, st, n, c, s, o) },
+            // SAFETY: NEON is baseline on `aarch64`.
             _ => |x, st, n, c, s, o| unsafe { dot_rows::<crate::simd::Neon, C, 128>(x, st, n, c, s, o) },
         }),
         QuantIsa::Scalar => {
@@ -241,6 +284,11 @@ pub(super) fn select_dot_rows<C: crate::simd::QCode>(group: usize, simd: crate::
 /// Single-pass `1..=12` rows: `1..=4` keep weights and accumulators in
 /// registers; `5..=12` buffer unpacked weights in L1 and accumulate in
 /// zero-spill row blocks.
+///
+/// # Safety
+/// The calling function must enable `S`'s target features, `rows` must lie in
+/// `1..=MAX_ROWS` with `out.len() >= rows`, `x.len() >= (rows - 1) * stride + codes.len()`,
+/// and `scales.len() >= codes.len().div_ceil(G)`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
@@ -254,6 +302,7 @@ unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
     use crate::simd::{dot_q_rows, dot_q_rows_buffered};
     debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
     debug_assert!(out.len() >= rows);
+    // SAFETY: `S` is enabled and all slice/row bounds were verified by the caller.
     unsafe {
         match rows {
             1 => out[0] = dot_q_rows::<S, C, G, 1>(x, stride, codes, scales)[0],
@@ -265,6 +314,12 @@ unsafe fn dot_rows<S: crate::simd::Simd, C: crate::simd::QCode, const G: usize>(
     }
 }
 
+/// AVX2/FMA wrapper for [`dot_rows`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `rows` must lie in `1..=MAX_ROWS`
+/// with `out.len() >= rows`, `x.len() >= (rows - 1) * stride + codes.len()`,
+/// and `scales.len() >= codes.len().div_ceil(G)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_rows_avx2<C: crate::simd::QCode, const G: usize>(
@@ -275,12 +330,18 @@ unsafe fn dot_rows_avx2<C: crate::simd::QCode, const G: usize>(
     scales: &[f32],
     out: &mut [f32],
 ) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { dot_rows::<crate::simd::Avx2, C, G>(x, stride, rows, codes, scales, out) }
 }
 
 /// All `1..=12` rows in a single weight pass using 16-lane AVX-512F (at most
 /// 24 accumulator ZMMs + 2 weight ZMMs + scale), bitwise identical to
 /// `dot_rows_avx2`.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, `rows` must lie in
+/// `1..=MAX_ROWS` with `out.len() >= rows`, `x.len() >= (rows - 1) * stride + codes.len()`,
+/// and `scales.len() >= codes.len().div_ceil(G)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn dot_rows_avx512<C: crate::simd::QCode, const G: usize>(
@@ -294,6 +355,7 @@ unsafe fn dot_rows_avx512<C: crate::simd::QCode, const G: usize>(
     use crate::simd::dot_q_rows_avx512;
     debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
     debug_assert!(out.len() >= rows);
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled and `rows` lies in `1..=12`.
     unsafe {
         match rows {
             1 => out[0] = dot_q_rows_avx512::<C, G, 1>(x, stride, codes, scales)[0],
@@ -354,17 +416,27 @@ fn dot_q_scalar<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], s
 
 /// `kernels::x86::dot_avx2` over `fl(code * scale)` weights: the generic
 /// `simd::dot_q` (same phase accumulators, tree and tails) under AVX2/FMA.
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `x.len() == codes.len()`, and
+/// `scales.len() >= x.len().div_ceil(G)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_q_avx2<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], scales: &[f32]) -> f32 {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { crate::simd::dot_q::<crate::simd::Avx2, C, G>(x, codes, scales) }
 }
 
 /// 16-lane AVX-512F [`dot_q_avx2`]: bitwise identical, half the dequant and
 /// FMA instructions.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, `x.len() == codes.len()`,
+/// and `scales.len() >= x.len().div_ceil(G)`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn dot_q_avx512<C: crate::simd::QCode, const G: usize>(x: &[f32], codes: &[C], scales: &[f32]) -> f32 {
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled on this function.
     unsafe { crate::simd::dot_q_rows_avx512::<C, G, 1>(x, 0, codes, scales)[0] }
 }
 
@@ -419,9 +491,15 @@ pub(super) fn fill_row_u4g32(packed: &[u8], sz: &[u32], output: &mut [f32], simd
     }
 }
 
+/// Dequantize one row of 4-bit asymmetric group-32 weights into `output` using `S`.
+///
+/// # Safety
+/// The calling function must enable `S`'s target features, `packed.len() * 2 == output.len()`,
+/// and `sz.len() * 32 == output.len()`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn fill_row_u4g32_simd<S: crate::simd::Simd>(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    // SAFETY: `S` is enabled, `g * 16 + 16 <= packed.len()`, and `g * 32 + 32 <= output.len()`.
     unsafe {
         let p_ptr = packed.as_ptr();
         let o_ptr = output.as_mut_ptr();
@@ -437,16 +515,29 @@ unsafe fn fill_row_u4g32_simd<S: crate::simd::Simd>(packed: &[u8], sz: &[u32], o
     }
 }
 
+/// AVX2/FMA wrapper for [`fill_row_u4g32_simd`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `packed.len() * 2 == output.len()`,
+/// and `sz.len() * 32 == output.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fill_row_u4g32_avx2(packed: &[u8], sz: &[u32], output: &mut [f32]) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { fill_row_u4g32_simd::<crate::simd::Avx2>(packed, sz, output) }
 }
 
+/// 16-lane AVX-512F/FMA dequantization of one 4-bit asymmetric group-32 row into `output`.
+///
+/// # Safety
+/// The CPU must support `avx512f` and `fma`, `packed.len() * 2 == output.len()`,
+/// and `sz.len() * 32 == output.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,fma")]
 unsafe fn fill_row_u4g32_avx512(packed: &[u8], sz: &[u32], output: &mut [f32]) {
     use std::arch::x86_64::*;
+    // SAFETY: `avx512f` and `fma` are enabled, `g * 16 + 16 <= packed.len()`,
+    // and `g * 32 + 32 <= output.len()`.
     unsafe {
         let mask_0f = _mm_set1_epi8(0x0F);
         let p_ptr = packed.as_ptr();
@@ -517,6 +608,12 @@ fn dot_u4g32_scalar(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
     sum
 }
 
+/// Multi-row 4-bit asymmetric group-32 dot (`1..=12` rows) over `S`.
+///
+/// # Safety
+/// The calling function must enable `S`'s target features, `rows` must lie in
+/// `1..=MAX_ROWS` with `out.len() >= rows`, `packed.len() == sz.len() * 16`,
+/// and `x.len() >= (rows - 1) * stride + sz.len() * 32`.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn dot_rows_u4g32<S: crate::simd::Simd>(
@@ -530,6 +627,7 @@ unsafe fn dot_rows_u4g32<S: crate::simd::Simd>(
     use crate::simd::{dot_u4g32_rows, dot_u4g32_rows_buffered};
     debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
     debug_assert!(out.len() >= rows);
+    // SAFETY: `S` is enabled and all slice/row bounds were verified by the caller.
     unsafe {
         match rows {
             1 => out[0] = dot_u4g32_rows::<S, 1>(x, stride, packed, sz)[0],
@@ -541,30 +639,56 @@ unsafe fn dot_rows_u4g32<S: crate::simd::Simd>(
     }
 }
 
+/// AVX2/FMA single-row 4-bit asymmetric group-32 dot product.
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `packed.len() * 2 == x.len()`, and
+/// `sz.len() * 32 == x.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_u4g32_avx2(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { crate::simd::dot_u4g32_rows::<crate::simd::Avx2, 1>(x, 0, packed, sz)[0] }
 }
 
+/// AVX2/FMA wrapper for [`dot_rows_u4g32`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `fma`, `rows` must lie in `1..=MAX_ROWS`
+/// with `out.len() >= rows`, `packed.len() == sz.len() * 16`, and
+/// `x.len() >= (rows - 1) * stride + sz.len() * 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_rows_u4g32_avx2(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32]) {
+    // SAFETY: `avx2` and `fma` are enabled on this function.
     unsafe { dot_rows_u4g32::<crate::simd::Avx2>(x, stride, rows, packed, sz, out) }
 }
 
+/// 16-lane AVX-512F single-row 4-bit asymmetric group-32 dot product.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, `packed.len() * 2 == x.len()`,
+/// and `sz.len() * 32 == x.len()`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn dot_u4g32_avx512(x: &[f32], packed: &[u8], sz: &[u32]) -> f32 {
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled on this function.
     unsafe { crate::simd::dot_u4g32_rows_avx512::<1>(x, 0, packed, sz)[0] }
 }
 
+/// 16-lane AVX-512F multi-row (`1..=12`) 4-bit asymmetric group-32 dot product.
+///
+/// # Safety
+/// The CPU must support `avx2`, `fma`, and `avx512f`, `rows` must lie in
+/// `1..=MAX_ROWS` with `out.len() >= rows`, `packed.len() == sz.len() * 16`,
+/// and `x.len() >= (rows - 1) * stride + sz.len() * 32`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,avx512f")]
 unsafe fn dot_rows_u4g32_avx512(x: &[f32], stride: usize, rows: usize, packed: &[u8], sz: &[u32], out: &mut [f32]) {
     use crate::simd::dot_u4g32_rows_avx512;
     debug_assert!((1..=crate::head_screen::MAX_ROWS).contains(&rows));
     debug_assert!(out.len() >= rows);
+    // SAFETY: `avx2`, `fma`, and `avx512f` are enabled and `rows` lies in `1..=12`.
     unsafe {
         match rows {
             1 => out[0] = dot_u4g32_rows_avx512::<1>(x, stride, packed, sz)[0],
@@ -597,8 +721,9 @@ mod tests {
         ];
         backends.retain(|s| s.validate().is_ok());
 
-        for in_dim in [64usize, 768] {
+        for in_dim in [32usize, 64, 96, 288, 320, 768] {
             let out_dim = 16usize;
+            let groups64 = in_dim.div_ceil(64);
             let weights: Vec<f32> = (0..out_dim * in_dim)
                 .map(|i| (((i * 4099 + 17) % 1999) as f32 - 999.0) / 1024.0)
                 .collect();
@@ -610,10 +735,11 @@ mod tests {
                 .map(|i| (((i * 257 + 13) % 997) as f32 - 498.0) / 389.0)
                 .collect();
 
-            // Direct Portable buffered kernel parity against 1-row calls.
+            // Direct Portable buffered kernel parity against 1-row calls (`U4G32`, `I8`, `I16`).
             if let super::super::Codes::U4G32Asym { packed, sz } = &q4.codes {
                 let mut p_buf = [0.0_f32; 12];
                 for rows in 1..=12 {
+                    // SAFETY: `Portable` requires no CPU features and slice lengths match `in_dim`.
                     unsafe {
                         crate::simd::dot_u4g32_rows_buffered::<crate::simd::Portable>(
                             &x[..rows * in_dim],
@@ -625,6 +751,7 @@ mod tests {
                         );
                     }
                     for r in 0..rows {
+                        // SAFETY: `Portable` requires no CPU features and slice lengths match `in_dim`.
                         let single = unsafe {
                             crate::simd::dot_u4g32_rows::<crate::simd::Portable, 1>(
                                 &x[r * in_dim..(r + 1) * in_dim],
@@ -633,38 +760,84 @@ mod tests {
                                 &sz[..in_dim / 32],
                             )[0]
                         };
-                        assert_eq!(p_buf[r].to_bits(), single.to_bits(), "portable u4g32 rows={rows} r={r}");
+                        assert_eq!(
+                            p_buf[r].to_bits(),
+                            single.to_bits(),
+                            "portable u4g32 in_dim={in_dim} rows={rows} r={r}"
+                        );
                     }
                 }
             }
             if let super::super::Codes::I8(codes) = &q8.codes {
                 let mut p_buf = [0.0_f32; 12];
                 for rows in 1..=12 {
+                    // SAFETY: `Portable` requires no CPU features and `scales` has `groups64` elements.
                     unsafe {
                         crate::simd::dot_q_rows_buffered::<crate::simd::Portable, i8, 64>(
                             &x[..rows * in_dim],
                             in_dim,
                             rows,
                             &codes[..in_dim],
-                            &q8.scales[..in_dim / 64],
+                            &q8.scales[..groups64],
                             &mut p_buf,
                         );
                     }
                     for r in 0..rows {
+                        // SAFETY: `Portable` requires no CPU features and `scales` has `groups64` elements.
                         let single = unsafe {
                             crate::simd::dot_q::<crate::simd::Portable, i8, 64>(
                                 &x[r * in_dim..(r + 1) * in_dim],
                                 &codes[..in_dim],
-                                &q8.scales[..in_dim / 64],
+                                &q8.scales[..groups64],
                             )
                         };
-                        assert_eq!(p_buf[r].to_bits(), single.to_bits(), "portable i8 rows={rows} r={r}");
+                        assert_eq!(
+                            p_buf[r].to_bits(),
+                            single.to_bits(),
+                            "portable i8 in_dim={in_dim} rows={rows} r={r}"
+                        );
+                    }
+                }
+            }
+            if let super::super::Codes::I16(codes) = &q16.codes {
+                let mut p_buf = [0.0_f32; 12];
+                for rows in 1..=12 {
+                    // SAFETY: `Portable` requires no CPU features and `scales` has `groups64` elements.
+                    unsafe {
+                        crate::simd::dot_q_rows_buffered::<crate::simd::Portable, i16, 64>(
+                            &x[..rows * in_dim],
+                            in_dim,
+                            rows,
+                            &codes[..in_dim],
+                            &q16.scales[..groups64],
+                            &mut p_buf,
+                        );
+                    }
+                    for r in 0..rows {
+                        // SAFETY: `Portable` requires no CPU features and `scales` has `groups64` elements.
+                        let single = unsafe {
+                            crate::simd::dot_q::<crate::simd::Portable, i16, 64>(
+                                &x[r * in_dim..(r + 1) * in_dim],
+                                &codes[..in_dim],
+                                &q16.scales[..groups64],
+                            )
+                        };
+                        assert_eq!(
+                            p_buf[r].to_bits(),
+                            single.to_bits(),
+                            "portable i16 in_dim={in_dim} rows={rows} r={r}"
+                        );
                     }
                 }
             }
 
             let mut scratch = Scratch::default();
             for (label, q) in [("u4g32", &q4), ("i8g64", &q8), ("i16g64", &q16)] {
+                let mut dequant = vec![0.0_f32; out_dim * in_dim];
+                for ch in 0..out_dim {
+                    q.dequantize_row(ch, &mut dequant[ch * in_dim..(ch + 1) * in_dim]);
+                }
+                let mut vec_ref: Option<Vec<u32>> = None;
                 for &backend in &backends {
                     let mut singles = vec![0.0_f32; 12 * out_dim];
                     for r in 0..12 {
@@ -689,6 +862,25 @@ mod tests {
                             );
                         }
 
+                        // Bitwise parity against `kernels::linear_with_simd` on the dequantized matrix.
+                        let mut dense_out = vec![0.0_f32; rows * out_dim];
+                        crate::kernels::linear_with_simd(
+                            &x[..rows * in_dim],
+                            rows,
+                            in_dim,
+                            &dequant,
+                            out_dim,
+                            &mut dense_out,
+                            backend,
+                        );
+                        for (idx, (&a, &b)) in multi.iter().zip(&dense_out).enumerate() {
+                            assert_eq!(
+                                a.to_bits(),
+                                b.to_bits(),
+                                "{label} vs dense {backend:?} in_dim={in_dim} rows={rows} idx={idx}"
+                            );
+                        }
+
                         let mut glu = vec![0.0_f32; rows * (out_dim / 2)];
                         assert!(
                             q.linear_glu(&x[..rows * in_dim], rows, &mut glu, &mut scratch, backend)
@@ -702,6 +894,123 @@ mod tests {
                                 );
                                 assert_eq!(glu[r * (out_dim / 2) + c].to_bits(), expected.to_bits());
                             }
+                        }
+                    }
+                    if backend != crate::kernels::Simd::Scalar {
+                        let bits: Vec<u32> = singles.iter().map(|v| v.to_bits()).collect();
+                        if let Some(ref want) = vec_ref {
+                            assert_eq!(
+                                &bits, want,
+                                "cross-vector-ISA parity {label} {backend:?} in_dim={in_dim}"
+                            );
+                        } else {
+                            vec_ref = Some(bits);
+                        }
+                    }
+                }
+            }
+
+            // Exact dyadic weights and activations: every vector ISA (`Avx2`, `Neon`, `Auto`)
+            // matches `Simd::Scalar` bit-for-bit (`to_bits()`) for all `rows in 1..=12`,
+            // across `U4G32`, `I8`, `I16`, and `I8` with exception columns.
+            let mut w_u4 = vec![0.0_f32; out_dim * in_dim];
+            let mut w_i8 = vec![0.0_f32; out_dim * in_dim];
+            let mut w_i16 = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                for k in 0..in_dim {
+                    let idx = r * in_dim + k;
+                    w_u4[idx] = match k % 32 {
+                        0 => 0.875,
+                        1 => -1.0,
+                        _ => -1.0 + ((idx * 7 + 3) % 16) as f32 * 0.125,
+                    };
+                    w_i8[idx] = if k % 32 == 0 {
+                        127.0 * 0.0625
+                    } else {
+                        (((idx * 11 + 5) % 15) as f32 - 7.0) * 0.0625
+                    };
+                    w_i16[idx] = if k % 32 == 0 {
+                        32767.0 * (1.0 / 512.0)
+                    } else {
+                        (((idx * 13 + 3) % 31) as f32 - 15.0) * (1.0 / 512.0)
+                    };
+                }
+            }
+            let mut w_i8_exc = w_i8.clone();
+            let exc_cols = vec![3_i32, (in_dim - 1) as i32];
+            let mut exc_vals = Vec::with_capacity(out_dim * exc_cols.len());
+            for r in 0..out_dim {
+                for &col in &exc_cols {
+                    exc_vals.push(((r + col as usize) % 7 + 1) as f32 * 0.25);
+                    w_i8_exc[r * in_dim + col as usize] = 0.0;
+                }
+            }
+            let q4_dyadic = QuantLinear::quantize_w4g32_asym(&w_u4, out_dim, in_dim).unwrap();
+            let q8_dyadic = QuantLinear::quantize_bits(&w_i8, out_dim, in_dim, 64, 8).unwrap();
+            let q16_dyadic = QuantLinear::quantize_bits(&w_i16, out_dim, in_dim, 64, 16).unwrap();
+            let q8_exc_dyadic = QuantLinear::quantize_bits(&w_i8_exc, out_dim, in_dim, 64, 8)
+                .unwrap()
+                .with_exceptions(exc_cols, exc_vals)
+                .unwrap();
+
+            let x_dyadic: Vec<f32> = (0..12 * in_dim)
+                .map(|i| {
+                    if i % in_dim == 0 {
+                        ((i / in_dim) + 1) as f32
+                    } else {
+                        ((i * 17 + 3) % 5) as f32 - 2.0
+                    }
+                })
+                .collect();
+
+            for (label, q) in [
+                ("dyadic_u4g32", &q4_dyadic),
+                ("dyadic_i8g64", &q8_dyadic),
+                ("dyadic_i16g64", &q16_dyadic),
+                ("dyadic_i8g64_exc", &q8_exc_dyadic),
+            ] {
+                for rows in 1..=12 {
+                    let mut scalar_out = vec![0.0_f32; rows * out_dim];
+                    let mut scalar_glu = vec![0.0_f32; rows * (out_dim / 2)];
+                    q.linear(
+                        &x_dyadic[..rows * in_dim],
+                        rows,
+                        &mut scalar_out,
+                        &mut scratch,
+                        crate::kernels::Simd::Scalar,
+                    )
+                    .unwrap();
+                    q.linear_glu(
+                        &x_dyadic[..rows * in_dim],
+                        rows,
+                        &mut scalar_glu,
+                        &mut scratch,
+                        crate::kernels::Simd::Scalar,
+                    )
+                    .unwrap();
+                    for &backend in &backends {
+                        if backend == crate::kernels::Simd::Scalar {
+                            continue;
+                        }
+                        let mut vec_out = vec![0.0_f32; rows * out_dim];
+                        let mut vec_glu = vec![0.0_f32; rows * (out_dim / 2)];
+                        q.linear(&x_dyadic[..rows * in_dim], rows, &mut vec_out, &mut scratch, backend)
+                            .unwrap();
+                        q.linear_glu(&x_dyadic[..rows * in_dim], rows, &mut vec_glu, &mut scratch, backend)
+                            .unwrap();
+                        for (idx, (&got, &want)) in vec_out.iter().zip(&scalar_out).enumerate() {
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{label} vs Scalar {backend:?} in_dim={in_dim} rows={rows} idx={idx}"
+                            );
+                        }
+                        for (idx, (&got, &want)) in vec_glu.iter().zip(&scalar_glu).enumerate() {
+                            assert_eq!(
+                                got.to_bits(),
+                                want.to_bits(),
+                                "{label} GLU vs Scalar {backend:?} in_dim={in_dim} rows={rows} idx={idx}"
+                            );
                         }
                     }
                 }

@@ -39,12 +39,18 @@ pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32, PA
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum WeightsSource {
     /// A kernel-ready file written by `pack`.
-    Packed { path: std::path::PathBuf },
+    Packed {
+        /// Path to the packed safetensors file.
+        path: std::path::PathBuf,
+    },
     /// The FP32 checkpoint directory; quantized profiles are built at load
     /// from the GPTQ `overlay`, or round-to-nearest (`rtn`).
     Checkpoint {
+        /// Checkpoint directory containing `config.json` and `model.safetensors`.
         dir: std::path::PathBuf,
+        /// Optional quantized weight overlay safetensors path.
         overlay: Option<std::path::PathBuf>,
+        /// Whether body weights were quantized round-to-nearest at load without an overlay.
         rtn: bool,
     },
 }
@@ -69,10 +75,14 @@ use fused::fused_prefix_rows;
 use profile::{HeadClock, PhaseClock};
 use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
 
+/// Tensor slice or quantized projection handle within [`Model`].
 #[derive(Clone)]
 struct Weight {
+    /// Byte range within [`Model::map`] when stored unquantized (`0..0` for quantized-only matrices).
     range: Range<usize>,
+    /// Optional quantized linear matrix replacing the dense slice.
     quantized: Option<Arc<crate::quant::linear::QuantLinear>>,
+    /// Whether the dense slice in [`Model::map`] stores `BF16` words (`true`) rather than `F32` (`false`).
     bf16: bool,
 }
 /// Storage representation of `tok_embeddings` inside [`Model`].
@@ -101,34 +111,52 @@ impl EmbeddingWeight {
         }
     }
 }
+/// Per-layer transformer weights.
 struct Layer {
+    /// Fused query/key/value projection (`[q_dim + 2 * kv_dim, dim]`).
     qkv: Weight,
+    /// Attention output projection (`[dim, q_dim]`).
     wo: Weight,
+    /// Fused gate/up FFN projection (`[2 * ffn_dim, dim]`).
     w13: Weight,
+    /// Down FFN projection (`[dim, ffn_dim]`).
     w2: Weight,
+    /// Per-head attention sink logits (`[n_heads]`).
     sinks: Weight,
 }
+/// Phase-packed FP32 copies of one transformer layer's matrices for AVX2 batch decode.
 struct PackedLayer {
+    /// Phase-packed fused QKV projection.
     qkv: PhasePackedLinear,
+    /// Phase-packed attention output projection.
     wo: PhasePackedLinear,
+    /// Phase-packed FFN gate/up projection.
     w13: PhasePackedLinear,
+    /// Phase-packed FFN down projection.
     w2: PhasePackedLinear,
 }
+/// Lazily constructed phase-packed FP32 copies shared across sessions on a [`Model`].
 struct PackedWeights {
+    /// Per-layer phase-packed projections.
     layers: Vec<PackedLayer>,
+    /// Optional phase-packed vocabulary head (`None` when `output.weight` is BF16).
     output: Option<PhasePackedLinear>,
+    /// Total additional resident bytes occupied by the packed copies.
     tensor_bytes: usize,
+    /// Wall-clock milliseconds spent packing weights.
     packing_ms: f64,
 }
 
 /// Checkpoint bytes: the read-only file mapping, or an owned copy whose
 /// tensors were rounded (`Model::round_weights_to_bf16`).
 enum Store {
+    /// Read-only memory-mapped checkpoint or packed safetensors file.
     Mapped(Arc<Mmap>),
     /// 4-byte aligned copy of the whole file.
     Owned(Vec<u32>),
 }
 impl Store {
+    /// Raw byte view of the underlying mapped or owned storage.
     fn bytes(&self) -> &[u8] {
         match self {
             Store::Mapped(map) => &map[..],
@@ -139,23 +167,41 @@ impl Store {
 
 /// An immutable checkpoint. Keep its backing file unchanged while the model is loaded.
 pub struct Model {
+    /// Validated model architecture and tokenizer/image token IDs.
     pub(crate) config: ModelConfig,
+    /// Backing mapped or owned byte store for dense tensors.
     map: Store,
+    /// Token embedding table (`F32`, `BF16`, or zero-copy `Int8G64`).
     embedding: EmbeddingWeight,
+    /// Vision patch linear projector (`[dim, patch_dim]`).
     projector: Weight,
+    /// Final RMS normalization scale vector (`[dim]`).
     norm: Weight,
+    /// Vocabulary output head (`[vocab_size, dim]`).
     output: Weight,
+    /// Spatial 2D RoPE golden frequency table.
     golden: Weight,
+    /// Precomputed 1D temporal RoPE `(cos, sin)` factors up to `max_seq_len`.
     temporal: Vec<[f32; 2]>,
+    /// Transformer body layers.
     layers: Vec<Layer>,
+    /// Lazily initialized phase-packed FP32 weights for AVX2 batch decode.
     packed: OnceLock<PackedWeights>,
+    /// Lazily initialized exact INT8 screened vocabulary head.
     screened: OnceLock<crate::head_screen::ScreenedHead>,
+    /// Active weight and KV quantization profile.
     profile: crate::quant::Profile,
+    /// Milliseconds spent quantizing or mapping body weights at load.
     quantize_ms: f64,
+    /// SHA-256 of the imported weight overlay, if any.
     overlay_sha256: Option<String>,
+    /// Mixed QAT overlay deployment facts (`kv_q8_layers`, byte counts), when applicable.
     pub(crate) qat_overlay: Option<QatOverlayFacts>,
+    /// Provenance of the loaded weights.
     source: WeightsSource,
+    /// SHA-256 digest of the source checkpoint.
     pub(crate) weights_sha256: String,
+    /// Whether pinned checkpoint SHA-256 verification was bypassed (`--allow-unverified-weights`).
     pub(crate) unverified_weights: bool,
 }
 
@@ -242,6 +288,7 @@ impl Model {
         });
     }
 
+    /// Project `rows` activation rows through `w` (`QuantLinear`, `BF16`, or `F32` / phase-packed).
     #[allow(clippy::too_many_arguments)]
     fn linear(
         &self,
@@ -262,7 +309,6 @@ impl Model {
             );
             q.linear(input, rows, output, scratch, simd)
         } else if w.bf16 {
-            use rayon::prelude::*;
             ensure!(
                 packed.is_none(),
                 "phase-packed FP32 weights cannot override BF16 weights"
@@ -300,13 +346,19 @@ impl Model {
                     *dst = dot(x, row_buf);
                 }
             };
+            /// Output rows evaluated per parallel task on BF16 head fallback.
             const CHUNK: usize = 512;
             for r in 0..rows {
                 let x = &input[r * input_dim..(r + 1) * input_dim];
                 let out_row = &mut output[r * output_dim..(r + 1) * output_dim];
                 if output_dim >= 4096 {
-                    out_row.par_chunks_mut(CHUNK).enumerate().for_each(|(c, chunk)| {
-                        eval_chunk(chunk, c * CHUNK, x);
+                    let shared = crate::team::SharedMut::new(out_row);
+                    crate::team::for_each(output_dim.div_ceil(CHUNK), |c| {
+                        let start = c * CHUNK;
+                        let len = (output_dim - start).min(CHUNK);
+                        // SAFETY: each task `c` writes only its disjoint subslice `[start..start + len)` of `out_row`.
+                        let chunk = unsafe { shared.slice(start, len) };
+                        eval_chunk(chunk, start, x);
                     });
                 } else {
                     eval_chunk(out_row, 0, x);
@@ -320,7 +372,7 @@ impl Model {
     }
 
     /// W13 projection followed by the squared-ReLU gate. FP32 weights with
-    /// 1..=8 rows and no phase-packed copy use the fused kernel; every other
+    /// 1..=12 rows and no phase-packed copy use the fused kernel; every other
     /// case keeps the two original operations. Results are bit-identical.
     #[allow(clippy::too_many_arguments)]
     fn linear_glu(
@@ -362,16 +414,19 @@ impl Model {
         Ok(())
     }
 
+    /// Borrow an FP32 dense weight slice from [`Model::map`].
     fn w(&self, weight: &Weight) -> &[f32] {
         debug_assert!(!weight.bf16, "FP32 view requested for BF16 weight");
         bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
     }
 
+    /// Borrow a BF16 dense weight slice (`u16` words) from [`Model::map`].
     fn w16(&self, weight: &Weight) -> &[u16] {
         debug_assert!(weight.bf16, "BF16 view requested for FP32 weight");
         bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
     }
 
+    /// Wrap `weight` as [`crate::head_screen::HeadWeights`] (`F32` or `Bf16`).
     fn head_weights(&self, weight: &Weight) -> crate::head_screen::HeadWeights<'_> {
         if weight.bf16 {
             crate::head_screen::HeadWeights::Bf16(self.w16(weight))
@@ -720,6 +775,7 @@ impl Model {
         self.forward_layers_inner(h, positions, positions_hw, None, session, trace, phase)
     }
 
+    /// Execute all transformer layers for `h` (`rows` rows, optionally masked by `tree_masks`).
     #[allow(clippy::too_many_arguments)]
     fn forward_layers_inner(
         &self,
@@ -781,7 +837,11 @@ impl Model {
         // operations as the separate passes.
         // `kernels::prefill_plan` alone picks the prefill kernels (`auto::Resolved` reports it).
         let plan = kernels::prefill_plan(self.body_bits(), self.i16_misfit(), simd, &tuning);
-        let panel = rows > 8 && !capture && !trace.enabled() && plan.projection != kernels::PrefillProjection::GemmF32;
+        let panel = offset == 0
+            && rows > crate::head_screen::MAX_ROWS
+            && !capture
+            && !trace.enabled()
+            && plan.projection != kernels::PrefillProjection::GemmF32;
         let (bf16_attention, fp32_softmax) = plan.softmaxes(panel);
         let mut stored_bf16;
         for (i, layer) in self.layers.iter().enumerate() {
@@ -913,7 +973,7 @@ impl Model {
         }
         session.len += rows;
         session.next_position = positions[rows - 1] + 1;
-        if rows > 8 {
+        if offset == 0 && rows > crate::head_screen::MAX_ROWS {
             kernels::report_prefill_stage_cycles(tuning.prefill_profile);
         }
         Ok(())
@@ -954,6 +1014,7 @@ impl Model {
         self.verify_with_masks(h, positions, Some(masks), session, screen, probe_mask)
     }
 
+    /// Shared linear-chain and tree verification driver (`2..=MAX_ROWS` rows).
     fn verify_with_masks<'s>(
         &self,
         h: &mut [f32],
@@ -1576,6 +1637,7 @@ pub(crate) enum Next<'a> {
     },
 }
 
+/// Dispatch an FP32 linear projection through phase-packed AVX2 (for `2..=8` rows) or `kernels::linear_with_simd`.
 #[allow(clippy::too_many_arguments)]
 fn decode_linear(
     input: &[f32],
@@ -1597,14 +1659,17 @@ fn decode_linear(
 
 /// Per-layer context of the projection helpers.
 struct LayerStep<'a> {
+    /// Zero-based transformer layer index.
     index: usize,
     /// Phase-packed FP32 copies for AVX2 batch decode, when prepared.
     packed: Option<&'a PackedLayer>,
+    /// Requested SIMD backend for this forward step.
     simd: kernels::Simd,
     /// Record the linear inputs (`Trace::captures_linear_inputs`).
     capture: bool,
 }
 
+/// Borrow a body matrix's [`crate::quant::linear::QuantLinear`].
 fn quantized(w: &Weight) -> &crate::quant::linear::QuantLinear {
     w.quantized.as_deref().expect("body_bits checked every body matrix")
 }
@@ -1666,10 +1731,11 @@ fn panel_out_ffn(
 }
 
 /// Row count from which per-row elementwise prefill work uses the pool.
-/// Decode (one to eight rows) stays serial; arithmetic is identical either way.
+/// Decode (one to twelve rows) stays serial; arithmetic is identical either way.
 const PARALLEL_ROWS: usize = 64;
 
 impl crate::draft_head::EmbedRow for Model {
+    /// Borrow or unpack the input embedding row of `token`.
     fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; 768]) -> &'a [f32] {
         Model::embed_row(self, token, scratch)
     }

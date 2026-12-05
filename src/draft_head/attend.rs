@@ -50,8 +50,10 @@ pub(super) fn top_k_probabilities<const K: usize>(logits: &[f32], simd: Simd) ->
     (out, count)
 }
 
+/// Kernel signature summing `exp(v - shift)` across a logit slice.
 type ExpSum = fn(&[f32], f32) -> f32;
 
+/// Select the ISA-specialized [`ExpSum`] kernel for `simd`.
 fn exp_sum_kernel(simd: Simd) -> ExpSum {
     match simd.resolved() {
         #[cfg(target_arch = "x86_64")]
@@ -100,10 +102,20 @@ unsafe fn exp_sum<S: crate::simd::Simd>(x: &[f32], shift: f32) -> f32 {
     }
 }
 
-/// The key and value of every verified position.
+/// The key and value of every verified base position.
+///
+/// Sliding-window attention (`options.window > 0`) bounds the attended verified
+/// base keys to `[0..sinks)` plus the latest `window - sinks` base positions,
+/// while in-flight speculative tree branches add up to `MAX_TREE - 1` ephemeral
+/// keys in `Buffers::chain_keys` / `Buffers::chain_values`.
 pub(super) enum Kv {
     /// FP32 rows `[position][512]`.
-    F32 { keys: Vec<f32>, values: Vec<f32> },
+    F32 {
+        /// Flattened verified key rows (`len * KV_WIDTH`).
+        keys: Vec<f32>,
+        /// Flattened verified value rows (`len * KV_WIDTH`).
+        values: Vec<f32>,
+    },
     /// Int8 codes with one scale per 64-value row, KV-group-major.
     Q8(Box<Q8Kv>),
 }
@@ -111,9 +123,13 @@ pub(super) enum Kv {
 /// Per-KV-head symmetric `i8` keys/values and per-position scales.
 #[derive(Default)]
 pub(super) struct Q8Kv {
+    /// Symmetric `i8` key codes per KV head (`len * HEAD_DIM` each).
     keys: [Vec<i8>; KV_HEADS],
+    /// Per-position key dequantization scales per KV head (`len` each).
     key_scales: [Vec<f32>; KV_HEADS],
+    /// Symmetric `i8` value codes per KV head (`len * HEAD_DIM` each).
     values: [Vec<i8>; KV_HEADS],
+    /// Per-position value dequantization scales per KV head (`len` each).
     value_scales: [Vec<f32>; KV_HEADS],
 }
 
@@ -172,7 +188,14 @@ impl Kv {
     }
 }
 
+/// Quantize one `HEAD_DIM` row to symmetric INT8 codes; non-finite rows emit
+/// zero codes and a `NaN` scale so non-finite K/V rows propagate cleanly.
 fn quantize_row(x: &[f32], codes: &mut Vec<i8>, scales: &mut Vec<f32>) {
+    if !x.iter().all(|v| v.is_finite()) {
+        codes.resize(codes.len() + x.len(), 0);
+        scales.push(f32::NAN);
+        return;
+    }
     let max = x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
     let inverse = if max > 0.0 { 127.0 / max } else { 0.0 };
     codes.extend(x.iter().map(|&v| (v * inverse).round().clamp(-127.0, 127.0) as i8));
@@ -181,6 +204,10 @@ fn quantize_row(x: &[f32], codes: &mut Vec<i8>, scales: &mut Vec<f32>) {
 
 /// Compute `(sinks, tail_start, n_verified)` for `bases` verified KV rows
 /// under sliding `window` and `sink_tokens`.
+///
+/// `window` bounds verified base keys (`[0..sinks)` plus the latest
+/// `window - sinks` base positions), while in-flight speculative tree branches
+/// append up to `MAX_TREE - 1` ephemeral keys on top of `n_verified`.
 #[inline]
 fn window_span(bases: usize, window: usize, sink_tokens: usize) -> (usize, usize, usize) {
     if window == 0 || bases <= window {
@@ -384,23 +411,38 @@ pub(super) fn attend_roots_batch(states: &[DraftState], b: &mut Buffers, simd: S
     });
 }
 
+/// Sliced GQA pair-attention inputs for one `Q8` KV group (`2` query heads).
 struct GroupJob<'a> {
+    /// Two consecutive `HEAD_DIM` query vectors (`2 * HEAD_DIM`).
     q: &'a [f32],
+    /// Pinned initial `i8` key rows (`sinks * HEAD_DIM`).
     sink_keys: &'a [i8],
+    /// Pinned initial key scales (`sinks`).
     sink_key_scales: &'a [f32],
+    /// Pinned initial `i8` value rows (`sinks * HEAD_DIM`).
     sink_values: &'a [i8],
+    /// Pinned initial value scales (`sinks`).
     sink_value_scales: &'a [f32],
+    /// Sliding-tail `i8` key rows (`tail * HEAD_DIM`).
     keys: &'a [i8],
+    /// Sliding-tail key scales (`tail`).
     key_scales: &'a [f32],
+    /// Sliding-tail `i8` value rows (`tail * HEAD_DIM`).
     values: &'a [i8],
+    /// Sliding-tail value scales (`tail`).
     value_scales: &'a [f32],
+    /// Optional FP32 ephemeral branch keys (`chain * KV_WIDTH`).
     chain_keys: &'a [f32],
+    /// Optional FP32 ephemeral branch values (`chain * KV_WIDTH`).
     chain_values: &'a [f32],
+    /// KV-head group index (`0..KV_HEADS`).
     group: usize,
 }
 
+/// Kernel signature evaluating one [`GroupJob`] into `(scores, out)`.
 type GroupKernel = fn(&GroupJob<'_>, &mut [f32], &mut [f32]);
 
+/// Select the ISA-specialized [`GroupKernel`] for `simd`.
 fn q8_group_kernel(simd: Simd) -> GroupKernel {
     match simd.resolved() {
         #[cfg(target_arch = "x86_64")]

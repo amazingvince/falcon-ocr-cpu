@@ -532,6 +532,48 @@ fn pack_u4g32_rejects_nonfinite_bf16_scale_or_zero() {
     pack_u4g32::<32>(n, k, &packed, &sz, &mut panels);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn pack_u4g32_avx2_matches_scalar_panel_bitwise() {
+    if !Isa::Avx2.available() {
+        return;
+    }
+    let (n, k) = (64usize, 256usize);
+    let groups32 = k / 32;
+    let groups64 = k / GROUP;
+    let packed: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    let sz: Vec<u32> = (0..n * groups32)
+        .map(|g| {
+            let s = (((g * 31 % 97) as f32 + 1.0) / 512.0).to_bits() >> 16;
+            let z = ((((g * 19 % 83) as f32 - 41.0) / 128.0).to_bits()) & 0xFFFF_0000;
+            s | z
+        })
+        .collect();
+
+    let mut fast = Panels::default();
+    pack_u4g32::<NR>(n, k, &packed, &sz, &mut fast);
+
+    let mut scalar_codes = vec![0_i16; n * k];
+    let mut scalar_scales = vec![0.0_f32; n * groups64];
+    for panel in 0..(n / NR) {
+        pack_u4g32_panel::<NR>(
+            panel,
+            groups32,
+            groups64,
+            k / 2,
+            &packed,
+            &sz,
+            &mut scalar_codes[panel * NR * k..(panel + 1) * NR * k],
+            &mut scalar_scales[panel * NR * groups64..(panel + 1) * NR * groups64],
+        );
+    }
+    assert_eq!(fast.codes, scalar_codes);
+    assert_eq!(
+        fast.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        scalar_scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
 /// The quantizer's codes and step against an f64 rounding of `x / step`.
 #[test]
 fn quantizer_rounds_to_nearest_even_within_the_step() {
