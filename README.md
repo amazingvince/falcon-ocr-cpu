@@ -129,7 +129,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35) |
 | `--stop-repetition=false` | Let loops run to the cap |
 | `--head screened\|full` | Both select the same token |
-| `--batch-size N\|auto` | Pages decoded jointly (`1..=8`, or `auto` sized from cores, RAM and mode); in `run`, a finished page's row goes straight to the next page |
+| `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--phase-packed-weights`); in `run`, a finished page's row goes straight to the next page |
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192 --text` | Image size bounds, output cap, text only |
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
 | `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
@@ -138,7 +138,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `run --progress` | Print live page throughput and elapsed time to stderr during multi-page runs |
 | `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
-| `run --escalate` | Fast or `w4` mode: reread a page that got stuck in a loop with the near-exact model |
+| `run --escalate` | Fast or `w4` mode: reread looping or low-confidence pages (`fast` -> `near-exact` two-rung batched escalation in `w4`; `near-exact` rerun in `fast`) |
 | `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; verify the checkpoint; capture tensors; show the plan |
 
 `falcon-ocr-eval` is the research binary: any weights × KV profile, timed
@@ -171,9 +171,11 @@ target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pa
   scanned book it gave 12-20% more pages per hour
   ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#book-runs)). `--batch-size N`
   decodes several pages together. Neither changes the tokens.
-- In fast mode, `--escalate` rereads a page that got stuck in a loop with
-  the near-exact model. Resuming without it over escalated records warns;
-  those completed pages stay skipped.
+- In `fast` mode, `--escalate` rereads a page that got stuck in a loop with
+  the `near-exact` model; in `w4` mode, it runs a two-rung escalation ladder
+  (`fast` first, then `near-exact` only if needed, auto-batched under
+  `--adaptive`). Resuming without it over escalated records warns; those
+  completed pages stay skipped.
 
 Record format and resume matching:
 [long runs](docs/ARCHITECTURE.md#long-runs).
@@ -226,24 +228,6 @@ default; use that path in place of `target/release` after a helper build.
 macOS: `brew install cmake`. `cargo build --no-default-features` drops
 libjpeg-turbo (JPEG then decodes through the `image` crate, not
 Pillow-exact).
-
-### Optional Rust build cache
-
-Install the prebuilt Kache client and engine for the host that runs Cargo.
-The pair works with the repository's pinned Rust 1.94 toolchain.
-[Kache installation guide](https://ninja.kunobi.com/docs/kache/getting-started/installation).
-
-Run these commands from the repository root.
-
-```sh
-cargo --config .cargo/kache.toml build --release --locked
-kache stats --full --last-build
-```
-
-To enable the same settings for ordinary Cargo commands and the platform
-build helpers in one checkout, copy `.cargo/kache.toml` to
-`.cargo/config.toml`. If that file already exists, merge the settings.
-The config also enables caching eligible Windows executables and their PDBs.
 
 ## The checkpoint and the GPTQ overlay
 

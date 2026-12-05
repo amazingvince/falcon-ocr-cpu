@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-12-03.
+Status: current as of 2026-12-04.
 
 ## Toolchain
 
@@ -27,8 +27,8 @@ bash tools/check.sh
 ```
 
 `tools/check.ps1` is the Windows equivalent. The gate runs
-`cargo fmt --all -- --check`,
-`cargo clippy --release --all-targets --locked -- -D warnings`,
+`cargo fmt --all -- --check`, `rustdoc-checker src --strict --mode docs` (when
+installed), `cargo clippy --release --all-targets --locked -- -D warnings`,
 `cargo test --release --tests --locked`, and `python tools/check_links.py`.
 With `--smoke` it also rebuilds the
 binary and checks the exact-mode CPU smoke trace hash recorded on Windows
@@ -446,11 +446,18 @@ layers at Q8 in a Q16 or `q4r` cache; see
 [MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental)),
 `phases=1` (phase split of forwards on stderr, with a `seal` phase, and on
 Linux memory samples), `prefill-profile=1` (prefill attention stage
-cycles), and the draft head's `draft-backoff=N`, `draft-window=N`,
-`draft-kv=f32|q8` and `draft-gate=token|path`; any other key, such as
+cycles), the draft head's `draft-backoff=N`, `draft-window=N`,
+`draft-kv=f32|q8` and `draft-gate=token|path`, and the adaptive escalation
+probes `routed-margin-floor=F` (minimum mean top-2 logit margin over the first
+64 tokens of an adaptive routed attempt before `FinishReason::LowConfidence`
+reruns; `0` disables) and `strict-digits=N` (minimum count of low-margin
+`L_top1 - L_top2 < 1.25` digits on a `w4` tabular page before `--escalate`
+rereads it in `fast` mode; `0` disables); any other key, such as
 `prefill-bf16-w16`, is an error. Only the four `prefill-bf16`,
 `prefill-projections` and `prefill-softmax*` knobs, `split-chunks`,
-`decode-exp` and `kv-layers` change rounding, `split-chunks` and
+`decode-exp` and `kv-layers` change single-pass rounding (`routed-margin-floor`
+and `strict-digits` only decide whether an adaptive attempt reruns or
+escalates), `split-chunks` and
 `decode-exp` that of split-cache decode attention and `kv-layers` the
 precision of the listed layers' caches; the others schedule or measure
 (`Tuning` in `src/config/tuning.rs`).

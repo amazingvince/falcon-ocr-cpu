@@ -1,6 +1,6 @@
 # Portability
 
-Status: current as of 2026-11-10. Runs and is measured on x86-64 (Windows,
+Status: current as of 2026-12-04. Runs and is measured on x86-64 (Windows,
 Linux under WSL, native Linux). aarch64 compiles (CI cross-checks Linux and
 runs the NEON unit tests on macOS runners); the NEON kernels are bitwise the
 portable ones in those tests, but no aarch64 machine has yet run the model
@@ -73,18 +73,18 @@ always uses the polynomial exp.
 
 | Kernel | Phase | AVX2 | AVX-512 (`auto`) | NEON | Scalar |
 |---|---|---|---|---|---|
-| FP32 GEMV, 1-8 rows (`kernels::linear_with_simd`) | decode | generic | same as AVX2 | generic | scalar |
-| 4/8/16-bit GEMV and fused GLU, 1-8 rows (`quant/linear.rs`, `quant/linear/dot.rs`) | decode | generic (`W4G32-Asym`, `W8G64`, `W16G64`) | 16-lane AVX-512F kernels, bitwise | generic | scalar |
+| FP32 GEMV, 1-12 rows (`kernels::linear_with_simd`) | decode | generic | same as AVX2 | generic | scalar |
+| 4/8/16-bit GEMV and fused GLU, 1-12 rows (`quant/linear.rs`, `quant/linear/dot.rs`) | decode | generic (`W4G32-Asym`, `W8G64`, `W16G64`, single-pass L1 weight tiles) | 16-lane AVX-512F kernels, bitwise | generic (single-pass L1 weight tiles) | scalar |
 | W8 exception columns after the GEMV (`quant/linear.rs`, research overlays) | decode | one fused multiply-add per column (FMA instruction) | same as AVX2 | `mul_add` | same as AVX2 |
 | Decode attention, compact and expanded (`attention/decode64.rs`, `online.rs`) | decode | generic head | same as AVX2 | generic head | function-pointer head |
 | Split F32/Q16/Q8 cache scan, verify rows and tree tail (`quant/kv/decode.rs`, `quant/kv/wide.rs`) | decode | generic 8-lane | 16-lane 512-bit single-row, multi-row and tree-tail kernels (AVX-512F and VL), bitwise | generic | generic loop |
-| Rotated Q8R/Q4R caches (research): Hadamard rotation (`quant/rotation.rs`), SIMD seal/append (`quant/kv/seal.rs`), Q4 nibble unpack (`load32_wide` on AVX-512; byte-nibble unpack to 8-bit loads on 8-lane paths) | both | AVX2 rotation and seal, generic 8-lane scan | AVX2 rotation, AVX-512F seal/append, 512-bit `load32_wide` scan/verify, bitwise | scalar rotation and seal, generic scan | scalar rotation and seal, generic loop |
-| INT8 head screen (`head_screen.rs`) | decode | generic 8-lane | 16-lane AVX-512F `screen_block_avx512_n` (1-8 rows) | generic | full head |
+| Rotated Q8R/Q4R caches (research): Hadamard rotation (`quant/rotation.rs`), SIMD seal/append (`quant/kv/seal.rs`), Q4 nibble unpack (`load64_wide` / `load32_wide` on AVX-512; `Simd::load_i4_32` on AVX2 and NEON) | both | AVX2 rotation, seal and `load_i4_32` 8-lane scan | AVX2 rotation, AVX-512F seal/append, 512-bit `load64_wide`/`load32_wide` scan/verify, bitwise | scalar rotation and seal, NEON `load_i4_32` scan | scalar rotation and seal, generic loop |
+| INT8 head screen (`head_screen.rs`) | decode | generic 8-lane (1-12 rows) | 16-lane AVX-512F `screen_block_avx512_n` (1-12 rows) | generic (1-12 rows) | full head |
 | Prefill attention tiles (`attention/prefill64.rs`) | prefill | generic | 16-lane `wide` tiles, bitwise | generic | tiled GEMM (`gemm` crate) |
 | Static-shift softmax of those tiles (`prefill64/static_shift.rs`; near-exact by default, 8-bit bodies on request) | prefill | generic 8-lane tiles | 16-lane tiles (AVX-512F), bitwise | oracle only | oracle only |
 | BF16 prefill attention (`prefill64/bf16.rs`, fast and `w4` modes) with the static-shift softmax (`prefill64/bf16/static_shift.rs`) | prefill | - | AVX512-BF16; the static softmax also AVX512BW, otherwise the online one | - | - |
 | Panel GEMM for quantized projections (`panels/panel.rs`) | prefill | generic (`panel-avx2`) | 16-lane 512-bit tiles (`panel-avx512`) | generic (`panel-avx2` label) | `gemm` crate |
-| INT16-activation panel GEMM (`panels/panel_i16.rs`; 8-bit bodies in groups of 64 and 4-bit asymmetric group-32 bodies repacked to signed 10-bit `[-1020, 1020]` codes, FP32 exception columns added after integer groups) | prefill | `vpmaddwd` | AVX512-VNNI `vpdpwssd` | - | test oracle only |
+| INT16-activation panel GEMM (`panels/panel_i16.rs`; cached once per matrix, 8-bit bodies in groups of 64 and 4-bit asymmetric group-32 bodies repacked via AVX2/scalar to signed 10-bit `[-1020, 1020]` codes, FP32 exception columns added after integer groups) | prefill | `vpmaddwd` | AVX512-VNNI `vpdpwssd` | - | test oracle only |
 | FP32 projections of exact mode | prefill | `gemm` crate | `gemm` crate | `gemm` crate (NEON) | `gemm` crate |
 | Fused prefill QKV row (`model/fused.rs`) | prefill | generic | same as AVX2 | generic | portable row |
 | Vector exp | both | fast in recognition's prefill attention and fast mode's 8-bit decode attention; platform-exact in traces and other decode attention | same | fast | fast |

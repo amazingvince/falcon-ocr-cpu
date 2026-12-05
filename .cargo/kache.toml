@@ -1,6 +1,0 @@
-[build]
-rustc-wrapper = "kache"
-
-[env]
-# Include eligible Windows executables and their matching debug symbols.
-KACHE_CACHE_EXECUTABLES = "1"
