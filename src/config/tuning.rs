@@ -252,7 +252,21 @@ impl Tuning {
         Ok(())
     }
     /// Restore the layer policy used in QAT before planning or sealing the cache.
-    pub(crate) fn apply_qat_overlay(&mut self, overlay: Option<crate::model::QatOverlayFacts>) -> Result<()> {
+    ///
+    /// The policy names layers sealed at Q8 inside a Q16 or Q4Rot cache, so it
+    /// applies only to those two: a QAT model run with another cache
+    /// (`ModelRequest::kv_cache`, e.g. `--mode w4 --kv-cache q8`) has no mixed
+    /// layers to restore, and forcing the mask there would make
+    /// [`Self::check_kv_layers`] reject a `kv-layers` the caller never passed.
+    /// An explicit `kv-layers` on such a cache is still rejected by that check.
+    pub(crate) fn apply_qat_overlay(
+        &mut self,
+        overlay: Option<crate::model::QatOverlayFacts>,
+        kv: crate::quant::Kv,
+    ) -> Result<()> {
+        if !matches!(kv, crate::quant::Kv::Q16 | crate::quant::Kv::Q4Rot) {
+            return Ok(());
+        }
         if let Some(policy) = overlay.filter(|o| o.kv_q8_layers != 0) {
             ensure!(
                 self.kv_q8_layers == 0 || self.kv_q8_layers == policy.kv_q8_layers,
@@ -285,6 +299,37 @@ impl Tuning {
 mod tests {
     use super::*;
     use crate::config::{ExpMode, RunnerConfig};
+
+    /// The QAT layer policy applies to the caches that can mix Q8 layers
+    /// (Q16, Q4Rot) and is ignored by every other cache, which would
+    /// otherwise fail `check_kv_layers` for a knob the caller never set.
+    #[test]
+    fn qat_layer_policy_applies_only_to_layered_caches() {
+        use crate::quant::Kv;
+        let overlay = Some(crate::model::QatOverlayFacts {
+            kv_q8_layers: 1 << 13 | 1 << 14 | 1 << 16,
+            body_bytes: 0,
+            has_w8: false,
+        });
+        for kv in [Kv::Q4Rot, Kv::Q16] {
+            let mut tuning = Tuning::default();
+            tuning.apply_qat_overlay(overlay, kv).unwrap();
+            assert_eq!(tuning.kv_q8_layers, 1 << 13 | 1 << 14 | 1 << 16, "{kv:?}");
+            tuning.check_kv_layers(kv, 22).unwrap();
+        }
+        for kv in [Kv::Compact, Kv::F32Split, Kv::Q8, Kv::Q8Rot] {
+            let mut tuning = Tuning::default();
+            tuning.apply_qat_overlay(overlay, kv).unwrap();
+            assert_eq!(tuning.kv_q8_layers, 0, "{kv:?}");
+            tuning.check_kv_layers(kv, 22).unwrap();
+        }
+        // An explicit mask still has to agree with the overlay on a layered
+        // cache, and is still rejected on any other.
+        let mut explicit = Tuning::from_pairs(["kv-layers=1"]).unwrap();
+        assert!(explicit.apply_qat_overlay(overlay, Kv::Q4Rot).is_err());
+        explicit.apply_qat_overlay(overlay, Kv::Q8).unwrap();
+        assert!(explicit.check_kv_layers(Kv::Q8, 22).is_err());
+    }
 
     #[test]
     fn tuning_knobs_parse_and_reject_unknown_keys() {

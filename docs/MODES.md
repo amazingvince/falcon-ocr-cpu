@@ -808,7 +808,10 @@ pages on a book before choosing this option.
   `kv_q8_layers = "13,14,16"`. Round-to-nearest 4-bit quantization is refused
   (`--allow-rtn` is an error under `--mode w4`); `w4` requires either
   `falcon-ocr-v1.5-int4-qat-g32.safetensors` or the hidden research
-  `--w4-artifact <overlay>` flag beside the FP32 checkpoint.
+  `--w4-artifact <overlay>` flag beside the FP32 checkpoint. A research overlay
+  must record the pinned checkpoint's digest as `source_sha256` (the QAT
+  exporters write it); one without it loads only under
+  `--allow-unverified-weights`.
 - **KV cache and kernels:** Rotated 4-bit `q4r` cache with whole-layer `q8` on
   layers `13, 14, 16` (`17,760` bytes/position; honoring any `kv_q8_layers`
   recorded in an overlay or packed file), INT16 prefill projection panels

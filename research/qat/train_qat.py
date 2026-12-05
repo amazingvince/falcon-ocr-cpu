@@ -45,6 +45,7 @@ Example (Stage 2B: Full-1536px W4G32-Asym + Q4Rot polish):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
@@ -732,10 +733,32 @@ def w4g32_asym_tensors(base, weight):
             base + ".zeros": zero.squeeze(-1).bfloat16().cpu().contiguous()}
 
 
-def save_w4g32_asym_overlay(student: QATFalconWrapper, path: pathlib.Path):
+def file_sha256(path: pathlib.Path) -> str:
+    """SHA-256 of a file, streamed (the FP32 checkpoint is over a gigabyte)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def overlay_provenance(source_sha256: str | None) -> dict[str, str]:
+    """Overlay metadata naming the base checkpoint the overlay was trained on.
+
+    The Rust loader keeps the embeddings and LM head of the checkpoint it is
+    given and takes the body from the overlay, so a verified load requires
+    `source_sha256` and compares it with the pinned checkpoint digest
+    (`src/model/load.rs`). An overlay written without it (`None`, unit tests)
+    only loads with `--allow-unverified-weights`.
+    """
+    return {} if source_sha256 is None else {"source_sha256": source_sha256}
+
+
+def save_w4g32_asym_overlay(student: QATFalconWrapper, path: pathlib.Path, source_sha256: str | None = None):
     """Exports packed asymmetric uint4 `[0, 15]` body weights (split-half layout:
     low nibble = cols 0..16, high nibble = cols 16..32 of each 32-col group) + BF16
     `(scales, zeros)` matching `fake_quant_w4g32_asym` bit-for-bit for Rust AVX-512F.
+    `source_sha256` is the digest of the checkpoint the run started from.
     """
     tensors = {}
     for name, param in student.model.named_parameters():
@@ -745,7 +768,12 @@ def save_w4g32_asym_overlay(student: QATFalconWrapper, path: pathlib.Path):
     save_file(
         tensors,
         str(path),
-        metadata={"format": "falcon-ocr-w4g32-asym-v1", "group_size": "32", "packing": "split16"},
+        metadata={
+            "format": "falcon-ocr-w4g32-asym-v1",
+            "group_size": "32",
+            "packing": "split16",
+            **overlay_provenance(source_sha256),
+        },
     )
 
 
@@ -774,9 +802,15 @@ def save_w4g64_overlay(student: QATFalconWrapper, path: pathlib.Path):
     )
 
 
-def _save_overlay_if_w4(student: QATFalconWrapper, weight_qat: str, run_dir: pathlib.Path, prefix: str):
+def _save_overlay_if_w4(
+    student: QATFalconWrapper,
+    weight_qat: str,
+    run_dir: pathlib.Path,
+    prefix: str,
+    source_sha256: str | None = None,
+):
     if weight_qat == "w4g32_asym":
-        save_w4g32_asym_overlay(student, run_dir / f"{prefix}_w4g32_asym.safetensors")
+        save_w4g32_asym_overlay(student, run_dir / f"{prefix}_w4g32_asym.safetensors", source_sha256)
     elif weight_qat == "w4g64":
         save_w4g64_overlay(student, run_dir / f"{prefix}_w4g64.safetensors")
 
@@ -838,6 +872,9 @@ def main():
         assert err == 0.0, f"Rotation matrix {k} non-orthogonal: err={err}"
 
     # Load frozen BF16 teacher (preserving exact FP32 freqs_cis_golden & complex64 freqs_cis)
+    # Recorded in every exported overlay so the Rust loader can tell which
+    # base checkpoint (embeddings, LM head) the overlay belongs to.
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     teacher_model = mod.FalconOCRForCausalLM(config)
     teacher_model.load_state_dict(source, strict=True, assign=True)
@@ -1001,11 +1038,11 @@ def main():
                     with metrics_path.open("a") as f:
                         f.write(json.dumps({"step": step, **val}) + "\n")
                     save_student_safetensors(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    _save_overlay_if_w4(student, args.weight_qat, args.run, "last")
+                    _save_overlay_if_w4(student, args.weight_qat, args.run, "last", source_sha256)
                     if val["val_kl"] < best_kl:
                         best_kl = val["val_kl"]
                         save_student_safetensors(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        _save_overlay_if_w4(student, args.weight_qat, args.run, "best")
+                        _save_overlay_if_w4(student, args.weight_qat, args.run, "best", source_sha256)
                         print(f"[step {step:5d}] -> saved new BEST checkpoint (kl={best_kl:.5f})")
                     t_log = time.time()
 

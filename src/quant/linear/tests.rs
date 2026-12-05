@@ -398,3 +398,42 @@ fn u4g32_scalar_preserves_negative_zero_and_mapped_loader_rejects_bad_sz() {
         );
     }
 }
+
+/// A finite scale or zero can still dequantize to infinity (`15 * scale + zero`);
+/// both W4G32 constructors reject such words at load instead of leaving the
+/// INT16 panel pack to panic on the first prefill.
+#[test]
+fn u4g32_loaders_reject_scale_zero_words_that_overflow() {
+    let word = |scale_bf16: u16, zero_bf16: u16| u32::from(scale_bf16) | u32::from(zero_bf16) << 16;
+    let load = |sz_word: u32| {
+        let owned = super::QuantLinear::from_u4g32_asym_parts(1, 32, vec![0u8; 16], vec![sz_word]);
+        let mut raw = vec![0u8; 16 + 4];
+        raw[16..20].copy_from_slice(&sz_word.to_le_bytes());
+        let mut anon = memmap2::MmapMut::map_anon(raw.len()).unwrap();
+        anon.copy_from_slice(&raw);
+        let map = std::sync::Arc::new(anon.make_read_only().unwrap());
+        let mapped = super::QuantLinear::from_mapped_u4g32(1, 32, &map, 0..16, 16..20);
+        assert_eq!(
+            owned.is_ok(),
+            mapped.is_ok(),
+            "{sz_word:#010x}: the two loaders disagree"
+        );
+        owned.map(|_| ()).map_err(|e| e.to_string())
+    };
+    // BF16 0x7D80 is 2^124, 0x7F00 is 2^127 and 0x7F7F the largest finite value.
+    for (label, bad) in [
+        ("15 * scale overflows", word(0x7F7F, 0)),
+        ("15 * scale + zero overflows", word(0x7D80, 0x7F00)),
+    ] {
+        let error = load(bad).expect_err(label);
+        assert!(error.contains("overflow"), "{label}: {error}");
+    }
+    // Large but representable weights still load.
+    for (label, good) in [
+        ("zero offset", word(0x7D80, 0)),
+        ("negative offset", word(0x7D80, 0xFF00)),
+        ("zero scale at the largest offset", word(0, 0x7F7F)),
+    ] {
+        load(good).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+}

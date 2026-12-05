@@ -539,11 +539,13 @@ def restore_lsq(bank, master, meta, previous_w8=frozenset()):
     bank.load_state_dict(restored, strict=True)
 
 
-def save_mixed_overlay(student: QATFalconV2, path: pathlib.Path):
+def save_mixed_overlay(student: QATFalconV2, path: pathlib.Path, source_sha256: str | None = None):
     """Export the training weight grid for every projection and its KV layer policy.
 
     W4 uses split16 packed codes and BF16 scale/offset. W8 uses signed codes
     and FP32 scales. A single W8 projection selects the mixed V2 format.
+    `source_sha256` is the digest of the checkpoint the run started from
+    (`tq.overlay_provenance`); the Rust loader requires it on a verified load.
     """
     tensors = {}
     w8_sorted = sorted(student.w8_layers)
@@ -608,6 +610,7 @@ def save_mixed_overlay(student: QATFalconV2, path: pathlib.Path):
             "w8_matrices": ",".join(sorted(student.w8_matrices)),
             "kv_q8_layers": ",".join(map(str, sorted(student.kv_q8_layers))),
             "includes_non_body": "true",
+            **tq.overlay_provenance(source_sha256),
         },
     )
 
@@ -868,6 +871,8 @@ def main():
     rot_mats = tq.build_kv_rotation_matrices(device)
 
     # Frozen BF16 teacher
+    # Recorded in every exported overlay (see `tq.overlay_provenance`).
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     t_model = mod.FalconOCRForCausalLM(config)
     t_model.load_state_dict(source, strict=True, assign=True)
@@ -1145,11 +1150,11 @@ def main():
                 if step % args.eval_every == 0 or step == args.max_steps:
                     combo_kl, _ = run_multi_val(step)
                     save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if combo_kl < best_kl:
                         best_kl = combo_kl
                         save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(f"[step {step:5d}] -> saved new BEST checkpoint (combo_kl={best_kl:.5f})", flush=True)
                     if args.resume_paired:
                         paired_run.save(state_path, student, optimizer, scheduler, state_config, step, micro, best_kl)

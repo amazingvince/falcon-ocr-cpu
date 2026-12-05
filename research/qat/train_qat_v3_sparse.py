@@ -448,6 +448,8 @@ def main():
     rot_mats = tq.build_kv_rotation_matrices(device)
 
     # Full unquantized stock BF16 teacher, retaining exact FP32 LM head weights for distillation
+    # Recorded in every exported overlay (see `tq.overlay_provenance`).
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_output_weight = source["output.weight"].to(device=device, dtype=torch.float32)
     t_model = mod.FalconOCRForCausalLM(config)
@@ -637,13 +639,13 @@ def main():
                     with metrics_path.open("a") as f:
                         f.write(json.dumps({"step": step, "mean_df": mean_df, "mean_kl": mean_kl, "views": vmap}) + "\n")
                     # Save step-tagged overlay for live greedy-OCR checkpoint selection!
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if mean_df < best_df:
                         best_df = mean_df
                         v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(f"[step {step:4d}] -> saved new BEST by dec_flip ({best_df:.2f}%)", flush=True)
                     t_log = time.time()
 

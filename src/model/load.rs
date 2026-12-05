@@ -464,8 +464,8 @@ impl Model {
                     header.as_object().context("invalid overlay header")?,
                     model.config.n_layers,
                 )?);
-                if verified && let Some(src) = meta.get("source_sha256").and_then(|v| v.as_str()) {
-                    ensure!(src == WEIGHTS_SHA256, "W4 metadata source_sha256 mismatch");
+                if verified {
+                    check_w4_overlay_source(meta.get("source_sha256").and_then(|v| v.as_str()))?;
                 }
                 let names = tensors.as_ref().unwrap().names();
                 check_w4_overlay_tensors(&names, model.config.n_layers, format == Some(W4G32_ASYM_V2_FORMAT))?;
@@ -680,6 +680,29 @@ fn check_overlay_tensors(names: &[&str], matrices: &[String], partial: bool, exc
         );
         ensure!(codes || partial, "W8 artifact lacks {matrix} and is not marked partial");
     }
+    Ok(())
+}
+
+/// Ties a W4 QAT overlay to the pinned checkpoint on a verified load.
+///
+/// The overlay replaces the body, while the embeddings and LM head still come
+/// from the checkpoint it is applied to, so the overlay must have been trained
+/// on those same weights. `source` is the overlay's `source_sha256` metadata.
+/// The key is required, as it is for W8 overlays: a check that only runs when
+/// the key is present passes every overlay that omits it. Unverified loads
+/// (`--allow-unverified-weights`) do not call this.
+fn check_w4_overlay_source(source: Option<&str>) -> Result<()> {
+    let Some(source) = source else {
+        anyhow::bail!(
+            "W4 overlay metadata lacks source_sha256, so it cannot be tied to the pinned checkpoint: re-export it \
+             (research/qat/train_qat.py, train_qat_v2.py and train_qat_v3_sparse.py record it) or load it with \
+             --allow-unverified-weights"
+        );
+    };
+    ensure!(
+        source == WEIGHTS_SHA256,
+        "W4 metadata source_sha256 mismatch: the overlay was trained on another checkpoint ({source})"
+    );
     Ok(())
 }
 
@@ -933,6 +956,19 @@ mod bf16_round_tests {
 #[cfg(test)]
 mod overlay_tests {
     use super::*;
+
+    /// A verified W4 load needs the overlay's `source_sha256`, and it must be
+    /// the pinned checkpoint's: an overlay that omits the key is refused
+    /// rather than waved through.
+    #[test]
+    fn w4_overlay_source_digest_is_required_and_must_match() {
+        check_w4_overlay_source(Some(WEIGHTS_SHA256)).unwrap();
+        let missing = check_w4_overlay_source(None).unwrap_err().to_string();
+        assert!(missing.contains("lacks source_sha256"), "{missing}");
+        assert!(missing.contains("--allow-unverified-weights"), "{missing}");
+        let other = check_w4_overlay_source(Some("00")).unwrap_err().to_string();
+        assert!(other.contains("source_sha256 mismatch"), "{other}");
+    }
 
     #[test]
     fn overlay_tensor_sets_are_checked_by_name() {
