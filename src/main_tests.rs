@@ -15,7 +15,7 @@ use crate::{
     Cli, Command, apply_mode_defaults,
     cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings, take_over_held},
     compute_split_exact,
-    deferred_escalate::deferred_escalation,
+    deferred_escalate::{deferred_escalation, rescue_or_keep},
     runner_config,
 };
 
@@ -514,4 +514,29 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
         out_str.contains("one escalated") && !out_str.contains("p4.png"),
         "{out_str}"
     );
+}
+
+/// A fast reread whose multi-column rescue fails is still the fast reread:
+/// rung 2 falls back on it and counts its time, instead of losing it.
+#[test]
+fn a_failed_multicol_rescue_keeps_the_fast_reread() {
+    let fast: OcrResult = serde_json::from_value(serde_json::json!({
+        "text": "fast", "token_ids": [11], "finish_reason": "repetition", "width": 64, "height": 64,
+        "input_tokens": 16, "output_tokens": 1, "precision": "w8-body-kv-q8", "backend": "avx2",
+        "mode": "fast", "teacher_forced": false,
+        "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": 0.0,
+                    "decode_ms": 0.0, "total_ms": 7.0, "time_to_first_token_ms": 0.0}
+    }))
+    .unwrap();
+    let path = PathBuf::from("page.png");
+
+    let kept = rescue_or_keep(fast.clone(), &path, |_| anyhow::bail!("decode the page for tiling"));
+    assert_eq!((kept.text.as_str(), kept.timings.total_ms), ("fast", 7.0));
+    assert_eq!(kept.finish_reason, falcon_ocr::FinishReason::Repetition);
+
+    let rescued = rescue_or_keep(fast, &path, |mut attempt| {
+        attempt.text = "rescued".to_owned();
+        Ok(attempt)
+    });
+    assert_eq!(rescued.text, "rescued");
 }

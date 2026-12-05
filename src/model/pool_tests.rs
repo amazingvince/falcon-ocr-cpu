@@ -883,3 +883,51 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
     assert_eq!(rep_packed.logical_decode_weight_scan_bytes, body_bytes + n * 2);
     assert_eq!(rep_direct.logical_decode_weight_scan_bytes, body_bytes + n * 4);
 }
+
+/// Replacing a tensor of a mapped checkpoint copies that tensor alone: the
+/// mapping is left as it is and the tensor's range moves past its end, while
+/// an owned copy is changed in place.
+#[test]
+fn a_tensor_replaced_in_a_mapped_store_is_kept_beside_the_mapping() {
+    use super::Store;
+
+    // 14 bytes: three words and a tail that pads to a fourth.
+    let file_words = [1u32, 2, 3];
+    let mut bytes = bytemuck::cast_slice::<u32, u8>(&file_words).to_vec();
+    bytes.extend_from_slice(&[0xAA, 0xBB]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("weights.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let map = Arc::new(unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap() });
+    let words = |store: &Store, range: std::ops::Range<usize>| -> Vec<u32> {
+        bytemuck::cast_slice::<u8, u32>(store.slice(range)).to_vec()
+    };
+
+    let mut store = Store::Mapped(map.clone());
+    assert_eq!(store.len(), 14);
+    let mut second = 4..12;
+    store.put(&mut second, &[20, 30]);
+    assert_eq!(second, 16..24);
+    assert_eq!(words(&store, second.clone()), [20, 30]);
+    let mut first = 0..4;
+    store.put(&mut first, &[10]);
+    assert_eq!(first, 24..28);
+    assert_eq!(words(&store, first.clone()), [10]);
+    // The mapping still holds the file's own tensors.
+    assert_eq!(words(&store, 0..12), file_words);
+    assert_eq!(store.slice(12..14), [0xAA, 0xBB]);
+    assert_eq!(&map[..], &bytes[..]);
+    assert_eq!(store.len(), 28);
+    // A whole copy keeps every range on its tensor.
+    let copy = Store::Owned(store.to_words());
+    assert_eq!(copy.len(), 28);
+    assert_eq!(words(&copy, second.clone()), [20, 30]);
+    assert_eq!(words(&copy, first), [10]);
+    assert_eq!(words(&copy, 0..12), file_words);
+
+    let mut owned = Store::Owned(file_words.to_vec());
+    let mut range = 4..12;
+    owned.put(&mut range, &[20, 30]);
+    assert_eq!(range, 4..12);
+    assert_eq!(words(&owned, 0..12), [1, 20, 30]);
+}

@@ -12,6 +12,26 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from research.qat.train_qat import w4g32_asym_tensors
 
 
+def check_draft_window(meta):
+    """Refuse window metadata that the native loader (src/draft_head.rs) refuses.
+
+    A missing value is 0. Sink tokens need a window, a window holds at least
+    2 tokens, and at most half of it is sink tokens.
+    """
+    values = {}
+    for key in ("draft_window", "draft_sink_tokens"):
+        raw = meta.get(key, "0")
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"invalid {key} metadata: {raw}")
+        values[key] = int(raw)
+    window, sink = values["draft_window"], values["draft_sink_tokens"]
+    if window == 0:
+        if sink != 0:
+            raise ValueError(f"draft_sink_tokens ({sink}) requires draft_window > 0")
+    elif window < 2 or sink > window // 2:
+        raise ValueError(f"invalid draft_window / draft_sink_tokens: {window} / {sink}")
+
+
 def pack(source, out):
     if source.resolve() == out.resolve():
         raise ValueError("choose a separate destination for the packed drafter")
@@ -38,12 +58,7 @@ def pack(source, out):
             raise ValueError(
                 f"draft head n_feat_layers ({in_meta['n_feat_layers']}) != len(layers) ({len(layers)})"
             )
-        if "draft_window" in in_meta:
-            if int(in_meta["draft_window"]) < 0:
-                raise ValueError(f"invalid draft_window metadata: {in_meta['draft_window']}")
-        if "draft_sink_tokens" in in_meta:
-            if int(in_meta["draft_sink_tokens"]) < 0:
-                raise ValueError(f"invalid draft_sink_tokens metadata: {in_meta['draft_sink_tokens']}")
+        check_draft_window(in_meta)
         for name in f.keys():
             if is_v1 and name.startswith("blocks."):
                 raise ValueError(f"unexpected v2 block tensor in v1 draft export: {name}")

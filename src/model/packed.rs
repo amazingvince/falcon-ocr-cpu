@@ -75,7 +75,7 @@ impl Model {
             )
         };
         let c = &self.config;
-        let fp32 = |w: &Weight| -> &[u8] { &self.map.bytes()[w.range.clone()] };
+        let fp32 = |w: &Weight| -> &[u8] { self.map.slice(w.range.clone()) };
         let to_bf16 = |w: &Weight| -> Vec<u16> {
             self.w(w)
                 .iter()
@@ -116,18 +116,17 @@ impl Model {
                     format == PackedFormat::MixedW4,
                     "INT8 G=64 tok_embeddings is only supported in MixedW4 packed files"
                 );
-                let map_bytes = self.map.bytes();
                 tensors.push((
                     "tok_embeddings.qweight".into(),
                     Dtype::I8,
                     vec![c.vocab_size, c.dim],
-                    &map_bytes[q_range.clone()],
+                    self.map.slice(q_range.clone()),
                 ));
                 tensors.push((
                     "tok_embeddings.scales".into(),
                     if *scale_bf16 { Dtype::BF16 } else { Dtype::F32 },
                     vec![c.vocab_size, c.dim / 64],
-                    &map_bytes[scale_range.clone()],
+                    self.map.slice(scale_range.clone()),
                 ));
             }
         }

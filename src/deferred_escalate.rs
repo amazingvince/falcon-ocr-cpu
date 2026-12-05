@@ -242,32 +242,43 @@ impl DeferredEscalation {
                     for (_, (group_opts, items)) in groups {
                         let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _)| todo[idx].1).collect();
                         let mut r1_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
-                        let _ = fast_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
-                            if let Ok(r) = &res {
-                                print_tuning(r);
-                            }
-                            r1_results[i] = Some(res);
-                            ControlFlow::Continue(())
-                        });
+                        let run_res =
+                            fast_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
+                                if let Ok(r) = &res {
+                                    print_tuning(r);
+                                }
+                                r1_results[i] = Some(res);
+                                ControlFlow::Continue(())
+                            });
+                        if let Err(error) = run_res {
+                            note!(
+                                "warning: escalation: the fast reread stopped ({error:#}); its unread pages go to near-exact"
+                            );
+                        }
                         for (res_opt, (slot_idx, primary)) in r1_results.into_iter().zip(items) {
+                            let (page, path) = todo[slot_idx];
                             match res_opt {
                                 Some(Ok(r1_res)) => {
-                                    let rescued_opt = match &primary.route {
-                                        Some(route) if route.multicol_tile => fast_runner
-                                            .rescue_escalated_multicol(todo[slot_idx].1, &group_opts, route, r1_res)
-                                            .ok(),
-                                        _ => Some(r1_res),
+                                    let r1_res = match &primary.route {
+                                        Some(route) if route.multicol_tile => rescue_or_keep(r1_res, path, |attempt| {
+                                            fast_runner.rescue_escalated_multicol(path, &group_opts, route, attempt)
+                                        }),
+                                        _ => r1_res,
                                     };
-                                    match rescued_opt {
-                                        Some(r1_res) if !escalate::needs_rung2_for_attempt(&primary, &r1_res) => {
-                                            slots[slot_idx] =
-                                                Some(PageSlot::Ready(escalate::escalated(primary, r1_res)));
-                                        }
-                                        Some(r1_res) => pending_r2.push((slot_idx, primary, Some(r1_res))),
-                                        None => pending_r2.push((slot_idx, primary, None)),
+                                    if escalate::needs_rung2_for_attempt(&primary, &r1_res) {
+                                        pending_r2.push((slot_idx, primary, Some(r1_res)));
+                                    } else {
+                                        slots[slot_idx] = Some(PageSlot::Ready(escalate::escalated(primary, r1_res)));
                                     }
                                 }
-                                Some(Err(_)) | None => pending_r2.push((slot_idx, primary, None)),
+                                Some(Err(error)) => {
+                                    note!(
+                                        "warning: escalation: page {page} ({}): the fast reread failed ({error:#}); rereading it in near-exact mode",
+                                        path.display()
+                                    );
+                                    pending_r2.push((slot_idx, primary, None));
+                                }
+                                None => pending_r2.push((slot_idx, primary, None)),
                             }
                         }
                     }
@@ -353,6 +364,28 @@ impl DeferredEscalation {
                     )));
                 }
             }
+        }
+    }
+}
+
+/// The rung-1 (`Fast`) attempt after its multi-column gutter `rescue`, or the
+/// attempt itself when the rescue fails. A failed rescue is reported and
+/// costs only the rescue: the attempt is still what rung 2 falls back on and
+/// is compared with ([`escalate::resolve_rung2`]), and its time still counts.
+pub(crate) fn rescue_or_keep(
+    attempt: OcrResult,
+    path: &Path,
+    rescue: impl FnOnce(OcrResult) -> Result<OcrResult>,
+) -> OcrResult {
+    let kept = attempt.clone();
+    match rescue(attempt) {
+        Ok(rescued) => rescued,
+        Err(error) => {
+            note!(
+                "warning: escalation: {}: the multi-column rescue of the fast reread failed ({error:#}); keeping the fast reread",
+                path.display()
+            );
+            kept
         }
     }
 }

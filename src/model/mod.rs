@@ -147,20 +147,89 @@ struct PackedWeights {
     packing_ms: f64,
 }
 
-/// Checkpoint bytes: the read-only file mapping, or an owned copy whose
-/// tensors were rounded (`Model::round_weights_to_bf16`).
+/// Checkpoint bytes: the read-only file mapping, an owned copy whose
+/// tensors were rounded (`Model::round_weights_to_bf16`), or the mapping
+/// with the few tensors that replace its own kept beside it.
 enum Store {
     /// Read-only memory-mapped checkpoint or packed safetensors file.
     Mapped(Arc<Mmap>),
     /// 4-byte aligned copy of the whole file.
     Owned(Vec<u32>),
+    /// The mapping, untouched, and the tensors that replace some of its own
+    /// ([`Store::put`]). A byte range at or past the mapping's length rounded
+    /// up to 4 is in `tail`, so the tensors nothing reads are never copied
+    /// and their pages never loaded.
+    Patched {
+        /// The read-only file mapping.
+        map: Arc<Mmap>,
+        /// The replacing tensors, one after another.
+        tail: Vec<u32>,
+    },
 }
 impl Store {
-    /// Raw byte view of the underlying mapped or owned storage.
-    fn bytes(&self) -> &[u8] {
+    /// The bytes of `range`, a tensor's range or part of one.
+    fn slice(&self, range: Range<usize>) -> &[u8] {
         match self {
-            Store::Mapped(map) => &map[..],
-            Store::Owned(words) => bytemuck::cast_slice(words),
+            Store::Mapped(map) => &map[range],
+            Store::Owned(words) => &bytemuck::cast_slice(words)[range],
+            Store::Patched { map, tail } => {
+                let base = map.len().next_multiple_of(4);
+                if range.start >= base {
+                    &bytemuck::cast_slice(tail)[range.start - base..range.end - base]
+                } else {
+                    &map[range]
+                }
+            }
+        }
+    }
+
+    /// Bytes the ranges address: the file's, and those of replaced tensors.
+    fn len(&self) -> usize {
+        match self {
+            Store::Mapped(map) => map.len(),
+            Store::Owned(words) => words.len() * 4,
+            Store::Patched { map, tail } => map.len().next_multiple_of(4) + tail.len() * 4,
+        }
+    }
+
+    /// A 4-byte aligned copy of everything, in which every range still
+    /// addresses its tensor. It makes the whole file resident.
+    fn to_words(&self) -> Vec<u32> {
+        let widen = |bytes: &[u8]| {
+            let mut words = vec![0u32; bytes.len().div_ceil(4)];
+            bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+            words
+        };
+        match self {
+            Store::Mapped(map) => widen(map),
+            Store::Owned(words) => words.clone(),
+            Store::Patched { map, tail } => {
+                let mut words = widen(map);
+                words.extend_from_slice(tail);
+                words
+            }
+        }
+    }
+
+    /// Replace the 4-byte-word tensor at `range` with `words`, of the same
+    /// length. An owned copy is changed in place; a mapping is left as it is
+    /// and `range` moved to the copy kept beside it.
+    fn put(&mut self, range: &mut Range<usize>, words: &[u32]) {
+        debug_assert_eq!(range.len(), words.len() * 4, "replacement tensor length mismatch");
+        if let Store::Mapped(map) = self {
+            *self = Store::Patched {
+                map: map.clone(),
+                tail: Vec::new(),
+            };
+        }
+        match self {
+            Store::Owned(owned) => owned[range.start / 4..range.end / 4].copy_from_slice(words),
+            Store::Patched { map, tail } => {
+                let start = map.len().next_multiple_of(4) + tail.len() * 4;
+                tail.extend_from_slice(words);
+                *range = start..start + words.len() * 4;
+            }
+            Store::Mapped(_) => unreachable!("a mapping was made patched above"),
         }
     }
 }
@@ -417,13 +486,13 @@ impl Model {
     /// Borrow an FP32 dense weight slice from [`Model::map`].
     fn w(&self, weight: &Weight) -> &[f32] {
         debug_assert!(!weight.bf16, "FP32 view requested for BF16 weight");
-        bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
+        bytemuck::cast_slice(self.map.slice(weight.range.clone()))
     }
 
     /// Borrow a BF16 dense weight slice (`u16` words) from [`Model::map`].
     fn w16(&self, weight: &Weight) -> &[u16] {
         debug_assert!(weight.bf16, "BF16 view requested for FP32 weight");
-        bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
+        bytemuck::cast_slice(self.map.slice(weight.range.clone()))
     }
 
     /// Wrap `weight` as [`crate::head_screen::HeadWeights`] (`F32` or `Bf16`).
@@ -461,13 +530,12 @@ impl Model {
                     d.is_multiple_of(64),
                     "INT8 G=64 embedding width must be a multiple of 64"
                 );
-                let bytes = self.map.bytes();
                 let tok = token as usize;
-                let q_row = &bytes[q_range.start + tok * d..q_range.start + (tok + 1) * d];
+                let q_row = self.map.slice(q_range.start + tok * d..q_range.start + (tok + 1) * d);
                 let groups = d / 64;
                 let scale_stride = if *scale_bf16 { 2 } else { 4 };
                 let s_start = scale_range.start + tok * groups * scale_stride;
-                let s_bytes = &bytes[s_start..s_start + groups * scale_stride];
+                let s_bytes = self.map.slice(s_start..s_start + groups * scale_stride);
                 if *scale_bf16 {
                     for ((q_grp, s_raw), out_grp) in q_row
                         .chunks_exact(64)

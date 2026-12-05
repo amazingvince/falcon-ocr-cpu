@@ -284,9 +284,7 @@ impl Model {
     /// outputs than FP32 arithmetic on the original weights. Copies the
     /// checkpoint into memory; call before any W8 overlay or screened head.
     pub fn round_weights_to_bf16(&mut self) {
-        let bytes = self.map.bytes();
-        let mut words = vec![0u32; bytes.len().div_ceil(4)];
-        bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+        let mut words = self.map.to_words();
         let emb_range = match &self.embedding {
             super::EmbeddingWeight::Dense(w) if !w.bf16 => Some(w.range.clone()),
             _ => None,
@@ -316,36 +314,27 @@ impl Model {
         self.map = Store::Owned(words);
     }
 
-    /// Round `tok_embeddings.weight` and `output.weight` in `self.map` to BF16
-    /// precision (kept as rounded FP32 in `Store::Owned`), matching the BF16
-    /// storage [`Model::write_packed`] emits for `MixedW4` so direct
-    /// `--w4-artifact` runs and packed W4 runs use bit-identical effective
-    /// weights and screened heads.
+    /// Round `tok_embeddings.weight` and `output.weight` to BF16 precision
+    /// (kept as rounded FP32), matching the BF16 storage
+    /// [`Model::write_packed`] emits for `MixedW4` so direct `--w4-artifact`
+    /// runs and packed W4 runs use bit-identical effective weights and
+    /// screened heads. Only these two tensors are copied ([`Store::put`]):
+    /// the rest of a mapped checkpoint stays in its file.
     pub(super) fn round_w4_embedding_and_head_to_bf16(&mut self) {
-        let mut words = match &self.map {
-            Store::Owned(w) => w.clone(),
-            Store::Mapped(_) => {
-                let bytes = self.map.bytes();
-                let mut w = vec![0u32; bytes.len().div_ceil(4)];
-                bytemuck::cast_slice_mut::<u32, u8>(&mut w)[..bytes.len()].copy_from_slice(bytes);
-                w
-            }
+        let Self {
+            map, embedding, output, ..
+        } = self;
+        let embedding = match embedding {
+            super::EmbeddingWeight::Dense(weight) => Some(weight),
+            super::EmbeddingWeight::Int8G64 { .. } => None,
         };
-        if let super::EmbeddingWeight::Dense(w) = &self.embedding
-            && !w.bf16
-        {
-            debug_assert!(w.range.start.is_multiple_of(4) && w.range.end.is_multiple_of(4));
-            for bits in &mut words[w.range.start / 4..w.range.end / 4] {
-                *bits = round_bf16_bits(*bits);
-            }
+        for weight in embedding.into_iter().chain([output]).filter(|weight| !weight.bf16) {
+            let rounded: Vec<u32> = bytemuck::cast_slice::<u8, u32>(map.slice(weight.range.clone()))
+                .iter()
+                .map(|&bits| round_bf16_bits(bits))
+                .collect();
+            map.put(&mut weight.range, &rounded);
         }
-        if !self.output.bf16 {
-            debug_assert!(self.output.range.start.is_multiple_of(4) && self.output.range.end.is_multiple_of(4));
-            for bits in &mut words[self.output.range.start / 4..self.output.range.end / 4] {
-                *bits = round_bf16_bits(*bits);
-            }
-        }
-        self.map = Store::Owned(words);
     }
 
     /// Overwrite optional QAT-updated non-body tensors (`img_projector.weight`,
@@ -360,65 +349,60 @@ impl Model {
         if !any_present {
             return Ok(());
         }
-        let mut words = match &self.map {
-            Store::Owned(w) => w.clone(),
-            Store::Mapped(_) => {
-                let bytes = self.map.bytes();
-                let mut w = vec![0u32; bytes.len().div_ceil(4)];
-                bytemuck::cast_slice_mut::<u32, u8>(&mut w)[..bytes.len()].copy_from_slice(bytes);
-                w
+        // The words of one overlay tensor, widened to FP32 bits.
+        let read = |key: &str, expected_shape: &[usize]| -> Result<Option<Vec<u32>>> {
+            if !has(key) {
+                return Ok(None);
             }
-        };
-        let copy_tensor =
-            |words: &mut [u32], key: &str, range: std::ops::Range<usize>, expected_shape: &[usize]| -> Result<()> {
-                if !has(key) {
-                    return Ok(());
+            let t = tensors.tensor(key)?;
+            ensure!(
+                t.shape() == expected_shape,
+                "{key}: shape {:?}, expected {expected_shape:?}",
+                t.shape()
+            );
+            let len: usize = expected_shape.iter().product();
+            let words: Vec<u32> = match t.dtype() {
+                Dtype::F32 => {
+                    ensure!(t.data().len() == len * 4, "{key}: byte length mismatch");
+                    t.data()
+                        .chunks_exact(4)
+                        .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+                        .collect()
                 }
-                let t = tensors.tensor(key)?;
-                ensure!(
-                    t.shape() == expected_shape,
-                    "{key}: shape {:?}, expected {expected_shape:?}",
-                    t.shape()
-                );
-                let dst = &mut words[range.start / 4..range.end / 4];
-                match t.dtype() {
-                    Dtype::F32 => {
-                        ensure!(t.data().len() == dst.len() * 4, "{key}: byte length mismatch");
-                        for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(4)) {
-                            let bits = u32::from_le_bytes(chunk.try_into().unwrap());
-                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
-                            *slot = bits;
-                        }
-                    }
-                    Dtype::BF16 => {
-                        ensure!(t.data().len() == dst.len() * 2, "{key}: byte length mismatch");
-                        for (slot, chunk) in dst.iter_mut().zip(t.data().chunks_exact(2)) {
-                            let bits = (u16::from_le_bytes(chunk.try_into().unwrap()) as u32) << 16;
-                            ensure!(f32::from_bits(bits).is_finite(), "{key}: non-finite value in overlay");
-                            *slot = bits;
-                        }
-                    }
-                    other => anyhow::bail!("{key}: expected F32 or BF16, found {other:?}"),
+                Dtype::BF16 => {
+                    ensure!(t.data().len() == len * 2, "{key}: byte length mismatch");
+                    t.data()
+                        .chunks_exact(2)
+                        .map(|chunk| (u16::from_le_bytes(chunk.try_into().unwrap()) as u32) << 16)
+                        .collect()
                 }
-                Ok(())
+                other => anyhow::bail!("{key}: expected F32 or BF16, found {other:?}"),
             };
+            ensure!(
+                words.iter().all(|&bits| f32::from_bits(bits).is_finite()),
+                "{key}: non-finite value in overlay"
+            );
+            Ok(Some(words))
+        };
+        // Every tensor is read and checked before the first one is replaced.
         let c = &self.config;
-        copy_tensor(
-            &mut words,
-            "img_projector.weight",
-            self.projector.range.clone(),
-            &[c.dim, c.patch_dim()],
-        )?;
-        copy_tensor(&mut words, "norm.weight", self.norm.range.clone(), &[c.dim])?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            copy_tensor(
-                &mut words,
-                &format!("layers.{i}.attention.sinks"),
-                layer.sinks.range.clone(),
-                &[c.n_heads],
-            )?;
+        let projector = read("img_projector.weight", &[c.dim, c.patch_dim()])?;
+        let norm = read("norm.weight", &[c.dim])?;
+        let sinks = (0..c.n_layers)
+            .map(|i| read(&format!("layers.{i}.attention.sinks"), &[c.n_heads]))
+            .collect::<Result<Vec<_>>>()?;
+        // These tensors are small: only they are copied ([`Store::put`]).
+        if let Some(words) = projector {
+            self.map.put(&mut self.projector.range, &words);
         }
-        self.map = Store::Owned(words);
+        if let Some(words) = norm {
+            self.map.put(&mut self.norm.range, &words);
+        }
+        for (layer, words) in self.layers.iter_mut().zip(sinks) {
+            if let Some(words) = words {
+                self.map.put(&mut layer.sinks.range, &words);
+            }
+        }
         Ok(())
     }
 
@@ -655,7 +639,7 @@ impl Model {
         };
         MemoryReport {
             profile: self.profile,
-            source_mapping_bytes: self.map.bytes().len(),
+            source_mapping_bytes: self.map.len(),
             quantized_weight_payload_bytes: body(&qbytes),
             logical_decode_weight_scan_bytes: body(&effective) + effective(&self.output),
             quantize_ms: self.quantize_ms,
@@ -669,7 +653,8 @@ impl Model {
 pub struct MemoryReport {
     /// Weight and KV storage profile of the loaded model.
     pub profile: crate::quant::Profile,
-    /// Bytes of the mapped (or owned) checkpoint or kernel-ready file.
+    /// Bytes of the mapped (or owned) checkpoint or kernel-ready file, and
+    /// of the tensors kept beside a mapping in place of its own.
     pub source_mapping_bytes: usize,
     /// Bytes of quantized body codes, scales and exception columns.
     pub quantized_weight_payload_bytes: usize,

@@ -361,6 +361,27 @@ class V51LongCtxTests(unittest.TestCase):
                 self.assertEqual(f.metadata().get("draft_window"), "1024")
                 self.assertEqual(f.metadata().get("format"), "falcon-ocr-draft-head-w4g32-v1")
 
+    def test_pack_draft_head_refuses_window_metadata_the_loader_refuses(self):
+        # What src/draft_head.rs accepts: no window, a window alone, and a
+        # window with at most half of it as sink tokens.
+        for meta in (
+            {},
+            {"draft_window": "0", "draft_sink_tokens": "0"},
+            {"draft_window": "2", "draft_sink_tokens": "1"},
+            {"draft_window": "1024"},
+            {"draft_window": "1024", "draft_sink_tokens": "512"},
+        ):
+            pack_draft_head.check_draft_window(meta)
+        for meta, message in (
+            ({"draft_sink_tokens": "4"}, "requires draft_window > 0"),
+            ({"draft_window": "1"}, "invalid draft_window / draft_sink_tokens"),
+            ({"draft_window": "64", "draft_sink_tokens": "40"}, "invalid draft_window / draft_sink_tokens"),
+            ({"draft_window": "-8"}, "invalid draft_window metadata"),
+            ({"draft_window": "64", "draft_sink_tokens": "four"}, "invalid draft_sink_tokens metadata"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                pack_draft_head.check_draft_window(meta)
+
     def test_eagle_v5_v2_metadata_and_pack_draft_head_3layer_v2_and_duplicate_layers(self):
         from safetensors.torch import load_file, save_file
 
