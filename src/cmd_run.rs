@@ -505,6 +505,8 @@ impl RunJob {
         let paths: Vec<&PathBuf> = remaining.iter().map(|&index| todo[index].1).collect();
         // The output could not be written: nothing more is written to it.
         let mut write_failed = false;
+        // An emitted error line does not settle a saved OCR result for that input.
+        let mut error_records = std::collections::HashSet::new();
         let run_result = {
             let on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&index) = remaining.get(index) else {
@@ -570,6 +572,7 @@ impl RunJob {
                         ControlFlow::Continue(())
                     }
                     Err(error) if self.keep_going => {
+                        error_records.insert(index);
                         if let Some(slot) = slots.get_mut(index) {
                             *slot = Some(PageSlot::Error(error));
                         }
@@ -679,14 +682,19 @@ impl RunJob {
         let buffered = count_buffered_pass1(&slots, next_emit);
         match held {
             // Every held page has its record: the held file has done its job.
-            Some(held) if buffered == 0 && !write_failed && summary.failed == 0 => {
+            Some(held) if buffered == 0 && !write_failed => {
                 let written = existing.as_ref().map(|existing| &existing.done);
                 let inputs: std::collections::HashSet<&str> = todo[..next_emit]
                     .iter()
-                    .filter_map(|(_, input)| input.to_str())
+                    .enumerate()
+                    .filter(|(index, _)| !error_records.contains(index))
+                    .filter_map(|(_, (_, input))| input.to_str())
                     .collect();
                 held.finish(|path| written.is_some_and(|written| written.contains(path)) || inputs.contains(path));
             }
+            Some(held) if buffered > 0 && write_failed && held.saving() => note!(
+                "note: {buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"
+            ),
             Some(held) if buffered > 0 && held.saving() => note!(
                 "note: {buffered} finished page(s) are not in the output; {} keeps them for --resume",
                 held.path().display()

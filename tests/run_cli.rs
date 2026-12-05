@@ -553,6 +553,30 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         resumed[1]["text"]
     );
     assert!(!case.path("book.jsonl.held").exists());
+    // A separate page failure does not keep a sidecar whose own page was written.
+    fs::write(&output, &written).unwrap();
+    let held = case.path("book.jsonl.held");
+    fs::write(&held, format!("{}\n", resumed[1])).unwrap();
+    let cut = case.write("cut.png", &fs::read(first).unwrap()[..24]);
+    let result = case.run_with(
+        &packed,
+        &[],
+        &[
+            second,
+            arg(&cut),
+            "--keep-going",
+            "--resume",
+            "--max-new-tokens",
+            "8",
+            "--output",
+            arg(&output),
+        ],
+    );
+    assert!(!result.status.success());
+    let partial = records(&fs::read_to_string(&output).unwrap());
+    assert_eq!(partial[1]["path"], second);
+    assert!(partial[2]["error"].is_string());
+    assert!(!held.exists());
     // An escalated page stays skipped with either policy, but resuming
     // without --escalate must disclose that later loops would run otherwise.
     let mut escalated = resumed[0].clone();
