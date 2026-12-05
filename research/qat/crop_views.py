@@ -88,8 +88,8 @@ def _classify_bezel_moat(line_1d, bg):
     span_len = int(line_1d.size)
     if span_len == 0:
         return False, False
-    mean_limit = max(0, bg - 40)
-    dark_48 = max(0, bg - 48)
+    mean_limit = min(max(0, bg - 40), 115)
+    dark_48 = min(max(0, bg - 48), 115)
     ink_64 = max(0, bg - 64)
     s = int(line_1d.sum(dtype=np.uint64))
     dark_cnt = int(np.count_nonzero(line_1d <= dark_48))
@@ -97,6 +97,27 @@ def _classify_bezel_moat(line_1d, bg):
     is_bezel = (s < span_len * mean_limit) or (dark_cnt * 100 >= span_len * 35)
     is_moat = ink_cnt * 100 < span_len * 2
     return is_bezel, is_moat
+
+
+def _strip_has_reverse_video_text(luma_arr, x0, y0, x1, y1, core_bg):
+    """Match Rust `preprocess::crop::strip_has_reverse_video_text` bit-for-bit."""
+    if x1 <= x0 or y1 <= y0:
+        return False
+    sub = luma_arr[y0:y1, x0:x1]
+    area = int(sub.size)
+    bright_thresh = max(0, int(core_bg) - 25)
+    bright_pixels = int(np.count_nonzero(sub >= bright_thresh))
+    if bright_pixels * 1000 < area * 15:
+        return False
+    if sub.shape[1] >= 2:
+        row_diffs = np.abs(sub[:, 1:].astype(np.int16) - sub[:, :-1].astype(np.int16)) >= 70
+        if int(np.count_nonzero(row_diffs.sum(axis=1) >= 6)) >= 3:
+            return True
+    if sub.shape[0] >= 2:
+        col_diffs = np.abs(sub[1:, :].astype(np.int16) - sub[:-1, :].astype(np.int16)) >= 70
+        if int(np.count_nonzero(col_diffs.sum(axis=0) >= 6)) >= 3:
+            return True
+    return False
 
 
 def _detect_edge_bezel(length, max_bezel, line_class_fn):
@@ -153,9 +174,17 @@ def margin_box_adaptive(image, pad=24):
         return None
 
     left_peel = _detect_edge_bezel(w, max_bx, lambda s: _classify_bezel_moat(luma_arr[cy0:cy1, s], core_bg))
+    if left_peel > 0 and _strip_has_reverse_video_text(luma_arr, 0, 0, left_peel, h, core_bg):
+        left_peel = 0
     right_peel = _detect_edge_bezel(w, max_bx, lambda s: _classify_bezel_moat(luma_arr[cy0:cy1, w - 1 - s], core_bg))
+    if right_peel > 0 and _strip_has_reverse_video_text(luma_arr, w - right_peel, 0, w, h, core_bg):
+        right_peel = 0
     top_peel = _detect_edge_bezel(h, max_by, lambda s: _classify_bezel_moat(luma_arr[s, cx0:cx1], core_bg))
+    if top_peel > 0 and _strip_has_reverse_video_text(luma_arr, 0, 0, w, top_peel, core_bg):
+        top_peel = 0
     bottom_peel = _detect_edge_bezel(h, max_by, lambda s: _classify_bezel_moat(luma_arr[h - 1 - s, cx0:cx1], core_bg))
+    if bottom_peel > 0 and _strip_has_reverse_video_text(luma_arr, 0, h - bottom_peel, w, h, core_bg):
+        bottom_peel = 0
 
     x0, x1 = left_peel, max(0, w - right_peel)
     y0, y1 = top_peel, max(0, h - bottom_peel)

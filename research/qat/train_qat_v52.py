@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V5.2 CPU-Agnostic QAT Trainer & 22-Layer KV-Q8 Sensitivity Sweep for Falcon-OCR on RTX 5090.
+"""V5.2 CPU-Agnostic QAT Trainer & 22-Layer KV-Q8 Sensitivity Sweep for Falcon-OCR.
 
 Upgrades over V5.1 (`train_qat_v51_longctx.py`):
   1. `--sweep-kv-q8` mode: evaluates V5.1 `best_model.safetensors` on 16 pages of
@@ -928,14 +928,20 @@ def main():
     p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--seed", type=int, default=20261152)
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
 
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
-    assert "5090" in torch.cuda.get_device_name(0), f"Refusing non-5090 GPU: {torch.cuda.get_device_name(0)}"
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
+    print(f"[v5.2] active CUDA device: {dev_name}", flush=True)
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch._inductor.config.triton.cudagraphs = False
@@ -960,6 +966,7 @@ def main():
     protected_ids = tuple(tid for tid in (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id) if tid >= 0)
 
     # Frozen BF16 teacher with exact FP32 LM head
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
     bf16_round_out = fp32_out.bfloat16().float()
@@ -1150,7 +1157,7 @@ def main():
     best_score, _, _, _, lm0 = _run_dual_eval(0)
     best_tail_3k_df = lm0["tail_3k_df"] if lm0 is not None else float("inf")
     v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": "0"})
-    v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+    v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
 
     train_ds = AdaptiveMultiViewV52Dataset(
         train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=None, aug_prob=args.aug_prob
@@ -1347,13 +1354,13 @@ def main():
 
                 if step % args.eval_every == 0 or step == args.max_steps:
                     combined, score_std, mean_df, mean_nf, lm = _run_dual_eval(step)
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if combined < best_score:
                         best_score = combined
                         v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(
                             f"[step {step:4d}] -> saved new BEST (combined={best_score:.3f}, score_std={score_std:.3f}, "
                             f"mean_df={mean_df:.2f}%, mean_nf={mean_nf:.2f}%)",
@@ -1362,7 +1369,7 @@ def main():
                     if lm is not None and lm["tail_3k_df"] < best_tail_3k_df:
                         best_tail_3k_df = lm["tail_3k_df"]
                         v2.save_student_fp32(student, args.run / "best_tail_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_tail_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_tail_w4_mixed.safetensors", source_sha256)
                         print(
                             f"[step {step:4d}] -> saved new BEST TAIL (tail_3k_df={best_tail_3k_df:.2f}%)",
                             flush=True,

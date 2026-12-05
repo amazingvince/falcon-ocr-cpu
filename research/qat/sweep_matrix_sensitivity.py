@@ -31,9 +31,6 @@ from research.qat.crop_views import paired_split  # noqa: E402
 
 PHASE1_VIEWS = ("1536", "1280-safe", "1024-safe")
 PHASE2_VIEWS = v4.VAL_VIEWS  # ("1536", "1280-safe", "1280-aggr", "1024-safe", "768-safe")
-DEFAULT_STUDENT = pathlib.Path("/mnt/e/falcon-ocr-qat/v4-adaptive-polish/best_model.safetensors")
-DEFAULT_INDEX = pathlib.Path("/mnt/e/falcon-ocr-qat/v25_english_index.jsonl")
-DEFAULT_OUT = pathlib.Path("/mnt/e/falcon-ocr-qat/v5-hillclimb/qat-v5/matrix_sensitivity.json")
 
 # Bytes/param: W8G64 = 1 + 4/64 = 1.0625, W4G32-Asym delta baseline = 0.5625 -> 0.5 bytes/param.
 W8_BYTES_PER_PARAM = 1.0625
@@ -336,17 +333,24 @@ def build_candidate_masks(
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
-    p.add_argument("--student", type=pathlib.Path, default=DEFAULT_STUDENT)
-    p.add_argument("--index", type=pathlib.Path, default=DEFAULT_INDEX)
-    p.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT)
+    p.add_argument("--student", type=pathlib.Path, required=True, help="Path to student FP32 checkpoint safetensors")
+    p.add_argument("--index", type=pathlib.Path, required=True, help="Path to JSONL evaluation/training index")
+    p.add_argument("--out", type=pathlib.Path, required=True, help="Output JSON path for matrix sensitivity report")
     p.add_argument("--val-pages", type=int, default=32)
     p.add_argument("--phase1-pages", type=int, default=16)
     p.add_argument("--max-total-tokens", type=int, default=12288)
     p.add_argument("--max-gen-tokens", type=int, default=3072)
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
+    print(f"[sweep] active CUDA device: {dev_name}", flush=True)
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch._inductor.config.triton.cudagraphs = False

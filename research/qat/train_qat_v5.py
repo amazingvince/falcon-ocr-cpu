@@ -366,6 +366,8 @@ def main():
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -393,6 +395,7 @@ def main():
     print(f"[v5-hillclimb] numeric/table vocab tokens: {int(num_mask.sum().item())} / {config.vocab_size}", flush=True)
 
     # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
     t_model = mod.FalconOCRForCausalLM(config)
@@ -631,13 +634,13 @@ def main():
                         f.write(json.dumps({
                             "step": step, "score": score, "mean_df": mean_df, "mean_nf": mean_nf, "mean_kl": mean_kl, "views": vmap
                         }) + "\n")
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if score < best_score:
                         best_score = score
                         v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(
                             f"[step {step:4d}] -> saved new BEST (score={best_score:.3f}, mean_df={mean_df:.2f}%, mean_nf={mean_nf:.2f}%)",
                             flush=True,

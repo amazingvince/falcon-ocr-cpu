@@ -168,29 +168,185 @@ def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = RO
     return pages
 
 
-def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
-    """Match Rust `router::promote_tier_for_min_patch_side` exactly."""
-    long_side = max(width, height)
-    short_side = min(width, height)
-    if long_side <= chosen or short_side == 0:
-        return chosen
-    for tier in (768, 1024, 1280, CAP):
-        if tier < chosen:
+_GENERIC_IMAGE_NAMES = frozenset({"canonical-rgb.png", "source.png", "source.jpg", "source.jpeg"})
+_SHA256_KEYS = (
+    "source_sha256",
+    "canonical_png_sha256",
+    "rgb_sha256",
+    "reviewed_source_sha256",
+    "sha256",
+    "image_sha256",
+)
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    """Compute hex SHA-256 digest of `path`."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def canonical_page_id(raw_id: str) -> str:
+    """Canonicalize a page identifier across manifest conventions (`:` vs `/`, `#` suffixes)."""
+    base = raw_id.strip().split("#", 1)[0].strip().replace("\\", "/")
+    return base.replace(":", "/").lower()
+
+
+def default_protected_manifests(repo_root: pathlib.Path = ROOT) -> list[pathlib.Path]:
+    """Return existing `reference/english-gate-v1-*.json` manifests under `repo_root`."""
+    ref_dir = repo_root / "reference"
+    if not ref_dir.is_dir():
+        return []
+    return sorted(ref_dir.glob("english-gate-v1-*.json"))
+
+
+def load_protected_index(
+    manifest_paths: list[pathlib.Path],
+    repo_root: pathlib.Path = ROOT,
+) -> tuple[set[str], set[str]]:
+    """Extract canonical page IDs and image SHA-256 digests from protected manifests."""
+    protected_ids: set[str] = set()
+    protected_shas: set[str] = set()
+
+    def register_path(raw_path: str, hash_if_needed: bool) -> None:
+        resolved = resolve_host_path(raw_path, repo_root)
+        if resolved.name.lower() in _GENERIC_IMAGE_NAMES and resolved.parent.name:
+            protected_ids.add(canonical_page_id(resolved.parent.name))
+        else:
+            protected_ids.add(canonical_page_id(f"{resolved.parent.name}/{resolved.name}"))
+        if hash_if_needed and resolved.is_file():
+            protected_shas.add(_sha256_file(resolved))
+
+    def register_dict(row: dict[str, Any]) -> None:
+        raw_id = row.get("id")
+        if isinstance(raw_id, str) and raw_id.strip():
+            protected_ids.add(canonical_page_id(raw_id))
+        found_sha = False
+        for k in _SHA256_KEYS:
+            val = row.get(k)
+            if isinstance(val, str) and len(val.strip()) == 64:
+                protected_shas.add(val.strip().lower())
+                found_sha = True
+        for pk in ("path", "source_path", "canonical_path", "reviewed_source_path"):
+            pval = row.get(pk)
+            if isinstance(pval, str) and pval.strip():
+                register_path(pval.strip(), hash_if_needed=not found_sha)
+
+    for mp in manifest_paths:
+        mp_resolved = resolve_host_path(mp, repo_root)
+        if not mp_resolved.exists():
+            raise FileNotFoundError(f"Protected manifest not found: {mp_resolved}")
+        text = mp_resolved.read_text(encoding="utf-8-sig").strip()
+        if not text:
             continue
-        if long_side <= tier:
-            return tier
-        scaled_short = max(1, int(round(short_side * (tier / float(long_side)))))
-        if scaled_short >= 16:
-            return tier
+        suffix = mp_resolved.suffix.lower()
+        if suffix == ".json":
+            payload = json.loads(text)
+            if isinstance(payload, dict):
+                rows = (
+                    payload["pages"]
+                    if isinstance(payload.get("pages"), list)
+                    else (payload["records"] if isinstance(payload.get("records"), list) else [])
+                )
+            elif isinstance(payload, list):
+                rows = payload
+            else:
+                rows = []
+            for row in rows:
+                if isinstance(row, dict):
+                    register_dict(row)
+                elif isinstance(row, str) and row.strip():
+                    register_path(row.strip(), hash_if_needed=True)
+        elif suffix == ".jsonl":
+            for line in text.splitlines():
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    register_dict(row)
+        else:
+            for line in text.splitlines():
+                raw = line.strip()
+                if raw and not raw.startswith("#"):
+                    register_path(raw, hash_if_needed=True)
+
+    return protected_ids, protected_shas
+
+
+def verify_decontamination(
+    pages: list[dict[str, Any]],
+    protected_manifests: list[pathlib.Path] | None = None,
+    repo_root: pathlib.Path = ROOT,
+) -> dict[str, int]:
+    """Verify no router training page overlaps protected manifests by canonical ID or image SHA-256."""
+    manifests = (
+        default_protected_manifests(repo_root)
+        if protected_manifests is None
+        else list(protected_manifests)
+    )
+    protected_ids, protected_shas = load_protected_index(manifests, repo_root)
+
+    for page in pages:
+        raw_id = str(page.get("id", ""))
+        cid = canonical_page_id(raw_id)
+        if cid and cid in protected_ids:
+            raise ValueError(
+                f"Decontamination failure: page ID {raw_id!r} (canonical {cid!r}) overlaps protected manifest"
+            )
+        raw_sha = page.get("sha256")
+        if isinstance(raw_sha, str) and raw_sha.strip().lower() in protected_shas:
+            raise ValueError(
+                f"Decontamination failure: page {raw_id!r} SHA-256 {raw_sha} overlaps protected manifest"
+            )
+        raw_path = page.get("path")
+        if raw_path is not None:
+            resolved = resolve_host_path(raw_path, repo_root)
+            if resolved.name.lower() in _GENERIC_IMAGE_NAMES and resolved.parent.name:
+                dir_cid = canonical_page_id(resolved.parent.name)
+                if dir_cid in protected_ids:
+                    raise ValueError(
+                        f"Decontamination failure: page directory {resolved.parent.name!r} overlaps protected manifest"
+                    )
+            if protected_shas and resolved.is_file():
+                sha = _sha256_file(resolved)
+                if sha in protected_shas:
+                    raise ValueError(
+                        f"Decontamination failure: page {raw_id!r} ({resolved}) image SHA-256 {sha} overlaps protected manifest"
+                    )
+
+    return {
+        "checked_pages": len(pages),
+        "manifests": len(manifests),
+        "protected_ids": len(protected_ids),
+        "protected_shas": len(protected_shas),
+    }
+
+
+def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
+    """Match Rust `router::promote_tier_for_min_patch_side` and `bounded_dimensions` truncation."""
+    long = max(width, height)
+    short = min(width, height)
+    if long <= chosen or short == 0:
+        return chosen
+    for t in (768, 1024, 1280, CAP):
+        if t < chosen:
+            continue
+        if long <= t:
+            return t
+        if int(short * (t / max(long, 1))) >= 16:
+            return t
     return CAP
 
 
 def is_tabular_or_multicol_py(feats: list[float]) -> bool:
     """Match Rust `router::is_tabular_or_multicol` exactly."""
-    non_inverted_bg = feats[4] >= 120.0
+    est_p75 = feats[4] + 0.6745 * feats[5]
+    non_inverted_bg = feats[4] >= 120.0 and est_p75 >= 176.0 and feats[6] < 0.65
     return (
         (non_inverted_bg and feats[27] >= 0.030 and feats[28] >= 0.008)
-        or feats[26] >= 3.0
+        or (feats[6] < 0.65 and feats[26] >= 3.0)
         or (non_inverted_bg and feats[29] >= 8.5)
     )
 
@@ -199,12 +355,9 @@ def default_halo_prune_py(feats: list[float]) -> str | None:
     """Match Rust `router::default_halo_prune` (`'safe'`, `'scan-safe'`, or `None`)."""
     gray_mean = feats[4]
     slide_like = feats[2] > 1.15 and feats[8] > 15.0
-    tabular = is_tabular_or_multicol_py(feats)
-    if gray_mean < 90.0:
+    if gray_mean < 85.0 or slide_like:
         return None
-    if slide_like:
-        return "scan-safe" if not tabular else None
-    if gray_mean >= 200.0:
+    if gray_mean >= 200.0 and feats[8] <= 15.0:
         return "safe"
     return "scan-safe"
 
@@ -982,7 +1135,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--model-dir",
         type=pathlib.Path,
-        default=pathlib.Path(r"E:\falcon-ocr-qat\v5-hillclimb\packed"),
+        default=ROOT / "artifacts" / "model",
         help="Directory holding the packed W4 model and tokenizer",
     )
     ap.add_argument(
@@ -993,9 +1146,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Repeatable .txt, .json, or .jsonl list of router training pages",
     )
     ap.add_argument(
+        "--protected-manifests",
+        type=pathlib.Path,
+        nargs="*",
+        action="extend",
+        default=None,
+        help=(
+            "Protected evaluation/calibration manifests (.json, .jsonl, .txt) checked by "
+            "canonical page ID and image SHA-256 before training (default: reference/english-gate-v1-*.json)"
+        ),
+    )
+    ap.add_argument(
         "--work-dir",
         type=pathlib.Path,
-        default=pathlib.Path(r"E:\falcon-ocr-qat\v5-hillclimb\router-v5"),
+        default=ROOT / "artifacts" / "router-v5",
         help="Resumable working directory for feature cache, cropped PNGs, and tier JSONLs",
     )
     ap.add_argument(
@@ -1079,6 +1243,13 @@ def main() -> None:
     pages = load_pages_list(args.pages_list)
     if not pages:
         raise ValueError("No pages loaded from --pages-list")
+    decontam_stats = verify_decontamination(pages, args.protected_manifests)
+    print(
+        f"[decontam] verified {decontam_stats['checked_pages']} pages against "
+        f"{decontam_stats['manifests']} protected manifests "
+        f"(ids={decontam_stats['protected_ids']}, shas={decontam_stats['protected_shas']})",
+        flush=True,
+    )
     if args.max_pages > 0 and len(pages) > args.max_pages:
         import random
         by_src: dict[str, list[dict[str, Any]]] = defaultdict(list)

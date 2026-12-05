@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V5.1 Long-Context Process QAT Trainer for Falcon-OCR on RTX 5090.
+"""V5.1 Long-Context Process QAT Trainer for Falcon-OCR.
 
 Builds on V5 (`train_qat_v5.py`), V4-Adaptive (`train_qat_v4_adaptive.py`), and
 V3-Sparse (`train_qat_v3_sparse.py`) with five long-context upgrades:
@@ -9,16 +9,19 @@ V3-Sparse (`train_qat_v3_sparse.py`) with five long-context upgrades:
      `s_tok.shape[1] >= args.ckpt_seq_threshold` (default `7680`).
   2. Long-context sampling weights (`build_v51_sampling_weights`): starts from
      `v5.build_v5_sampling_weights` and multiplies by `3.5x` for
-     `2048 < len(token_ids) <= 3072` and `8.0x` for `len(token_ids) > 3072`.
+     `2048 < len(token_ids) <= 3072`, `8.0x` for `3072 < len(token_ids) <= 4096`,
+     and `16.0x` for `len(token_ids) > 4096`.
   3. Process-level multi-segment tail DAgger (`apply_tail_process_dagger`): keeps
      `apply_dagger_prefix` for `16 <= n_y < 1536`, and for long pages (`n_y >= 1536`)
-     rolls out 2 (or 3 for `n_y >= 3072`) contiguous 8-token greedy student
-     segments biased 75% into the tail (with >= 1 anchor in `[2800, n_y - 16]`
-     whenever `n_y > 3072`) and substitutes them into both `s_tok` and `t_tok`.
+     rolls out `num_rollouts = 4 if n_y >= 3072 else 2` contiguous greedy student
+     segments (default `--tail-rollout-len 4`) biased 75% into the tail (with >= 1
+     anchor in `[2800, n_y - 16]` whenever `n_y > 3072`) and substitutes them into
+     both `s_tok` and `t_tok`.
   4. Extended cycle-unlikelihood (`CYCLE_PERIODS = (1, 2, 3, 4, 6, 8, 12, 16)`)
      and termination boost (`term_mask` covering `eos_token_id`,
      `<|end_of_query|>`, `</table>`, `</tbody>`, `</tr>`): `2.0x` on
-     `eos_token_id` everywhere and `--tail-eos-boost` (default `4.0`) at `t >= 2048`.
+     `eos_token_id` / `<|end_of_query|>` everywhere and `--tail-eos-boost`
+     (default `4.0`) at `t >= 2048`.
   5. Dual validation (`val_32` 7-view + `--long-val-json` on `1536` & `1280-safe`
      at 8k/16k): tracks `long_df`, `tail_3k_df` (`t >= 3072`), `long_nf`, and
      `eos_flip`, selecting `best_w4_mixed.safetensors` / `best_model.safetensors`
@@ -172,7 +175,7 @@ def build_v51_sampling_weights(
     vocab_size: int,
 ) -> tuple[list[float], dict[str, float | int]]:
     """Build V5 sampling weights with long-context upweighting (`3.5x` for
-    `2048 < len <= 3072`, `8.0x` for `len > 3072`).
+    `2048 < len <= 3072`, `8.0x` for `3072 < len <= 4096`, `16.0x` for `len > 4096`).
     """
     base_weights, num_boosted, stress_boosted = v5.build_v5_sampling_weights(
         train_records, num_mask, vocab_size
@@ -273,7 +276,7 @@ def v51_mode_seeking_loss(
     """Chunked 65,536-vocab mode-seeking distillation loss with extended
     cycle-unlikelihood `(1, 2, 3, 4, 6, 8, 12, 16)` and tail termination boost.
 
-    Applies `2.0x` weight on `eos_id` everywhere and `tail_eos_boost` on `term_mask`
+    Applies `2.0x` weight on `eos_id` / `eoq_id` everywhere and `tail_eos_boost` on `term_mask`
     tokens at decode positions `t >= 2048`.
     """
     n = s_hidden.shape[0]
@@ -419,13 +422,14 @@ def apply_tail_process_dagger(
     eos_id: int,
     protected_ids: tuple[int, ...],
     *,
-    rollout_len: int = 8,
+    rollout_len: int = 4,
     rng: random.Random | None = None,
     forward_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Process-level multi-segment autoregressive student rollout for long pages
-    (`n_y >= 1536`). Substitutes 2 (or 3 when `n_y >= 3072`) contiguous `rollout_len`
-    segments predicted autoregressively by the student into BOTH `s_tok` and `t_tok`.
+    (`n_y >= 1536`). Substitutes `num_rollouts = 4 if n_y >= 3072 else 2` contiguous
+    `rollout_len` segments (default `--tail-rollout-len 4`) predicted autoregressively
+    by the student into BOTH `s_tok` and `t_tok`.
     """
     if n_y < 1536 and rollout_len > n_y - 16:
         return t_tok, s_tok, 0
@@ -651,13 +655,18 @@ def main():
     p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--seed", type=int, default=20261151)
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
 
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
-    assert "5090" in torch.cuda.get_device_name(0), f"Refusing non-5090 GPU: {torch.cuda.get_device_name(0)}"
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
     torch._inductor.config.triton.cudagraphs = False
@@ -691,6 +700,7 @@ def main():
     )
 
     # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
     t_model = mod.FalconOCRForCausalLM(config)
@@ -1051,13 +1061,13 @@ def main():
 
                 if step % args.eval_every == 0 or step == args.max_steps:
                     combined, score_std, mean_df, mean_nf, lm = _run_dual_eval(step)
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if combined < best_score:
                         best_score = combined
                         v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(
                             f"[step {step:4d}] -> saved new BEST (combined={best_score:.3f}, score_std={score_std:.3f}, "
                             f"mean_df={mean_df:.2f}%, mean_nf={mean_nf:.2f}%)",
@@ -1066,7 +1076,7 @@ def main():
                     if lm is not None and lm["tail_3k_df"] < best_tail_3k_df:
                         best_tail_3k_df = lm["tail_3k_df"]
                         v2.save_student_fp32(student, args.run / "best_tail_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_tail_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_tail_w4_mixed.safetensors", source_sha256)
                         print(
                             f"[step {step:4d}] -> saved new BEST TAIL (tail_3k_df={best_tail_3k_df:.2f}%)",
                             flush=True,

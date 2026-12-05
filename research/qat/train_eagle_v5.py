@@ -936,8 +936,13 @@ def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_met
         "image": "false" if draft.vis_mode == "none" else "pooled",
         "trainable_params": str(n_params),
         "est_w4_mb": f"{w4_bytes_est / (1024 * 1024):.2f}",
-        **extra_meta,
     }
+    if not is_v1:
+        meta["n_feat_layers"] = str(len(draft.feature_layers))
+    sink_tokens = int(getattr(draft, "draft_sink_tokens", 0))
+    if sink_tokens > 0:
+        meta["draft_sink_tokens"] = str(sink_tokens)
+    meta.update(extra_meta)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".partial")
     save_file(tensors, str(tmp), metadata=meta)
@@ -984,13 +989,19 @@ def main():
     p.add_argument("--eval-only", action="store_true")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--seed", type=int, default=20261155)
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
 
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
-    assert "5090" in torch.cuda.get_device_name(0), f"Refusing non-5090 GPU: {torch.cuda.get_device_name(0)}"
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
+    print(f"[eagle-v5] active CUDA device: {dev_name}", flush=True)
     torch.set_float32_matmul_precision("highest")
     torch._inductor.config.triton.cudagraphs = False
 

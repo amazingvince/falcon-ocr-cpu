@@ -183,6 +183,11 @@ class QatRegressions(unittest.TestCase):
                 # No digest was given, so none is recorded: the Rust loader
                 # then refuses the overlay on a verified load.
                 self.assertNotIn("source_sha256", src.metadata())
+            stamped = Path(tmp) / "stamped_w4_mixed.safetensors"
+            v2.save_mixed_overlay(student, stamped, "abc123def456")
+            with safe_open(str(stamped), framework="pt") as src_stamped:
+                self.assertEqual(src_stamped.metadata().get("source_sha256"), "abc123def456")
+            with safe_open(str(overlay), framework="pt") as src:
                 self.assertIn("layers.0.attention.wo.w8_codes", src.keys())
                 self.assertNotIn("layers.0.attention.wo.qweight", src.keys())
                 packed = src.get_tensor("layers.0.attention.wqkv.qweight").view(64, 2, 16)
@@ -354,6 +359,8 @@ class QatRegressions(unittest.TestCase):
         import research.qat.train_qat_v4_adaptive as v4_mod
 
         # 1. Exact parity with Rust `router::promote_tier_for_min_patch_side`.
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 31), 1024)
+        self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 32), 768)
         self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 20), 1280)
         self.assertEqual(v4_mod.promote_tier_for_min_patch_side(1024, 1536, 20), 1280)
         self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 16), 1536)

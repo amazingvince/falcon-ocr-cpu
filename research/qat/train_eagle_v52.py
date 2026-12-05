@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""EAGLE-3 V5.2 Sink-Pinned + Refreshed-Vocab Draft Head Trainer for Falcon-OCR (RTX 5090).
+"""EAGLE-3 V5.2 Sink-Pinned + Refreshed-Vocab Draft Head Trainer for Falcon-OCR.
 
 Upgrades over V5 / V5.1 (`train_eagle_v5.py`):
   1. Domain-complete 16,383-token `vocab_ids` refresh over `v51_longctx_index.jsonl`
      (2x weighting on table, math, and long `>2048` pages), warm-starting all
      overlapping `head.weight` rows directly from V5.1 and initializing newly
-     swapped-in token rows from normalized `tok_embeddings[tid]` (`0.05 * unit_norm`).
+     swapped-in token rows via `0.05 * unit_norm(tok_embeddings)`.
   2. Attention-sink pinning (`--draft-window 1024 --draft-sink-tokens 4`):
      masks verified base attention to `(k <= q) & ((k < sinks) | (k >= q + 1 - (window - sinks)))`
      when `q >= window` (and all `k <= q` when `q < window`), matching Rust `attend.rs` 100%,
@@ -144,8 +144,8 @@ def warm_start_refreshed_head(
     target_layers=None,
 ):
     """Warm-start `fc`, `blocks`, `norm`, and every overlapping `head.weight` row from
-    `init_state`, initializing newly swapped-in token rows from normalized
-    `tok_embeddings[tid]` scaled to a small projection (`0.05`).
+    `init_state`, initializing newly swapped-in token rows from
+    `0.05 * unit_norm(tok_embeddings)` (matching the 16,383-token shortlist).
     """
     src_fc = init_state["fc.weight"].float()
     if src_fc.shape == draft.fc.weight.shape:
@@ -161,7 +161,30 @@ def warm_start_refreshed_head(
     b0.o.weight.copy_(init_state.get("blocks.0.o.weight", init_state["o.weight"]).float())
     b0.w13.weight.copy_(init_state.get("blocks.0.w13.weight", init_state["w13.weight"]).float())
     b0.w2.weight.copy_(init_state.get("blocks.0.w2.weight", init_state["w2.weight"]).float())
+    if draft.vis_kv is not None and "vis_kv.weight" in init_state:
+        draft.vis_kv.weight.copy_(init_state["vis_kv.weight"].float())
+    if b0.vis_xattn and "blocks.0.q2.weight" in init_state and "blocks.0.o2.weight" in init_state:
+        b0.q2.weight.copy_(init_state["blocks.0.q2.weight"].float())
+        b0.o2.weight.copy_(init_state["blocks.0.o2.weight"].float())
     draft.norm.weight.copy_(init_state["norm.weight"].float())
+
+    for idx in range(1, draft.num_layers):
+        blk = draft.blocks[idx]
+        prefix = f"blocks.{idx}"
+        if f"{prefix}.qkv.weight" in init_state:
+            blk.qkv.weight.copy_(init_state[f"{prefix}.qkv.weight"].float())
+            blk.o.weight.copy_(init_state[f"{prefix}.o.weight"].float())
+            blk.w13.weight.copy_(init_state[f"{prefix}.w13.weight"].float())
+            blk.w2.weight.copy_(init_state[f"{prefix}.w2.weight"].float())
+        elif target_layers is not None:
+            tl = target_layers[str(min(20, 19 + idx))]
+            blk.qkv.weight.copy_(tl.attention.wqkv.weight.float())
+            blk.o.weight.copy_(tl.attention.wo.weight.float() * 0.05)
+            blk.w13.weight.copy_(tl.feed_forward.w13.weight.float())
+            blk.w2.weight.copy_(tl.feed_forward.w2.weight.float() * 0.05)
+        else:
+            blk.o.weight.mul_(0.05)
+            blk.w2.weight.mul_(0.05)
 
     if "head.weight" in init_state:
         old_hw = init_state["head.weight"].float()
@@ -533,13 +556,18 @@ def main():
     p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--seed", type=int, default=20261152)
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
 
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
-    assert "5090" in torch.cuda.get_device_name(0), f"Refusing non-5090 GPU: {torch.cuda.get_device_name(0)}"
+    dev_name = torch.cuda.get_device_name(0)
+    if args.require_gpu_substr and args.require_gpu_substr not in dev_name:
+        raise RuntimeError(f"Active CUDA device {dev_name!r} does not match --require-gpu-substr={args.require_gpu_substr!r}")
     torch.set_float32_matmul_precision("highest")
     torch._inductor.config.triton.cudagraphs = False
 

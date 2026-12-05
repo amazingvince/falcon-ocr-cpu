@@ -2,10 +2,11 @@
 """Build strictly decontaminated 8,192-token BF16 teacher transcripts and V5.1 long-context index.
 
 Pipeline:
-  1. Strict decontamination against all 7 protected sets (blocklist.json,
-     english-gate, v3_stress_30, dev40, v5_calib_146, v5_holdout_150,
-     v5_router_disjoint_ids) via canonical page keys, normalized paths,
-     SHA-256 hashes, and 4-rotation 64-bit dHash (Hamming distance <= 6).
+  1. Strict decontamination against protected evaluation/calibration/router
+     manifests (defaulting to `reference/english-gate-v1-*.json` plus any
+     user-supplied `--protected-manifests` / `--blocklist-json`) via canonical
+     page keys, normalized paths, SHA-256 hashes, and 4-rotation 64-bit dHash
+     (Hamming distance <= 3).
   2. Candidate selection of truncated long pages (len >= 4080 OR missing stop
      token with len >= 2800) from v25_english_index.jsonl (cap 700) plus up to
      100 non-duplicate len >= 4080 pages from stage3_index.jsonl.
@@ -47,22 +48,7 @@ import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
 
-DEFAULT_V25_INDEX = pathlib.Path("/mnt/e/falcon-ocr-qat/v25_english_index.jsonl")
-DEFAULT_STAGE3_INDEX = pathlib.Path("/mnt/e/falcon-ocr-qat/stage3_index.jsonl")
-DEFAULT_OUT_DIR = pathlib.Path("/mnt/e/falcon-ocr-qat/v5.1-longctx/data")
 DEFAULT_MODEL_DIR = ROOT / "artifacts" / "model"
-
-BLOCKLIST_JSON = pathlib.Path("/mnt/d/falcon-draft/blocklist.json")
-PROTECTED_TXT_FILES = (
-    pathlib.Path("/mnt/d/falcon-draft/english-gate/pages.txt"),
-    pathlib.Path("/mnt/e/falcon-ocr-qat/final-eval/v3_stress_30.txt"),
-    pathlib.Path("/mnt/e/falcon-ocr-qat/adaptive-dev/dev40.txt"),
-    pathlib.Path("/mnt/e/falcon-ocr-qat/v5-hillclimb/splits/v5_calib_146.txt"),
-    pathlib.Path("/mnt/e/falcon-ocr-qat/v5-hillclimb/splits/v5_holdout_150.txt"),
-)
-PROTECTED_ROUTER_JSON = pathlib.Path(
-    "/mnt/e/falcon-ocr-qat/v5-hillclimb/splits/v5_router_disjoint_ids.json"
-)
 
 GENERIC_IMAGE_NAMES = frozenset(
     {"source.png", "source.jpg", "source.jpeg", "canonical-rgb.png"}
@@ -76,12 +62,16 @@ NEWSPAPER_SOURCES = frozenset({"loc_newspapers", "olmocr_loc"})
 MULTICOL_SOURCES = frozenset({"olmocr_documents", "pdfa", "idl", "olmocr_books", "olmocr_archives"})
 
 
-def assert_rtx_5090() -> None:
-    """Enforce hard GPU constraint: strictly RTX 5090 on device 0."""
+def ensure_cuda_device(require_gpu_substr: str | None = None) -> str:
+    """Verify CUDA is available and optionally require a device-name substring."""
     if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required for 8k teacher transcription")
+        raise RuntimeError("CUDA device required")
     name = torch.cuda.get_device_name(0)
-    assert "5090" in name, f"Refusing to run on non-5090 GPU: {name}"
+    if require_gpu_substr and require_gpu_substr not in name:
+        raise RuntimeError(
+            f"Active CUDA device {name!r} does not match --require-gpu-substr={require_gpu_substr!r}"
+        )
+    return name
 
 
 def to_wsl_path(raw: str) -> pathlib.Path:
@@ -168,9 +158,13 @@ class DecontamBlocklist:
 
     @classmethod
     def build(
-        cls, cache_path: pathlib.Path | None = None, workers: int = 16
+        cls,
+        cache_path: pathlib.Path | None = None,
+        workers: int = 16,
+        blocklist_json: pathlib.Path | None = None,
+        protected_manifests: list[pathlib.Path] | None = None,
     ) -> "DecontamBlocklist":
-        """Load and fingerprint all 7 protected evaluation/calibration/router sets."""
+        """Load and fingerprint protected evaluation/calibration/router manifests."""
         if cache_path is not None and cache_path.exists():
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
             return cls(
@@ -189,10 +183,10 @@ class DecontamBlocklist:
         blocked_shas: set[str] = set()
         dhash_set: set[int] = set()
 
-        # 1. blocklist.json (64-bit hex dHashes)
-        raw_bl = json.loads(BLOCKLIST_JSON.read_text(encoding="utf-8"))
-        for hx in raw_bl:
-            dhash_set.add(int(str(hx).strip(), 16))
+        if blocklist_json is not None and blocklist_json.exists():
+            raw_bl = json.loads(blocklist_json.read_text(encoding="utf-8"))
+            for hx in raw_bl:
+                dhash_set.add(int(str(hx).strip(), 16))
 
         protected_img_files: set[str] = set()
 
@@ -215,27 +209,72 @@ class DecontamBlocklist:
             if wsl_p.exists():
                 protected_img_files.add(str(wsl_p))
 
-        # 2..6. Protected txt manifests
-        for txt_path in PROTECTED_TXT_FILES:
-            for line in txt_path.read_text(encoding="utf-8-sig").splitlines():
-                raw = line.strip()
-                if not raw:
-                    continue
-                register_path(raw)
-
-        # 7. v5_router_disjoint_ids.json
-        rj = json.loads(PROTECTED_ROUTER_JSON.read_text(encoding="utf-8-sig"))
-        if isinstance(rj, dict):
-            rj = rj.get("pages", rj.get("records", []))
-        for item in rj:
+        def register_record(item: dict) -> None:
             rid = str(item.get("id", "")).strip()
             if rid:
                 blocked_ids.add(rid)
                 tail = rid.split("/")[-1].split(":")[-1]
                 if len(tail) >= 12 and all(c in "0123456789abcdefABCDEF" for c in tail):
                     blocked_dir_keys.add(tail.lower())
-            if item.get("path"):
-                register_path(str(item["path"]))
+            for sha_key in (
+                "source_sha256",
+                "canonical_png_sha256",
+                "rgb_sha256",
+                "reviewed_source_sha256",
+                "sha256",
+                "image_sha256",
+            ):
+                val = item.get(sha_key)
+                if isinstance(val, str) and len(val.strip()) == 64:
+                    blocked_shas.add(val.strip().lower())
+            dh = item.get("difference_hash_64")
+            if isinstance(dh, str) and dh.strip():
+                try:
+                    dhash_set.add(int(dh.strip(), 16))
+                except ValueError:
+                    pass
+            for path_key in ("path", "source_path", "canonical_path", "reviewed_source_path"):
+                if item.get(path_key):
+                    register_path(str(item[path_key]))
+
+        manifests = (
+            sorted((ROOT / "reference").glob("english-gate-v1-*.json"))
+            if protected_manifests is None and (ROOT / "reference").is_dir()
+            else list(protected_manifests or ())
+        )
+        for mf_path in manifests:
+            if not mf_path.exists():
+                raise FileNotFoundError(f"Protected manifest not found: {mf_path}")
+            suffix = mf_path.suffix.lower()
+            raw_text = mf_path.read_text(encoding="utf-8-sig")
+            if suffix == ".json":
+                payload = json.loads(raw_text)
+                if isinstance(payload, dict):
+                    rows = (
+                        payload["pages"]
+                        if isinstance(payload.get("pages"), list)
+                        else (payload["records"] if isinstance(payload.get("records"), list) else [])
+                    )
+                elif isinstance(payload, list):
+                    rows = payload
+                else:
+                    rows = []
+                for row in rows:
+                    if isinstance(row, dict):
+                        register_record(row)
+                    elif isinstance(row, str) and row.strip():
+                        register_path(row.strip())
+            elif suffix == ".jsonl":
+                for line in raw_text.splitlines():
+                    if line.strip():
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            register_record(row)
+            else:
+                for line in raw_text.splitlines():
+                    raw = line.strip()
+                    if raw and not raw.startswith("#"):
+                        register_path(raw)
 
         sorted_files = sorted(protected_img_files)
         with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -758,7 +797,7 @@ def run_parity_sanity_check(
 
 def select_candidates(
     clean_v25: list[dict],
-    stage3_path: pathlib.Path,
+    stage3_path: pathlib.Path | None,
     blocklist: DecontamBlocklist,
     fp_cache: dict[str, tuple[str, tuple[int, int, int, int]]],
     v25_cap: int = 700,
@@ -778,7 +817,7 @@ def select_candidates(
             seen_shas.add(fp[0])
 
     s3_raw_extra: list[dict] = []
-    if stage3_path.exists():
+    if stage3_path is not None and stage3_path.exists():
         with stage3_path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
@@ -904,10 +943,20 @@ def load_jsonl(path: pathlib.Path) -> list[dict]:
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--v25-index", type=pathlib.Path, default=DEFAULT_V25_INDEX)
-    p.add_argument("--stage3-index", type=pathlib.Path, default=DEFAULT_STAGE3_INDEX)
-    p.add_argument("--out-dir", type=pathlib.Path, default=DEFAULT_OUT_DIR)
+    p.add_argument("--v25-index", type=pathlib.Path, required=True, help="Input v25 JSONL index")
+    p.add_argument("--stage3-index", type=pathlib.Path, default=None, help="Optional stage3 JSONL index for extra long candidates")
+    p.add_argument("--out-dir", type=pathlib.Path, required=True, help="Output directory for 8k transcripts and v5.1 index")
     p.add_argument("--model-dir", type=pathlib.Path, default=DEFAULT_MODEL_DIR)
+    p.add_argument("--blocklist-json", type=pathlib.Path, default=None, help="Optional JSON list of 64-bit hex dHashes")
+    p.add_argument(
+        "--protected-manifests",
+        type=pathlib.Path,
+        nargs="*",
+        action="extend",
+        default=None,
+        help="Protected manifests (.json/.jsonl/.txt); defaults to reference/english-gate-v1-*.json",
+    )
+    p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     p.add_argument("--workers", type=int, default=16)
     p.add_argument("--v25-cap", type=int, default=700)
     p.add_argument("--stage3-extra-cap", type=int, default=100)
@@ -935,8 +984,13 @@ def main() -> None:
     v25_raw = load_jsonl(args.v25_index)
     print(f"[init] loaded {len(v25_raw)} records from {args.v25_index}", flush=True)
 
-    print("[decontam] building 7-set blocklist...", flush=True)
-    blocklist = DecontamBlocklist.build(cache_path=blocklist_cache_path, workers=args.workers)
+    print("[decontam] building protected blocklist...", flush=True)
+    blocklist = DecontamBlocklist.build(
+        cache_path=blocklist_cache_path,
+        workers=args.workers,
+        blocklist_json=args.blocklist_json,
+        protected_manifests=args.protected_manifests,
+    )
     print(
         f"[decontam] blocklist ready: ids={len(blocklist.blocked_ids)}, "
         f"dir_keys={len(blocklist.blocked_dir_keys)}, paths={len(blocklist.blocked_paths)}, "
@@ -951,20 +1005,20 @@ def main() -> None:
         ][:16]
         fp_short = load_or_compute_fingerprints([r["path"] for r in short_cands], fp_cache_path, workers=args.workers)
         clean_short, _ = decontaminate_records(short_cands, blocklist, fp_short)
-        assert_rtx_5090()
+        dev_name = ensure_cuda_device(args.require_gpu_substr)
         device = torch.device("cuda")
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch._inductor.config.triton.cudagraphs = False
         torch._dynamo.config.recompile_limit = 64
-        print(f"[gpu] pinned to {torch.cuda.get_device_name(0)}", flush=True)
+        print(f"[gpu] active CUDA device: {dev_name}", flush=True)
         mod, config, tokenizer, source, fp32_out, t_kv = load_teacher_models(args.model_dir, device)
         run_parity_sanity_check(t_kv, mod, config, tokenizer, source, fp32_out, clean_short, device)
         print("[parity-only] sanity check passed; exiting.", flush=True)
         return
 
     all_paths = [r["path"] for r in v25_raw]
-    if args.stage3_index.exists():
+    if args.stage3_index is not None and args.stage3_index.exists():
         with args.stage3_index.open("r", encoding="utf-8") as f:
             for line in f:
                 if line.strip():
@@ -990,13 +1044,13 @@ def main() -> None:
 
     retrans_wall_s = 0.0
     if not args.finalize_only:
-        assert_rtx_5090()
+        dev_name = ensure_cuda_device(args.require_gpu_substr)
         device = torch.device("cuda")
         torch.set_float32_matmul_precision("high")
         torch.backends.cuda.matmul.allow_tf32 = True
         torch._inductor.config.triton.cudagraphs = False
         torch._dynamo.config.recompile_limit = 64
-        print(f"[gpu] pinned to {torch.cuda.get_device_name(0)}", flush=True)
+        print(f"[gpu] active CUDA device: {dev_name}", flush=True)
 
         mod, config, tokenizer, source, fp32_out, t_kv = load_teacher_models(args.model_dir, device)
         run_parity_sanity_check(t_kv, mod, config, tokenizer, source, fp32_out, clean_v25, device)

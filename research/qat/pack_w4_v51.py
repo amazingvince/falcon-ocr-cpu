@@ -8,8 +8,8 @@ Combines:
     so QAT-trained `img_projector.weight`, `norm.weight`, and `layers.*.attention.sinks`
     (plus any layer attention/FFN norms if present) are preserved in FP32 without
     BF16 round-trip loss.
-  - Quantized `tok_embeddings` (default `i8g64` symmetric group-64 INT8 with BF16
-    scales, or `bf16` / `f32`) and `output.weight` (`bf16` or `f32`) with exact
+  - Quantized `tok_embeddings` (default `bf16`, or `i8g64` symmetric group-64 INT8
+    with BF16 scales, or `f32`) and `output.weight` (`bf16` or `f32`) with exact
     INT8 head screen (`output.__screen_codes`, `output.__screen_scales`,
     `screen_weight_abs_max`, `screen_kappa`) and `tensors_sha256`.
 """
@@ -29,6 +29,7 @@ from safetensors import safe_open
 
 PACKED_FORMAT_W4 = "falcon-ocr-kernel-w4-v1"
 MODEL_REVISION = "fe757d59ecd79d4d68760162306a70a015761ad9"
+WEIGHTS_SHA256 = "3df91e403dc48794bf1c48511e75c3508b1cc52df599dcc15f1080d46101ab16"
 BODY_MATRICES = (
     "attention.wqkv",
     "attention.wo",
@@ -184,6 +185,29 @@ def tensor_bf16_bytes(t: torch.Tensor) -> tuple[bytes, torch.Tensor]:
     return raw, bf16.float()
 
 
+def check_u4g32_sz(prefix: str, sc: torch.Tensor, zr: torch.Tensor) -> None:
+    """Validate W4G32 BF16 `(scale, zero)` finiteness and code-15 dequantization bounds."""
+    if sc.shape != zr.shape:
+        raise ValueError(f"{prefix}: scales shape {tuple(sc.shape)} != zeros shape {tuple(zr.shape)}")
+    sc32 = sc.detach().to(torch.bfloat16).to(torch.float32).cpu().numpy().astype(np.float32, copy=False)
+    zr32 = zr.detach().to(torch.bfloat16).to(torch.float32).cpu().numpy().astype(np.float32, copy=False)
+    f15 = np.float32(15.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        top32 = (f15 * sc32).astype(np.float32, copy=False)
+        deq15 = (top32 + zr32).astype(np.float32, copy=False)
+        ok = np.all(
+            np.isfinite(sc32)
+            & (sc32 >= np.float32(0.0))
+            & np.isfinite(zr32)
+            & np.isfinite(top32)
+            & np.isfinite(deq15)
+        )
+    if not bool(ok):
+        raise ValueError(
+            f"{prefix}: non-finite, negative-scale, or overflowing W4G32 scale/zero (code 15 non-finite)"
+        )
+
+
 def write_safetensors(
     path: pathlib.Path,
     tensors: list[tuple[str, str, list[int], bytes]],
@@ -229,14 +253,20 @@ def main() -> None:
     parser.add_argument(
         "--embed-dtype",
         choices=("i8g64", "bf16", "f32"),
-        default="i8g64",
-        help="Storage format for tok_embeddings (default: i8g64)",
+        default="bf16",
+        help="Storage format for tok_embeddings (default: bf16)",
     )
     parser.add_argument(
         "--head-dtype",
         choices=("bf16", "f32"),
         default="bf16",
         help="Storage format for output.weight (default: bf16)",
+    )
+    parser.add_argument(
+        "--allow-unverified-weights",
+        action="store_true",
+        default=False,
+        help="Allow packing stock checkpoints or overlays without verified WEIGHTS_SHA256 provenance",
     )
     parser.add_argument(
         "--omit-screen-cache",
@@ -263,10 +293,21 @@ def main() -> None:
     dim = int(config_obj["dim"])
 
     source_sha256 = sha256_file(stock_path)
+    if not args.allow_unverified_weights and source_sha256 != WEIGHTS_SHA256:
+        raise ValueError(
+            f"stock model.safetensors SHA-256 mismatch: expected {WEIGHTS_SHA256}, got {source_sha256} "
+            "(pass --allow-unverified-weights to override)"
+        )
     overlay_sha256 = sha256_file(args.overlay)
 
     with safe_open(str(stock_path), framework="pt") as stock_f, safe_open(str(args.overlay), framework="pt") as ov_f:
         ov_meta = ov_f.metadata() or {}
+        ov_source_sha256 = ov_meta.get("source_sha256")
+        if not args.allow_unverified_weights and ov_source_sha256 != source_sha256:
+            raise ValueError(
+                f"overlay source_sha256 mismatch: expected {source_sha256}, got {ov_source_sha256!r} "
+                "(pass --allow-unverified-weights to override)"
+            )
         ov_keys = set(ov_f.keys())
         master_f = safe_open(str(args.master), framework="pt") if args.master is not None else None
         try:
@@ -354,6 +395,7 @@ def main() -> None:
                             raise ValueError(f"{qw_key}: expected U8, got {qw.dtype}")
                         if sc.dtype != torch.bfloat16 or zr.dtype != torch.bfloat16:
                             raise ValueError(f"{prefix}: expected BF16 scales/zeros")
+                        check_u4g32_sz(prefix, sc, zr)
                         s_u32 = _tensor_u16_np(sc).astype(np.uint32)
                         z_u32 = _tensor_u16_np(zr).astype(np.uint32)
                         sz_u32 = (s_u32 | (z_u32 << np.uint32(16))).astype("<u4", copy=False)
@@ -396,12 +438,17 @@ def main() -> None:
             if master_f is not None:
                 master_f.__exit__(None, None, None)
 
+    recorded_source_sha256 = (
+        source_sha256
+        if (ov_source_sha256 == source_sha256 or source_sha256 != WEIGHTS_SHA256)
+        else (ov_source_sha256 or "unverified")
+    )
     metadata: dict[str, str] = {
         "format": PACKED_FORMAT_W4,
         "profile": "w4-body-kv-q4r",
         "weight_bits": "4",
         "group_size": "32",
-        "source_sha256": source_sha256,
+        "source_sha256": recorded_source_sha256,
         "model_revision": MODEL_REVISION,
         "config": json.dumps(config_obj, separators=(",", ":")),
     }

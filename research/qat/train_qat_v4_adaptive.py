@@ -85,8 +85,7 @@ def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int
             continue
         if long_side <= tier:
             return tier
-        scaled_short = max(1, int(round(short_side * (tier / float(long_side)))))
-        if scaled_short >= 16:
+        if int(short_side * (tier / max(long_side, 1))) >= 16:
             return tier
     return 1536
 
@@ -336,6 +335,8 @@ def main():
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA device required")
     device = torch.device("cuda")
     torch.set_float32_matmul_precision("high")
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -357,6 +358,7 @@ def main():
     print(f"[v4-adaptive] numeric/table vocab tokens: {int(num_mask.sum().item())} / {config.vocab_size}", flush=True)
 
     # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
+    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
     t_model = mod.FalconOCRForCausalLM(config)
@@ -549,13 +551,13 @@ def main():
                     )
                     with metrics_path.open("a") as f:
                         f.write(json.dumps({"step": step, "mean_df": mean_df, "mean_nf": mean_nf, "mean_kl": mean_kl, "views": vmap}) + "\n")
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors")
+                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
                     if mean_df < best_score:
                         best_score = mean_df
                         v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors")
+                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
                         print(f"[step {step:4d}] -> saved new BEST (mean_df={best_score:.2f}%, mean_nf={mean_nf:.2f}%)", flush=True)
                     t_log = time.time()
 
