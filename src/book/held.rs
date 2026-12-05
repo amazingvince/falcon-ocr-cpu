@@ -40,8 +40,8 @@ pub struct Held {
     unterminated: bool,
     /// The file could not be read or written: nothing more is saved.
     failed: bool,
-    /// The records an earlier run left, in file order, by input path.
-    found: Vec<(String, Map<String, Value>)>,
+    /// The last complete record for each input path.
+    found: HashMap<String, Map<String, Value>>,
 }
 
 /// The held results a resumed run takes over ([`Held::take`]).
@@ -65,8 +65,16 @@ impl Held {
             file: None,
             unterminated: false,
             failed: false,
-            found: Vec::new(),
+            found: HashMap::new(),
         };
+        if std::fs::symlink_metadata(&held.path).is_ok_and(|m| !m.file_type().is_file()) {
+            held.failed = true;
+            crate::note!(
+                "warning: {} is not a regular held file; leaving it alone",
+                held.path.display()
+            );
+            return held;
+        }
         match std::fs::read(&held.path) {
             Ok(bytes) => {
                 held.unterminated = bytes.last().is_some_and(|&byte| byte != b'\n');
@@ -82,6 +90,19 @@ impl Held {
                         _ => None,
                     })
                     .collect();
+                // Held files use the output record format. Identify them by a complete OCR
+                // record before appending to or removing an existing file.
+                if !held.found.iter().any(|(_, rec)| {
+                    rec.get("page").is_some_and(Value::is_u64)
+                        && serde_json::from_value::<OcrResult>(Value::Object(rec.clone())).is_ok()
+                }) {
+                    held.found.clear();
+                    held.failed = true;
+                    crate::note!(
+                        "warning: {} has no recognizable held records; leaving it alone",
+                        held.path.display()
+                    );
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
@@ -93,6 +114,11 @@ impl Held {
             }
         }
         held
+    }
+
+    /// Whether an earlier run left a record for this input to match against the resolved plan.
+    pub fn contains(&self, input: &Path) -> bool {
+        input.to_str().is_some_and(|path| self.found.contains_key(path))
     }
 
     /// Where the held pages are saved.
@@ -111,7 +137,6 @@ impl Held {
     /// records). The last record of a page counts.
     pub fn take(&self, this: &Run, needs: impl Fn(&str) -> bool) -> Taken {
         let mut taken = Taken::default();
-        let mut unusable = std::collections::HashSet::new();
         for (path, record) in &self.found {
             if !needs(path) {
                 continue;
@@ -124,16 +149,13 @@ impl Held {
             .flatten();
             match result {
                 Some(result) => {
-                    unusable.remove(path.as_str());
                     taken.results.insert(path.clone(), result);
                 }
                 None => {
-                    taken.results.remove(path);
-                    unusable.insert(path.as_str());
+                    taken.unused += 1;
                 }
             }
         }
-        taken.unused = unusable.len();
         taken
     }
 
@@ -165,7 +187,7 @@ impl Held {
             Some(file) => file,
             None => {
                 let mut file = OpenOptions::new()
-                    .create(true)
+                    .create_new(self.found.is_empty())
                     .append(true)
                     .open(&self.path)
                     .context("opening the held pages")?;
@@ -183,7 +205,10 @@ impl Held {
     /// (one the output has no record of and this run did not read), which a
     /// later `--resume` can still take over.
     pub fn finish(self, settled: impl Fn(&str) -> bool) {
-        if self.failed || !self.found.iter().all(|(path, _)| settled(path)) {
+        if self.failed
+            || (self.file.is_none() && self.found.is_empty())
+            || !self.found.iter().all(|(path, _)| settled(path))
+        {
             return;
         }
         drop(self.file);
@@ -254,6 +279,26 @@ mod tests {
         assert!(held_path(&output).exists());
         Held::open(&output).finish(|_| true);
         assert!(!held_path(&output).exists());
+    }
+
+    #[test]
+    fn an_unrecognized_neighbor_is_never_appended_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("book.jsonl");
+        let path = held_path(&output);
+        for bytes in ["", "private notes", r#"{"path":"p1.png","page":0}"#] {
+            std::fs::write(&path, bytes).unwrap();
+            let mut held = Held::open(&output);
+            held.hold(Path::new("p1.png"), 0, &test_result("one"), None);
+            held.finish(|_| true);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+        std::fs::remove_file(&path).unwrap();
+        let mut held = Held::open(&output);
+        std::fs::write(&path, "created meanwhile").unwrap();
+        held.hold(Path::new("p1.png"), 0, &test_result("one"), None);
+        held.finish(|_| true);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "created meanwhile");
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::{
     Cli, Command, apply_mode_defaults,
     cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings, take_over_held},
     compute_split_exact,
-    deferred_escalate::{deferred_escalation, rescue_or_keep},
+    deferred_escalate::deferred_escalation,
     runner_config,
 };
 
@@ -424,6 +424,27 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     assert_eq!(buffered, 2);
     assert_eq!(todo.len().saturating_sub(summary.done + summary.failed + buffered), 0);
 
+    // A write failure leaves the ready record and cursor available for recovery.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let read_only = std::fs::File::open(file.path()).unwrap();
+    let mut sink = Sink::new(Vec::new(), Some(read_only), false, None);
+    let mut pending = [Some(PageSlot::Ready(dummy_result("saved")))];
+    let mut cursor = 0;
+    assert!(
+        flush_leading_slots(
+            &mut pending,
+            &mut cursor,
+            &todo,
+            &mut sink,
+            &mut Summary::default(),
+            Instant::now(),
+            false,
+            true
+        )
+        .is_err()
+    );
+    assert_eq!((cursor, count_buffered_pass1(&pending, cursor)), (0, 1));
+
     // A failed run still rereads its queued pages (`RunJob::run`), which turns
     // Page 1 into `Ready`: Pages 1 and 2 are then written in input order, up to
     // the failed Page 3, and nothing completed stays buffered.
@@ -514,29 +535,4 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
         out_str.contains("one escalated") && !out_str.contains("p4.png"),
         "{out_str}"
     );
-}
-
-/// A fast reread whose multi-column rescue fails is still the fast reread:
-/// rung 2 falls back on it and counts its time, instead of losing it.
-#[test]
-fn a_failed_multicol_rescue_keeps_the_fast_reread() {
-    let fast: OcrResult = serde_json::from_value(serde_json::json!({
-        "text": "fast", "token_ids": [11], "finish_reason": "repetition", "width": 64, "height": 64,
-        "input_tokens": 16, "output_tokens": 1, "precision": "w8-body-kv-q8", "backend": "avx2",
-        "mode": "fast", "teacher_forced": false,
-        "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": 0.0,
-                    "decode_ms": 0.0, "total_ms": 7.0, "time_to_first_token_ms": 0.0}
-    }))
-    .unwrap();
-    let path = PathBuf::from("page.png");
-
-    let kept = rescue_or_keep(fast.clone(), &path, |_| anyhow::bail!("decode the page for tiling"));
-    assert_eq!((kept.text.as_str(), kept.timings.total_ms), ("fast", 7.0));
-    assert_eq!(kept.finish_reason, falcon_ocr::FinishReason::Repetition);
-
-    let rescued = rescue_or_keep(fast, &path, |mut attempt| {
-        attempt.text = "rescued".to_owned();
-        Ok(attempt)
-    });
-    assert_eq!(rescued.text, "rescued");
 }

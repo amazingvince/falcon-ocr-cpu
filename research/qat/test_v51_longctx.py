@@ -26,6 +26,47 @@ from research.qat import train_qat_v51_longctx as v51
 
 
 class V51LongCtxTests(unittest.TestCase):
+    def test_fingerprint_cache_rechecks_replaced_and_missing_sources(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            image, cache = root / "page.png", root / "fingerprints.jsonl"
+            paths = [str(image)]
+            Image.new("RGB", (64, 64), "red").save(image)
+            original = blti.load_or_compute_fingerprints(paths, cache)
+            Image.new("RGB", (128, 64), "blue").save(image)
+            replaced = blti.load_or_compute_fingerprints(paths, cache)
+            self.assertNotEqual(original[str(image)][0], replaced[str(image)][0])
+            image.unlink()
+            self.assertEqual(blti.load_or_compute_fingerprints(paths, cache), {})
+
+    def test_retranscriptions_must_match_a_currently_eligible_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cache = root / "retranscribed_8k.jsonl"
+            src = str(root / "current.png")
+            candidates = [{"id": pid, "path": src} for pid in ("legacy", "rebound", "changed", "good")]
+            rows = [
+                {"id": "protected", "path": src},
+                {"id": "rebound", "path": str(root / "old.png")},
+                {"id": "changed", "path": src, "image_sha256": "old"},
+                {"id": "legacy", "path": src},
+                {"id": "good", "path": src, "image_sha256": "current"},
+            ]
+            cache.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            eligible = blti.eligible_transcriptions(cache, candidates, {src: ("current", ())})
+            self.assertEqual(set(eligible), {"legacy", "good"})
+
+    def test_protected_manifest_changes_invalidate_the_blocklist_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest, cache = root / "protected.json", root / "cache.json"
+            for pid in ["old", "new"]:
+                manifest.write_text(json.dumps([{"id": pid}]))
+                protected = blti.DecontamBlocklist.build(cache_path=cache, protected_manifests=[manifest])
+                self.assertEqual(protected.blocked_ids, {pid})
+
     def test_decontam_blocklist_exact_and_nondegenerate_dhash_matching(self):
         # 1. Non-degenerate hash (popcount 24) matches fuzzy hamming <= 3, while
         #    near-blank degenerate hash (popcount 2) only matches exact ham == 0.

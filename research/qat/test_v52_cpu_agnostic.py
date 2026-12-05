@@ -7,6 +7,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
@@ -21,6 +22,42 @@ import train_w4_router_v5 as rw4
 
 class TestV52CpuAgnostic(unittest.TestCase):
     """Verify V5.2 Python router/preprocessing parity with Rust."""
+
+    def test_resweep_discards_truncated_label_and_all_tier_copies_before_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            path = str(root / "page.png")
+            page = {"id": "page", "path": path}
+            features = {"page": {"capped_dims": (100, 100)}}
+            tiers = root / "tiers"
+            tiers.mkdir()
+            stale = {"path": path, "finish_reason": "length", "text": "old"}
+            other = {**stale, "path": str(root / "untouched.png")}
+            views = {vn: {"finish_reason": "eos"} for vn, *_ in rw4.ALL_VIEWS}
+            views["1536_dense"] = stale
+            labels = root / "labels.jsonl"
+            labels.write_text(json.dumps({**page, "views": views}) + "\n")
+            for suffix in ["", ".d1536"]:
+                (tiers / f"1536_dense{suffix}.jsonl").write_text(
+                    json.dumps(stale) + "\n" + json.dumps(other) + "\n"
+                )
+
+            def decode(cmd, check):
+                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+                for tier in tiers.glob("*.jsonl"):
+                    self.assertEqual([json.loads(line) for line in tier.read_text().splitlines()], [other])
+                self.assertEqual(labels.read_text(), "")
+                with out.open("a") as f:
+                    f.write(json.dumps({**stale, "finish_reason": "eos", "text": "refreshed"}) + "\n")
+                return rw4.subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(rw4.subprocess, "run", side_effect=decode) as call:
+                results, _ = rw4.step_b_rust_sweep(
+                    [page], features, pathlib.Path(sys.executable), root, root, labels,
+                    8192, "1", 0.01, 0.01, True, False, 1, resweep_truncated=True,
+                )
+            call.assert_called_once()
+            self.assertEqual(results["1536_dense"]["page"]["text"], "refreshed")
 
     def test_margin_box_adaptive_peels_dark_scanner_bezel(self) -> None:
         """Dark scanner bezel + white paper moat peels cleanly while `margin_box` stays uncropped."""

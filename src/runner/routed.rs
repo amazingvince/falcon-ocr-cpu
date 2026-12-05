@@ -222,6 +222,32 @@ pub(super) fn needs_safety_net_rerun(
         && (has_broken_structure(text) || has_premature_eos(route, text))
 }
 
+/// Whether the dense reread ended in a multi-column loop or premature EOS.
+fn needs_gutter_rescue(route: &Route, attempt: &OcrResult) -> bool {
+    route.multicol_tile
+        && (attempt.finish_reason == FinishReason::Repetition
+            || (attempt.finish_reason == FinishReason::Eos && has_premature_eos(route, &attempt.text)))
+}
+
+/// Keep the completed OCR attempt if its optional gutter pass fails.
+pub(super) fn rescue_or_keep(
+    attempt: OcrResult,
+    path: &Path,
+    rescue: impl FnOnce(OcrResult) -> Result<OcrResult>,
+) -> OcrResult {
+    let kept = attempt.clone();
+    match rescue(attempt) {
+        Ok(rescued) => rescued,
+        Err(error) => {
+            crate::note!(
+                "warning: escalation: {}: the multi-column rescue failed ({error:#}); keeping the completed reread",
+                path.display()
+            );
+            kept
+        }
+    }
+}
+
 impl Runner {
     /// `--max-dimension auto` / `--max-dimension adaptive`: route the page from
     /// its first resize at the cap and run it at the chosen size (and adaptive
@@ -531,6 +557,22 @@ impl Runner {
         Ok(base)
     }
 
+    /// Optionally rescue a completed escalation rung, preserving its result on a tile or I/O error.
+    pub fn rescue_completed_reread(
+        &self,
+        path: &Path,
+        options: &GenerationOptions,
+        route: &Route,
+        attempt: OcrResult,
+    ) -> OcrResult {
+        if !needs_gutter_rescue(route, &attempt) {
+            return attempt;
+        }
+        rescue_or_keep(attempt, path, |attempt| {
+            self.rescue_escalated_multicol(path, options, route, attempt)
+        })
+    }
+
     /// Attempt sub-page multi-column gutter rescue on an escalation rung result
     /// when the primary page's route marked `multicol_tile` and this rung still
     /// hit [`FinishReason::Repetition`] or optical premature [`FinishReason::Eos`].
@@ -541,10 +583,7 @@ impl Runner {
         primary_route: &Route,
         rung_res: OcrResult,
     ) -> Result<OcrResult> {
-        if !primary_route.multicol_tile
-            || !(rung_res.finish_reason == FinishReason::Repetition
-                || (rung_res.finish_reason == FinishReason::Eos && has_premature_eos(primary_route, &rung_res.text)))
-        {
+        if !needs_gutter_rescue(primary_route, &rung_res) {
             return Ok(rung_res);
         }
         let (source, _) = decode_file(path)?;

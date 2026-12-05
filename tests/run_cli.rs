@@ -466,6 +466,43 @@ fn text_output_warns_when_the_repetition_stop_ends_a_page() {
 }
 
 #[test]
+#[ignore = "requires the published W4 and draft head in artifacts/packed"]
+fn dense_adaptive_pages_keep_their_routes_across_batch_sizes() {
+    let case = Case::new();
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
+    let page = case.path("dense.png");
+    image::RgbImage::from_pixel(128, 128, image::Rgb([16; 3]))
+        .save(&page)
+        .unwrap();
+    for batch in ["1", "2"] {
+        let out = case.path(&format!("dense-{batch}.jsonl"));
+        let neighbor = falcon_ocr::book::held_path(&out);
+        fs::write(&neighbor, "private notes").unwrap();
+        let result = case.run_with(
+            &packed,
+            &["--mode", "w4", "--threads", "2", "--batch-size", batch],
+            &[
+                "--adaptive",
+                "--max-new-tokens",
+                "2",
+                "--output",
+                arg(&out),
+                arg(&page),
+                arg(&page),
+            ],
+        );
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let lines = fs::read_to_string(out).unwrap();
+        assert_eq!(lines.lines().count(), 2);
+        for line in lines.lines() {
+            let record: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(record["route"]["max_dimension"], 1536);
+        }
+        assert_eq!(fs::read_to_string(neighbor).unwrap(), "private notes");
+    }
+}
+
+#[test]
 #[ignore = "requires the published near-exact and fast files in artifacts/packed"]
 fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let case = Case::new();
@@ -504,6 +541,18 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         (Some(second), Some(1))
     );
     assert_eq!(resumed[1]["token_ids"], resumed[0]["token_ids"], "the same image");
+    // The second page finished behind a queued page before an interruption.
+    // Only its held record is needed to append it to the output.
+    fs::write(&output, &written).unwrap();
+    fs::write(case.path("book.jsonl.held"), format!("{}\n", resumed[1])).unwrap();
+    fs::remove_file(second).unwrap();
+    let stderr = run(&[first, second]);
+    assert!(stderr.contains("took over 1 finished page"), "{stderr}");
+    assert_eq!(
+        records(&fs::read_to_string(&output).unwrap())[1]["text"],
+        resumed[1]["text"]
+    );
+    assert!(!case.path("book.jsonl.held").exists());
     // An escalated page stays skipped with either policy, but resuming
     // without --escalate must disclose that later loops would run otherwise.
     let mut escalated = resumed[0].clone();

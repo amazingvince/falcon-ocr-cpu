@@ -457,6 +457,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         let mut row = self.rows[page].take().context("a finished page has a row")?;
         self.sessions[row.session].retire_cache();
         if let Some((route, _)) = row.route.as_mut()
+            && route.safety_net.is_none()
             && let Some(m) = row.generation.mean_margin64()
         {
             route.margin64 = Some(m);
@@ -539,7 +540,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             self.sessions[finished_rerun.session].retire_cache();
             let gutter_capped = finished_rerun.route.as_mut().and_then(|(_, capped)| capped.take());
             let mut result = self.finalize_row(finished_rerun)?;
-            if let (Some(capped), Some(mut route)) = (gutter_capped, result.route.take()) {
+            if let Some(capped) = gutter_capped
+                && let Some(mut route) = result.route.take()
+            {
                 result =
                     self.runner
                         .try_multicol_gutter_rescue(&capped, result, &mut route, self.options, &mut NoTrace)?;
@@ -551,7 +554,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
 
         let gutter_capped = row.route.as_mut().and_then(|(_, capped)| capped.take());
         let mut result = self.finalize_row(row)?;
-        if let (Some(capped), Some(mut route)) = (gutter_capped, result.route.take()) {
+        if let Some(capped) = gutter_capped
+            && let Some(mut route) = result.route.take()
+        {
             if self.options.route_policy == RoutePolicy::Adaptive
                 && route.multicol_tile
                 && (result.finish_reason == FinishReason::Repetition

@@ -519,7 +519,7 @@ impl<'a> Escalation<'a> {
         self.ladder.escalate_with(path, options, fast, |runner, page, opts| {
             let res = runner.recognize_file(page, opts)?;
             match &primary_route {
-                Some(route) if route.multicol_tile => runner.rescue_escalated_multicol(page, opts, route, res),
+                Some(route) if route.multicol_tile => Ok(runner.rescue_completed_reread(page, opts, route, res)),
                 _ => Ok(res),
             }
         })

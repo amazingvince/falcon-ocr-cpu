@@ -444,7 +444,7 @@ fn w4_direct_overlay_pack_and_reload_produce_identical_tokens() {
     );
 
     let cfg = RunnerConfig {
-        decode_threads: DecodeThreads::Fixed(8),
+        decode_threads: DecodeThreads::Fixed(8.min(falcon_ocr::cpu::logical_cpus())),
         speculation: None,
         ..RunnerConfig::default()
     };

@@ -165,17 +165,6 @@ class DecontamBlocklist:
         protected_manifests: list[pathlib.Path] | None = None,
     ) -> "DecontamBlocklist":
         """Load and fingerprint protected evaluation/calibration/router manifests."""
-        if cache_path is not None and cache_path.exists():
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            return cls(
-                blocked_ids=set(cached["blocked_ids"]),
-                blocked_dir_keys=set(cached["blocked_dir_keys"]),
-                blocked_basenames=set(cached["blocked_basenames"]),
-                blocked_paths=set(cached["blocked_paths"]),
-                blocked_shas=set(cached["blocked_shas"]),
-                blocked_dhashes=np.array(cached["blocked_dhashes"], dtype=np.uint64),
-            )
-
         blocked_ids: set[str] = set()
         blocked_dir_keys: set[str] = set()
         blocked_basenames: set[str] = set()
@@ -277,6 +266,24 @@ class DecontamBlocklist:
                         register_path(raw)
 
         sorted_files = sorted(protected_img_files)
+        # The effective protection policy includes manifest metadata, loose hashes
+        # and the current versions of the images whose fingerprints we cached.
+        inputs = [sorted(blocked_ids), sorted(blocked_dir_keys), sorted(blocked_basenames),
+                  sorted(blocked_paths), sorted(blocked_shas), sorted(dhash_set),
+                  [(path, file_stamp(path)) for path in sorted_files]]
+        inputs_sha256 = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+        if cache_path is not None and cache_path.exists():
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("inputs_sha256") == inputs_sha256:
+                return cls(
+                    blocked_ids=set(cached["blocked_ids"]),
+                    blocked_dir_keys=set(cached["blocked_dir_keys"]),
+                    blocked_basenames=set(cached["blocked_basenames"]),
+                    blocked_paths=set(cached["blocked_paths"]),
+                    blocked_shas=set(cached["blocked_shas"]),
+                    blocked_dhashes=np.array(cached["blocked_dhashes"], dtype=np.uint64),
+                )
+
         with ThreadPoolExecutor(max_workers=workers) as ex:
             for res in ex.map(fingerprint_file, sorted_files):
                 if res is None:
@@ -291,6 +298,7 @@ class DecontamBlocklist:
             cache_path.write_text(
                 json.dumps(
                     {
+                        "inputs_sha256": inputs_sha256,
                         "blocked_ids": sorted(blocked_ids),
                         "blocked_dir_keys": sorted(blocked_dir_keys),
                         "blocked_basenames": sorted(blocked_basenames),
@@ -365,21 +373,32 @@ class DecontamBlocklist:
         return reasons
 
 
+def file_stamp(path: str) -> list[int] | None:
+    """Identify the on-disk image version used for a fingerprint."""
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
 def load_or_compute_fingerprints(
     paths: list[str], cache_path: pathlib.Path, workers: int = 16
 ) -> dict[str, tuple[str, tuple[int, int, int, int]]]:
     """Load cached (sha256, 4-rot dHashes) and compute only missing paths."""
     cache: dict[str, tuple[str, tuple[int, int, int, int]]] = {}
+    unique_paths = {str(to_wsl_path(p)) for p in paths}
+    stamps = {path: file_stamp(path) for path in unique_paths}
     if cache_path.exists():
         with cache_path.open("r", encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                cache[row["path"]] = (row["sha256"], tuple(row["dhashes"]))
+                if stamps.get(row["path"]) is not None and row.get("stamp") == stamps[row["path"]]:
+                    cache[row["path"]] = (row["sha256"], tuple(row["dhashes"]))
 
-    unique_paths = sorted({str(to_wsl_path(p)) for p in paths})
-    missing = [p for p in unique_paths if p not in cache]
+    missing = sorted(path for path, stamp in stamps.items() if stamp is not None and path not in cache)
     if missing:
         print(f"[decontam] fingerprinting {len(missing)} new images (cached={len(cache)})...", flush=True)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -392,7 +411,7 @@ def load_or_compute_fingerprints(
                     continue
                 p_str, sha, dhs = res
                 cache[p_str] = (sha, dhs)
-                out_f.write(json.dumps({"path": p_str, "sha256": sha, "dhashes": list(dhs)}) + "\n")
+                out_f.write(json.dumps({"path": p_str, "stamp": stamps[p_str], "sha256": sha, "dhashes": list(dhs)}) + "\n")
                 if i % 5000 == 0:
                     dt = time.time() - t0
                     print(f"[decontam]   fingerprinted {i}/{len(missing)} ({i/max(dt,1e-6):.1f} img/s)", flush=True)
@@ -941,6 +960,22 @@ def load_jsonl(path: pathlib.Path) -> list[dict]:
     return records
 
 
+def eligible_transcriptions(cache_path: pathlib.Path, candidates: list[dict], fingerprints: dict) -> dict[str, dict]:
+    """Reuse the latest transcription matching a currently eligible page and source image."""
+    sources = {r["id"]: str(to_wsl_path(r["path"])) for r in candidates}
+    result = {}
+    for row in load_jsonl(cache_path) if cache_path.exists() else ():
+        source = sources.get(row.get("id"))
+        if source is None or str(to_wsl_path(row["path"])) != source:
+            continue
+        digest = fingerprints[source][0]
+        # Legacy rows predate image_sha256. Their ID and path must still match
+        # a page that passed the current fingerprint and manifest checks.
+        if row.get("image_sha256", digest) == digest:
+            result[row["id"]] = row
+    return result
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--v25-index", type=pathlib.Path, required=True, help="Input v25 JSONL index")
@@ -1059,11 +1094,8 @@ def main() -> None:
             return
 
         # Resume support
-        done_by_id: dict[str, dict] = {}
-        if retrans_path.exists():
-            for row in load_jsonl(retrans_path):
-                done_by_id[row["id"]] = row
-            print(f"[resume] loaded {len(done_by_id)} existing 8k transcripts from {retrans_path}", flush=True)
+        done_by_id = eligible_transcriptions(retrans_path, candidates, fp_cache)
+        print(f"[resume] loaded {len(done_by_id)} eligible 8k transcripts from {retrans_path}", flush=True)
 
         todo = [c for c in candidates if c["id"] not in done_by_id]
         if args.max_pages > 0:
@@ -1146,6 +1178,7 @@ def main() -> None:
                     out_row = {
                         "id": rec["id"],
                         "path": str(to_wsl_path(rec["path"])),
+                        "image_sha256": fp_cache[str(to_wsl_path(rec["path"]))][0],
                         "token_ids": res["token_ids"],
                         "has_math": bool(rec.get("has_math", False)),
                         "has_table": bool(rec.get("has_table", False)),
@@ -1184,7 +1217,7 @@ def main() -> None:
         retrans_wall_s = time.time() - t_gen0
 
     # Merge clean 8k records with clean v25 records
-    retrans_rows = load_jsonl(retrans_path) if retrans_path.exists() else []
+    retrans_rows = eligible_transcriptions(retrans_path, candidates, fp_cache).values()
     retrans_clean_by_id: dict[str, dict] = {}
     retrans_looped_ids: set[str] = set()
     for row in retrans_rows:

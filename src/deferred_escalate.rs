@@ -260,9 +260,9 @@ impl DeferredEscalation {
                             match res_opt {
                                 Some(Ok(r1_res)) => {
                                     let r1_res = match &primary.route {
-                                        Some(route) if route.multicol_tile => rescue_or_keep(r1_res, path, |attempt| {
-                                            fast_runner.rescue_escalated_multicol(path, &group_opts, route, attempt)
-                                        }),
+                                        Some(route) if route.multicol_tile => {
+                                            fast_runner.rescue_completed_reread(path, &group_opts, route, r1_res)
+                                        }
                                         _ => r1_res,
                                     };
                                     if escalate::needs_rung2_for_attempt(&primary, &r1_res) {
@@ -336,9 +336,12 @@ impl DeferredEscalation {
                     for (res_opt, (slot_idx, primary, fast_fallback)) in r2_results.into_iter().zip(items) {
                         let near_outcome = match res_opt {
                             Some(Ok(r2_res)) => match &primary.route {
-                                Some(route) if route.multicol_tile => near_runner
-                                    .rescue_escalated_multicol(todo[slot_idx].1, &group_opts, route, r2_res)
-                                    .map_err(|err| format!("reread the page in near-exact mode: {err:#}")),
+                                Some(route) if route.multicol_tile => Ok(near_runner.rescue_completed_reread(
+                                    todo[slot_idx].1,
+                                    &group_opts,
+                                    route,
+                                    r2_res,
+                                )),
                                 _ => Ok(r2_res),
                             },
                             Some(Err(err)) => Err(format!("reread the page in near-exact mode: {err:#}")),
@@ -364,28 +367,6 @@ impl DeferredEscalation {
                     )));
                 }
             }
-        }
-    }
-}
-
-/// The rung-1 (`Fast`) attempt after its multi-column gutter `rescue`, or the
-/// attempt itself when the rescue fails. A failed rescue is reported and
-/// costs only the rescue: the attempt is still what rung 2 falls back on and
-/// is compared with ([`escalate::resolve_rung2`]), and its time still counts.
-pub(crate) fn rescue_or_keep(
-    attempt: OcrResult,
-    path: &Path,
-    rescue: impl FnOnce(OcrResult) -> Result<OcrResult>,
-) -> OcrResult {
-    let kept = attempt.clone();
-    match rescue(attempt) {
-        Ok(rescued) => rescued,
-        Err(error) => {
-            note!(
-                "warning: escalation: {}: the multi-column rescue of the fast reread failed ({error:#}); keeping the fast reread",
-                path.display()
-            );
-            kept
         }
     }
 }

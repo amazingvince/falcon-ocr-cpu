@@ -105,6 +105,8 @@ pub(crate) struct RunJob {
     pub(crate) text: bool,
     /// `--output` ([`RunJob::open_output`]).
     pub(crate) output: Option<PathBuf>,
+    /// Recovery records inspected before source image validation.
+    held: Option<book::Held>,
     /// Skip inputs already completed in `--output`.
     pub(crate) resume: bool,
     /// Record per-page failures and continue recognizing subsequent pages.
@@ -228,10 +230,17 @@ impl RunJob {
             }
         }
         let done = if *resume { existing.done } else { Default::default() };
+        let held = output
+            .as_deref()
+            .filter(|path| (*escalate || *resume) && book::is_file_or_missing(path))
+            .map(book::Held::open);
+        // The model's resolved plan determines which held records can be reused.
         let mut todo_count = 0_usize;
         for input in &inputs {
             if !done.contains(input.to_string_lossy().as_ref()) {
-                book::check_input(input)?;
+                if !(*resume && held.as_ref().is_some_and(|h| h.contains(input))) {
+                    book::check_input(input)?;
+                }
                 todo_count += 1;
             }
         }
@@ -241,6 +250,7 @@ impl RunJob {
             options,
             text: *text,
             output: output.clone(),
+            held,
             resume: *resume,
             keep_going: *keep_going,
             pipeline,
@@ -291,7 +301,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
     total_pages: usize,
     started: Instant,
     progress: bool,
-    result: Result<OcrResult>,
+    result: Result<&OcrResult, &anyhow::Error>,
 ) -> Result<()> {
     match result {
         Ok(result) => {
@@ -302,7 +312,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
                     path.display()
                 );
             }
-            match sink.page(path, page, &result) {
+            match sink.page(path, page, result) {
                 Ok(()) => {
                     summary.done += 1;
                     if progress {
@@ -333,7 +343,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
         Err(error) => {
             summary.failed += 1;
             note!("page {page} ({}) failed: {error:#}", path.display());
-            sink.error(path, page, &error)
+            sink.error(path, page, error)
         }
     }
 }
@@ -352,25 +362,15 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
     flush_errors: bool,
 ) -> Result<()> {
     while let Some(slot) = slots.get_mut(*next_emit) {
-        let can_emit = match slot.as_ref() {
-            Some(PageSlot::Ready(_)) => true,
-            Some(PageSlot::Error(_)) => flush_errors,
-            Some(PageSlot::NeedsEscalation(_)) | None => false,
-        };
-        if !can_emit {
-            break;
-        }
-        let Some(entry) = slot.take() else {
-            break;
+        let res = match slot.as_ref() {
+            Some(PageSlot::Ready(result)) => Ok(result),
+            Some(PageSlot::Error(error)) if flush_errors => Err(error),
+            _ => break,
         };
         let (page, path) = todo[*next_emit];
-        *next_emit += 1;
-        let res = match entry {
-            PageSlot::Ready(result) => Ok(result),
-            PageSlot::Error(error) => Err(error),
-            PageSlot::NeedsEscalation(_) => unreachable!("checked above"),
-        };
         emit_result(sink, summary, path, page, todo.len(), started, progress, res)?;
+        *slot = None;
+        *next_emit += 1;
     }
     Ok(())
 }
@@ -471,11 +471,7 @@ impl RunJob {
         // that finishes behind it are saved beside the output as they finish
         // (`book::Held`). A resumed run takes them over instead of reading
         // their pages again, so a run that is killed loses none of them.
-        let mut held = self
-            .output
-            .as_deref()
-            .filter(|path| path.is_file())
-            .map(book::Held::open);
+        let mut held = self.held;
         if self.resume
             && let Some(held) = &held
         {
@@ -485,6 +481,11 @@ impl RunJob {
             let (resumed, queued) = take_over_held(&mut taken.results, &todo, &mut slots, &mut pending_esc, |result| {
                 escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result))
             });
+            for ((_, path), slot) in todo.iter().zip(&slots) {
+                if held.contains(path) && !matches!(slot, Some(PageSlot::Ready(_))) {
+                    book::check_input(path)?;
+                }
+            }
             if resumed > 0 {
                 note!(
                     "{}: took over {resumed} finished page(s) an earlier run held back ({queued} queued for escalation)",
@@ -672,15 +673,18 @@ impl RunJob {
                 true,
             )
         {
+            write_failed = true;
             failure.get_or_insert(error.context("write the output"));
         }
         let buffered = count_buffered_pass1(&slots, next_emit);
         match held {
             // Every held page has its record: the held file has done its job.
-            Some(held) if buffered == 0 && !write_failed => {
+            Some(held) if buffered == 0 && !write_failed && summary.failed == 0 => {
                 let written = existing.as_ref().map(|existing| &existing.done);
-                let inputs: std::collections::HashSet<&str> =
-                    self.inputs.iter().filter_map(|input| input.to_str()).collect();
+                let inputs: std::collections::HashSet<&str> = todo[..next_emit]
+                    .iter()
+                    .filter_map(|(_, input)| input.to_str())
+                    .collect();
                 held.finish(|path| written.is_some_and(|written| written.contains(path)) || inputs.contains(path));
             }
             Some(held) if buffered > 0 && held.saving() => note!(

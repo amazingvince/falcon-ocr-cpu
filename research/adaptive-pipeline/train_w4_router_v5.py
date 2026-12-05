@@ -42,6 +42,8 @@ import re
 import subprocess
 import sys
 import time
+import tempfile
+from collections.abc import Callable, Iterable
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -511,19 +513,44 @@ def load_completed_label_records(labels_out: pathlib.Path) -> tuple[dict[str, di
     return completed, needs_compaction
 
 
+def _replace_lines(path: pathlib.Path, lines: Iterable[str]) -> None:
+    """Replace one resume file after its complete filtered contents have been written."""
+    out = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False)
+    temporary = pathlib.Path(out.name)
+    try:
+        with out:
+            out.writelines(lines)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _needs_resweep(record: dict, features: dict, crop_first: bool, prune_mode: str | None) -> bool:
+    """Whether the cached decode is truncated or used an obsolete input view."""
+    if record.get("finish_reason") == "length":
+        return True
+    if not crop_first and prune_mode is None:
+        return False
+    crop_changed = features.get("crop_box") != features.get("legacy_crop_box")
+    return crop_changed or (prune_mode != "aggressive" and features.get("halo_prune", "safe") != "safe")
+
+
 def _load_tier_records(
     tiers_dir: pathlib.Path,
     view_name: str,
     input_path_to_pid: dict[str, str],
+    discard: Callable[[str, dict], bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Load all existing JSONL records for `view_name` (primary + subgroup files)."""
+    """Load a view's tier records, atomically removing invalidated rows before CLI resume."""
     records_by_pid: dict[str, dict[str, Any]] = {}
     candidates = sorted(
         p for p in tiers_dir.glob(f"{view_name}*.jsonl")
         if p.name == f"{view_name}.jsonl" or p.name.startswith(f"{view_name}.")
     )
     for jsonl_path in candidates:
-        for line in jsonl_path.read_text(encoding="utf-8").splitlines():
+        lines = jsonl_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        removed = set()
+        for i, line in enumerate(lines):
             if not line.strip():
                 continue
             try:
@@ -539,7 +566,12 @@ def _load_tier_records(
                 norm_key = str(resolve_host_path(raw_path)).lower() if os.name == "nt" else str(resolve_host_path(raw_path))
                 pid = input_path_to_pid.get(norm_key)
             if pid is not None:
-                records_by_pid[pid] = rec
+                if discard is not None and discard(pid, rec):
+                    removed.add(i)
+                else:
+                    records_by_pid[pid] = rec
+        if removed:
+            _replace_lines(jsonl_path, (line for i, line in enumerate(lines) if i not in removed))
     return records_by_pid
 
 
@@ -583,19 +615,10 @@ def step_b_rust_sweep(
                 fc = feat_cache.get(pid)
                 if fc is None:
                     continue
-                crop_changed = fc.get("crop_box") != fc.get("legacy_crop_box")
-                halo_prune = fc.get("halo_prune", "safe")
                 kept_for_page: dict[str, dict[str, Any]] = {}
                 for vn, _dim, crop_first, prune_mode in ALL_VIEWS:
                     v_rec = rec["views"][vn]
-                    hit_len = v_rec.get("finish_reason") == "length"
-                    if not crop_first and prune_mode is None:
-                        valid = not hit_len
-                    elif prune_mode == "aggressive":
-                        valid = (not hit_len) and (not crop_changed)
-                    else:
-                        valid = (not hit_len) and (not crop_changed) and (halo_prune == "safe")
-                    if valid:
+                    if not _needs_resweep(v_rec, fc, crop_first, prune_mode):
                         kept_for_page[vn] = v_rec
                 if len(kept_for_page) == len(ALL_VIEWS):
                     preloaded_by_id[pid] = rec
@@ -631,6 +654,25 @@ def step_b_rust_sweep(
         if fc and fc.get("crop_path"):
             cp_s = str(fc["crop_path"])
             input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
+
+    if resweep_truncated:
+        for vn, _, crop_first, prune_mode in ALL_VIEWS:
+            # The label and every subgroup JSONL are independent resume sources.
+            # Also handle interrupted tier sweeps that never produced a label.
+            def discard(pid: str, record: dict) -> bool:
+                return pid in feat_cache and (
+                    (pid in partial_seed and vn not in partial_seed[pid])
+                    or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode)
+                )
+            _load_tier_records(tiers_dir, vn, input_path_to_pid, discard)
+
+        if partial_seed:
+            # A subsequent ordinary resume must not revive the obsolete complete
+            # labels if a refreshed decode fails or this sweep is interrupted.
+            _replace_lines(
+                labels_out,
+                (json.dumps(rec) + "\n" for pid, rec in raw_preloaded.items() if pid not in partial_seed),
+            )
 
     all_records: dict[str, dict[str, dict[str, Any]]] = {vn: {} for vn, _, _, _ in ALL_VIEWS}
     for p in pages:
@@ -754,12 +796,9 @@ def step_b_rust_sweep(
                     print(f"[step-b] running {view_name} ({len(group_paths)} pages): {' '.join(cmd)}", flush=True)
                     proc = subprocess.run(cmd, check=False)
                     after = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
-                    missing_after = [
-                        p["id"] for p in todo_pages
-                        if p["id"] not in after
-                        and (str(feat_cache[p["id"]].get("crop_path") or p["path"]) in set(group_paths))
-                    ]
-                    if proc.returncode != 0 and missing_after:
+                    group_ids = {input_path_to_pid[path.lower() if os.name == "nt" else path] for path in group_paths}
+                    missing_after = group_ids.difference(after)
+                    if missing_after:
                         raise RuntimeError(
                             f"falcon-ocr exited with code {proc.returncode} on {view_name} "
                             f"with {len(missing_after)} unrecorded pages"
@@ -776,7 +815,7 @@ def step_b_rust_sweep(
             for p in batch_pages:
                 pid = p["id"]
                 if pid in done_by_pid:
-                    all_records[view_name][pid] = done_by_pid[pid]
+                    all_records[view_name].setdefault(pid, done_by_pid[pid])
 
         # Incrementally append newly completed 7-view page records as each batch finishes.
         appended = 0

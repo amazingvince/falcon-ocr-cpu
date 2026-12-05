@@ -380,3 +380,28 @@ fn merge_gutter_tile_tokens_strips_interior_stops_splices_separators_and_keeps_o
     assert_eq!(merged_len, vec![400, 401, 198, 198, 500, 501]);
     assert!(merged_len.iter().all(|t| !stops.contains(t)));
 }
+
+/// A fast reread whose multi-column rescue fails is still the fast reread:
+/// rung 2 falls back on it and counts its time, instead of losing it.
+#[test]
+fn a_failed_multicol_rescue_keeps_the_fast_reread() {
+    let fast: OcrResult = serde_json::from_value(serde_json::json!({
+        "text": "fast", "token_ids": [11], "finish_reason": "repetition", "width": 64, "height": 64,
+        "input_tokens": 16, "output_tokens": 1, "precision": "w8-body-kv-q8", "backend": "avx2",
+        "mode": "fast", "teacher_forced": false,
+        "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": 0.0,
+                    "decode_ms": 0.0, "total_ms": 7.0, "time_to_first_token_ms": 0.0}
+    }))
+    .unwrap();
+    let path = std::path::PathBuf::from("page.png");
+
+    let kept = routed::rescue_or_keep(fast.clone(), &path, |_| anyhow::bail!("decode the page for tiling"));
+    assert_eq!((kept.text.as_str(), kept.timings.total_ms), ("fast", 7.0));
+    assert_eq!(kept.finish_reason, FinishReason::Repetition);
+
+    let rescued = routed::rescue_or_keep(fast, &path, |mut attempt| {
+        attempt.text = "rescued".to_owned();
+        Ok(attempt)
+    });
+    assert_eq!(rescued.text, "rescued");
+}

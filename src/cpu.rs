@@ -91,45 +91,49 @@ fn cpu_is_online(cpu_dir: &std::path::Path) -> bool {
     std::fs::read_to_string(cpu_dir.join("online")).map_or(true, |s| s.trim() != "0")
 }
 
-/// Scale online physical core count proportionally when cgroup CPU quota or
-/// process affinity exposes fewer logical CPUs (`visible_logical`) than the
-/// host's online logical CPUs (`online_logical`).
-#[cfg(any(target_os = "linux", test))]
-fn scale_physical_for_affinity(online_physical: usize, online_logical: usize, visible_logical: usize) -> usize {
-    let visible = visible_logical.max(1);
-    if online_physical == 0 || online_logical == 0 {
-        return visible;
+/// Logical CPU IDs available to the calling thread.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Option<Vec<usize>> {
+    std::fs::read_to_string("/proc/thread-self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:").map(parse_cpu_list))
+        })
+        .filter(|cpus| !cpus.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/sys/devices/system/cpu/online")
+                .ok()
+                .map(|s| parse_cpu_list(&s))
+        })
+}
+
+/// Count distinct physical cores among the selected online CPUs, capped by the thread budget.
+#[cfg(target_os = "linux")]
+fn count_linux_cores(root: &std::path::Path, cpus: &[usize], budget: usize) -> Option<usize> {
+    let mut cores = std::collections::HashSet::new();
+    for cpu in cpus {
+        let dir = root.join(format!("cpu{cpu}"));
+        if cpu_is_online(&dir) {
+            let topology = dir.join("topology");
+            let read = |file: &str| std::fs::read_to_string(topology.join(file)).ok();
+            if let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) {
+                cores.insert((package.trim().to_owned(), core.trim().to_owned()));
+            }
+        }
     }
-    if visible >= online_logical {
-        return online_physical.min(visible).max(1);
-    }
-    (visible * online_physical).div_ceil(online_logical).clamp(1, visible)
+    (!cores.is_empty()).then(|| cores.len().min(budget))
 }
 
 #[cfg(target_os = "linux")]
-/// Detect physical core count on Linux, skipping offline CPUs and scaling
-/// proportionally under container CPU affinity/cgroup limits.
+/// Count the physical cores visible under the thread's affinity and quota.
 fn detect() -> Option<usize> {
-    let mut cores = std::collections::HashSet::new();
-    let mut online_logical = 0_usize;
-    for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()?.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("cpu") || !name[3..].chars().all(|c| c.is_ascii_digit()) || name.len() == 3 {
-            continue;
-        }
-        let cpu_path = entry.path();
-        if !cpu_is_online(&cpu_path) {
-            continue;
-        }
-        online_logical += 1;
-        let topology = cpu_path.join("topology");
-        let read = |file: &str| std::fs::read_to_string(topology.join(file)).ok();
-        if let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) {
-            cores.insert((package.trim().to_owned(), core.trim().to_owned()));
-        }
-    }
-    (!cores.is_empty()).then(|| scale_physical_for_affinity(cores.len(), online_logical, logical_cpus()))
+    count_linux_cores(
+        std::path::Path::new("/sys/devices/system/cpu"),
+        &allowed_cpus()?,
+        logical_cpus(),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -163,31 +167,20 @@ fn detect_performance() -> Option<usize> {
 }
 
 #[cfg(target_os = "linux")]
-/// Detect performance cores on hybrid Linux CPUs, skipping offline entries and
-/// scaling proportionally under container affinity/cgroup limits.
+/// Count performance cores in the calling thread affinity mask.
 fn detect_performance() -> Option<usize> {
-    let online_list = std::fs::read_to_string("/sys/devices/system/cpu/online")
-        .ok()
-        .map(|list| parse_cpu_list(&list));
-    let online_logical = online_list.as_ref().map_or(0, Vec::len);
+    let allowed = allowed_cpus()?;
     // Intel hybrid CPUs list the P-cores under the core PMU; Arm DynamIQ
     // systems expose a capacity per CPU. Either way, count physical cores
     // among the fastest online CPUs.
     let cpus: Vec<usize> = match std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
         Ok(list) => parse_cpu_list(&list)
             .into_iter()
-            .filter(|&cpu| cpu_is_online(std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{cpu}"))))
+            .filter(|cpu| allowed.contains(cpu))
             .collect(),
         Err(_) => {
-            let candidates: Vec<usize> = online_list
-                .or_else(|| {
-                    std::fs::read_to_string("/sys/devices/system/cpu/present")
-                        .ok()
-                        .map(|list| parse_cpu_list(&list))
-                })
-                .unwrap_or_else(|| (0..logical_cpus() * 2).collect());
             let mut capacities = Vec::new();
-            for cpu in candidates {
+            for cpu in allowed {
                 let cpu_dir = format!("/sys/devices/system/cpu/cpu{cpu}");
                 if !cpu_is_online(std::path::Path::new(&cpu_dir)) {
                     continue;
@@ -210,24 +203,7 @@ fn detect_performance() -> Option<usize> {
                 .collect()
         }
     };
-    let mut cores = std::collections::HashSet::new();
-    for cpu in cpus {
-        let topology = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
-        let read = |file: &str| std::fs::read_to_string(format!("{topology}/{file}")).ok();
-        if let (Some(package), Some(core)) = (read("physical_package_id"), read("core_id")) {
-            cores.insert((package.trim().to_owned(), core.trim().to_owned()));
-        }
-    }
-    if cores.is_empty() {
-        return None;
-    }
-    let visible = logical_cpus();
-    let scaled = if online_logical > 0 && visible < online_logical {
-        (cores.len() * visible).div_ceil(online_logical).max(1)
-    } else {
-        cores.len()
-    };
-    Some(scaled)
+    count_linux_cores(std::path::Path::new("/sys/devices/system/cpu"), &cpus, logical_cpus())
 }
 
 /// CPUs in a sysfs list such as `0-7,16-23`.
@@ -343,20 +319,6 @@ fn memory_info() -> Option<(u64, u64)> {
     (ok != 0 && status.ull_total_phys > 0).then_some((status.ull_total_phys, status.ull_avail_phys))
 }
 
-/// Clamp host `(total, avail)` bytes to an active container cgroup memory limit
-/// when `cg_limit` is finite and strictly below `total`.
-#[cfg(any(target_os = "linux", test))]
-fn apply_cgroup_memory_limit(total: u64, avail: u64, cg_limit: Option<u64>, cg_usage: Option<u64>) -> (u64, u64) {
-    let Some(limit) = cg_limit.filter(|&lim| lim > 0 && lim < total) else {
-        return (total, avail);
-    };
-    let cg_avail = match cg_usage {
-        Some(used) => limit.saturating_sub(used).max(1),
-        None => avail.min(limit),
-    };
-    (limit, avail.min(cg_avail).min(limit))
-}
-
 /// Extract relative cgroup v2 (`0::<subpath>`) and cgroup v1 memory
 /// (`N:memory:<subpath>`) subpaths from `/proc/self/cgroup` content.
 #[cfg(any(target_os = "linux", test))]
@@ -390,49 +352,34 @@ fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-/// Resolve the tightest active cgroup v2 or v1 memory `(limit, usage)` for this
-/// process, checking `/proc/self/cgroup` leaf-to-root subpaths before root
-/// `/sys/fs/cgroup/memory.max`.
-fn detect_cgroup_memory() -> (Option<u64>, Option<u64>) {
-    let (v2_sub, v1_sub) = std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .map_or((None, None), |text| parse_proc_self_cgroup(&text));
-    let v2_root = std::path::Path::new("/sys/fs/cgroup");
-    let mut best_v2: Option<(u64, Option<u64>)> = None;
-    let mut inspect_v2 = |dir: &std::path::Path| {
-        if let Some(lim) = read_cgroup_u64(&dir.join("memory.max"))
-            && best_v2.is_none_or(|(prev, _)| lim < prev)
-        {
-            best_v2 = Some((lim, read_cgroup_u64(&dir.join("memory.current"))));
-        }
+/// Clamp both total and available bytes at every level of the cgroup hierarchy.
+fn clamp_cgroup_memory(
+    mut memory: (u64, u64),
+    root: &std::path::Path,
+    subpath: &str,
+    max_name: &str,
+    usage_name: &str,
+) -> (u64, u64) {
+    let leaf = std::path::Path::new(subpath);
+    // Namespace-relative paths may start with "..". Only the mounted root
+    // can be inspected in that case.
+    let leaf = if leaf
+        .components()
+        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        leaf
+    } else {
+        std::path::Path::new("")
     };
-    if let Some(sub) = v2_sub.as_deref().filter(|s| !s.is_empty()) {
-        let mut rel = std::path::Path::new(sub);
-        loop {
-            inspect_v2(&v2_root.join(rel));
-            let Some(parent) = rel.parent() else { break };
-            if parent.as_os_str().is_empty() {
-                break;
-            }
-            rel = parent;
+    for level in leaf.ancestors() {
+        let dir = root.join(level);
+        if let Some(limit) = read_cgroup_u64(&dir.join(max_name)) {
+            let used = read_cgroup_u64(&dir.join(usage_name)).unwrap_or(0);
+            memory.0 = memory.0.min(limit);
+            memory.1 = memory.1.min(limit.saturating_sub(used));
         }
     }
-    inspect_v2(v2_root);
-    if let Some((lim, usage)) = best_v2 {
-        return (Some(lim), usage);
-    }
-
-    let v1_root = std::path::Path::new("/sys/fs/cgroup/memory");
-    if let Some(sub) = v1_sub.as_deref().filter(|s| !s.is_empty()) {
-        let dir = v1_root.join(sub);
-        if let Some(lim) = read_cgroup_u64(&dir.join("memory.limit_in_bytes")) {
-            return (Some(lim), read_cgroup_u64(&dir.join("memory.usage_in_bytes")));
-        }
-    }
-    (
-        read_cgroup_u64(&v1_root.join("memory.limit_in_bytes")),
-        read_cgroup_u64(&v1_root.join("memory.usage_in_bytes")),
-    )
+    memory
 }
 
 #[cfg(target_os = "linux")]
@@ -457,9 +404,24 @@ fn memory_info() -> Option<(u64, u64)> {
     }
     let total = total_kb?.checked_mul(1024)?;
     let avail = avail_kb.or(free_kb)?.checked_mul(1024)?.min(total);
-    let (cg_limit, cg_usage) = detect_cgroup_memory();
-    let (total, avail) = apply_cgroup_memory_limit(total, avail, cg_limit, cg_usage);
-    (total > 0).then_some((total, avail))
+    let (v2, v1) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .map_or((None, None), |s| parse_proc_self_cgroup(&s));
+    let root = std::path::Path::new("/sys/fs/cgroup");
+    let memory = clamp_cgroup_memory(
+        (total, avail),
+        root,
+        v2.as_deref().unwrap_or(""),
+        "memory.max",
+        "memory.current",
+    );
+    Some(clamp_cgroup_memory(
+        memory,
+        &root.join("memory"),
+        v1.as_deref().unwrap_or(""),
+        "memory.limit_in_bytes",
+        "memory.usage_in_bytes",
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -578,33 +540,38 @@ mod tests {
     fn memory_detection_reports_sane_bounds() {
         if let (Some(total), Some(avail)) = (super::total_memory_bytes(), super::available_memory_bytes()) {
             assert!(total >= 64 * 1024 * 1024, "total={total}");
-            assert!(avail > 0 && avail <= total, "avail={avail} total={total}");
+            assert!(avail <= total, "avail={avail} total={total}");
         }
-        // Container cgroup clamp logic works across unlimited, active, and full limits.
-        let gib = 1024 * 1024 * 1024;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tighter_ancestor_headroom_and_cpu_affinity() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("child")).unwrap();
+        fs::write(root.join("memory.max"), "8192").unwrap();
+        fs::write(root.join("memory.current"), "7936").unwrap();
+        fs::write(root.join("child/memory.max"), "4096").unwrap();
+        fs::write(root.join("child/memory.current"), "512").unwrap();
         assert_eq!(
-            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, None, None),
-            (64 * gib, 48 * gib)
+            super::clamp_cgroup_memory((65536, 49152), root, "child", "memory.max", "memory.current"),
+            (4096, 256)
         );
-        assert_eq!(
-            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, Some(u64::MAX), Some(gib)),
-            (64 * gib, 48 * gib)
-        );
-        assert_eq!(
-            super::apply_cgroup_memory_limit(64 * gib, 48 * gib, Some(8 * gib), Some(3 * gib)),
-            (8 * gib, 5 * gib)
-        );
+        for n in 0..8 {
+            let dir = root.join(format!("cpu{n}/topology"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("physical_package_id"), "0").unwrap();
+            fs::write(dir.join("core_id"), (n % 4).to_string()).unwrap();
+        }
+        assert_eq!(super::count_linux_cores(root, &[0, 1, 2, 3], 4), Some(4));
+        assert_eq!(super::count_linux_cores(root, &[0, 1, 4, 5], 4), Some(2));
+        assert_eq!(super::count_linux_cores(root, &[0, 1, 2, 3], 2), Some(2));
     }
 
     #[test]
-    fn affinity_scaling_and_proc_self_cgroup_parsing_preserve_container_topology() {
-        // 32C/64T 2-way SMT host with an 8-vCPU container keeps SMT (`4 < 8`).
-        assert_eq!(super::scale_physical_for_affinity(32, 64, 8), 4);
-        assert_eq!(super::scale_physical_for_affinity(32, 64, 1), 1);
-        assert_eq!(super::scale_physical_for_affinity(32, 64, 64), 32);
-        // Non-SMT host (`32 == 32`) keeps `physical == visible_logical` (`8 == 8`).
-        assert_eq!(super::scale_physical_for_affinity(32, 32, 8), 8);
-
+    fn parses_v1_and_v2_cgroup_membership() {
         let v2 = "0::/user.slice/user-1000.slice/session-2.scope\n";
         assert_eq!(
             super::parse_proc_self_cgroup(v2),
