@@ -185,7 +185,9 @@ pub(crate) enum Command {
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
         /// Skip inputs that already have a successful record in the --output
-        /// file (a page whose record was cut short by a crash runs again).
+        /// file (a page whose record was cut short by a crash runs again),
+        /// and take over the finished pages that an interrupted --escalate
+        /// run saved in FILE.held instead of reading them again.
         #[arg(long, requires = "output")]
         resume: bool,
         /// Record a page that fails as {"path", "page", "error"} (with --text

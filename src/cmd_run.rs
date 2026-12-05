@@ -386,6 +386,35 @@ pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize)
     })
 }
 
+/// Put the first attempts an earlier run held back (`held`, by input path)
+/// into the `slots` of their pages, as that run left them: queued for
+/// escalation again (`pending_esc`) where `needs_escalation` says so, else
+/// ready to write. Returns how many pages were taken over, and how many of
+/// them are queued.
+pub(crate) fn take_over_held(
+    held: &mut std::collections::HashMap<String, OcrResult>,
+    todo: &[(usize, &PathBuf)],
+    slots: &mut [Option<PageSlot>],
+    pending_esc: &mut Vec<usize>,
+    needs_escalation: impl Fn(&OcrResult) -> bool,
+) -> (usize, usize) {
+    let (mut resumed, mut queued) = (0, 0);
+    for (index, (_, path)) in todo.iter().enumerate() {
+        let Some(result) = held.remove(path.to_string_lossy().as_ref()) else {
+            continue;
+        };
+        resumed += 1;
+        slots[index] = Some(if needs_escalation(&result) {
+            queued += 1;
+            pending_esc.push(index);
+            PageSlot::NeedsEscalation(result)
+        } else {
+            PageSlot::Ready(result)
+        });
+    }
+    (resumed, queued)
+}
+
 impl RunJob {
     /// Recognize the inputs that still need it, writing each page as soon
     /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
@@ -426,7 +455,6 @@ impl RunJob {
             .enumerate()
             .filter(|(_, path)| done.is_none_or(|done| !done.contains(path.to_string_lossy().as_ref())))
             .collect();
-        let paths: Vec<&PathBuf> = todo.iter().map(|&(_, path)| path).collect();
         let mut summary = Summary {
             skipped: self.inputs.len() - todo.len(),
             ..Summary::default()
@@ -438,13 +466,50 @@ impl RunJob {
         let mut slots: Vec<Option<PageSlot>> = (0..todo.len()).map(|_| None).collect();
         let mut next_emit = 0_usize;
         let mut pending_esc: Vec<usize> = Vec::new();
+        // A page queued for escalation has no final record until the run's
+        // end, and records are written in input order, so it and every page
+        // that finishes behind it are saved beside the output as they finish
+        // (`book::Held`). A resumed run takes them over instead of reading
+        // their pages again, so a run that is killed loses none of them.
+        let mut held = self
+            .output
+            .as_deref()
+            .filter(|path| path.is_file())
+            .map(book::Held::open);
+        if self.resume
+            && let Some(held) = &held
+        {
+            // A record names its input by its path, which is UTF-8 with --output.
+            let needed: std::collections::HashSet<&str> = todo.iter().filter_map(|(_, input)| input.to_str()).collect();
+            let mut taken = held.take(&this, |path| needed.contains(path));
+            let (resumed, queued) = take_over_held(&mut taken.results, &todo, &mut slots, &mut pending_esc, |result| {
+                escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result))
+            });
+            if resumed > 0 {
+                note!(
+                    "{}: took over {resumed} finished page(s) an earlier run held back ({queued} queued for escalation)",
+                    held.path().display()
+                );
+            }
+            if taken.unused > 0 {
+                note!(
+                    "warning: {}: {} held page(s) ran otherwise than this run or cannot be read; they run again",
+                    held.path().display(),
+                    taken.unused
+                );
+            }
+        }
+        // The pages still to read, as indices into `todo` (and `slots`).
+        let remaining: Vec<usize> = (0..todo.len()).filter(|&index| slots[index].is_none()).collect();
+        let paths: Vec<&PathBuf> = remaining.iter().map(|&index| todo[index].1).collect();
         // The output could not be written: nothing more is written to it.
         let mut write_failed = false;
         let run_result = {
             let on_page = |index: usize, result: Result<OcrResult>| {
-                let Some(&(page, path)) = todo.get(index) else {
+                let Some(&index) = remaining.get(index) else {
                     return ControlFlow::Continue(());
                 };
+                let (page, path) = todo[index];
                 match result {
                     Ok(result) => {
                         print_tuning(&result);
@@ -469,6 +534,9 @@ impl RunJob {
                                     result.output_tokens
                                 );
                             }
+                            if let Some(held) = &mut held {
+                                held.hold(path, page, &result, Some(options));
+                            }
                             if let Some(slot) = slots.get_mut(index) {
                                 *slot = Some(PageSlot::NeedsEscalation(result));
                             }
@@ -491,6 +559,12 @@ impl RunJob {
                             write_failed = true;
                             failure = Some(error.context("write the output"));
                             return ControlFlow::Break(());
+                        }
+                        // Still behind a page queued for escalation: save it.
+                        if let Some(held) = &mut held
+                            && let Some(Some(PageSlot::Ready(result))) = slots.get(index)
+                        {
+                            held.hold(path, page, result, Some(options));
                         }
                         ControlFlow::Continue(())
                     }
@@ -533,6 +607,8 @@ impl RunJob {
                 }
             };
             match (&self.adaptive, &self.pipeline) {
+                // Every page was taken over from the held file.
+                _ if paths.is_empty() => Ok(()),
                 (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
                 (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
                 (None, None) => runner.recognize_files_streaming(&paths, options, on_page),
@@ -599,8 +675,20 @@ impl RunJob {
             failure.get_or_insert(error.context("write the output"));
         }
         let buffered = count_buffered_pass1(&slots, next_emit);
-        if buffered > 0 {
-            note!("note: {buffered} completed pass-1 page(s) were not written: the output failed");
+        match held {
+            // Every held page has its record: the held file has done its job.
+            Some(held) if buffered == 0 && !write_failed => {
+                let written = existing.as_ref().map(|existing| &existing.done);
+                let inputs: std::collections::HashSet<&str> =
+                    self.inputs.iter().filter_map(|input| input.to_str()).collect();
+                held.finish(|path| written.is_some_and(|written| written.contains(path)) || inputs.contains(path));
+            }
+            Some(held) if buffered > 0 && held.saving() => note!(
+                "note: {buffered} finished page(s) are not in the output; {} keeps them for --resume",
+                held.path().display()
+            ),
+            _ if buffered > 0 => note!("note: {buffered} finished page(s) were not written to the output"),
+            _ => {}
         }
         summary.seconds = started.elapsed().as_secs_f64();
         summary.not_run = todo.len().saturating_sub(summary.done + summary.failed + buffered);

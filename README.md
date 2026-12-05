@@ -176,6 +176,11 @@ target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pa
   (`fast` first, then `near-exact` only if needed, auto-batched under
   `--adaptive`). Resuming without it over escalated records warns; those
   completed pages stay skipped.
+- Records are written in input order, so a page queued for escalation holds
+  back the pages that finish after it until it has been reread. Those pages
+  are saved in `book.jsonl.held` as they finish: an interrupted run loses
+  none of them, `--resume` takes them over instead of reading them again,
+  and the file is removed once their records are in the output.
 
 Record format and resume matching:
 [long runs](docs/ARCHITECTURE.md#long-runs).

@@ -13,7 +13,7 @@ use falcon_ocr::{
 
 use crate::{
     Cli, Command, apply_mode_defaults,
-    cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings},
+    cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings, take_over_held},
     compute_split_exact,
     deferred_escalate::deferred_escalation,
     runner_config,
@@ -448,4 +448,70 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     let (one, two) = (out_str.find("p1.png").unwrap(), out_str.find("p2.png").unwrap());
     assert!(one < two && !out_str.contains("p3.png"), "{out_str}");
     assert_eq!(count_buffered_pass1(&slots, next_emit), 0);
+}
+
+#[test]
+fn held_pages_of_a_killed_run_are_taken_over_in_place() {
+    let dummy_result = |text: &str, reason: &str| -> OcrResult {
+        serde_json::from_value(serde_json::json!({
+            "text": text, "token_ids": [11], "finish_reason": reason, "width": 64, "height": 64,
+            "input_tokens": 16, "output_tokens": 1, "precision": "w4-body-kv-q4r", "backend": "avx2",
+            "mode": "w4", "teacher_forced": false,
+            "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": 0.0,
+                        "decode_ms": 0.0, "total_ms": 1.0, "time_to_first_token_ms": 0.0}
+        }))
+        .unwrap()
+    };
+    let paths: Vec<PathBuf> = (0..5).map(|i| PathBuf::from(format!("p{i}.png"))).collect();
+    let todo: Vec<(usize, &PathBuf)> = paths.iter().enumerate().collect();
+    // The killed run had written nothing of these: Page 1 looped and was
+    // queued, Pages 2 and 3 finished behind it, Pages 0 and 4 never finished.
+    // A held page that is not among this run's pages is left alone.
+    let mut held: std::collections::HashMap<String, OcrResult> = [
+        ("p1.png", dummy_result("one", "repetition")),
+        ("p2.png", dummy_result("two", "eos")),
+        ("p3.png", dummy_result("three", "eos")),
+        ("other.png", dummy_result("other", "eos")),
+    ]
+    .into_iter()
+    .map(|(path, result)| (path.to_owned(), result))
+    .collect();
+    let mut slots: Vec<Option<PageSlot>> = (0..todo.len()).map(|_| None).collect();
+    let mut pending_esc = Vec::new();
+    let taken = take_over_held(&mut held, &todo, &mut slots, &mut pending_esc, |result| {
+        result.finish_reason == falcon_ocr::FinishReason::Repetition
+    });
+    assert_eq!(taken, (3, 1));
+    assert_eq!(pending_esc, [1]);
+    assert_eq!(held.keys().collect::<Vec<_>>(), ["other.png"]);
+    assert!(matches!(slots[1], Some(PageSlot::NeedsEscalation(_))));
+    assert!(matches!(slots[2], Some(PageSlot::Ready(_))) && matches!(slots[3], Some(PageSlot::Ready(_))));
+    // Only the pages nothing was held for are read again.
+    let remaining: Vec<usize> = (0..todo.len()).filter(|&index| slots[index].is_none()).collect();
+    assert_eq!(remaining, [0, 4]);
+
+    // Page 0 is read: it is written, and the held pages stay behind Page 1
+    // until it is reread, then follow in input order up to the unread Page 4.
+    let mut next_emit = 0_usize;
+    let mut summary = Summary::default();
+    let mut out_buf = Vec::new();
+    {
+        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        let mut flush = |slots: &mut [Option<PageSlot>], next_emit: &mut usize, summary: &mut Summary| {
+            flush_leading_slots(slots, next_emit, &todo, &mut sink, summary, Instant::now(), false, true).unwrap();
+        };
+        slots[0] = Some(PageSlot::Ready(dummy_result("zero", "eos")));
+        flush(&mut slots, &mut next_emit, &mut summary);
+        assert_eq!((next_emit, count_buffered_pass1(&slots, next_emit)), (1, 3));
+        slots[1] = Some(PageSlot::Ready(dummy_result("one escalated", "eos")));
+        flush(&mut slots, &mut next_emit, &mut summary);
+    }
+    assert_eq!((next_emit, summary.done), (4, 4));
+    let out_str = String::from_utf8(out_buf).unwrap();
+    let at = |path: &str| out_str.find(path).unwrap();
+    assert!(at("p0.png") < at("p1.png") && at("p1.png") < at("p2.png") && at("p2.png") < at("p3.png"));
+    assert!(
+        out_str.contains("one escalated") && !out_str.contains("p4.png"),
+        "{out_str}"
+    );
 }

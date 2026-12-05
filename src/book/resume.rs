@@ -341,7 +341,7 @@ impl Run {
     }
 
     /// Whether a record that ran as `self` could have come from `run`.
-    fn matches(&self, run: &Run) -> bool {
+    pub(super) fn matches(&self, run: &Run) -> bool {
         let weights_match = match (&self.weights_sha256, &run.weights_sha256) {
             (Some(a), Some(b)) => a == b,
             (None, Some(b)) => b == crate::config::WEIGHTS_SHA256,
@@ -617,6 +617,14 @@ impl Existing {
         *self.runs.entry(run).or_default() += 1;
         true
     }
+}
+
+/// How the page of `record` ran, as [`scan_output`] reads a successful
+/// record; `None` for anything else.
+pub(super) fn record_run(record: &Map<String, Value>) -> Option<Run> {
+    let mut existing = Existing::default();
+    existing.add(record);
+    existing.runs.into_keys().next()
 }
 
 /// Read an output file's text: every successful record (a line with `path`
