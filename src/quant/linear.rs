@@ -173,6 +173,29 @@ pub struct QuantLinear {
     cached_i16_panels: std::sync::OnceLock<Box<crate::kernels::panel_i16::Panels>>,
 }
 
+/// Rejects W4G32 `(scale, zero)` words that cannot dequantize to finite weights.
+///
+/// A weight is `code * scale + zero` with `code` in `0..=15`. With a
+/// nonnegative scale the extremes are code 0 (`zero`) and code 15, so beyond
+/// the two values themselves the largest product and sum must be finite too:
+/// a finite but huge scale would otherwise load and only fail later, as a
+/// panic in the INT16 panel pack (`panel_i16::pack_u4g32`) or as infinite
+/// logits at decode. Both the plain and the fused form are checked because
+/// the kernels use either (`mul_add` in the panel pack, multiply then add in
+/// some dot kernels).
+fn check_u4g32_sz(sz: &[u32]) -> anyhow::Result<()> {
+    for &word in sz {
+        let (s, z) = unpack_bf16_sz(word);
+        ensure!(s.is_finite() && s >= 0.0 && z.is_finite(), "nonfinite W4G32 scale/zero");
+        let top = 15.0 * s;
+        ensure!(
+            top.is_finite() && (top + z).is_finite() && 15.0_f32.mul_add(s, z).is_finite(),
+            "W4G32 scale/zero overflow: code 15 dequantizes to a nonfinite weight"
+        );
+    }
+    Ok(())
+}
+
 impl QuantLinear {
     /// 8-bit codes; see [`QuantLinear::quantize_bits`].
     pub fn quantize(weights: &[f32], out_dim: usize, in_dim: usize, group_size: usize) -> Result<Self, &'static str> {
@@ -544,10 +567,7 @@ impl QuantLinear {
             out_dim.checked_mul(in_dim / 32) == Some(sz.len()),
             "W4G32 scales/zeros shape mismatch"
         );
-        for &word in &sz {
-            let (s, z) = unpack_bf16_sz(word);
-            ensure!(s.is_finite() && s >= 0.0 && z.is_finite(), "nonfinite W4G32 scale/zero");
-        }
+        check_u4g32_sz(&sz)?;
         Ok(Self {
             out_dim,
             in_dim,
@@ -698,10 +718,7 @@ impl QuantLinear {
             .ok_or_else(|| anyhow::anyhow!("mapped W4G32 sz shape overflow"))?;
         let packed = crate::buf::Buf::mapped(map, packed, packed_len)?;
         let sz = crate::buf::Buf::mapped(map, sz, sz_len)?;
-        for &word in &sz[..] {
-            let (s, z) = unpack_bf16_sz(word);
-            ensure!(s.is_finite() && s >= 0.0 && z.is_finite(), "nonfinite W4G32 scale/zero");
-        }
+        check_u4g32_sz(&sz[..])?;
         Ok(Self {
             out_dim,
             in_dim,

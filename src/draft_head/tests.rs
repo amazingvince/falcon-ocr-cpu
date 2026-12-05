@@ -1164,6 +1164,35 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
     assert_eq!((trees[0].drafted(), trees[1].drafted()), (0, 0));
     assert_eq!((pb_states[0].failures, pb_states[0].skip), (0, 0));
     assert_eq!((pb_states[1].failures, pb_states[1].skip), (0, 0));
+
+    // When a page receives a usable depth-1 draft (`0.5 >= 0.45`) and Phase B
+    // runs out of global budget before expanding depth 2 (`global_budget = 2`
+    // across two pages with `caps = [2, 2]`), `budget_starved` must NOT suppress
+    // resetting a prior failure streak.
+    pb_states[0].options.confidence = 0.45;
+    pb_states[1].options.confidence = 0.45;
+    pb_states[0].failures = 1;
+    pb_states[1].failures = 1;
+    pb_states[0].skip = 0;
+    pb_states[1].skip = 0;
+    uniform_head
+        .draft_roots_batch(&pb_states, &mut work, Simd::Auto)
+        .unwrap();
+    uniform_head
+        .draft_trees_global_batch(
+            &mut pb_states,
+            &mut work,
+            &[2, 2],
+            &[2, 2],
+            2,
+            &|_, dst: &mut [f32; DIM]| dst.copy_from_slice(&emb),
+            &mut trees,
+            Simd::Auto,
+        )
+        .unwrap();
+    assert_eq!((trees[0].drafted(), trees[1].drafted()), (1, 1));
+    assert_eq!((pb_states[0].failures, pb_states[0].skip), (0, 0));
+    assert_eq!((pb_states[1].failures, pb_states[1].skip), (0, 0));
 }
 
 #[test]

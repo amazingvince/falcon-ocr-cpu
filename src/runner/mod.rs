@@ -325,7 +325,7 @@ impl Runner {
         mut config: RunnerConfig,
         shared_draft_head: Option<Arc<crate::draft_head::DraftHead>>,
     ) -> Result<Self> {
-        config.tuning.apply_qat_overlay(model.qat_overlay)?;
+        config.tuning.apply_qat_overlay(model.qat_overlay, model.profile().kv)?;
         config.validate()?;
         config
             .tuning

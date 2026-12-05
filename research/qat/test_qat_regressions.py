@@ -180,6 +180,9 @@ class QatRegressions(unittest.TestCase):
             with safe_open(str(overlay), framework="pt") as src:
                 self.assertEqual(src.metadata()["w8_matrices"], "layers.0.attention.wo")
                 self.assertEqual(src.metadata()["kv_q8_layers"], "0")
+                # No digest was given, so none is recorded: the Rust loader
+                # then refuses the overlay on a verified load.
+                self.assertNotIn("source_sha256", src.metadata())
                 self.assertIn("layers.0.attention.wo.w8_codes", src.keys())
                 self.assertNotIn("layers.0.attention.wo.qweight", src.keys())
                 packed = src.get_tensor("layers.0.attention.wqkv.qweight").view(64, 2, 16)

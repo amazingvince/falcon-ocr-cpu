@@ -128,7 +128,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             files.tokenizer = FileStatus::of(tokenizer_dir.join("tokenizer.json"));
             let (facts, overlay_error) = ModelFacts::from_plan_with_overlay_error(&weights)?;
             let mut config = config.clone();
-            config.tuning.apply_qat_overlay(facts.qat_overlay)?;
+            config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
             plan = Some(Resolved::new(&host, &config, &facts, &tokenizer_dir));
             if load {

@@ -739,3 +739,147 @@ fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
         assert_eq!(&h[4 * d..5 * d], &expected_proj[d..2 * d]);
     }
 }
+
+/// W4 checkpoint loading rounds `tok_embeddings.weight` and `output.weight` to
+/// BF16 precision (matching zero-copy BF16 `write_packed` + `load_packed`), and
+/// `memory_report` reports exact BF16 scan bytes when `output.bf16` is set.
+#[test]
+fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
+    use super::EmbeddingWeight;
+
+    let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    c.n_layers = 1;
+    c.vocab_size = 64;
+    c.dim = 64;
+    c.n_heads = 2;
+    c.n_kv_heads = 1;
+    c.head_dim = 32;
+    c.ffn_dim = 128;
+
+    let n = c.vocab_size * c.dim;
+    let raw_emb: Vec<f32> = (0..n)
+        .map(|i| match i {
+            0 => -0.0,
+            1 => f32::from_bits(0x3F80_8000),
+            2 => f32::from_bits(0x3F80_8001),
+            _ => f32::from_bits(0x3E80_0000 + ((i as u32 * 7919 + 0x1234) & 0x0007_FFFF)),
+        })
+        .collect();
+    let raw_out: Vec<f32> = (0..n)
+        .map(|i| f32::from_bits(0xBF00_0000 + ((i as u32 * 6151 + 0x5678) & 0x0007_FFFF)))
+        .collect();
+
+    let mut words = Vec::with_capacity(2 * n);
+    words.extend(raw_emb.iter().map(|x| x.to_bits()));
+    words.extend(raw_out.iter().map(|x| x.to_bits()));
+
+    let q4 = |out: usize, inp: usize| {
+        let vals = values(out * inp, 17);
+        weight(Some(QuantLinear::quantize_w4g32_asym(&vals, out, inp).unwrap()))
+    };
+    let make_layer = || Layer {
+        qkv: q4(c.query_dim() + 2 * c.kv_dim(), c.dim),
+        wo: q4(c.dim, c.query_dim()),
+        w13: q4(2 * c.ffn_dim, c.dim),
+        w2: q4(c.dim, c.ffn_dim),
+        sinks: weight(None),
+    };
+    let layer = make_layer();
+    let body_bytes = layer.qkv.quantized.as_ref().unwrap().payload_bytes()
+        + layer.wo.quantized.as_ref().unwrap().payload_bytes()
+        + layer.w13.quantized.as_ref().unwrap().payload_bytes()
+        + layer.w2.quantized.as_ref().unwrap().payload_bytes();
+
+    let mut direct = super::Model {
+        config: c.clone(),
+        map: super::Store::Owned(words),
+        embedding: EmbeddingWeight::Dense(Weight {
+            range: 0..n * 4,
+            quantized: None,
+            bf16: false,
+        }),
+        projector: weight(None),
+        norm: weight(None),
+        output: Weight {
+            range: n * 4..2 * n * 4,
+            quantized: None,
+            bf16: false,
+        },
+        golden: weight(None),
+        temporal: vec![[1.0, 0.0]; 8],
+        layers: vec![layer],
+        packed: std::sync::OnceLock::new(),
+        screened: std::sync::OnceLock::new(),
+        profile: crate::quant::Profile::W4_BODY_KV_Q4R,
+        quantize_ms: 0.0,
+        qat_overlay: None,
+        overlay_sha256: None,
+        source: super::WeightsSource::Checkpoint {
+            dir: std::path::PathBuf::new(),
+            overlay: None,
+            rtn: false,
+        },
+        weights_sha256: String::new(),
+        unverified_weights: false,
+    };
+    let EmbeddingWeight::Dense(emb_w) = &direct.embedding else {
+        unreachable!()
+    };
+    assert_ne!(
+        bits(direct.w(emb_w))[2],
+        super::load::round_bf16_bits(raw_emb[2].to_bits())
+    );
+    direct.round_w4_embedding_and_head_to_bf16();
+
+    let pack_and_widen = |src: &[f32]| -> Vec<f32> {
+        src.iter()
+            .map(|&x| {
+                let bf16 = (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16;
+                f32::from_bits((bf16 as u32) << 16)
+            })
+            .collect()
+    };
+    let EmbeddingWeight::Dense(emb_w) = &direct.embedding else {
+        unreachable!()
+    };
+    assert_eq!(bits(direct.w(emb_w)), bits(&pack_and_widen(&raw_emb)));
+    assert_eq!(bits(direct.w(&direct.output)), bits(&pack_and_widen(&raw_out)));
+
+    let bf16_disk_words = vec![0u32; n];
+    let packed_sim = super::Model {
+        config: c.clone(),
+        map: super::Store::Owned(bf16_disk_words),
+        embedding: EmbeddingWeight::Dense(Weight {
+            range: 0..n * 2,
+            quantized: None,
+            bf16: true,
+        }),
+        projector: weight(None),
+        norm: weight(None),
+        output: Weight {
+            range: n * 2..n * 4,
+            quantized: None,
+            bf16: true,
+        },
+        golden: weight(None),
+        temporal: vec![[1.0, 0.0]; 8],
+        layers: vec![make_layer()],
+        packed: std::sync::OnceLock::new(),
+        screened: std::sync::OnceLock::new(),
+        profile: crate::quant::Profile::W4_BODY_KV_Q4R,
+        quantize_ms: 0.0,
+        qat_overlay: None,
+        overlay_sha256: None,
+        source: super::WeightsSource::Packed {
+            path: std::path::PathBuf::new(),
+        },
+        weights_sha256: String::new(),
+        unverified_weights: false,
+    };
+    let rep_direct = direct.memory_report();
+    let rep_packed = packed_sim.memory_report();
+    assert_eq!(rep_packed.source_mapping_bytes, n * 4);
+    assert_eq!(rep_packed.quantized_weight_payload_bytes, body_bytes);
+    assert_eq!(rep_packed.logical_decode_weight_scan_bytes, body_bytes + n * 2);
+    assert_eq!(rep_direct.logical_decode_weight_scan_bytes, body_bytes + n * 4);
+}

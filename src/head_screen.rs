@@ -9,8 +9,10 @@
 //! candidate rows are recomputed with the reference dot kernel if several remain, so the chosen
 //! token, including torch's first-index tie break, equals the argmax over the
 //! complete FP32 logits. Anything outside the proof's assumptions (nonfinite
-//! or huge activations, too many candidates, no AVX2/FMA) returns `None` and
-//! the caller evaluates the full FP32 head, reproducing its exact behaviour.
+//! or huge activations, too many candidates) falls back, and so does a run
+//! without a vector backend (no AVX2/FMA or NEON, or the scalar backend),
+//! where the screen is exact but slower than the head it replaces: the caller
+//! then evaluates the full FP32 head, reproducing its exact behaviour.
 //!
 //! Bound terms, for one row with groups `g`, scales `s_g`, `n_g = ||x_g||_1`:
 //! * quantization: `|w - c*s| <= s/2 * (1 + 2^-20)`, verified in f64 at build;
@@ -135,6 +137,21 @@ enum ScreenIsa {
 }
 
 impl ScreenIsa {
+    /// Whether screening with this backend beats evaluating the full FP32 head.
+    ///
+    /// Only the vector backends do. The portable screen is exact too, but each
+    /// of its `vocab * dim` products is an `f32::mul_add`, which without a
+    /// compile-time FMA target is a libm call (and software arithmetic on a
+    /// CPU without FMA), while the full head's scalar reference dot is a plain
+    /// multiply and add. Measured on an FMA host for a 65536 x 768 head on one
+    /// thread: 180 ms per token for the portable screen against 66 ms for the
+    /// scalar FP32 head. [`ScreenedHead::select`] and
+    /// [`ScreenedHead::select_rows`] therefore report `Fallback` for it, as
+    /// they did before the screen had a portable backend.
+    fn beats_full_head(self) -> bool {
+        !matches!(self, Self::Portable)
+    }
+
     fn for_simd(simd: crate::kernels::Simd) -> Self {
         #[cfg(target_arch = "x86_64")]
         {
@@ -296,6 +313,9 @@ impl ScreenedHead {
     ///
     /// `weights` is the authoritative `[vocab][dim]` head and `dot` the exact
     /// reference kernel used for full-head logits (`kernels::dot_kernel`).
+    /// Without a vector backend for `simd` (no AVX2/FMA or NEON, or
+    /// `Simd::Scalar`) this returns `Fallback` without screening: the full
+    /// FP32 head is the faster exact path there ([`ScreenIsa::beats_full_head`]).
     pub(crate) fn select(
         &self,
         x: &[f32],
@@ -329,13 +349,32 @@ impl ScreenedHead {
         scratch: &mut HeadScratch,
         probe_margin: bool,
     ) -> Screened {
+        let isa = ScreenIsa::for_simd(simd);
+        if !isa.beats_full_head() {
+            assert_eq!(x.len(), self.dim, "screened head input width");
+            assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
+            return Screened::Fallback { candidates: 0 };
+        }
+        self.select_isa(x, weights, isa, dot, scratch, probe_margin)
+    }
+
+    /// [`ScreenedHead::select`] on a given backend, whatever its speed: the
+    /// screen itself, which the tests also run on the portable backend.
+    fn select_isa(
+        &self,
+        x: &[f32],
+        weights: HeadWeights<'_>,
+        isa: ScreenIsa,
+        dot: Dot,
+        scratch: &mut HeadScratch,
+        probe_margin: bool,
+    ) -> Screened {
         assert_eq!(x.len(), self.dim, "screened head input width");
         assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
         let fallback = Screened::Fallback { candidates: 0 };
         if !self.prepare(x, scratch) {
             return fallback;
         }
-        let isa = ScreenIsa::for_simd(simd);
         let norms = &scratch.norms;
         let (dim, groups, kappa, vocab) = (self.dim, self.groups, self.kappa, self.vocab);
         let upper_all = crate::team::SharedMut::new(&mut scratch.upper);
@@ -566,7 +605,8 @@ impl ScreenedHead {
     /// [`ScreenedHead::select`] for `rows` inputs (`xs` is `rows x dim`),
     /// reading each screen row once for all of them; `out[r]` is exactly what
     /// `select` returns for input `r` (the token is the exact argmax,
-    /// whatever the screen's evaluation order).
+    /// whatever the screen's evaluation order). Like `select`, every row is a
+    /// `Fallback` when `simd` has no vector backend.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_rows(
@@ -613,6 +653,30 @@ impl ScreenedHead {
         scratch: &mut [HeadScratch],
         out: &mut [Screened],
     ) {
+        let isa = ScreenIsa::for_simd(simd);
+        if !isa.beats_full_head() {
+            assert!(rows <= MAX_ROWS && rows <= out.len());
+            assert_eq!(xs.len(), rows * self.dim, "screened head input shape");
+            assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
+            out[..rows].fill(Screened::Fallback { candidates: 0 });
+            return;
+        }
+        self.select_rows_isa(xs, rows, probe_mask, weights, isa, dot, scratch, out);
+    }
+
+    /// [`ScreenedHead::select_rows_probed`] on a given backend, whatever its speed.
+    #[allow(clippy::too_many_arguments)]
+    fn select_rows_isa(
+        &self,
+        xs: &[f32],
+        rows: usize,
+        probe_mask: u16,
+        weights: HeadWeights<'_>,
+        isa: ScreenIsa,
+        dot: Dot,
+        scratch: &mut [HeadScratch],
+        out: &mut [Screened],
+    ) {
         let dim = self.dim;
         assert!(rows <= MAX_ROWS && rows <= scratch.len() && rows <= out.len());
         assert_eq!(xs.len(), rows * dim, "screened head input shape");
@@ -629,7 +693,6 @@ impl ScreenedHead {
         if n == 0 {
             return;
         }
-        let isa = ScreenIsa::for_simd(simd);
         let (groups, kappa, vocab) = (self.groups, self.kappa, self.vocab);
         let uppers: [crate::team::SharedMut<f32>; MAX_ROWS] = std::array::from_fn(|i| {
             if i < n {
@@ -1388,7 +1451,14 @@ mod tests {
                     }
                 }
                 let expected = full_argmax(&x, &head, dim, dot);
-                match screened.select(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
+                match screened.select_isa(
+                    &x,
+                    HeadWeights::F32(&head),
+                    ScreenIsa::for_simd(simd),
+                    dot,
+                    &mut scratch,
+                    false,
+                ) {
                     Screened::Token {
                         token,
                         candidates,
@@ -1427,15 +1497,26 @@ mod tests {
                 }
                 let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
                 let mut joint = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-                screened.select_rows(&xs, rows, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
+                let isa = ScreenIsa::for_simd(simd);
+                screened.select_rows_isa(
+                    &xs,
+                    rows,
+                    0,
+                    HeadWeights::F32(&head),
+                    isa,
+                    dot,
+                    &mut scratch,
+                    &mut joint,
+                );
                 let mut single_scratch = HeadScratch::default();
                 for r in 0..rows {
-                    let single = screened.select(
+                    let single = screened.select_isa(
                         &xs[r * dim..(r + 1) * dim],
                         HeadWeights::F32(&head),
-                        simd,
+                        isa,
                         dot,
                         &mut single_scratch,
+                        false,
                     );
                     assert_eq!(joint[r], single, "{simd:?} rows {rows} row {r}");
                 }
@@ -1491,6 +1572,76 @@ mod tests {
         }
     }
 
+    /// The public entry points screen only on a vector backend. On the
+    /// scalar backend (and on a host with none) every row is a `Fallback`,
+    /// so the caller evaluates the full FP32 head, which is the faster exact
+    /// path there; the tests above reach the portable kernel through
+    /// `select_isa` and `select_rows_isa`.
+    #[test]
+    fn scalar_backend_falls_back_to_the_full_head() {
+        let (vocab, dim) = (2048, 128);
+        let mut rng = Lcg(41);
+        let head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.05).collect();
+        let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
+        let xs: Vec<f32> = (0..3 * dim).map(|_| rng.next() * 3.0).collect();
+        for simd in backends() {
+            let dot = dot_kernel(simd.resolved());
+            let vector = ScreenIsa::for_simd(simd).beats_full_head();
+            assert_eq!(vector, simd != Simd::Scalar, "{simd:?}");
+            let mut scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
+            let single = screened.select(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0]);
+            let single_probed = screened.select_probed(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0]);
+            let mut joint = [Screened::Token {
+                token: 0,
+                candidates: 0,
+                margin: None,
+            }; 3];
+            screened.select_rows(&xs, 3, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
+            let mut joint_probed = [Screened::Token {
+                token: 0,
+                candidates: 0,
+                margin: None,
+            }; 3];
+            screened.select_rows_probed(
+                &xs,
+                3,
+                0b111,
+                HeadWeights::F32(&head),
+                simd,
+                dot,
+                &mut scratch,
+                &mut joint_probed,
+            );
+            for (row, outcome) in std::iter::once(single).chain(joint).enumerate() {
+                match outcome {
+                    Screened::Token { token, .. } => {
+                        assert!(vector, "{simd:?} screened row {row}");
+                        let x = &xs[row.saturating_sub(1) * dim..][..dim];
+                        assert_eq!(token, full_argmax(x, &head, dim, dot), "{simd:?} row {row}");
+                    }
+                    Screened::Fallback { candidates } => {
+                        assert!(!vector, "{simd:?} fell back on row {row}");
+                        assert_eq!(candidates, 0);
+                    }
+                }
+            }
+            for (row, outcome) in std::iter::once(single_probed).chain(joint_probed).enumerate() {
+                match outcome {
+                    Screened::Token { token, margin, .. } => {
+                        assert!(vector, "{simd:?} probed row {row}");
+                        assert!(margin.is_some(), "{simd:?} probed row {row}");
+                        let x = &xs[row.saturating_sub(1) * dim..][..dim];
+                        assert_eq!(token, full_argmax(x, &head, dim, dot), "{simd:?} probed row {row}");
+                    }
+                    Screened::Fallback { candidates } => {
+                        assert!(!vector, "{simd:?} probed fell back on row {row}");
+                        assert_eq!(candidates, 0);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn nonfinite_or_degenerate_inputs_fall_back() {
         let (vocab, dim) = (2048, 64);
@@ -1502,18 +1653,39 @@ mod tests {
         let mut x = vec![0.5_f32; dim];
         x[7] = f32::NAN;
         assert!(matches!(
-            screened.select(&x, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
+            screened.select_isa(
+                &x,
+                HeadWeights::F32(&head),
+                ScreenIsa::Portable,
+                dot,
+                &mut scratch,
+                false
+            ),
             Screened::Fallback { .. }
         ));
         // All-zero input ties every row; the candidate limit forces fallback.
         let zero = vec![0.0_f32; dim];
         assert!(matches!(
-            screened.select(&zero, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
+            screened.select_isa(
+                &zero,
+                HeadWeights::F32(&head),
+                ScreenIsa::Portable,
+                dot,
+                &mut scratch,
+                false
+            ),
             Screened::Fallback { .. }
         ));
         let huge = vec![f32::MAX / 4.0; dim];
         assert!(matches!(
-            screened.select(&huge, HeadWeights::F32(&head), Simd::Scalar, dot, &mut scratch),
+            screened.select_isa(
+                &huge,
+                HeadWeights::F32(&head),
+                ScreenIsa::Portable,
+                dot,
+                &mut scratch,
+                false
+            ),
             Screened::Fallback { .. }
         ));
     }
@@ -1533,7 +1705,14 @@ mod tests {
             let dot = dot_kernel(simd.resolved());
             let expected = full_argmax(&x, &head, dim, dot);
             assert_eq!(expected, 1);
-            match screened.select(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
+            match screened.select_isa(
+                &x,
+                HeadWeights::F32(&head),
+                ScreenIsa::for_simd(simd),
+                dot,
+                &mut scratch,
+                false,
+            ) {
                 Screened::Token { token, .. } => assert_eq!(token, 1, "{simd:?}"),
                 Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?}"),
             }
@@ -1569,6 +1748,7 @@ mod tests {
         let mut scratch = HeadScratch::default();
         for simd in backends() {
             let dot = dot_kernel(simd.resolved());
+            let isa = ScreenIsa::for_simd(simd);
             for trial in 0..40 {
                 let mut x: Vec<f32> = (0..dim).map(|_| rng.next() * 3.0).collect();
                 if trial % 3 == 0 {
@@ -1578,7 +1758,7 @@ mod tests {
                     }
                 }
                 let expected = full_argmax(&x, &head_f32, dim, dot);
-                match screened_bf16.select(&x, HeadWeights::Bf16(&head_bf16), simd, dot, &mut scratch) {
+                match screened_bf16.select_isa(&x, HeadWeights::Bf16(&head_bf16), isa, dot, &mut scratch, false) {
                     Screened::Token {
                         token,
                         candidates,
@@ -1594,11 +1774,12 @@ mod tests {
             let mut batch_scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
             let xs: Vec<f32> = (0..3 * dim).map(|_| rng.next() * 2.0).collect();
             let mut joint = [Screened::Fallback { candidates: 0 }; 3];
-            screened_bf16.select_rows(
+            screened_bf16.select_rows_isa(
                 &xs,
                 3,
+                0,
                 HeadWeights::Bf16(&head_bf16),
-                simd,
+                isa,
                 dot,
                 &mut batch_scratch,
                 &mut joint,
@@ -1607,12 +1788,13 @@ mod tests {
                 let expected = full_argmax(&xs[r * dim..(r + 1) * dim], &head_f32, dim, dot);
                 assert_eq!(
                     joint[r],
-                    screened_bf16.select(
+                    screened_bf16.select_isa(
                         &xs[r * dim..(r + 1) * dim],
                         HeadWeights::Bf16(&head_bf16),
-                        simd,
+                        isa,
                         dot,
                         &mut scratch,
+                        false,
                     )
                 );
                 if let Screened::Token { token, .. } = joint[r] {
@@ -1656,13 +1838,15 @@ mod tests {
         }
         for simd in backends() {
             let dot = dot_kernel(simd.resolved());
+            let isa = ScreenIsa::for_simd(simd);
             let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
             let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-            screened.select_rows(
+            screened.select_rows_isa(
                 &xs,
                 MAX_ROWS,
+                0,
                 HeadWeights::F32(&head),
-                simd,
+                isa,
                 dot,
                 &mut scratch,
                 &mut out,
@@ -1706,11 +1890,12 @@ mod tests {
         let probe_mask: u16 = 0b1010_0101_0011;
         for simd in backends() {
             let dot = dot_kernel(simd.resolved());
+            let isa = ScreenIsa::for_simd(simd);
             let mut single_scratch = HeadScratch::default();
             for r in 0..4 {
                 let x = &xs[r * dim..(r + 1) * dim];
                 let (exp_tok, exp_margin) = full_top2_margin(x, &head_f32, dim, dot);
-                match screened_f32.select_probed(x, HeadWeights::F32(&head_f32), simd, dot, &mut single_scratch) {
+                match screened_f32.select_isa(x, HeadWeights::F32(&head_f32), isa, dot, &mut single_scratch, true) {
                     Screened::Token { token, margin, .. } => {
                         assert_eq!(token, exp_tok);
                         let m = margin.expect("probed margin");
@@ -1718,7 +1903,7 @@ mod tests {
                     }
                     Screened::Fallback { .. } => panic!("unexpected fallback F32 {simd:?} row {r}"),
                 }
-                match screened_bf16.select_probed(x, HeadWeights::Bf16(&head_bf16), simd, dot, &mut single_scratch) {
+                match screened_bf16.select_isa(x, HeadWeights::Bf16(&head_bf16), isa, dot, &mut single_scratch, true) {
                     Screened::Token { token, margin, .. } => {
                         assert_eq!(token, exp_tok);
                         let m = margin.expect("probed margin");
@@ -1730,12 +1915,12 @@ mod tests {
 
             let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
             let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-            screened_f32.select_rows_probed(
+            screened_f32.select_rows_isa(
                 &xs,
                 MAX_ROWS,
                 probe_mask,
                 HeadWeights::F32(&head_f32),
-                simd,
+                isa,
                 dot,
                 &mut batch_scratch,
                 &mut out,
@@ -1851,16 +2036,7 @@ mod tests {
         let x = vec![1.0_f32; dim];
         let xs: Vec<f32> = (0..MAX_ROWS).flat_map(|_| x.iter().copied()).collect();
 
-        let mut isas = backends();
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("avx512f")
-        {
-            isas.push(Simd::Auto);
-        }
-
-        for simd in isas {
+        for simd in backends() {
             let dot = dot_kernel(simd.resolved());
             let (exp_tok, exp_margin) = full_top2_margin(&x, &head, dim, dot);
             assert_eq!(exp_tok, 0);
@@ -1887,7 +2063,7 @@ mod tests {
             let excess = scratch.upper.iter().skip(1).filter(|&&hi| hi > u_val).count();
             assert!(excess > 64, "expected >64 excess rows, got {excess}");
 
-            match screened.select_probed(&x, HeadWeights::F32(&head), simd, dot, &mut scratch) {
+            match screened.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut scratch, true) {
                 Screened::Token {
                     token,
                     candidates,
@@ -1906,12 +2082,12 @@ mod tests {
 
             let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
             let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
-            screened.select_rows_probed(
+            screened.select_rows_isa(
                 &xs,
                 MAX_ROWS,
                 (1u16 << MAX_ROWS) - 1,
                 HeadWeights::F32(&head),
-                simd,
+                isa,
                 dot,
                 &mut batch_scratch,
                 &mut out,

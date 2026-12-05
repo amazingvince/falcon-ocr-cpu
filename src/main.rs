@@ -79,7 +79,10 @@ struct Cli {
     kv_cache: Option<Kv>,
     /// Research: W4G32 asymmetric overlay (`falcon-ocr-w4g32-asym-v1`) produced
     /// by `research/qat/train_qat.py`; selects 4-bit body weights (defaulting
-    /// KV cache to `q4r` unless `--kv-cache` is passed).
+    /// KV cache to `q4r` unless `--kv-cache` is passed). Its metadata must
+    /// carry the `source_sha256` of the pinned checkpoint, which the QAT
+    /// exporters record; an overlay without it needs
+    /// `--allow-unverified-weights`.
     #[arg(long, global = true, hide = true)]
     w4_artifact: Option<PathBuf>,
     /// Research: load a local unverified (e.g. QAT) `model.safetensors` from

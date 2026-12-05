@@ -748,7 +748,7 @@ impl Model {
         let (offset, simd, exp, mut tuning) = (session.len, session.simd, session.exp, session.tuning);
         let seal = session.seal && offset == 0;
         if seal {
-            tuning.apply_qat_overlay(self.qat_overlay)?;
+            tuning.apply_qat_overlay(self.qat_overlay, self.profile.kv)?;
             tuning.check_kv_layers(self.profile.kv, c.n_layers)?;
         }
         ensure!(
