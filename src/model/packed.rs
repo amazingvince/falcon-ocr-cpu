@@ -35,6 +35,11 @@ pub const PACKED_FORMAT: &str = "falcon-ocr-kernel-v1";
 pub const PACKED_FORMAT_EXCEPTIONS: &str = "falcon-ocr-kernel-v2";
 /// Format tag of kernel-ready files with unquantized FP32 body matrices.
 pub const PACKED_FORMAT_FP32: &str = "falcon-ocr-kernel-fp32-v1";
+/// Format tag of kernel-ready files with QAT W4G32 asymmetric / mixed W8G64
+/// body matrices: each body matrix is either W4G32 asymmetric
+/// (`__qweight` U8 `[out, in/2]` + `__sz` U32 `[out, in/32]`) or W8G64
+/// symmetric (`__codes` I8 `[out, in]` + `__scales` F32 `[out, in/64]`).
+pub const PACKED_FORMAT_W4: &str = "falcon-ocr-kernel-w4-v1";
 /// The body matrices of a layer, in writer and digest order.
 pub(super) const BODY: [&str; 4] = ["attention.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2"];
 /// Tensor suffixes of a body matrix's exception columns and values.
@@ -53,43 +58,62 @@ impl Model {
         let profile = self.profile;
         let format = if profile.weights == Weights::F32 {
             PackedFormat::Fp32
+        } else if profile.weights == Weights::Int4 {
+            PackedFormat::MixedW4
         } else {
             PackedFormat::Quantized {
                 exceptions: self.exception_bytes() > 0,
             }
         };
-        let screen = self
-            .screened
-            .get()
-            .context("prepare the screened head before packing")?;
+        let screen = if format != PackedFormat::MixedW4 {
+            Some(
+                self.screened
+                    .get()
+                    .context("prepare the screened head before packing")?,
+            )
+        } else {
+            None
+        };
         let c = &self.config;
-        let mut tensors: Vec<(String, Dtype, Vec<usize>, &[u8])> = Vec::new();
         let fp32 = |w: &Weight| -> &[u8] { &self.map.bytes()[w.range.clone()] };
-        tensors.push((
-            "tok_embeddings.weight".into(),
-            Dtype::F32,
-            vec![c.vocab_size, c.dim],
-            fp32(&self.embedding),
-        ));
-        tensors.push((
-            "img_projector.weight".into(),
-            Dtype::F32,
-            vec![c.dim, c.patch_dim()],
-            fp32(&self.projector),
-        ));
-        tensors.push(("norm.weight".into(), Dtype::F32, vec![c.dim], fp32(&self.norm)));
-        tensors.push((
-            "output.weight".into(),
-            Dtype::F32,
-            vec![c.vocab_size, c.dim],
-            fp32(&self.output),
-        ));
-        tensors.push((
-            "freqs_cis_golden".into(),
-            Dtype::F32,
-            vec![c.n_heads, c.head_dim / 4, 2],
-            fp32(&self.golden),
-        ));
+        let to_bf16 = |w: &Weight| -> Vec<u8> {
+            let mut out = Vec::with_capacity(self.w(w).len() * 2);
+            for &x in self.w(w) {
+                let rounded = (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16;
+                out.extend_from_slice(&rounded.to_le_bytes());
+            }
+            out
+        };
+        let (emb_bf16, out_bf16);
+        let (emb_dtype, emb_bytes, out_dtype, out_bytes) = if format == PackedFormat::MixedW4 {
+            emb_bf16 = to_bf16(&self.embedding);
+            out_bf16 = to_bf16(&self.output);
+            (Dtype::BF16, emb_bf16.as_slice(), Dtype::BF16, out_bf16.as_slice())
+        } else {
+            (Dtype::F32, fp32(&self.embedding), Dtype::F32, fp32(&self.output))
+        };
+        let mut tensors: Vec<(String, Dtype, Vec<usize>, &[u8])> = vec![
+            (
+                "tok_embeddings.weight".into(),
+                emb_dtype,
+                vec![c.vocab_size, c.dim],
+                emb_bytes,
+            ),
+            (
+                "img_projector.weight".into(),
+                Dtype::F32,
+                vec![c.dim, c.patch_dim()],
+                fp32(&self.projector),
+            ),
+            ("norm.weight".into(), Dtype::F32, vec![c.dim], fp32(&self.norm)),
+            ("output.weight".into(), out_dtype, vec![c.vocab_size, c.dim], out_bytes),
+            (
+                "freqs_cis_golden".into(),
+                Dtype::F32,
+                vec![c.n_heads, c.head_dim / 4, 2],
+                fp32(&self.golden),
+            ),
+        ];
         let mut bits = None;
         let shapes = body_shapes(c);
         for (i, layer) in self.layers.iter().enumerate() {
@@ -117,48 +141,82 @@ impl Model {
                     .quantized
                     .as_ref()
                     .with_context(|| format!("layer {i} {name} is not quantized"))?;
-                ensure!(
-                    *bits.get_or_insert(q.bits()) == q.bits() && q.group_size() == 64,
-                    "mixed packing formats"
-                );
+                if format == PackedFormat::MixedW4 {
+                    ensure!(
+                        (q.bits() == 4 && q.group_size() == 32) || (q.bits() == 8 && q.group_size() == 64),
+                        "unsupported mixed-W4 matrix format: bits={} group={}",
+                        q.bits(),
+                        q.group_size()
+                    );
+                } else {
+                    ensure!(
+                        *bits.get_or_insert(q.bits()) == q.bits() && q.group_size() == 64,
+                        "mixed packing formats"
+                    );
+                }
                 tensors.extend(matrix_tensors(&format!("layers.{i}.{name}"), q));
             }
         }
-        let (screen_codes, screen_scales, weight_abs_max, kappa) = screen.raw_parts();
-        tensors.push((
-            "output.__screen_codes".into(),
-            Dtype::I8,
-            vec![c.vocab_size, c.dim],
-            screen_codes,
-        ));
-        tensors.push((
-            "output.__screen_scales".into(),
-            Dtype::F32,
-            vec![c.vocab_size, c.dim / 64],
-            screen_scales,
-        ));
+        let screen_constants = if let Some(screen) = screen {
+            let (screen_codes, screen_scales, weight_abs_max, kappa) = screen.raw_parts();
+            tensors.push((
+                "output.__screen_codes".into(),
+                Dtype::I8,
+                vec![c.vocab_size, c.dim],
+                screen_codes,
+            ));
+            tensors.push((
+                "output.__screen_scales".into(),
+                Dtype::F32,
+                vec![c.vocab_size, c.dim / 64],
+                screen_scales,
+            ));
+            Some((weight_abs_max, kappa))
+        } else {
+            None
+        };
         let mut metadata = HashMap::new();
         metadata.insert("format".to_owned(), format.tag().to_owned());
         metadata.insert("profile".to_owned(), profile.label().to_owned());
         let weight_bits = if format == PackedFormat::Fp32 {
             32
+        } else if format == PackedFormat::MixedW4 {
+            4
         } else {
             bits.unwrap_or(8)
         };
         metadata.insert("weight_bits".to_owned(), weight_bits.to_string());
-        if matches!(format, PackedFormat::Quantized { .. }) {
+        if format == PackedFormat::MixedW4 {
+            metadata.insert("group_size".to_owned(), "32".to_owned());
+            if let Some(facts) = self.qat_overlay
+                && facts.kv_q8_layers != 0
+            {
+                let kv_list: Vec<String> = (0..c.n_layers)
+                    .filter(|&i| (facts.kv_q8_layers & (1u32 << i)) != 0)
+                    .map(|i| i.to_string())
+                    .collect();
+                metadata.insert("kv_q8_layers".to_owned(), kv_list.join(","));
+            }
+        } else if matches!(format, PackedFormat::Quantized { .. }) {
             metadata.insert("group_size".to_owned(), "64".to_owned());
         }
         metadata.insert("source_sha256".to_owned(), self.weights_sha256.clone());
         metadata.insert("model_revision".to_owned(), crate::config::MODEL_REVISION.to_owned());
         metadata.insert("config".to_owned(), serde_json::to_string(&self.config)?);
-        metadata.insert(
-            "screen_weight_abs_max".to_owned(),
-            format!("{:08x}", weight_abs_max.to_bits()),
-        );
-        metadata.insert("screen_kappa".to_owned(), format!("{:08x}", kappa.to_bits()));
+        if let Some((weight_abs_max, kappa)) = screen_constants {
+            metadata.insert(
+                "screen_weight_abs_max".to_owned(),
+                format!("{:08x}", weight_abs_max.to_bits()),
+            );
+            metadata.insert("screen_kappa".to_owned(), format!("{:08x}", kappa.to_bits()));
+        }
         if let Some(sha) = &self.overlay_sha256 {
-            metadata.insert("w8_artifact_sha256".to_owned(), sha.clone());
+            let key = if format == PackedFormat::MixedW4 {
+                "w4_artifact_sha256"
+            } else {
+                "w8_artifact_sha256"
+            };
+            metadata.insert(key.to_owned(), sha.clone());
         }
         metadata.insert(
             "tensors_sha256".to_owned(),
@@ -190,6 +248,13 @@ impl Model {
     /// use every tensor in place: no conversion, and no hash of the whole
     /// file unless `verify` (a digest of every tensor against the header).
     pub fn load_packed(path: impl AsRef<Path>, verify: bool) -> Result<Self> {
+        Self::load_packed_checked(path, verify, true)
+    }
+
+    /// [`Model::load_packed`] with optional `check_source_digest = false` so
+    /// `--allow-unverified-weights` skips only the pinned `WEIGHTS_SHA256`
+    /// comparison while preserving every structural and metadata check.
+    pub(crate) fn load_packed_checked(path: impl AsRef<Path>, verify: bool, check_source_digest: bool) -> Result<Self> {
         let started = Instant::now();
         let file = File::open(path.as_ref()).with_context(|| format!("open {}", path.as_ref().display()))?;
         // SAFETY: read-only mapping shared by every tensor view; the file must
@@ -204,10 +269,13 @@ impl Model {
                 .with_context(|| format!("packed metadata {key} missing"))
         };
         let format = packed_format(meta).context("not a kernel-ready file")?;
-        ensure!(
-            get("source_sha256")? == WEIGHTS_SHA256,
-            "packed file comes from another checkpoint"
-        );
+        let source_sha256 = get("source_sha256")?;
+        if check_source_digest {
+            ensure!(
+                source_sha256 == WEIGHTS_SHA256,
+                "packed file comes from another checkpoint"
+            );
+        }
         ensure!(
             get("model_revision")? == crate::config::MODEL_REVISION,
             "packed file comes from another revision"
@@ -222,30 +290,67 @@ impl Model {
         let fp32 = |name: &str, shape: &[usize]| -> Result<Weight> {
             let range = find(name, Dtype::F32, shape)?;
             crate::buf::Buf::<f32>::mapped(&map, range.clone(), shape.iter().product())?;
-            Ok(Weight { range, quantized: None })
+            Ok(Weight {
+                range,
+                owned: None,
+                quantized: None,
+            })
+        };
+        let fp32_or_bf16 = |name: &str, shape: &[usize]| -> Result<Weight> {
+            if format == PackedFormat::MixedW4 && tensors.tensor(name).is_ok_and(|t| t.dtype() == Dtype::BF16) {
+                let range = find(name, Dtype::BF16, shape)?;
+                let widened: Vec<f32> = map[range.clone()]
+                    .chunks_exact(2)
+                    .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
+                    .collect();
+                return Ok(Weight {
+                    range,
+                    owned: Some(widened.into()),
+                    quantized: None,
+                });
+            }
+            fp32(name, shape)
         };
         let c = &config;
-        let embedding = fp32("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
+        let embedding = fp32_or_bf16("tok_embeddings.weight", &[c.vocab_size, c.dim])?;
         let projector = fp32("img_projector.weight", &[c.dim, c.patch_dim()])?;
         let norm = fp32("norm.weight", &[c.dim])?;
-        let output = fp32("output.weight", &[c.vocab_size, c.dim])?;
+        let output = fp32_or_bf16("output.weight", &[c.vocab_size, c.dim])?;
         let golden = fp32("freqs_cis_golden", &[c.n_heads, c.head_dim / 4, 2])?;
         let shapes = body_shapes(c);
         let mut layers = Vec::with_capacity(c.n_layers);
+        let mut mixed_body_bytes = 0usize;
+        let mut mixed_has_w8 = false;
         for i in 0..c.n_layers {
             let mut body = Vec::with_capacity(4);
             for (name, &(out, input)) in BODY.iter().zip(&shapes) {
                 let prefix = format!("layers.{i}.{name}");
-                let PackedFormat::Quantized { exceptions } = format else {
-                    body.push(fp32(&format!("{prefix}.weight"), &[out, input])?);
-                    continue;
-                };
-                let q = map_matrix(&tensors, &map, &prefix, (out, input), bits, exceptions)?;
-                // Quantized matrices are only read through their codes.
-                body.push(Weight {
-                    range: 0..0,
-                    quantized: Some(Arc::new(q)),
-                });
+                match format {
+                    PackedFormat::Fp32 => {
+                        body.push(fp32(&format!("{prefix}.weight"), &[out, input])?);
+                    }
+                    PackedFormat::Quantized { exceptions } => {
+                        let q = map_matrix(&tensors, &map, &prefix, (out, input), bits, exceptions)?;
+                        // Quantized matrices are only read through their codes.
+                        body.push(Weight {
+                            range: 0..0,
+                            owned: None,
+                            quantized: Some(Arc::new(q)),
+                        });
+                    }
+                    PackedFormat::MixedW4 => {
+                        let q = map_mixed_w4_matrix(&tensors, &map, &prefix, (out, input))?;
+                        mixed_body_bytes += q.payload_bytes();
+                        if q.bits() == 8 {
+                            mixed_has_w8 = true;
+                        }
+                        body.push(Weight {
+                            range: 0..0,
+                            owned: None,
+                            quantized: Some(Arc::new(q)),
+                        });
+                    }
+                }
             }
             let mut body = body.into_iter();
             layers.push(Layer {
@@ -256,23 +361,62 @@ impl Model {
                 sinks: fp32(&format!("layers.{i}.attention.sinks"), &[c.n_heads])?,
             });
         }
-        let screen = crate::head_screen::ScreenedHead::from_mapped(
-            c.vocab_size,
-            c.dim,
-            &map,
-            find("output.__screen_codes", Dtype::I8, &[c.vocab_size, c.dim])?,
-            find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
-            constant("screen_weight_abs_max")?,
-            constant("screen_kappa")?,
-        )?;
+        let qat_overlay = if format == PackedFormat::MixedW4 {
+            let mut kv_q8_layers = 0u32;
+            if let Some(list) = meta.get("kv_q8_layers") {
+                for id in list.split(',').filter(|s| !s.trim().is_empty()) {
+                    let i: usize = id.trim().parse().context("invalid packed kv_q8_layers")?;
+                    ensure!(
+                        i < c.n_layers && i < u32::BITS as usize,
+                        "invalid packed Q8 KV layer {i}"
+                    );
+                    kv_q8_layers |= 1 << i;
+                }
+            }
+            Some(super::QatOverlayFacts {
+                kv_q8_layers,
+                body_bytes: mixed_body_bytes,
+                has_w8: mixed_has_w8,
+            })
+        } else {
+            None
+        };
+        let has_screen_codes = tensors.tensor("output.__screen_codes").is_ok();
+        let has_screen_scales = tensors.tensor("output.__screen_scales").is_ok();
+        ensure!(
+            has_screen_codes == has_screen_scales,
+            "packed file has incomplete output screen"
+        );
+        if format != PackedFormat::MixedW4 {
+            ensure!(has_screen_codes, "packed tensor output.__screen_codes missing");
+        }
+        let screened = OnceLock::new();
+        if has_screen_codes {
+            let screen = crate::head_screen::ScreenedHead::from_mapped(
+                c.vocab_size,
+                c.dim,
+                &map,
+                find("output.__screen_codes", Dtype::I8, &[c.vocab_size, c.dim])?,
+                find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
+                constant("screen_weight_abs_max")?,
+                constant("screen_kappa")?,
+            )?;
+            let _ = screened.set(screen);
+        }
         if verify {
             // Recompute in the tensor order `write_packed` hashes.
             let names = tensors.names();
-            let order = packed_order(&config, format, |matrix| {
-                names
-                    .iter()
-                    .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
-            });
+            let order = packed_order(
+                &config,
+                format,
+                |matrix| {
+                    names
+                        .iter()
+                        .any(|n| n.strip_suffix(EXCEPTION_SUFFIXES[0]) == Some(matrix))
+                },
+                |matrix| names.iter().any(|n| n.strip_suffix(".__qweight") == Some(matrix)),
+                has_screen_codes,
+            );
             ensure!(names.len() == order.len(), "packed file has unexpected tensors");
             let digest = packed_digest(
                 order
@@ -281,8 +425,6 @@ impl Model {
             );
             ensure!(digest == get("tensors_sha256")?, "packed tensor digest mismatch");
         }
-        let screened = OnceLock::new();
-        let _ = screened.set(screen);
         let temporal = temporal_factors(&config);
         Ok(Self {
             config,
@@ -298,11 +440,13 @@ impl Model {
             screened,
             profile,
             quantize_ms: started.elapsed().as_secs_f64() * 1000.0,
-            overlay_sha256: meta.get("w8_artifact_sha256").cloned(),
+            qat_overlay,
+            overlay_sha256: overlay_digest(meta, Some(format)),
             source: super::WeightsSource::Packed {
                 path: path.as_ref().to_path_buf(),
             },
-            weights_sha256: WEIGHTS_SHA256.to_owned(),
+            weights_sha256: source_sha256.to_owned(),
+            unverified_weights: !check_source_digest,
         })
     }
 }
@@ -312,6 +456,7 @@ impl Model {
 enum PackedFormat {
     Fp32,
     Quantized { exceptions: bool },
+    MixedW4,
 }
 
 impl PackedFormat {
@@ -321,6 +466,7 @@ impl PackedFormat {
             Self::Fp32 => PACKED_FORMAT_FP32,
             Self::Quantized { exceptions: false } => PACKED_FORMAT,
             Self::Quantized { exceptions: true } => PACKED_FORMAT_EXCEPTIONS,
+            Self::MixedW4 => PACKED_FORMAT_W4,
         }
     }
 }
@@ -331,17 +477,22 @@ fn packed_format(meta: &HashMap<String, String>) -> Option<PackedFormat> {
         Some(PACKED_FORMAT_FP32) => Some(PackedFormat::Fp32),
         Some(PACKED_FORMAT) => Some(PackedFormat::Quantized { exceptions: false }),
         Some(PACKED_FORMAT_EXCEPTIONS) => Some(PackedFormat::Quantized { exceptions: true }),
+        Some(PACKED_FORMAT_W4) => Some(PackedFormat::MixedW4),
         _ => None,
     }
 }
 
-/// Parse the stored profile, requiring FP32 weights for the FP32 format.
+/// Parse the stored profile, requiring matching weight storage for the format.
 fn packed_profile(meta: &HashMap<String, String>, format: PackedFormat) -> Result<Profile> {
     let label = meta.get("profile").context("packed metadata profile missing")?;
     let profile =
         <Profile as clap::ValueEnum>::from_str(label, false).map_err(|e| anyhow::anyhow!("packed profile: {e}"))?;
     ensure!(
         format != PackedFormat::Fp32 || profile.weights == Weights::F32,
+        "packed weight format"
+    );
+    ensure!(
+        format != PackedFormat::MixedW4 || profile.weights == Weights::Int4,
         "packed weight format"
     );
     Ok(profile)
@@ -357,6 +508,9 @@ fn validate_weight_format(meta: &HashMap<String, String>, format: PackedFormat, 
         PackedFormat::Fp32 => profile.weights == Weights::F32 && !meta.contains_key("group_size"),
         PackedFormat::Quantized { .. } => {
             profile.quantizes_body() && meta.get("group_size").map(String::as_str) == Some("64")
+        }
+        PackedFormat::MixedW4 => {
+            profile.weights == Weights::Int4 && meta.get("group_size").map(String::as_str) == Some("32")
         }
     };
     ensure!(bits == profile.weight_bits() && matches_format, "packed weight format");
@@ -400,6 +554,12 @@ fn tensor_range(
 fn matrix_tensors<'a>(prefix: &str, q: &'a QuantLinear) -> Vec<(String, Dtype, Vec<usize>, &'a [u8])> {
     let (out, input) = q.dimensions();
     let (codes, scales) = q.raw_parts();
+    if q.bits() == 4 {
+        return vec![
+            (format!("{prefix}.__qweight"), Dtype::U8, vec![out, input / 2], codes),
+            (format!("{prefix}.__sz"), Dtype::U32, vec![out, input / 32], scales),
+        ];
+    }
     let dtype = if q.bits() == 8 { Dtype::I8 } else { Dtype::I16 };
     let mut tensors = vec![
         (format!("{prefix}.__codes"), dtype, vec![out, input], codes),
@@ -421,6 +581,24 @@ fn matrix_tensors<'a>(prefix: &str, q: &'a QuantLinear) -> Vec<(String, Dtype, V
         ));
     }
     tensors
+}
+
+/// Map one body matrix of a mixed-W4 kernel-ready file (`PACKED_FORMAT_W4`):
+/// either W4G32 asymmetric (`__qweight` + `__sz`) or W8G64 (`__codes` + `__scales`).
+fn map_mixed_w4_matrix(
+    tensors: &SafeTensors<'_>,
+    map: &Arc<Mmap>,
+    prefix: &str,
+    (out, input): (usize, usize),
+) -> Result<QuantLinear> {
+    let qw_name = format!("{prefix}.__qweight");
+    if tensors.tensor(&qw_name).is_ok() {
+        let packed = tensor_range(tensors, map, &qw_name, Dtype::U8, &[out, input / 2])?;
+        let sz = tensor_range(tensors, map, &format!("{prefix}.__sz"), Dtype::U32, &[out, input / 32])?;
+        QuantLinear::from_mapped_u4g32(out, input, map, packed, sz)
+    } else {
+        map_matrix(tensors, map, prefix, (out, input), 8, false)
+    }
 }
 
 /// Map body matrix `prefix` (`[out, input]`, `bits`-bit codes, G64) of a
@@ -463,15 +641,85 @@ fn map_matrix(
         .with_context(|| format!("packed exception columns of {prefix}"))
 }
 
-/// The model config, overlay digest and exception-column bytes a
-/// kernel-ready file's header records (the tensors are not read).
-pub(crate) fn packed_facts(path: &Path) -> Result<(ModelConfig, Option<String>, usize)> {
+/// Header metadata extracted from a kernel-ready SafeTensors file without
+/// mapping or reading its tensor payload.
+pub(crate) struct PackedHeaderFacts {
+    /// Validated model configuration embedded in the header.
+    pub config: ModelConfig,
+    /// Optional SHA-256 digest of the source checkpoint.
+    pub weights_sha256: Option<String>,
+    /// Optional SHA-256 digest of the source W4 or W8 overlay.
+    pub overlay_sha256: Option<String>,
+    /// Total byte size of FP32 exception-column tensors, if any.
+    pub exception_bytes: usize,
+    /// Whether body weight quantization uses 32-element groups (`w4`).
+    pub groups_of_32: bool,
+    /// Mixed W4/W8 body byte totals and per-layer KV precision policy for `w4` files.
+    pub qat_overlay: Option<super::QatOverlayFacts>,
+}
+
+fn overlay_digest(meta: &HashMap<String, String>, format: Option<PackedFormat>) -> Option<String> {
+    match format {
+        Some(PackedFormat::MixedW4) => meta.get("w4_artifact_sha256").cloned(),
+        _ => meta.get("w8_artifact_sha256").cloned(),
+    }
+}
+
+/// The model config, overlay digest, exception-column bytes and W4/mixed-QAT
+/// header facts a kernel-ready file's header records (the tensors are not read).
+pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     let header = safetensors_header(path).with_context(|| format!("read {}", path.display()))?;
     let meta = metadata(&header)?;
     let config: ModelConfig = serde_json::from_str(meta.get("config").context("packed metadata config missing")?)?;
     config.validate()?;
+    let format = packed_format(&meta);
     let exception_bytes = tensor_bytes_with_suffix(&header, &EXCEPTION_SUFFIXES);
-    Ok((config, meta.get("w8_artifact_sha256").cloned(), exception_bytes))
+    let groups_of_32 = meta.get("group_size").map(String::as_str) == Some("32");
+    let qat_overlay = if format == Some(PackedFormat::MixedW4) {
+        let mut kv_q8_layers = 0u32;
+        if let Some(list) = meta.get("kv_q8_layers") {
+            for id in list.split(',').filter(|s| !s.trim().is_empty()) {
+                let i: usize = id.trim().parse().context("invalid packed kv_q8_layers")?;
+                ensure!(
+                    i < config.n_layers && i < u32::BITS as usize,
+                    "invalid packed Q8 KV layer {i}"
+                );
+                kv_q8_layers |= 1 << i;
+            }
+        }
+        let body_bytes = header
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("layers.")
+                    && [".__qweight", ".__sz", ".__codes", ".__scales"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            })
+            .filter_map(|(_, info)| {
+                let offsets = info.get("data_offsets")?.as_array()?;
+                let (start, end) = (offsets.first()?.as_u64()?, offsets.get(1)?.as_u64()?);
+                usize::try_from(end.checked_sub(start)?).ok()
+            })
+            .fold(0, usize::saturating_add);
+        let has_w8 = header
+            .keys()
+            .any(|name| name.starts_with("layers.") && name.ends_with(".__codes"));
+        Some(super::QatOverlayFacts {
+            kv_q8_layers,
+            body_bytes,
+            has_w8,
+        })
+    } else {
+        None
+    };
+    Ok(PackedHeaderFacts {
+        config,
+        weights_sha256: meta.get("source_sha256").cloned(),
+        overlay_sha256: overlay_digest(&meta, format),
+        exception_bytes,
+        groups_of_32,
+        qat_overlay,
+    })
 }
 
 /// The header JSON of a safetensors file (the 8-byte length prefix and the
@@ -520,8 +768,15 @@ pub(super) fn tensor_bytes_with_suffix(
 
 /// Tensor names in the order `write_packed` pushes (and hashes) them;
 /// `exceptions(prefix)` says whether body matrix `layers.{i}.{matrix}` has
-/// exception columns (unused for FP32 bodies).
-fn packed_order(c: &ModelConfig, format: PackedFormat, exceptions: impl Fn(&str) -> bool) -> Vec<String> {
+/// exception columns, and `is_w4(prefix)` says whether a `MixedW4` matrix
+/// uses 4-bit asymmetric storage (`__qweight`/`__sz`) vs W8G64 (`__codes`/`__scales`).
+fn packed_order(
+    c: &ModelConfig,
+    format: PackedFormat,
+    exceptions: impl Fn(&str) -> bool,
+    is_w4: impl Fn(&str) -> bool,
+    has_screen: bool,
+) -> Vec<String> {
     let mut names = vec![
         "tok_embeddings.weight".to_owned(),
         "img_projector.weight".to_owned(),
@@ -533,19 +788,31 @@ fn packed_order(c: &ModelConfig, format: PackedFormat, exceptions: impl Fn(&str)
         names.push(format!("layers.{i}.attention.sinks"));
         for name in BODY {
             let prefix = format!("layers.{i}.{name}");
-            if format == PackedFormat::Fp32 {
-                names.push(format!("{prefix}.weight"));
-                continue;
-            }
-            names.push(format!("{prefix}.__codes"));
-            names.push(format!("{prefix}.__scales"));
-            if exceptions(&prefix) {
-                names.extend(EXCEPTION_SUFFIXES.map(|suffix| format!("{prefix}{suffix}")));
+            match format {
+                PackedFormat::Fp32 => names.push(format!("{prefix}.weight")),
+                PackedFormat::MixedW4 => {
+                    if is_w4(&prefix) {
+                        names.push(format!("{prefix}.__qweight"));
+                        names.push(format!("{prefix}.__sz"));
+                    } else {
+                        names.push(format!("{prefix}.__codes"));
+                        names.push(format!("{prefix}.__scales"));
+                    }
+                }
+                PackedFormat::Quantized { .. } => {
+                    names.push(format!("{prefix}.__codes"));
+                    names.push(format!("{prefix}.__scales"));
+                    if exceptions(&prefix) {
+                        names.extend(EXCEPTION_SUFFIXES.map(|suffix| format!("{prefix}{suffix}")));
+                    }
+                }
             }
         }
     }
-    names.push("output.__screen_codes".to_owned());
-    names.push("output.__screen_scales".to_owned());
+    if has_screen {
+        names.push("output.__screen_codes".to_owned());
+        names.push("output.__screen_scales".to_owned());
+    }
     names
 }
 
@@ -616,8 +883,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         safetensors::serialize_to_file(views, Some(metadata), &path).unwrap();
-        let (_, overlay, exception_bytes) = packed_facts(&path).unwrap();
-        assert_eq!((overlay, exception_bytes), (None, exceptions.exception_bytes()));
+        let facts = packed_facts(&path).unwrap();
+        assert_eq!(
+            (facts.overlay_sha256, facts.exception_bytes),
+            (None, exceptions.exception_bytes())
+        );
         let file = File::open(&path).unwrap();
         // SAFETY: the temporary file is not modified while it is mapped.
         let map = Arc::new(unsafe { Mmap::map(&file).unwrap() });
@@ -747,10 +1017,17 @@ mod tests {
             Some(PackedFormat::Quantized { exceptions: true })
         );
         assert_eq!(format(PACKED_FORMAT_FP32), Some(PackedFormat::Fp32));
+        assert_eq!(format(PACKED_FORMAT_W4), Some(PackedFormat::MixedW4));
         assert_eq!(format("falcon-ocr-kernel-v3"), None);
         let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
         // Without exception columns: the v1 order, unchanged.
-        let v1 = packed_order(&c, PackedFormat::Quantized { exceptions: false }, |_| false);
+        let v1 = packed_order(
+            &c,
+            PackedFormat::Quantized { exceptions: false },
+            |_| false,
+            |_| false,
+            true,
+        );
         assert_eq!(v1.len(), 5 + 22 * 9 + 2);
         assert_eq!(
             v1[5..8],
@@ -760,9 +1037,13 @@ mod tests {
                 "layers.0.attention.wqkv.__scales"
             ]
         );
-        let v2 = packed_order(&c, PackedFormat::Quantized { exceptions: true }, |matrix| {
-            matrix == "layers.3.feed_forward.w2"
-        });
+        let v2 = packed_order(
+            &c,
+            PackedFormat::Quantized { exceptions: true },
+            |matrix| matrix == "layers.3.feed_forward.w2",
+            |_| false,
+            true,
+        );
         assert_eq!(v2.len(), v1.len() + 2);
         let at = v2
             .iter()
@@ -776,8 +1057,38 @@ mod tests {
                 "layers.4.attention.sinks"
             ]
         );
-        let fp32 = packed_order(&c, PackedFormat::Fp32, |_| panic!("FP32 has no exception columns"));
+        let fp32 = packed_order(
+            &c,
+            PackedFormat::Fp32,
+            |_| panic!("FP32 has no exception columns"),
+            |_| false,
+            true,
+        );
         assert_eq!(fp32.len(), 5 + 22 * 5 + 2);
+        let w4 = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| !m.starts_with("layers.5."),
+            false,
+        );
+        assert_eq!(w4.len(), v1.len() - 2);
+        let w4_screen = packed_order(
+            &c,
+            PackedFormat::MixedW4,
+            |_| false,
+            |m| !m.starts_with("layers.5."),
+            true,
+        );
+        assert_eq!(w4_screen.len(), v1.len());
+        assert_eq!(
+            w4[5..8],
+            [
+                "layers.0.attention.sinks",
+                "layers.0.attention.wqkv.__qweight",
+                "layers.0.attention.wqkv.__sz"
+            ]
+        );
         assert_eq!(
             fp32[5..11],
             [
@@ -819,7 +1130,7 @@ mod tests {
             assert_eq!(parsed.is_ok(), profile.weights == Weights::F32, "{profile}");
             if let Ok(parsed) = parsed {
                 assert_eq!(parsed, profile);
-                assert_eq!(packed_facts(&path).unwrap().2, 0);
+                assert_eq!(packed_facts(&path).unwrap().exception_bytes, 0);
             }
         }
         let meta = HashMap::from([
@@ -876,5 +1187,45 @@ mod tests {
             packed_digest([(name, data.as_slice()), ("norm.weight", changed.as_slice())].into_iter()),
             packed_digest([("norm.weight", changed.as_slice()), (name, data.as_slice())].into_iter())
         );
+    }
+
+    #[test]
+    fn mixed_w4_body_matrices_round_trip_bitwise() {
+        let (out, input) = (32, 128);
+        let w: Vec<f32> = (0..out * input)
+            .map(|i| ((i * 7919 % 2003) as f32 - 1001.0) / 977.0)
+            .collect();
+        let q4 = QuantLinear::quantize_w4g32_asym(&w, out, input).unwrap();
+        let q8 = QuantLinear::quantize(&w, out, input, 64).unwrap();
+        let (p4, p8) = ("layers.0.attention.wqkv", "layers.5.attention.wqkv");
+        let mut tensors = matrix_tensors(p4, &q4);
+        tensors.extend(matrix_tensors(p8, &q8));
+        let views: Vec<_> = tensors
+            .iter()
+            .map(|(n, dt, sh, d)| {
+                (
+                    n.clone(),
+                    safetensors::tensor::TensorView::new(*dt, sh.clone(), d).unwrap(),
+                )
+            })
+            .collect();
+        let bytes = safetensors::serialize(views, None).unwrap();
+        let mut map = memmap2::MmapMut::map_anon(bytes.len()).unwrap();
+        map.copy_from_slice(&bytes);
+        let map = Arc::new(map.make_read_only().unwrap());
+        let parsed = SafeTensors::deserialize(&map).unwrap();
+        let m4 = map_mixed_w4_matrix(&parsed, &map, p4, (out, input)).unwrap();
+        let m8 = map_mixed_w4_matrix(&parsed, &map, p8, (out, input)).unwrap();
+        assert_eq!(q4.raw_parts(), m4.raw_parts());
+        assert_eq!(q8.raw_parts(), m8.raw_parts());
+        let x: Vec<f32> = (0..2 * input).map(|i| ((i * 31 % 151) as f32 - 75.0) / 97.0).collect();
+        for (orig, mapped) in [(&q4, &m4), (&q8, &m8)] {
+            let (mut a, mut b) = (vec![0.0; 2 * out], vec![f32::NAN; 2 * out]);
+            orig.linear(&x, 2, &mut a, &mut Scratch::default(), Simd::Auto).unwrap();
+            mapped
+                .linear(&x, 2, &mut b, &mut Scratch::default(), Simd::Auto)
+                .unwrap();
+            assert_eq!(a, b);
+        }
     }
 }

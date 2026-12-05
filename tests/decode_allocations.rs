@@ -128,4 +128,138 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             );
         }
     }
+
+    // Speculative single-page and batched speculative tree decode (`DraftHead`)
+    // must perform zero per-step heap allocations across additional decode steps.
+    let packed = std::path::Path::new("artifacts/packed");
+    if packed.join("falcon-ocr-v1.5-int16-g64.safetensors").is_file() {
+        let q_model =
+            Arc::new(Model::load_packed(packed.join("falcon-ocr-v1.5-int16-g64.safetensors"), false).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let p0 = dir.path().join("p0.png");
+        let p1 = dir.path().join("p1.png");
+        image.save(&p0).unwrap();
+        image.save(&p1).unwrap();
+        // Use 1 prefill thread + 1 decode thread for batched streaming so Rayon's
+        // work-stealing prefill does not introduce random cross-thread `for_each_init`
+        // buffer splits while testing deterministic `Rows::step()` allocations.
+        let make_spec_runner = |draft_confidence: f32, threads: usize| {
+            let cfg = falcon_ocr::auto::with_default_draft_head(
+                RunnerConfig {
+                    threads,
+                    batch_size: 2,
+                    decode_threads: falcon_ocr::DecodeThreads::Fixed(threads.min(2)),
+                    draft_confidence,
+                    document_drafts: false,
+                    ..RunnerConfig::default()
+                },
+                packed,
+                Some(falcon_ocr::Mode::NearExact),
+                false,
+            );
+            Runner::new(q_model.clone(), packed, cfg).unwrap()
+        };
+        let spec_runner = make_spec_runner(0.35, 4);
+        let short_opts = GenerationOptions {
+            max_dimension: 256,
+            max_new_tokens: 6,
+            ..Default::default()
+        };
+        // Warm up runner/thread-local pools.
+        spec_runner.recognize(&image, &options).unwrap();
+
+        let _ = spec_runner
+            .recognize_with_trace(&image, &short_opts, &mut Probe)
+            .unwrap();
+        ACTIVE.store(false, Ordering::SeqCst);
+        let calls_short_single = CALLS.load(Ordering::SeqCst);
+
+        let res_long = spec_runner.recognize_with_trace(&image, &options, &mut Probe).unwrap();
+        ACTIVE.store(false, Ordering::SeqCst);
+        let calls_long_single = CALLS.load(Ordering::SeqCst);
+        assert_eq!(res_long.output_tokens, 17);
+        assert_eq!(
+            calls_long_single, calls_short_single,
+            "single-page speculative decode allocated per step ({calls_short_single} vs {calls_long_single})"
+        );
+
+        // Test multi-worker continuous batching (`threads = 4`, 2-worker `DecodeTeam`)
+        // directly around `Rows::step()`: `draft_confidence = 0.25` proposes speculative
+        // trees (`verifies > 0`), whereas `draft_confidence = 1.0` sets both tree node
+        // floors to `1.0` so the head never drafts (`verifies == 0`, 16 one-token steps)
+        // while `draft_roots_batch` and `flush_pending_draft_feeds` still run every step.
+        #[derive(Default)]
+        struct BatchStepProbe {
+            steps: usize,
+            verifies: usize,
+        }
+        impl Trace for BatchStepProbe {
+            fn enabled(&self) -> bool {
+                false
+            }
+            fn tensor(&mut self, _: &str, _: &[usize], _: &[f32]) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn decode_start(&mut self) {
+                ACTIVE.store(true, Ordering::SeqCst);
+            }
+            fn decode_step(&mut self, rows: usize, _: f64, _: usize) {
+                self.steps += 1;
+                self.verifies += usize::from(rows > 2);
+            }
+            fn decode_end(&mut self) {
+                ACTIVE.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let fast_batch_runner = make_spec_runner(0.25, 4);
+        let strict_batch_runner = make_spec_runner(1.0, 4);
+        // Warm up runner/decode-worker thread-local pools on both paths.
+        fast_batch_runner
+            .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        strict_batch_runner
+            .recognize_files_streaming(&[&p0, &p1], &options, |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        let measure_batch_streaming = |runner: &Runner| -> (usize, usize, usize, usize) {
+            let mut probe = BatchStepProbe::default();
+            CALLS.store(0, Ordering::SeqCst);
+            BYTES.store(0, Ordering::SeqCst);
+            let r = runner.recognize_files_streaming_step_trace(&[&p0, &p1], &options, &mut probe, |_, res| {
+                assert_eq!(res.unwrap().output_tokens, 17);
+                std::ops::ControlFlow::Continue(())
+            });
+            ACTIVE.store(false, Ordering::SeqCst);
+            r.unwrap();
+            (
+                CALLS.load(Ordering::SeqCst),
+                BYTES.load(Ordering::SeqCst),
+                probe.steps,
+                probe.verifies,
+            )
+        };
+        let (calls_fast, bytes_fast, steps_fast, verifies_fast) = measure_batch_streaming(&fast_batch_runner);
+        let (calls_strict, bytes_strict, steps_strict, verifies_strict) = measure_batch_streaming(&strict_batch_runner);
+        assert!(
+            verifies_fast > 0,
+            "permissive batch runner must propose speculative trees (steps={steps_fast})"
+        );
+        assert_eq!(
+            (steps_strict, verifies_strict),
+            (16, 0),
+            "confidence=1.0 batch runner must take 16 plain steps without drafting"
+        );
+        assert!(
+            steps_strict > steps_fast,
+            "strict runner must take more decode steps ({steps_strict} vs {steps_fast})"
+        );
+        assert_eq!(
+            calls_fast, 0,
+            "multi-worker batched tree decode allocated {bytes_fast} bytes across {calls_fast} calls ({steps_fast} steps)"
+        );
+        assert_eq!(
+            calls_strict, 0,
+            "multi-worker batched root-draft + plain decode allocated {bytes_strict} bytes across {calls_strict} calls ({steps_strict} steps)"
+        );
+    }
 }

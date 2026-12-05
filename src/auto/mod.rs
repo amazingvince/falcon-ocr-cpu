@@ -34,13 +34,25 @@ pub enum Mode {
     /// softmax); failed its held-out budget on handwriting loops and degraded
     /// scans.
     Fast,
+    /// Experimental QAT-retrained 4-bit model: mixed W4G32 asymmetric body
+    /// weights (W8G64 on layers 5-8), BF16 embeddings and LM head (INT8
+    /// head screen built at load), and a 4-bit rotated KV cache (Q8 on
+    /// layers 13, 14 and 16), 323 MB packed. Retrained weights produce
+    /// different text from the other three modes and have no registered
+    /// held-out quality gate yet (docs/MODES.md, research/qat/EXPERIMENT_LOG.md).
+    W4,
 }
 
 /// The GPTQ overlay `Mode::Fast` reads from the model directory by default.
 pub const DEFAULT_OVERLAY: &str = "w8-gptq.safetensors";
-/// The published draft head, used automatically when it sits next to the
+/// The published FP32 draft head (quantized to INT8 group-64 at load), used
+/// automatically for `exact`, `near-exact`, and `fast` when it sits next to the
 /// model files ([`with_default_draft_head`]).
 pub const DRAFT_HEAD_FILE: &str = "falcon-ocr-v1.5-draft-head.safetensors";
+/// The published prepacked W4G32 draft head (14.8 MB, ~8 ms load), trained
+/// against the W4 QAT target and preferred over [`DRAFT_HEAD_FILE`] in
+/// [`Mode::W4`].
+pub const DRAFT_HEAD_W4_FILE: &str = "falcon-ocr-v1.5-draft-head-w4.safetensors";
 
 /// The folder that holds the model files of `request`: the model file's
 /// folder, else the model directory.
@@ -53,15 +65,34 @@ pub fn model_files_dir(request: &ModelRequest<'_>) -> PathBuf {
         .to_path_buf()
 }
 
-/// `config` drafting with the published draft head when `dir` holds
-/// [`DRAFT_HEAD_FILE`], speculation is on and the caller chose no drafter
-/// (`explicit`: `--drafter` or `--draft-head` was given). Drafts never
-/// change tokens; the head only makes decoding faster.
-pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, explicit: bool) -> RunnerConfig {
-    let path = dir.join(DRAFT_HEAD_FILE);
-    if explicit || config.speculation.is_none() || config.draft_head.is_some() || !path.is_file() {
+/// Whether `request` targets 4-bit QAT weights (`--mode w4`, `--w4-artifact`,
+/// a 4-bit research profile, or a packed W4 model file).
+pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
+    request.mode == Some(Mode::W4)
+        || request.w4_artifact.is_some()
+        || request.profile.is_some_and(|p| p.weights == Weights::Int4)
+        || request
+            .model_file
+            .is_some_and(|path| Model::packed_profile(path).is_ok_and(|p| p.weights == Weights::Int4))
+}
+
+/// Default published draft head in `dir`: [`DRAFT_HEAD_W4_FILE`] when `w4` is
+/// true, else [`DRAFT_HEAD_FILE`], without falling back across modes.
+pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
+    let path = dir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
+    path.is_file().then_some(path)
+}
+
+/// `config` drafting with the mode's published draft head ([`DRAFT_HEAD_W4_FILE`]
+/// for [`Mode::W4`], [`DRAFT_HEAD_FILE`] otherwise) when `dir` holds it,
+/// speculation is on and the caller chose no drafter (`!explicit`).
+pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, mode: Option<Mode>, explicit: bool) -> RunnerConfig {
+    if explicit || config.speculation.is_none() || config.draft_head.is_some() {
         return config;
     }
+    let Some(path) = default_draft_head_path(dir, mode == Some(Mode::W4)) else {
+        return config;
+    };
     RunnerConfig {
         drafter: Drafter::Head,
         draft_head: Some(path),
@@ -76,6 +107,7 @@ impl Mode {
             Self::Exact => "exact",
             Self::NearExact => "near-exact",
             Self::Fast => "fast",
+            Self::W4 => "w4",
         }
     }
     /// The weight/cache profile: `split_exact` picks the split FP32 cache for
@@ -87,6 +119,7 @@ impl Mode {
             Self::Exact => Profile::REFERENCE,
             Self::NearExact => Profile::W16_BODY_KV_Q16,
             Self::Fast => Profile::W8_BODY_KV_Q8,
+            Self::W4 => Profile::new(Weights::Int4, Kv::Q4Rot),
         }
     }
     /// The mode a profile belongs to, if it is one of the shipped ones.
@@ -95,6 +128,7 @@ impl Mode {
             (Weights::F32, Kv::Compact | Kv::F32Split) => Some(Self::Exact),
             (Weights::Int16, Kv::Q16) => Some(Self::NearExact),
             (Weights::Int8, Kv::Q8) => Some(Self::Fast),
+            (Weights::Int4, Kv::Q4Rot) => Some(Self::W4),
             _ => None,
         }
     }
@@ -104,6 +138,7 @@ impl Mode {
             Self::Exact => Some("falcon-ocr-v1.5-fp32.safetensors"),
             Self::NearExact => Some("falcon-ocr-v1.5-int16-g64.safetensors"),
             Self::Fast => Some("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+            Self::W4 => Some("falcon-ocr-v1.5-int4-qat-g32.safetensors"),
         }
     }
 }
@@ -121,7 +156,11 @@ pub struct CpuFeatures {
     pub fma: bool,
     pub f16c: bool,
     pub avx512f: bool,
+    #[serde(default)]
+    pub avx512vl: bool,
     pub avx512bw: bool,
+    #[serde(default)]
+    pub avx512vnni: bool,
     pub avx512bf16: bool,
     pub neon: bool,
     pub dotprod: bool,
@@ -137,7 +176,9 @@ impl CpuFeatures {
             ("fma", self.fma),
             ("f16c", self.f16c),
             ("avx512f", self.avx512f),
+            ("avx512vl", self.avx512vl),
             ("avx512bw", self.avx512bw),
+            ("avx512vnni", self.avx512vnni),
             ("avx512bf16", self.avx512bf16),
             ("neon", self.neon),
             ("dotprod", self.dotprod),
@@ -155,7 +196,9 @@ impl CpuFeatures {
                 fma: std::is_x86_feature_detected!("fma"),
                 f16c: std::is_x86_feature_detected!("f16c"),
                 avx512f: std::is_x86_feature_detected!("avx512f"),
+                avx512vl: std::is_x86_feature_detected!("avx512vl"),
                 avx512bw: std::is_x86_feature_detected!("avx512bw"),
+                avx512vnni: std::is_x86_feature_detected!("avx512vnni"),
                 avx512bf16: std::is_x86_feature_detected!("avx512bf16"),
                 ..Self::default()
             }
@@ -215,6 +258,8 @@ impl HostInfo {
 /// Which weights a run loads: the source, and the mode and profile it yields.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightsPlan {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_weights: bool,
     pub source: WeightsSource,
     /// `None` for a research profile (`ModelRequest::profile`, or a
     /// `ModelRequest::kv_cache` other than the mode's).
@@ -225,6 +270,10 @@ pub struct WeightsPlan {
 /// What the caller asked for; everything else is looked up.
 #[derive(Clone, Debug)]
 pub struct ModelRequest<'a> {
+    /// W4 or mixed W4/W8 QAT overlay on the checkpoint.
+    pub w4_artifact: Option<&'a Path>,
+    /// Permit a local research checkpoint with a different digest.
+    pub allow_unverified_weights: bool,
     /// Directory holding the checkpoint (`model.safetensors`, `config.json`,
     /// tokenizer files) and, optionally, the published packed files.
     pub model_dir: &'a Path,
@@ -264,6 +313,8 @@ impl Default for ModelRequest<'_> {
     fn default() -> Self {
         Self {
             model_dir: Path::new("artifacts/model"),
+            w4_artifact: None,
+            allow_unverified_weights: false,
             model_file: None,
             mode: None,
             w8_artifact: None,
@@ -302,6 +353,45 @@ pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
 /// research profile names.
 fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let dir = request.model_dir;
+    if let Some(path) = request.w4_artifact {
+        ensure!(
+            request.model_file.is_none() && request.w8_artifact.is_none(),
+            "choose one weight artifact"
+        );
+        ensure!(
+            request.mode.is_none_or(|m| m == Mode::W4),
+            "--w4-artifact applies to --mode w4"
+        );
+        ensure!(
+            request.profile.is_none_or(|p| p.weights == Weights::Int4),
+            "--w4-artifact applies to 4-bit profiles"
+        );
+        ensure!(
+            !request.allow_rtn,
+            "--allow-rtn applies to --mode fast, not --w4-artifact"
+        );
+        if !dir.join("model.safetensors").is_file() {
+            bail!(
+                "--w4-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
+                 python scripts/fetch_reference.py --output {}, or drop --w4-artifact to use a packed w4 file",
+                path.display(),
+                dir.display(),
+                dir.display()
+            );
+        }
+        ensure!(path.is_file(), "W4 overlay missing: {}", path.display());
+        let profile = request.profile.unwrap_or_else(|| Mode::W4.profile(false));
+        return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
+            source: WeightsSource::Checkpoint {
+                dir: dir.into(),
+                overlay: Some(path.into()),
+                rtn: false,
+            },
+            mode: Mode::of_profile(profile),
+            profile,
+        });
+    }
     if let Some(path) = request.model_file {
         let profile = Model::packed_profile(path)?;
         if let Some(requested) = request.profile {
@@ -329,10 +419,15 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             );
         }
         ensure!(
+            !(mode == Some(Mode::W4) && request.allow_rtn),
+            "--allow-rtn applies to --mode fast; w4 mode requires QAT weights"
+        );
+        ensure!(
             request.w8_artifact.is_none(),
             "--w8-artifact applies to the checkpoint loader, not to a kernel-ready model file"
         );
         return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
             source: WeightsSource::Packed {
                 path: path.to_path_buf(),
             },
@@ -346,6 +441,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     }
     if let Some(profile) = request.profile {
         // Research: a named profile from the checkpoint.
+        ensure!(
+            profile.weights != Weights::Int4,
+            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4> or --w4-artifact <overlay>",
+            profile.label()
+        );
         if let Some(requested) = request.mode {
             ensure!(
                 Mode::of_profile(profile) == Some(requested),
@@ -365,6 +465,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             None
         };
         return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
             source: WeightsSource::Checkpoint {
                 dir: dir.to_path_buf(),
                 rtn: eight_bit && overlay.is_none(),
@@ -378,6 +479,10 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     ensure!(
         request.w8_artifact.is_none() || mode == Mode::Fast,
         "--w8-artifact applies to --mode fast"
+    );
+    ensure!(
+        !(mode == Mode::W4 && request.allow_rtn),
+        "--allow-rtn applies to --mode fast; w4 mode requires QAT weights (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
     );
     if let Some(name) = mode.packed_file_name()
         && !request.from_checkpoint
@@ -393,6 +498,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 profile.label(),
             );
             return Ok(WeightsPlan {
+                allow_unverified_weights: request.allow_unverified_weights,
                 source: WeightsSource::Packed { path: packed },
                 mode: Some(mode),
                 profile: if mode == Mode::Exact && !request.allow_research {
@@ -430,7 +536,16 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             dir.join(DEFAULT_OVERLAY).display()
         );
     }
+    if mode == Mode::W4 {
+        bail!(
+            "w4 mode needs QAT weights (4-bit round-to-nearest is not supported): download \
+             falcon-ocr-v1.5-int4-qat-g32.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into {}, \
+             or pass --w4-artifact <overlay> with the FP32 checkpoint",
+            dir.display()
+        );
+    }
     Ok(WeightsPlan {
+        allow_unverified_weights: request.allow_unverified_weights,
         source: WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
             rtn: mode == Mode::Fast && overlay.is_none(),
@@ -475,7 +590,7 @@ pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
         WeightsSource::Packed { path } => {
             // The file records its mode's profile; the plan may name another
             // KV cache for the same weights (`ModelRequest::kv_cache`).
-            let model = Model::load_packed(path, verify)?;
+            let model = Model::load_packed_checked(path, verify, !plan.allow_unverified_weights)?;
             ensure!(
                 model.profile().weights == plan.profile.weights,
                 "{} holds {} weights, not those of the planned {}",
@@ -486,7 +601,9 @@ pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
             Ok(model.with_kv_cache(plan.profile.kv))
         }
         WeightsSource::Checkpoint { dir, overlay, .. } => {
-            if plan.profile == Profile::REFERENCE {
+            if plan.allow_unverified_weights || plan.profile.weights == Weights::Int4 {
+                Model::load_qat_profile(dir, plan.profile, overlay.as_deref(), plan.allow_unverified_weights)
+            } else if plan.profile == Profile::REFERENCE {
                 Model::load(dir)
             } else {
                 Model::load_profile(dir, plan.profile, overlay.as_deref())
@@ -519,6 +636,12 @@ pub struct ModelFacts {
     pub config: ModelConfig,
     /// `Model::body_bits`: the profile's width for a plan with a uniform body.
     pub body_bits: Option<u32>,
+    #[serde(default)]
+    pub qat_overlay: Option<crate::model::QatOverlayFacts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_weights: bool,
     pub overlay_sha256: Option<String>,
     /// `Model::exception_bytes`: the body's exception columns, read per
     /// token on top of the codes (zero without any).
@@ -542,10 +665,17 @@ impl ModelFacts {
     }
 
     fn from_plan_with_overlay_error(plan: &WeightsPlan) -> Result<(Self, Option<anyhow::Error>)> {
-        let (config, overlay_sha256, overlay_facts) = match &plan.source {
+        let mut qat_overlay = None;
+        let (config, weights_sha256, overlay_sha256, overlay_facts) = match &plan.source {
             WeightsSource::Packed { path } => {
-                let (config, overlay_sha256, exception_bytes) = crate::model::packed_facts(path)?;
-                (config, overlay_sha256, Ok(Some((exception_bytes, false, false))))
+                let packed = crate::model::packed_facts(path)?;
+                qat_overlay = packed.qat_overlay;
+                (
+                    packed.config,
+                    packed.weights_sha256,
+                    packed.overlay_sha256,
+                    Ok(Some((packed.exception_bytes, packed.groups_of_32, false))),
+                )
             }
             WeightsSource::Checkpoint { dir, overlay, .. } => {
                 let path = dir.join("config.json");
@@ -554,16 +684,30 @@ impl ModelFacts {
                 config.validate()?;
                 let facts = overlay
                     .as_deref()
-                    .map(|path| crate::model::overlay_facts(path, config.n_layers))
+                    .map(|path| {
+                        if plan.profile.weights == Weights::Int4 {
+                            qat_overlay = Some(crate::model::QatOverlayFacts::read(path, config.n_layers)?);
+                            Ok((0, true, false))
+                        } else {
+                            crate::model::overlay_facts(path, config.n_layers)
+                        }
+                    })
                     .transpose();
-                (config, None, facts)
+                let weights_sha256 = (!plan.allow_unverified_weights).then(|| crate::config::WEIGHTS_SHA256.to_owned());
+                (config, weights_sha256, None, facts)
             }
         };
         let ((exception_bytes, groups_of_32, mixed_body), overlay_error) = match overlay_facts {
             Ok(facts) => (facts.unwrap_or_default(), None),
             Err(error) => ((0, false, false), Some(error)),
         };
-        let body_bits = (plan.profile.quantizes_body() && !mixed_body).then(|| plan.profile.weight_bits());
+        let body_bits = (plan.profile.quantizes_body() && !mixed_body).then(|| {
+            if qat_overlay.is_some_and(|facts| facts.has_w8) {
+                8
+            } else {
+                plan.profile.weight_bits()
+            }
+        });
         let group_size = if groups_of_32 { 32 } else { 64 };
         let dimensions = [
             (config.query_dim() + 2 * config.kv_dim(), config.dim),
@@ -580,6 +724,9 @@ impl ModelFacts {
             profile: plan.profile,
             config,
             body_bits,
+            qat_overlay,
+            weights_sha256,
+            unverified_weights: plan.allow_unverified_weights,
             overlay_sha256,
             exception_bytes,
             i16_misfit,
@@ -596,6 +743,9 @@ impl Model {
             profile: self.profile(),
             config: self.config().clone(),
             body_bits: self.body_bits(),
+            qat_overlay: self.qat_overlay,
+            weights_sha256: Some(self.weights_sha256.clone()),
+            unverified_weights: self.unverified_weights,
             overlay_sha256: self.overlay_sha256().map(str::to_owned),
             exception_bytes: self.exception_bytes(),
             i16_misfit: self.i16_misfit(),
@@ -643,8 +793,14 @@ pub struct Resolved {
     /// `None` for a research profile (the eval binary's, or one
     /// `falcon-ocr --kv-cache` makes).
     pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
     pub profile: Profile,
     pub weights: WeightsSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_weights: bool,
     pub overlay_sha256: Option<String>,
     pub tokenizer_dir: PathBuf,
     /// Instruction set of the decode GEMV and attention kernels.
@@ -707,14 +863,18 @@ impl Resolved {
                 }
             }
         };
+        let mode = Mode::of_profile(profile);
         Self {
-            mode: Mode::of_profile(profile),
+            mode,
+            experimental: mode == Some(Mode::W4),
             profile,
             weights: facts.source.clone(),
+            weights_sha256: facts.weights_sha256.clone(),
+            unverified_weights: facts.unverified_weights,
             overlay_sha256: facts.overlay_sha256.clone(),
             tokenizer_dir: tokenizer_dir.to_path_buf(),
             decode_isa: format!("{:?}", simd.resolved()).to_lowercase(),
-            wide_rows: config.speculation.is_some() && profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
+            wide_rows: profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
             prefill: crate::kernels::prefill_plan(facts.body_bits, facts.i16_misfit, simd, &config.tuning),
             escalation_prefill: (Mode::of_profile(profile) == Some(Mode::Fast))
                 .then(|| crate::kernels::prefill_plan(Some(16), true, simd, &config.tuning)),
@@ -733,6 +893,13 @@ impl Resolved {
             kv_cache: kv_cache_label(profile).to_owned(),
             bytes: {
                 let mut budget = byte_budget(&facts.config, profile, config.head);
+                if let Some(overlay) = facts.qat_overlay {
+                    budget.weights_per_token = overlay.body_bytes;
+                }
+                if profile.kv == Kv::Q4Rot {
+                    budget.kv_per_position +=
+                        facts.config.n_kv_heads * 80 * config.tuning.kv_q8_layers.count_ones() as usize;
+                }
                 if profile.kv == Kv::Q16 {
                     // A Q8 layer stores 96 fewer key and 64 fewer value bytes
                     // per position and KV group.
@@ -770,7 +937,10 @@ fn kv_cache_label(profile: Profile) -> &'static str {
 fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode) -> ByteBudget {
     let (qdim, kdim) = (c.query_dim(), c.kv_dim());
     let body_params = c.n_layers * (c.dim * (qdim + 2 * kdim) + qdim * c.dim + 3 * c.ffn_dim * c.dim);
-    let weights_per_token = if profile.quantizes_body() {
+    let weights_per_token = if profile.weights == Weights::Int4 {
+        // Split-half U4G32 codes plus one 4-byte packed (scale, zero) word per 32 inputs.
+        body_params / 2 + body_params / 32 * 4
+    } else if profile.quantizes_body() {
         // One FP32 scale per 64 codes.
         body_params * profile.weight_bits() as usize / 8 + body_params / 64 * 4
     } else {
@@ -838,25 +1008,28 @@ impl std::fmt::Display for Resolved {
         };
         let q8_layers = match self.tuning.kv_q8_layers {
             0 => String::new(),
-            mask if self.profile.kv == Kv::Q16 => format!(" (q8 layers {})", Tuning::kv_layer_list(mask)),
+            mask if matches!(self.profile.kv, Kv::Q16 | Kv::Q4Rot) => {
+                format!(" (q8 layers {})", Tuning::kv_layer_list(mask))
+            }
             _ => String::new(),
         };
+        let mode_label = match self.mode {
+            Some(Mode::W4) => "w4 [experimental]",
+            Some(mode) => mode.label(),
+            None => "research",
+        };
+        let unverified = if self.unverified_weights { " [unverified]" } else { "" };
         write!(
             f,
-            "mode {} ({}) | weights {weights} | prefill {} threads, projections {}, attention {} | decode {decode} \
+            "mode {mode_label} ({}) | weights {weights}{unverified} | prefill {} threads, projections {}, attention {} | decode {decode} \
              threads, {} kernels{}, kv {}{q8_layers} | head {:?} | speculation {speculation} | repetition stop {} | \
              exp {:?}",
-            self.mode.map_or("research", Mode::label),
             self.profile.label(),
             self.threads.prefill,
             self.prefill.projection,
             self.prefill.attention,
             self.decode_isa,
-            if self.wide_rows {
-                " (avx512 verification rows)"
-            } else {
-                ""
-            },
+            if self.wide_rows { " (avx512 decode)" } else { "" },
             self.kv_cache,
             self.head,
             if self.repetition_stop { "on" } else { "off" },

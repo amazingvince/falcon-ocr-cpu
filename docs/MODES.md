@@ -1,6 +1,6 @@
 # Modes
 
-Status: current as of 2026-11-11. Measurements: Ryzen 9 7950X (16 cores,
+Status: current as of 2026-11-30. Measurements: Ryzen 9 7950X (16 cores,
 32 threads, DDR5), Windows 11, the journal benchmark page (6,544 input tokens),
 unless a section names the Ryzen 7 7700X (8 cores, 16 threads), Linux.
 
@@ -50,7 +50,10 @@ Quality gates use budgets registered before the run and fresh held-out
 pages. A post-hoc diagnostic can explain a failure but does not replace its
 recorded verdict; new qualification needs fresh pages.
 
-## The three modes
+## The three gated modes
+
+An additional experimental QAT-retrained tier (`--mode w4`) is documented
+separately under [Experimental 4-bit QAT mode](#experimental-4-bit-qat-mode).
 
 | | `exact` | `near-exact` (default) | `fast` |
 |---|---|---|---|
@@ -788,6 +791,113 @@ number "6-7" where the whole pages read "could" and "6".
 [DEVELOPMENT.md](DEVELOPMENT.md) describes how to compare cropped and whole
 pages on a book before choosing this option.
 
+## Experimental 4-bit QAT mode
+
+`--mode w4` (`w4-body-kv-q4r`) is an experimental quantization-aware-trained
+(QAT) tier, separate from the three gated modes above:
+
+- **Body weights and packed layout:** Mixed asymmetric 4-bit group-32
+  (`W4G32-Asym`, split-16 nibble layout, BF16 scale and offset) on 18 layers
+  (`0–4, 9–21`) and symmetric 8-bit group-64 (`W8G64`, FP32 scale) on the four
+  bridge layers (`5–8`), plus QAT-updated FP32 `img_projector`, `norm`, and
+  `sinks`. The published standalone packed file
+  `falcon-ocr-v1.5-int4-qat-g32.safetensors` (`323 MB`, `322,564,128` bytes,
+  `falcon-ocr-kernel-w4-v1`) stores `tok_embeddings.weight` and `output.weight`
+  in `BF16` (widened losslessly to FP32 at load, building the INT8 head screen
+  lazily on demand), stamps `w4_artifact_sha256`, and records
+  `kv_q8_layers = "13,14,16"`. Round-to-nearest 4-bit quantization is refused
+  (`--allow-rtn` is an error under `--mode w4`); `w4` requires either
+  `falcon-ocr-v1.5-int4-qat-g32.safetensors` or the hidden research
+  `--w4-artifact <overlay>` flag beside the FP32 checkpoint. A research overlay
+  must record the pinned checkpoint's digest as `source_sha256` (the QAT
+  exporters write it); one without it loads only under
+  `--allow-unverified-weights`.
+- **KV cache and kernels:** Rotated 4-bit `q4r` cache with whole-layer `q8` on
+  layers `13, 14, 16` (`17,760` bytes/position; honoring any `kv_q8_layers`
+  recorded in an overlay or packed file), INT16 prefill projection panels
+  (`panel-i16-vnni` or `panel-i16-avx2`, repacking `W4G32-Asym` rows to signed
+  10-bit `[-1020, 1020]` codes per 64-input group), BF16 prefill attention on
+  AVX512-BF16 hosts (FP32 static/online tiles elsewhere), and `W4G32-Asym`
+  decode dots that agree bit for bit across `Portable`, `Avx2`, `Neon` and
+  AVX-512F. Automatic draft-head discovery selects
+  `falcon-ocr-v1.5-draft-head-w4.safetensors` (`14.8 MB` prepacked W4) for `w4`
+  and `falcon-ocr-v1.5-draft-head.safetensors` (`INT8` group-64 at load) for
+  `exact`, `near-exact` and `fast`, without falling back across modes. The
+  published file's first 300 tokens on the journal page are pinned in
+  `tests/fixtures/modes/w4-journal-300.json` (`tests/modes.rs`).
+- **Fidelity and qualification status:** Because `w4` retrains body weights
+  under QAT rather than quantizing the stock checkpoint in place, **its text
+  differs from `exact`, `near-exact` and `fast`**, and **no untouched
+  pre-registered held-out gate qualifies it**. The English-118 and stress-30
+  development benchmarks below were evaluated across ~15 iterative checkpoints
+  (`research/qat/EXPERIMENT_LOG.md`) and measured on Ryzen 9 7950X (`b=4`,
+  `--pipeline --draft-confidence 0.45 --speculate 6`) at commit `c86e132`
+  (`2026-11-30`, before `3335dc9` aligned AVX-512 W4 decode-dot rounding with
+  `Avx2` and before the `kv_q8_layers = "13,14,16"` repack). Note two important
+  caveats when reading the table:
+  1. **Scorer separation:** Stock `near-exact` and `fast` CERs cite the
+     repository's `check_heldout.py` EOS micro-CER receipts
+     (`reference/english-gate-v1-results.json` unmasked: `13.36%` / `13.37%`;
+     `reference/english-gate-v1-masked-results.json` figure-masked diagnostic:
+     `12.58%` / `12.47%`), whereas the historical `w4` rows and all
+     `v3_stress_30` rows use `EXPERIMENT_LOG.md`'s unmasked all-page normalized
+     corpus CER scorer.
+  2. **Input-policy confounding:** At equal `1536px` uncropped input, `w4` V2
+     was `+8.4%`–`+20.5%` faster than `fast` on `english-gate-118` (`668.3` in
+     `EXPERIMENT_LOG.md` §2.2 `english-1536-v2`—the run that supplied the
+     `14.18%` CER—and `742.9` in the earlier §2.1 similarity-only run, vs
+     `616.6` pages/hour) and `+30.1%` faster on `v3_stress_30` (`838.1` vs
+     `644.1` pages/hour in §2.2 matrix-mix; `774.0` / `+20.2%` in §2.2
+     `stress-1536-v2`). The larger `1.8×–2.4×` rates on the `1280 + crop` (+
+     `--prune-patches`) rows come mostly from shrinking the image token
+     count—flags that also exist on the stock modes and were not enabled on the
+     stock rows here:
+
+| Benchmark (`b=4`, `--pipeline`, `2026-11-30`) | Mode / Input Policy | Pages/hour | CER (scorer / receipt) | Repetition stops |
+|---|---|---:|---|---:|
+| `english-gate-118` | `near-exact` (`1536px`, uncropped) | 368.1 | 13.36% unmasked (`english-gate-v1-results.json`) / 12.58% fig-masked (`-masked-results.json`) | 0 |
+| `english-gate-118` | `fast` (`1536px`, uncropped) | 616.6 | 13.37% unmasked (`english-gate-v1-results.json`, ordinary Fail) / 12.47% fig-masked | 0 |
+| `english-gate-118` | `w4` V2 (`1536px`, uncropped, at `c86e132`) | 668.3 (§2.2 `D0_old`) / 742.9 (§2.1) | 14.18% (all-page unmasked on the `668.3` §2.2 `english-1536-v2` run; §2.1 scored similarity only) | 1 |
+| `english-gate-118` | `w4` V2 (`1280 + crop`, at `c86e132`) | 1,117.2 (`D0_old`) / 1,157.1 (retrained drafter) | 14.86% (all-page unmasked, `EXPERIMENT_LOG.md` §2.2; token-identical across both drafters) | 1 |
+| `english-gate-118` | `w4` V3-sparse (`1280 + crop + aggr`, at `c86e132`) | 1,499.3 | 14.39% (all-page unmasked, `EXPERIMENT_LOG.md`) | 3 |
+| `v3_stress_30` | `near-exact` (`1536px`, uncropped) | 348.0 | — | 5 |
+| `v3_stress_30` | `fast` (`1536px`, uncropped) | 644.1 | 36.53% (all-page, `EXPERIMENT_LOG.md` §2.2) | 5 |
+| `v3_stress_30` | `w4` V2 (`1536px`, uncropped, at `c86e132`) | 838.1 | 46.95% (all-page, `EXPERIMENT_LOG.md` §2.2) | 9 |
+| `v3_stress_30` | `w4` V2 (`1280 + crop`, at `c86e132`) | 1,118.3 | 39.36% (all-page, `EXPERIMENT_LOG.md` §2.2) | 8 |
+| `v3_stress_30` | `w4` V3-sparse (`1280 + crop + aggr`, at `c86e132`) | 1,298.9 | 43.71% (all-page, `EXPERIMENT_LOG.md` §8.4) | 7 |
+
+Use `near-exact` for handwriting, degraded scans, dense multi-span tables and
+fidelity-critical work, and `fast` for printed English where the post-hoc
+figure-masked diagnostic applies (remembering that `fast` failed the unmasked
+ordinary-page gate at `+2.48 pt`); use `w4` only when footprint or throughput
+outweighs its uncalibrated text differences, higher stress-set CER, and higher
+loop rate.
+
+## Blank-patch pruning (experimental)
+
+`run --prune-patches safe|aggressive` (`GenerationOptions::prune_patches`, off
+by default) drops uniform light-background 16 × 16 image patches after the
+second resize while preserving each surviving patch's exact 2D spatial RoPE
+`[h, w]` coordinates (`preprocess::prepare_resized_rgb_pruned`). Like
+`--crop-margins` and `--max-dimension auto`, it **changes model input and
+output**, is refused for tensor traces and teacher scoring, and records
+`pruned_patches` on each `OcrResult` (`null` when disabled, `0` when the page
+has a dark background `bg < 160` or every patch carries ink, and the dropped
+patch count otherwise) plus `prune_patches` in `--resume` option checks.
+
+Using the 256-bin BT.601 luma histogram's 90th percentile `bg` (`bg >= 160`),
+a patch is marked as ink when `min_luma <= bg - 24` or
+`max_luma - min_luma >= 24`:
+
+- `safe` keeps a 1-patch Chebyshev halo around every ink patch plus a regular
+  `stride = 4` spatial anchor grid (~25% fewer image patches on typical book
+  pages). Note that edge blank patches outside the halo and off the stride-4
+  anchor grid can be pruned as well as interior blank regions.
+- `aggressive` keeps ink patches with zero halo plus a `stride = 3` spatial
+  anchor grid (~42% fewer patches); stock unpruned checkpoints degrade
+  substantially under `aggressive`, so pair `aggressive` only with sparse-QAT
+  weights (`research/qat/train_qat_v3_sparse.py`).
+
 ## Loops and the repetition stop
 
 The stop (`--stop-repetition`, on by default) has two rules. Either ends
@@ -891,19 +1001,28 @@ storage, independently of the mode names and KV cache choices above:
 | `falcon-ocr-v1.5-fp32.safetensors` | `exact` | 1,133 MB |
 | `falcon-ocr-v1.5-int16-g64.safetensors` | `near-exact` | 806 MB |
 | `falcon-ocr-v1.5-int8-gptq-g64.safetensors` | `fast` | 638 MB |
-| `falcon-ocr-v1.5-draft-head.safetensors` | Shared draft head | 94 MB |
+| `falcon-ocr-v1.5-int4-qat-g32.safetensors` | `w4` (experimental) | 323 MB |
+| `falcon-ocr-v1.5-draft-head.safetensors` | Shared draft head (`exact`, `near-exact`, `fast`) | 94 MB |
+| `falcon-ocr-v1.5-draft-head-w4.safetensors` | Prepacked W4 draft head (`w4`) | 15 MB |
 
 INT16 means scaled integer codes, not FP16 or BF16. GPTQ INT8 describes
-this runner's group-64 quantizer, not a GGUF encoding. All models retain
-FP32 embeddings, vocabulary head, norms, projector and sinks, plus the INT8
-head screen and its bounds. These are runner-specific model files, not
+this runner's group-64 quantizer, not a GGUF encoding. The `exact`,
+`near-exact` and `fast` files retain FP32 embeddings, vocabulary head, norms,
+projector and sinks, plus the precomputed INT8 head screen and its bounds; the
+`w4` file stores `BF16` embeddings and vocabulary head (widened to FP32 at load,
+with the INT8 head screen built on demand) alongside FP32 norms, projector and
+sinks. These are runner-specific model files, not
 Transformers checkpoints.
 
 FP32 body tensors use `falcon-ocr-kernel-fp32-v1`, with `weight_bits=32`
 and no quantization group. INT16 and INT8 keep `falcon-ocr-kernel-v1`, or
-`falcon-ocr-kernel-v2` with exception columns. Metadata records the profile,
-source checkpoint and tensor digest. The formats are independent of the
-filenames; older binaries reject the FP32 format.
+`falcon-ocr-kernel-v2` with exception columns. Mixed 4/8-bit QAT packed files
+use `falcon-ocr-kernel-w4-v1` (recording `w4_artifact_sha256` and optional
+`kv_q8_layers` from `falcon-ocr-w4g32-asym-v1`/`-v2` overlays); draft heads
+use `falcon-ocr-draft-head-v1`/`-v2` (FP32) or
+`falcon-ocr-draft-head-w4g32-v1`/`-v2` (prepacked W4). Metadata records the
+profile, source checkpoint and tensor digest. The formats are independent of
+the filenames; older binaries reject newer format strings.
 
 `--model-file F`, or the mode's catalog file in `--model`, maps tensors in
 place. In the recorded quantized-file comparison, load fell from 2.2 s to
@@ -970,21 +1089,24 @@ blocks are nearly Gaussian except the temporal key halves of late layers.
 None of the three uses holds up: `q8r` would gain fast mode a few percent of
 KL at no measurable decode cost; on near-exact's weights `q8r` decodes 21%
 faster per token (7% with the draft head), but an 8-bit cache, rotated or
-not, flips 18 times where `q16` flips once; and `q4r`, whose codes decode
-through the 8-bit loads, is 15% slower per token than `q8` and multiplies
-fast mode's flips by 5 and its KL by 30
+not, flips 18 times where `q16` flips once; and `q4r` (whose 4-bit codes
+unpack via 512-bit vector shifts in `load32_wide` on AVX-512 and byte-nibble
+unpack to the 8-bit loads on 8-lane paths) was 15% slower per token than `q8`
+in the 7700X run and multiplies fast mode's flips by 5 and its KL by 30
 ([PERFORMANCE.md](PERFORMANCE.md#kv-caches-and-exception-columns) has the
 timing). The profiles stay for research.
 
 ### Whole-layer Q8 in the Q16 cache (experimental)
 
 The hidden `--tune kv-layers=0,3` seals the listed layers at Q8 in an
-otherwise Q16 cache: whole layers only, keys, values and tail. The cache's
-mode still picks the exp, so listed layers keep Q16's platform exp and need
-no `decode-exp` pin. `Runner::new` refuses the knob unless the cache is Q16
-and the layers exist. The plan labels it `kv q16 (q8 layers 0,3)`,
-`bytes.kv_per_position` falls by 1,280 per layer, resume records carry it,
-and `falcon-ocr-eval agree` reports record `tuning`.
+otherwise Q16 (or `q4r`) cache: whole layers only, keys, values and tail. The
+cache's mode still picks the exp, so listed layers in a Q16 cache keep Q16's
+platform exp and need no `decode-exp` pin. `Runner::new` refuses the knob
+unless the cache is Q16 or `q4r` and the layers exist. The plan labels it
+`kv q16 (q8 layers 0,3)` (or `kv q4r (q8 layers 0,3)`),
+`bytes.kv_per_position` adjusts by the per-layer difference (−1,280 bytes/pos
+for Q16 → Q8, +640 bytes/pos for `q4r` → Q8), resume records carry it, and
+`falcon-ocr-eval agree` reports record `tuning`.
 
 The qualified set is `0,2,3,5,6,7,8,9,10`, the nine layers with the lowest
 sum of single-kind KL in the

@@ -11,11 +11,35 @@ mod resample;
 
 use anyhow::{Context, Result, ensure};
 use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub use crop::{Crop, margin_crop, prepare_first_cropped};
+pub use crop::{Crop, margin_crop, prepare_first_cropped, prepare_first_cropped_pruned};
 pub(crate) use resample::{Filter, resize_gray};
 use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
+
+/// Opt-in pruning of uniform blank-background 16x16 patches while preserving
+/// every kept patch's exact original 2D spatial RoPE coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlankPatchPrune {
+    /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`),
+    /// an 8-connected 1-patch (16 px) safety halo around ink, and a stride-4 spatial anchor grid.
+    Safe,
+    /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`)
+    /// plus a stride-3 spatial anchor grid (no halo).
+    Aggressive,
+}
+
+impl BlankPatchPrune {
+    /// CLI flag value string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Aggressive => "aggressive",
+        }
+    }
+}
 
 /// Side length in pixels of a square image patch.
 pub const PATCH_SIZE: usize = 16;
@@ -23,6 +47,8 @@ pub const PATCH_SIZE: usize = 16;
 pub const PATCH_VALUES: usize = PATCH_SIZE * PATCH_SIZE * 3;
 const MIN_PIXELS: u64 = 56 * 56;
 const MAX_PIXELS: u64 = 28 * 28 * 1280 * 10;
+/// The most pixels the pinned Pillow opens (`2 * 89_478_485`).
+const PILLOW_MAX_PIXELS: u64 = 2 * 89_478_485;
 
 /// Resized image dimensions, normalized patches and their positions.
 #[derive(Debug, Clone)]
@@ -37,6 +63,9 @@ pub struct PreparedImage {
     /// The margin crop this input was cut to after the first resize
     /// ([`prepare_first_cropped`]), if one was applied.
     pub crop: Option<Crop>,
+    /// Blank 16x16 patches dropped when [`BlankPatchPrune`] was requested
+    /// (`Some(0)` when pruning left the page whole, `None` when not requested).
+    pub pruned_patches: Option<usize>,
 }
 
 /// Apply both resize stages, normalization and patch packing to an RGB image.
@@ -59,6 +88,10 @@ pub fn first_resize_rgb(image: &RgbImage, min_dimension: u32, max_dimension: u32
     ensure!(
         first_width > 0 && first_height > 0,
         "the upstream aspect-preserving resize produces a zero dimension"
+    );
+    ensure!(
+        (first_width as u64) * (first_height as u64) <= PILLOW_MAX_PIXELS,
+        "first resize {first_width} x {first_height} exceeds maximum {PILLOW_MAX_PIXELS} pixels"
     );
     Ok(resize_bicubic(image, first_width, first_height))
 }
@@ -93,11 +126,16 @@ pub fn prepare_file_timed(path: &Path, min_dimension: u32, max_dimension: u32) -
 /// A decoded PNG or JPEG in the form the processor's first resize starts
 /// from (its source mode), so one decode can serve several resizes.
 pub struct SourceImage {
-    decoded: DynamicImage,
-    /// The inverted CMYK samples of a four-component JPEG.
-    cmyk: Option<RgbaImage>,
+    pixels: SourcePixels,
     /// PNG bit depth and colour type from IHDR.
     png: Option<(u8, u8)>,
+}
+
+enum SourcePixels {
+    Dynamic(DynamicImage),
+    /// The inverted CMYK samples of a four-component JPEG.
+    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
+    Cmyk(RgbaImage),
 }
 
 /// Read and decode a PNG or JPEG; also returns the milliseconds spent.
@@ -109,17 +147,10 @@ pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
         matches!(format, ImageFormat::Png | ImageFormat::Jpeg),
         "only PNG and JPEG files are supported"
     );
-    let cmyk = if format == ImageFormat::Jpeg {
-        decode_jpeg_cmyk(&bytes)?
+    let pixels = if format == ImageFormat::Jpeg {
+        decode_jpeg(&bytes)?
     } else {
-        None
-    };
-    let decoded = if let Some(cmyk) = &cmyk {
-        DynamicImage::ImageRgb8(cmyk_to_rgb(cmyk))
-    } else if format == ImageFormat::Jpeg {
-        DynamicImage::ImageRgb8(decode_jpeg_rgb(&bytes)?)
-    } else {
-        image::load_from_memory_with_format(&bytes, format)?
+        SourcePixels::Dynamic(image::load_from_memory_with_format(&bytes, format)?)
     };
     let png = if format == ImageFormat::Png {
         ensure!(bytes.len() >= 29 && &bytes[12..16] == b"IHDR", "missing PNG IHDR");
@@ -128,19 +159,21 @@ pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
         None
     };
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    Ok((SourceImage { decoded, cmyk, png }, decode_ms))
+    Ok((SourceImage { pixels, png }, decode_ms))
 }
 
 impl SourceImage {
     /// Original decoded width and height in pixels.
     pub fn dimensions(&self) -> (u32, u32) {
-        (self.decoded.width(), self.decoded.height())
+        match &self.pixels {
+            SourcePixels::Dynamic(decoded) => (decoded.width(), decoded.height()),
+            SourcePixels::Cmyk(cmyk) => cmyk.dimensions(),
+        }
     }
 
     /// The processor's first resize in the source mode, then RGB (Pillow-exact).
     pub fn first_resize(&self, min_dimension: u32, max_dimension: u32) -> Result<RgbImage> {
         let (width, height) = self.dimensions();
-        let decoded = &self.decoded;
         ensure!(
             min_dimension > 0 && min_dimension <= max_dimension,
             "expected 0 < min_dimension <= max_dimension"
@@ -151,43 +184,52 @@ impl SourceImage {
             w > 0 && h > 0,
             "the upstream aspect-preserving resize produces a zero dimension"
         );
+        ensure!(
+            (w as u64) * (h as u64) <= PILLOW_MAX_PIXELS,
+            "first resize {w} x {h} exceeds maximum {PILLOW_MAX_PIXELS} pixels"
+        );
         let resize = (w, h) != (width, height);
-        Ok(if let Some(cmyk) = &self.cmyk {
-            let colors = RgbImage::from_fn(width, height, |x, y| {
-                let p = cmyk.get_pixel(x, y);
-                image::Rgb([p[0], p[1], p[2]])
-            });
-            let blacks = RgbImage::from_fn(width, height, |x, y| image::Rgb([cmyk.get_pixel(x, y)[3]; 3]));
-            let colors = resize_bicubic(&colors, w, h);
-            let blacks = resize_bicubic(&blacks, w, h);
-            let resized = RgbaImage::from_fn(w, h, |x, y| {
-                let c = colors.get_pixel(x, y);
-                image::Rgba([c[0], c[1], c[2], blacks.get_pixel(x, y)[0]])
-            });
-            cmyk_to_rgb(&resized)
-        } else if let Some((depth, color)) = self.png {
-            if color == 0 && depth == 16 {
-                let values = decoded.to_luma16();
-                let values = resize_gray16(values.as_raw(), width, height, w, h);
-                RgbImage::from_fn(w, h, |x, y| {
-                    image::Rgb([values[(y * w + x) as usize].min(255) as u8; 3])
-                })
-            } else if color == 3 || (color == 0 && depth == 1) {
-                let rgb = decoded.to_rgb8();
-                // Pillow always uses nearest for modes P and 1 on this first call.
-                resize_nearest(&rgb, w, h)?
-            } else if matches!(color, 4 | 6) && resize {
-                let rgba = pillow_rgba8(decoded, depth);
-                resize_premultiplied(&rgba, w, h)
-            } else {
-                // tRNS metadata on RGB/L is ignored by PIL.convert("RGB"); do not
-                // mistakenly treat expanded tRNS pixels as an original RGBA mode.
-                let rgba = pillow_rgba8(decoded, depth);
-                let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
-                resize_bicubic(&rgb, w, h)
+        Ok(match &self.pixels {
+            SourcePixels::Cmyk(cmyk) => {
+                let colors = RgbImage::from_fn(width, height, |x, y| {
+                    let p = cmyk.get_pixel(x, y);
+                    image::Rgb([p[0], p[1], p[2]])
+                });
+                let blacks = RgbImage::from_fn(width, height, |x, y| image::Rgb([cmyk.get_pixel(x, y)[3]; 3]));
+                let colors = resize_bicubic(&colors, w, h);
+                let blacks = resize_bicubic(&blacks, w, h);
+                let resized = RgbaImage::from_fn(w, h, |x, y| {
+                    let c = colors.get_pixel(x, y);
+                    image::Rgba([c[0], c[1], c[2], blacks.get_pixel(x, y)[0]])
+                });
+                cmyk_to_rgb(&resized)
             }
-        } else {
-            resize_bicubic(&decoded.to_rgb8(), w, h)
+            SourcePixels::Dynamic(decoded) => {
+                if let Some((depth, color)) = self.png {
+                    if color == 0 && depth == 16 {
+                        let values = decoded.to_luma16();
+                        let values = resize_gray16(values.as_raw(), width, height, w, h);
+                        RgbImage::from_fn(w, h, |x, y| {
+                            image::Rgb([values[(y * w + x) as usize].min(255) as u8; 3])
+                        })
+                    } else if color == 3 || (color == 0 && depth == 1) {
+                        let rgb = decoded.to_rgb8();
+                        // Pillow always uses nearest for modes P and 1 on this first call.
+                        resize_nearest(&rgb, w, h)?
+                    } else if matches!(color, 4 | 6) && resize {
+                        let rgba = pillow_rgba8(decoded, depth);
+                        resize_premultiplied(&rgba, w, h)
+                    } else {
+                        // tRNS metadata on RGB/L is ignored by PIL.convert("RGB"); do not
+                        // mistakenly treat expanded tRNS pixels as an original RGBA mode.
+                        let rgba = pillow_rgba8(decoded, depth);
+                        let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
+                        resize_bicubic(&rgb, w, h)
+                    }
+                } else {
+                    resize_bicubic(&decoded.to_rgb8(), w, h)
+                }
+            }
         })
     }
 }
@@ -196,46 +238,41 @@ impl SourceImage {
 /// converts CMYK itself. Not Pillow-exact (`auto::Resolved::image_decoder`
 /// says so).
 #[cfg(not(feature = "turbojpeg"))]
-fn decode_jpeg_rgb(bytes: &[u8]) -> Result<RgbImage> {
-    Ok(image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)?.to_rgb8())
-}
-
-/// Without the `turbojpeg` feature, four-component JPEGs take the RGB path.
-#[cfg(not(feature = "turbojpeg"))]
-fn decode_jpeg_cmyk(_bytes: &[u8]) -> Result<Option<RgbaImage>> {
-    Ok(None)
+fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
+    Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(
+        image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)?.to_rgb8(),
+    )))
 }
 
 #[cfg(feature = "turbojpeg")]
-fn decode_jpeg_rgb(bytes: &[u8]) -> Result<RgbImage> {
-    if let Some(cmyk) = decode_jpeg_cmyk(bytes)? {
-        return Ok(cmyk_to_rgb(&cmyk));
+fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
+    let info = check_jpeg_size(bytes)?;
+    if info.components == 4 {
+        let mut decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::CMYK)?;
+        ensure!(decoded.pitch == decoded.width * 4, "unexpected CMYK row stride");
+        // Pillow raw mode CMYK;I inverts libjpeg's CMYK samples before resizing.
+        for value in &mut decoded.pixels {
+            *value = 255 - *value;
+        }
+        let cmyk = RgbaImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
+            .context("inconsistent CMYK dimensions")?;
+        return Ok(SourcePixels::Cmyk(cmyk));
     }
     // libjpeg-turbo uses the accurate integer IDCT and fancy chroma upsampling
     // by default, as does the pinned Pillow JPEG decoder.
-    check_jpeg_size(bytes)?;
     let decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::RGB)?;
     ensure!(decoded.pitch == decoded.width * 3, "unexpected JPEG row stride");
-    RgbImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
-        .context("inconsistent JPEG dimensions")
+    let rgb = RgbImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
+        .context("inconsistent JPEG dimensions")?;
+    Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(rgb)))
 }
 
-/// The inverted CMYK samples of a four-component JPEG (`None` for others).
-#[cfg(feature = "turbojpeg")]
-fn decode_jpeg_cmyk(bytes: &[u8]) -> Result<Option<RgbaImage>> {
-    if jpeg_components(bytes)? != 4 {
-        return Ok(None);
+#[cfg(all(test, feature = "turbojpeg"))]
+fn decode_jpeg_rgb(bytes: &[u8]) -> Result<RgbImage> {
+    match decode_jpeg(bytes)? {
+        SourcePixels::Dynamic(img) => Ok(img.into_rgb8()),
+        SourcePixels::Cmyk(cmyk) => Ok(cmyk_to_rgb(&cmyk)),
     }
-    check_jpeg_size(bytes)?;
-    let mut decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::CMYK)?;
-    ensure!(decoded.pitch == decoded.width * 4, "unexpected CMYK row stride");
-    // Pillow raw mode CMYK;I inverts libjpeg's CMYK samples before resizing.
-    for value in &mut decoded.pixels {
-        *value = 255 - *value;
-    }
-    RgbaImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
-        .context("inconsistent CMYK dimensions")
-        .map(Some)
 }
 
 fn cmyk_to_rgb(source: &RgbaImage) -> RgbImage {
@@ -262,21 +299,16 @@ fn pillow_rgba8(decoded: &DynamicImage, depth: u8) -> RgbaImage {
 }
 
 #[cfg(feature = "turbojpeg")]
-fn jpeg_components(bytes: &[u8]) -> Result<u8> {
-    Ok(bytes[jpeg_frame(bytes)? + 7])
+struct JpegInfo {
+    components: u8,
 }
-
-/// The most pixels the pinned Pillow opens: above twice its
-/// `MAX_IMAGE_PIXELS` (89,478,485) it raises `DecompressionBombError`.
-#[cfg(feature = "turbojpeg")]
-const PILLOW_MAX_PIXELS: u64 = 2 * 89_478_485;
 
 /// Refuse a JPEG whose header claims more pixels than the pinned Pillow
 /// opens ([`PILLOW_MAX_PIXELS`]): the `turbojpeg` crate allocates the output
 /// buffer the header claims before decoding, and a failed allocation aborts
 /// the process instead of failing the page.
 #[cfg(feature = "turbojpeg")]
-fn check_jpeg_size(bytes: &[u8]) -> Result<()> {
+fn check_jpeg_size(bytes: &[u8]) -> Result<JpegInfo> {
     let frame = jpeg_frame(bytes)?;
     let dimension = |at: usize| u16::from_be_bytes([bytes[frame + at], bytes[frame + at + 1]]) as u64;
     let (height, width) = (dimension(3), dimension(5));
@@ -284,7 +316,9 @@ fn check_jpeg_size(bytes: &[u8]) -> Result<()> {
         width * height <= PILLOW_MAX_PIXELS,
         "the JPEG is {width} x {height} pixels, more than the {PILLOW_MAX_PIXELS} Pillow opens"
     );
-    Ok(())
+    Ok(JpegInfo {
+        components: bytes[frame + 7],
+    })
 }
 
 /// The offset of a JPEG frame header's length field, followed by the
@@ -322,6 +356,97 @@ fn jpeg_frame(bytes: &[u8]) -> Result<usize> {
 }
 
 fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
+    prepare_resized_rgb_pruned(first, None)
+}
+
+fn blank_patch_keep_mask(raw: &[u8], width: usize, height: usize, mode: BlankPatchPrune) -> Option<Vec<bool>> {
+    let gw = width / PATCH_SIZE;
+    let gh = height / PATCH_SIZE;
+    let n_patches = gw * gh;
+    if n_patches == 0 {
+        return None;
+    }
+    let mut histogram = [0u64; 256];
+    for pixel in raw.chunks_exact(3) {
+        histogram[luma(pixel) as usize] += 1;
+    }
+    let rank = (width as u64 * height as u64) * 9 / 10;
+    let mut below = 0u64;
+    let bg = histogram.iter().position(|&c| {
+        below += c;
+        below > rank
+    })? as u8;
+    if bg < 160 {
+        return None;
+    }
+    const DELTA: u8 = 24;
+    let dark_thresh = bg.saturating_sub(DELTA);
+    let mut ink = vec![false; n_patches];
+    for py in 0..gh {
+        for px in 0..gw {
+            let mut min_v = 255u8;
+            let mut max_v = 0u8;
+            for y in 0..PATCH_SIZE {
+                let row_start = ((py * PATCH_SIZE + y) * width + px * PATCH_SIZE) * 3;
+                for pixel in raw[row_start..row_start + PATCH_SIZE * 3].chunks_exact(3) {
+                    let v = luma(pixel);
+                    if v < min_v {
+                        min_v = v;
+                    }
+                    if v > max_v {
+                        max_v = v;
+                    }
+                }
+            }
+            if min_v <= dark_thresh || max_v.saturating_sub(min_v) >= DELTA {
+                ink[py * gw + px] = true;
+            }
+        }
+    }
+    let (halo, stride) = match mode {
+        BlankPatchPrune::Safe => (1usize, 4usize),
+        BlankPatchPrune::Aggressive => (0usize, 3usize),
+    };
+    let mut keep = if halo == 0 {
+        ink
+    } else {
+        let mut out = ink.clone();
+        for py in 0..gh {
+            for px in 0..gw {
+                if !ink[py * gw + px] {
+                    continue;
+                }
+                let y0 = py.saturating_sub(halo);
+                let y1 = (py + halo + 1).min(gh);
+                let x0 = px.saturating_sub(halo);
+                let x1 = (px + halo + 1).min(gw);
+                for ny in y0..y1 {
+                    for nx in x0..x1 {
+                        out[ny * gw + nx] = true;
+                    }
+                }
+            }
+        }
+        out
+    };
+    if stride > 0 {
+        for py in (0..gh).step_by(stride) {
+            for px in (0..gw).step_by(stride) {
+                keep[py * gw + px] = true;
+            }
+        }
+    }
+    let kept = keep.iter().filter(|&&k| k).count();
+    if kept == 0 || kept == n_patches {
+        return None;
+    }
+    Some(keep)
+}
+
+/// Align, resize, normalize, and optionally prune uniform blank-background
+/// 16×16 patches from a pre-resized RGB image while keeping exact 2D spatial
+/// coordinates.
+pub(crate) fn prepare_resized_rgb_pruned(first: &RgbImage, prune: Option<BlankPatchPrune>) -> Result<PreparedImage> {
     let (first_width, first_height) = first.dimensions();
     let (final_width, final_height) = aligned_dimensions(first_width, first_height)?;
     let resized = resize_bicubic(first, final_width, final_height);
@@ -329,6 +454,7 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
     let height = final_height as usize;
     let grid_width = width / PATCH_SIZE;
     let grid_height = height / PATCH_SIZE;
+    let total_patches = grid_width * grid_height;
 
     // Transformers rescales in FP64, casts to FP32, then normalizes in FP32.
     // A lookup preserves those rounding boundaries without per-pixel divisions.
@@ -336,10 +462,27 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
         let scaled = (v as f64 * (1.0 / 255.0)) as f32;
         (scaled - 0.5_f32) / 0.5_f32
     });
-    let mut patches = Vec::with_capacity(width * height * 3);
     let raw = resized.as_raw();
-    for patch_y in 0..grid_height {
-        for patch_x in 0..grid_width {
+    let keep = prune.and_then(|mode| blank_patch_keep_mask(raw, width, height, mode));
+    let kept_count = keep
+        .as_ref()
+        .map_or(total_patches, |m| m.iter().filter(|&&k| k).count());
+    let pruned_patches = prune.map(|_| total_patches - kept_count);
+
+    let xlim = (grid_width as f32 / grid_height as f32).sqrt();
+    let ylim = (grid_height as f32 / grid_width as f32).sqrt();
+    let xpos = torch_linspace(-xlim, xlim, grid_width);
+    let ypos = torch_linspace(-ylim, ylim, grid_height);
+
+    let mut patches = Vec::with_capacity(kept_count * PATCH_VALUES);
+    let mut positions_hw = Vec::with_capacity(kept_count);
+    for (patch_y, &h) in ypos.iter().enumerate() {
+        for (patch_x, &w) in xpos.iter().enumerate() {
+            if let Some(mask) = &keep
+                && !mask[patch_y * grid_width + patch_x]
+            {
+                continue;
+            }
             for y in 0..PATCH_SIZE {
                 let start = ((patch_y * PATCH_SIZE + y) * width + patch_x * PATCH_SIZE) * 3;
                 patches.extend(
@@ -348,16 +491,6 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
                         .map(|&v| normalized[v as usize]),
                 );
             }
-        }
-    }
-
-    let xlim = (grid_width as f32 / grid_height as f32).sqrt();
-    let ylim = (grid_height as f32 / grid_width as f32).sqrt();
-    let xpos = torch_linspace(-xlim, xlim, grid_width);
-    let ypos = torch_linspace(-ylim, ylim, grid_height);
-    let mut positions_hw = Vec::with_capacity(grid_width * grid_height);
-    for &h in &ypos {
-        for &w in &xpos {
             positions_hw.push([h, w]);
         }
     }
@@ -367,6 +500,7 @@ fn prepare_resized_rgb(first: &RgbImage) -> Result<PreparedImage> {
         patches,
         positions_hw,
         crop: None,
+        pruned_patches,
     })
 }
 
@@ -741,5 +875,84 @@ mod tests {
         }
         assert_eq!(prepared.positions_hw[0], [-1.0, -1.0]);
         assert_eq!(prepared.positions_hw[15], [1.0, 1.0]);
+    }
+
+    #[test]
+    fn blank_patch_pruning_drops_white_patches_and_keeps_exact_coordinates() {
+        // 256x256 white page (16x16 patches) with a 2-line ink band in the upper half
+        let mut img = RgbImage::from_pixel(256, 256, image::Rgb([255, 255, 255]));
+        for y in 36..52 {
+            for x in 16..240 {
+                img.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        for y in 100..116 {
+            for x in 16..240 {
+                img.put_pixel(x, y, image::Rgb([10, 10, 10]));
+            }
+        }
+        let full = prepare_resized_rgb_pruned(&img, None).unwrap();
+        let safe = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Safe)).unwrap();
+        let aggr = prepare_resized_rgb_pruned(&img, Some(BlankPatchPrune::Aggressive)).unwrap();
+        assert_eq!(full.positions_hw.len(), 256);
+        assert_eq!(full.pruned_patches, None);
+        assert!(safe.positions_hw.len() < full.positions_hw.len());
+        assert!(aggr.positions_hw.len() < safe.positions_hw.len());
+        assert_eq!(safe.pruned_patches, Some(256 - safe.positions_hw.len()));
+        assert_eq!(aggr.pruned_patches, Some(256 - aggr.positions_hw.len()));
+        assert_eq!(safe.patches.len(), safe.positions_hw.len() * PATCH_VALUES);
+        assert_eq!(aggr.patches.len(), aggr.positions_hw.len() * PATCH_VALUES);
+        // Every kept coordinate AND its 768 normalized pixel values must match
+        // the exact grid cell in `full` (not merely `contains`).
+        for pruned in [&safe, &aggr] {
+            let mut cursor = 0usize;
+            for (k, &pos) in pruned.positions_hw.iter().enumerate() {
+                let idx = full.positions_hw[cursor..]
+                    .iter()
+                    .position(|&p| p == pos)
+                    .expect("kept coordinate must appear in ascending scan order")
+                    + cursor;
+                cursor = idx + 1;
+                let got_patch = &pruned.patches[k * PATCH_VALUES..(k + 1) * PATCH_VALUES];
+                let ref_patch = &full.patches[idx * PATCH_VALUES..(idx + 1) * PATCH_VALUES];
+                assert_eq!(
+                    got_patch.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    ref_patch.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "patch {k} pixels did not match full patch {idx} at {pos:?}"
+                );
+            }
+        }
+        // Very sparse white page (< 15% kept) still prunes down to its anchor + ink + halo mask.
+        let sparse = RgbImage::from_pixel(256, 256, image::Rgb([255, 255, 255]));
+        let sparse_safe = prepare_resized_rgb_pruned(&sparse, Some(BlankPatchPrune::Safe)).unwrap();
+        assert_eq!(
+            sparse_safe.positions_hw.len(),
+            16,
+            "4x4 stride-4 anchor grid on 16x16 patches"
+        );
+        assert_eq!(sparse_safe.pruned_patches, Some(240));
+        // Dark background page must remain untouched and report Some(0) pruned patches.
+        let dark = RgbImage::from_pixel(256, 256, image::Rgb([40, 40, 40]));
+        let dark_pruned = prepare_resized_rgb_pruned(&dark, Some(BlankPatchPrune::Safe)).unwrap();
+        assert_eq!(dark_pruned.positions_hw.len(), 256);
+        assert_eq!(dark_pruned.pruned_patches, Some(0));
+
+        // Exact 4x4 grid fixture cross-checked bit-for-bit in `research/qat/test_qat_regressions.py`:
+        // 64x64 background (245, 245, 245) with one ink pixel (20, 20, 20) at (x=36, y=20) -> patch (1, 2).
+        let mut grid64 = RgbImage::from_pixel(64, 64, image::Rgb([245, 245, 245]));
+        grid64.put_pixel(36, 20, image::Rgb([20, 20, 20]));
+        assert_eq!(
+            blank_patch_keep_mask(grid64.as_raw(), 64, 64, BlankPatchPrune::Safe).unwrap(),
+            vec![
+                true, true, true, true, false, true, true, true, false, true, true, true, false, false, false, false,
+            ]
+        );
+        assert_eq!(
+            blank_patch_keep_mask(grid64.as_raw(), 64, 64, BlankPatchPrune::Aggressive).unwrap(),
+            vec![
+                true, false, false, true, false, false, true, false, false, false, false, false, true, false, false,
+                true,
+            ]
+        );
     }
 }

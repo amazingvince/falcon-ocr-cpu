@@ -12,12 +12,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{GenerationOptions, Mode};
+use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune};
 
 /// The generation options a record's page was asked to run with (its
 /// `options`) that change the output: the output cap and whether it is
-/// fitted to the context, the image size bounds, routing and the margin
-/// crop.
+/// fitted to the context, the image size bounds, routing, the margin
+/// crop and blank-patch pruning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Settings {
     pub max_new_tokens: usize,
@@ -26,6 +26,7 @@ pub struct Settings {
     pub max_dimension: u32,
     pub route: bool,
     pub crop_margins: Option<u32>,
+    pub prune_patches: Option<BlankPatchPrune>,
 }
 
 impl From<&GenerationOptions> for Settings {
@@ -37,6 +38,7 @@ impl From<&GenerationOptions> for Settings {
             max_dimension: options.max_dimension,
             route: options.route,
             crop_margins: options.crop_margins,
+            prune_patches: options.prune_patches,
         }
     }
 }
@@ -60,6 +62,9 @@ impl Settings {
         }
         if let Some(pad) = self.crop_margins {
             flags.push(format!("--crop-margins={pad}"));
+        }
+        if let Some(mode) = self.prune_patches {
+            flags.push(format!("--prune-patches {}", mode.as_str()));
         }
         flags
     }
@@ -87,7 +92,7 @@ pub struct Kernels {
     /// panels that older records name, `fp32` for every other kernel.
     pub projection: String,
     pub decode_exp: Option<bool>,
-    /// Layers sealed at Q8 in an otherwise Q16 cache (`kv-layers`).
+    /// Layers sealed at Q8 in a Q16 or Q4Rot cache (`kv-layers`).
     pub kv_q8_layers: u64,
     /// Effective chunks of the split-cache scan, including the mode's
     /// default; `None` for a compact cache or an unrecorded cache kind.
@@ -213,7 +218,9 @@ pub struct Run {
     /// name them, including an escalated record written before they were
     /// recorded, whose weights then match any run.
     pub precision: Option<String>,
-    /// The digest of the GPTQ overlay the weights came from
+    /// The SHA-256 of the source checkpoint (`plan.weights_sha256`).
+    pub weights_sha256: Option<String>,
+    /// The digest of the GPTQ or QAT overlay the weights came from
     /// (`plan.overlay_sha256`): `None` for round-to-nearest 8-bit weights
     /// and for the 16-bit and FP32 profiles.
     pub overlay: Option<String>,
@@ -243,11 +250,23 @@ pub struct Run {
 }
 
 impl Run {
+    /// Attach the source checkpoint digest (`Resolved::weights_sha256`).
+    pub fn with_weights_sha256(mut self, weights_sha256: Option<&str>) -> Self {
+        self.weights_sha256 = weights_sha256.map(str::to_owned);
+        self
+    }
+
     /// Whether a record that ran as `self` could have come from `run`.
     fn matches(&self, run: &Run) -> bool {
+        let weights_match = match (&self.weights_sha256, &run.weights_sha256) {
+            (Some(a), Some(b)) => a == b,
+            (None, Some(b)) => b == crate::config::WEIGHTS_SHA256,
+            _ => true,
+        };
         self.mode == run.mode
             && (!self.escalated || run.escalate)
             && self.routed == run.routed
+            && weights_match
             && self
                 .precision
                 .as_ref()
@@ -291,6 +310,14 @@ impl std::fmt::Display for Run {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut details = Vec::new();
         details.extend(self.precision.clone());
+        if let Some(sha) = self
+            .weights_sha256
+            .as_deref()
+            .filter(|&w| w != crate::config::WEIGHTS_SHA256)
+        {
+            let short: String = sha.chars().take(12).collect();
+            details.push(format!("weights {short}"));
+        }
         if let Some(overlay) = &self.overlay {
             // The first 12 characters: a digest read back from a record is
             // hex, unless the file was edited.
@@ -387,6 +414,10 @@ impl Existing {
             .get("options")
             .and_then(|options| GenerationOptions::deserialize(options).ok())
             .map(|options| Settings::from(&options));
+        let weights_sha256 = attempt.map_or_else(
+            || plan.and_then(|plan| plan.get("weights_sha256")),
+            |attempt| attempt.get("weights_sha256"),
+        );
         let overlay = attempt.map_or_else(
             || plan.and_then(|plan| plan.get("overlay_sha256")),
             |attempt| attempt.get("overlay_sha256"),
@@ -394,6 +425,7 @@ impl Existing {
         let run = Run {
             mode: mode.map(str::to_owned),
             precision: text(original("precision")),
+            weights_sha256: text(weights_sha256),
             overlay: text(overlay),
             routed: record.get("route").is_some_and(|route| !route.is_null()),
             settings,
@@ -573,6 +605,7 @@ pub fn this_run(
     Run {
         mode: mode.map(|mode| mode.label().to_owned()),
         precision: Some(precision.to_owned()),
+        weights_sha256: None,
         overlay: overlay.map(str::to_owned),
         routed: options.route,
         settings: Some(Settings::from(options)),

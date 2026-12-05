@@ -13,7 +13,13 @@
 # in FP32 (format v2, docs/MODES.md); OUT then defaults to
 # w8-gptq-excN.safetensors, which fast mode reads only through --w8-artifact.
 set -eu
-bin=${BIN:-target/release/falcon-ocr-eval.exe}
+if [[ -n "${BIN:-}" ]]; then
+    bin="$BIN"
+elif [[ -x target/release/falcon-ocr-eval ]]; then
+    bin=target/release/falcon-ocr-eval
+else
+    bin=target/release/falcon-ocr-eval.exe
+fi
 pages=${PAGES:-tools/gptq-calibration-pages.txt}
 gram=${GRAM_DIR:-artifacts/w8/gram}
 exceptions=${EXCEPTIONS:-0}

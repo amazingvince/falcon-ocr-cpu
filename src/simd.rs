@@ -74,6 +74,13 @@ pub(crate) trait Simd: Copy + Send + Sync + 'static {
     /// The calling function must enable the features required by `Self`.
     /// `p` must be valid to read eight initialized elements.
     unsafe fn load_i16(p: *const i16) -> Self::V;
+    /// Sixteen split-half 4-bit unsigned byte pairs (`byte j = q[j] | (q[j + 16] << 4)`)
+    /// expanded into four 8-lane `f32` vectors (`0..8`, `8..16`, `16..24`, `24..32`).
+    ///
+    /// # Safety
+    /// The calling function must enable the features required by `Self`.
+    /// `p` must be valid to read sixteen initialized bytes.
+    unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4];
     /// `((v0+v4) + (v1+v5)) + ((v2+v6) + (v3+v7))`: the x86 `dot_avx2` tree
     /// (128-bit halves added, then two horizontal pair additions).
     ///
@@ -257,6 +264,16 @@ impl Simd for Portable {
         codes.map(f32::from)
     }
     #[inline(always)]
+    unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
+        let b = unsafe { p.cast::<[u8; 16]>().read_unaligned() };
+        [
+            std::array::from_fn(|i| f32::from(b[i] & 0x0F)),
+            std::array::from_fn(|i| f32::from(b[8 + i] & 0x0F)),
+            std::array::from_fn(|i| f32::from(b[i] >> 4)),
+            std::array::from_fn(|i| f32::from(b[8 + i] >> 4)),
+        ]
+    }
+    #[inline(always)]
     unsafe fn sum(v: Self::V) -> f32 {
         ((v[0] + v[4]) + (v[1] + v[5])) + ((v[2] + v[6]) + (v[3] + v[7]))
     }
@@ -361,6 +378,22 @@ impl Simd for Avx2 {
     unsafe fn load_i16(p: *const i16) -> Self::V {
         use std::arch::x86_64::*;
         unsafe { _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128(p.cast()))) }
+    }
+    #[inline(always)]
+    unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
+        use std::arch::x86_64::*;
+        unsafe {
+            let mask = _mm_set1_epi8(0x0F);
+            let raw = _mm_loadu_si128(p.cast());
+            let lo = _mm_and_si128(raw, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            [
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)),
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(lo))),
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)),
+                _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(hi))),
+            ]
+        }
     }
     #[inline(always)]
     unsafe fn sum(v: Self::V) -> f32 {
@@ -515,6 +548,10 @@ impl Simd for Avx2Fast {
         unsafe { Avx2::load_i16(p) }
     }
     #[inline(always)]
+    unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
+        unsafe { Avx2::load_u4x32(p) }
+    }
+    #[inline(always)]
     unsafe fn sum(v: Self::V) -> f32 {
         unsafe { Avx2::sum(v) }
     }
@@ -655,6 +692,28 @@ impl Simd for Neon {
         }
     }
     #[inline(always)]
+    unsafe fn load_u4x32(p: *const u8) -> [Self::V; 4] {
+        use std::arch::aarch64::*;
+        unsafe {
+            let raw = vld1q_u8(p);
+            let lo = vandq_u8(raw, vdupq_n_u8(0x0F));
+            let hi = vshrq_n_u8::<4>(raw);
+            let half = |bytes8: uint8x8_t| -> Self::V {
+                let u16s = vmovl_u8(bytes8);
+                (
+                    vcvtq_f32_u32(vmovl_u16(vget_low_u16(u16s))),
+                    vcvtq_f32_u32(vmovl_u16(vget_high_u16(u16s))),
+                )
+            };
+            [
+                half(vget_low_u8(lo)),
+                half(vget_high_u8(lo)),
+                half(vget_low_u8(hi)),
+                half(vget_high_u8(hi)),
+            ]
+        }
+    }
+    #[inline(always)]
     unsafe fn sum(v: Self::V) -> f32 {
         use std::arch::aarch64::*;
         unsafe {
@@ -776,6 +835,62 @@ pub(crate) unsafe fn dot<S: Simd>(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
+/// [`dot`] of `R` input rows (`x[r * stride..][..b.len()]`) with one FP32
+/// weight row: each weight chunk is loaded once and feeds every row's
+/// accumulators. Per row this is bitwise identical to [`dot`].
+///
+/// # Safety
+/// The calling function must enable the features required by `S`. `R` must
+/// be nonzero, and each strided input row must contain `b.len()` elements.
+#[inline(always)]
+pub(crate) unsafe fn dot_rows<S: Simd, const R: usize>(x: &[f32], stride: usize, b: &[f32]) -> [f32; R] {
+    let len = b.len();
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    unsafe {
+        let (xp, bp) = (x.as_ptr(), b.as_ptr());
+        let mut a = [[S::zero(); 4]; R];
+        let mut i = 0;
+        while i + 32 <= len {
+            let weights = [
+                S::load(bp.add(i)),
+                S::load(bp.add(i + 8)),
+                S::load(bp.add(i + 16)),
+                S::load(bp.add(i + 24)),
+            ];
+            for (r, a) in a.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + i);
+                for (j, (a, weight)) in a.iter_mut().zip(weights).enumerate() {
+                    *a = S::fma(S::load(xr.add(8 * j)), weight, *a);
+                }
+            }
+            i += 32;
+        }
+        let mut acc = [S::zero(); R];
+        for (acc, a) in acc.iter_mut().zip(&a) {
+            *acc = S::add(S::add(a[0], a[1]), S::add(a[2], a[3]));
+        }
+        while i + 8 <= len {
+            let weight = S::load(bp.add(i));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                *acc = S::fma(S::load(xp.add(r * stride + i)), weight, *acc);
+            }
+            i += 8;
+        }
+        let mut total = [0.0_f32; R];
+        for (total, acc) in total.iter_mut().zip(acc) {
+            *total = S::sum(acc);
+        }
+        while i < len {
+            let weight = b[i];
+            for (r, total) in total.iter_mut().enumerate() {
+                *total += x[r * stride + i] * weight;
+            }
+            i += 1;
+        }
+        total
+    }
+}
+
 /// Integer weight codes that [`dot_q`] converts exactly to `f32`.
 pub(crate) trait QCode: Copy + Send + Sync + 'static {
     /// Eight consecutive codes as `f32` lanes.
@@ -784,6 +899,13 @@ pub(crate) trait QCode: Copy + Send + Sync + 'static {
     /// `p` must be valid to read eight initialized codes, and the calling
     /// function must enable the features required by `S`.
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V;
+    /// Sixteen consecutive codes as `f32` lanes (AVX-512F).
+    ///
+    /// # Safety
+    /// `p` must be valid to read sixteen initialized codes, and the calling
+    /// function must enable `avx512f`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512;
     /// Converts one code exactly to `f32`.
     fn to_f32(self) -> f32;
 }
@@ -791,6 +913,12 @@ impl QCode for i8 {
     #[inline(always)]
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V {
         unsafe { S::load_i8(p) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        unsafe { _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(p.cast()))) }
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -801,6 +929,12 @@ impl QCode for i16 {
     #[inline(always)]
     unsafe fn load8<S: Simd>(p: *const Self) -> S::V {
         unsafe { S::load_i16(p) }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    unsafe fn load16_avx512(p: *const Self) -> std::arch::x86_64::__m512 {
+        use std::arch::x86_64::*;
+        unsafe { _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(_mm256_loadu_si256(p.cast()))) }
     }
     #[inline(always)]
     fn to_f32(self) -> f32 {
@@ -910,6 +1044,181 @@ pub(crate) unsafe fn dot_q_rows<S: Simd, C: QCode, const G: usize, const R: usiz
                 *total += x[r * stride + i] * weight;
             }
             i += 1;
+        }
+        total
+    }
+}
+
+/// 16-lane AVX-512F [`dot_q_rows`]: two `__m512` accumulators per row hold the
+/// four 8-lane phase accumulators `([a0 | a1], [a2 | a3])` with the exact same
+/// per-lane FMA chains, reduction `(a0 + a1) + (a2 + a3)`, and vector/scalar
+/// tails as [`dot_q`], so every row is bitwise identical to `dot_q::<Avx2>`.
+///
+/// # Safety
+/// The calling function must enable `avx2,fma,avx512f`. `R` must be nonzero,
+/// each strided input row must contain `codes.len()` elements, `G` must be a
+/// nonzero multiple of 32, and `scales` must cover each group.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn dot_q_rows_avx512<C: QCode, const G: usize, const R: usize>(
+    x: &[f32],
+    stride: usize,
+    codes: &[C],
+    scales: &[f32],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    let len = codes.len();
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    debug_assert_eq!(G % 32, 0);
+    unsafe {
+        let (xp, cp) = (x.as_ptr(), codes.as_ptr());
+        let mut z = [[_mm512_setzero_ps(); 2]; R];
+        let mut i = 0;
+        while i + 32 <= len {
+            let s = _mm512_set1_ps(*scales.get_unchecked(i / G));
+            let w0 = _mm512_mul_ps(C::load16_avx512(cp.add(i)), s);
+            let w1 = _mm512_mul_ps(C::load16_avx512(cp.add(i + 16)), s);
+            for (r, zr) in z.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + i);
+                zr[0] = _mm512_fmadd_ps(_mm512_loadu_ps(xr), w0, zr[0]);
+                zr[1] = _mm512_fmadd_ps(_mm512_loadu_ps(xr.add(16)), w1, zr[1]);
+            }
+            i += 32;
+        }
+        let mut acc = [_mm256_setzero_ps(); R];
+        for (acc, zr) in acc.iter_mut().zip(&z) {
+            let a0 = _mm512_castps512_ps256(zr[0]);
+            let a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[0])));
+            let a2 = _mm512_castps512_ps256(zr[1]);
+            let a3 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[1])));
+            *acc = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        }
+        while i + 8 <= len {
+            let s = Avx2::splat(*scales.get_unchecked(i / G));
+            let weight = Avx2::mul(C::load8::<Avx2>(cp.add(i)), s);
+            for (r, acc) in acc.iter_mut().enumerate() {
+                *acc = Avx2::fma(Avx2::load(xp.add(r * stride + i)), weight, *acc);
+            }
+            i += 8;
+        }
+        let mut total = [0.0_f32; R];
+        for (total, acc) in total.iter_mut().zip(acc) {
+            *total = Avx2::sum(acc);
+        }
+        while i < len {
+            let weight = codes[i].to_f32() * scales[i / G];
+            for (r, total) in total.iter_mut().enumerate() {
+                *total += x[r * stride + i] * weight;
+            }
+            i += 1;
+        }
+        total
+    }
+}
+
+/// [`dot`] of `R` input rows (`x[r * stride..][..sz.len() * 32]`) with one
+/// 4-bit asymmetric group-32 weight row (`byte j = q[j] | (q[j + 16] << 4)`,
+/// `sz = scale_bf16 | (zero_bf16 << 16)`): each 32-weight group is decoded
+/// once via `fl(q * scale + zero)` and accumulated into the four 8-lane phase
+/// accumulators of [`dot`], so every row is bitwise identical across `Simd`
+/// implementations and equals [`dot`] on the dequantized row.
+///
+/// # Safety
+/// The calling function must enable the features required by `S`. `R` must be
+/// nonzero, `packed.len() == sz.len() * 16`, and each strided input row must
+/// contain `sz.len() * 32` elements.
+#[inline(always)]
+pub(crate) unsafe fn dot_u4g32_rows<S: Simd, const R: usize>(
+    x: &[f32],
+    stride: usize,
+    packed: &[u8],
+    sz: &[u32],
+) -> [f32; R] {
+    let groups = sz.len();
+    let len = groups * 32;
+    debug_assert_eq!(packed.len(), groups * 16);
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    unsafe {
+        let (xp, pp) = (x.as_ptr(), packed.as_ptr());
+        let mut a = [[S::zero(); 4]; R];
+        for (g, &word) in sz.iter().enumerate() {
+            let scale = f32::from_bits((word & 0xFFFF) << 16);
+            let zero = f32::from_bits(word & 0xFFFF_0000);
+            let sv = S::splat(scale);
+            let zv = S::splat(zero);
+            let q = S::load_u4x32(pp.add(g * 16));
+            let weights = [
+                S::fma(q[0], sv, zv),
+                S::fma(q[1], sv, zv),
+                S::fma(q[2], sv, zv),
+                S::fma(q[3], sv, zv),
+            ];
+            let base = g * 32;
+            for (r, ar) in a.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + base);
+                for (j, (acc, weight)) in ar.iter_mut().zip(weights).enumerate() {
+                    *acc = S::fma(S::load(xr.add(8 * j)), weight, *acc);
+                }
+            }
+        }
+        let mut total = [0.0_f32; R];
+        for (total, ar) in total.iter_mut().zip(&a) {
+            *total = S::sum(S::add(S::add(ar[0], ar[1]), S::add(ar[2], ar[3])));
+        }
+        total
+    }
+}
+
+/// 16-lane AVX-512F [`dot_u4g32_rows`]: two `__m512` accumulators per row hold
+/// `([a0 | a1], [a2 | a3])` and reduce via `(a0 + a1) + (a2 + a3)` then
+/// `Avx2::sum`, making every output bitwise identical to
+/// `dot_u4g32_rows::<Avx2, R>` and `dot_u4g32_rows::<Portable, R>`.
+///
+/// # Safety
+/// The calling function must enable `avx2,fma,avx512f`. `R` must be nonzero,
+/// `packed.len() == sz.len() * 16`, and each strided input row must contain
+/// `sz.len() * 32` elements.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn dot_u4g32_rows_avx512<const R: usize>(
+    x: &[f32],
+    stride: usize,
+    packed: &[u8],
+    sz: &[u32],
+) -> [f32; R] {
+    use std::arch::x86_64::*;
+    let groups = sz.len();
+    let len = groups * 32;
+    debug_assert_eq!(packed.len(), groups * 16);
+    debug_assert!(R >= 1 && x.len() >= (R - 1) * stride + len);
+    unsafe {
+        let mask = _mm_set1_epi8(0x0F);
+        let (xp, pp) = (x.as_ptr(), packed.as_ptr());
+        let mut z = [[_mm512_setzero_ps(); 2]; R];
+        for (g, &word) in sz.iter().enumerate() {
+            let scale = f32::from_bits((word & 0xFFFF) << 16);
+            let zero = f32::from_bits(word & 0xFFFF_0000);
+            let sv = _mm512_set1_ps(scale);
+            let zv = _mm512_set1_ps(zero);
+            let raw = _mm_loadu_si128(pp.add(g * 16).cast());
+            let lo = _mm_and_si128(raw, mask);
+            let hi = _mm_and_si128(_mm_srli_epi16(raw, 4), mask);
+            let w0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(lo)), sv, zv);
+            let w1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(hi)), sv, zv);
+            let base = g * 32;
+            for (r, zr) in z.iter_mut().enumerate() {
+                let xr = xp.add(r * stride + base);
+                zr[0] = _mm512_fmadd_ps(_mm512_loadu_ps(xr), w0, zr[0]);
+                zr[1] = _mm512_fmadd_ps(_mm512_loadu_ps(xr.add(16)), w1, zr[1]);
+            }
+        }
+        let mut total = [0.0_f32; R];
+        for (total, zr) in total.iter_mut().zip(&z) {
+            let a0 = _mm512_castps512_ps256(zr[0]);
+            let a1 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[0])));
+            let a2 = _mm512_castps512_ps256(zr[1]);
+            let a3 = _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(zr[1])));
+            *total = Avx2::sum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
         }
         total
     }

@@ -357,7 +357,13 @@ fn digest(path: &Path) -> Result<String> {
 /// (a requested profile must name the file's weights).
 fn run_profile(model_file: Option<&Path>, requested: Option<Profile>) -> Result<Profile> {
     let Some(path) = model_file else {
-        return Ok(requested.unwrap_or(Profile::REFERENCE));
+        let profile = requested.unwrap_or(Profile::REFERENCE);
+        ensure!(
+            profile.weights != falcon_ocr::quant::Weights::Int4,
+            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4>",
+            profile.label()
+        );
+        return Ok(profile);
     };
     let recorded = Model::packed_profile(path)?;
     let Some(profile) = requested else {
@@ -425,6 +431,9 @@ fn main() -> Result<()> {
         "--w8-artifact, --keep-fp32 and --weights-bf16 apply to the checkpoint loader, not to --model-file"
     );
     if matches!(args.command, Command::Doctor) {
+        let allow_rtn = run_profile(args.model_file.as_deref(), args.profile)
+            .ok()
+            .is_some_and(|p| p.weights == falcon_ocr::quant::Weights::Int8);
         // The same report as `falcon-ocr doctor`, for this profile (a model
         // file's weights with --profile's KV cache).
         return print_doctor(
@@ -433,7 +442,7 @@ fn main() -> Result<()> {
                 model_file: args.model_file.as_deref(),
                 profile: args.profile.or(args.model_file.is_none().then_some(Profile::REFERENCE)),
                 w8_artifact: args.w8_artifact.as_deref(),
-                allow_rtn: true,
+                allow_rtn,
                 allow_research: true,
                 kv_cache: args.profile.map(|p| p.kv),
                 ..Default::default()
@@ -605,6 +614,7 @@ fn main() -> Result<()> {
                 fit_budget: false,
                 route: false,
                 crop_margins: None,
+                prune_patches: None,
             };
             for image in &images {
                 let t = Instant::now();
@@ -674,6 +684,7 @@ fn main() -> Result<()> {
                     fit_budget: false,
                     route: false,
                     crop_margins: None,
+                    prune_patches: None,
                 };
                 let mut agreement = Agreement {
                     dump: dump_topk.as_ref().map(|_| Vec::new()),

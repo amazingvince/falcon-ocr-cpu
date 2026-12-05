@@ -9,8 +9,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, load_model, model_files_dir,
-    resolve_weights,
+    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved,
+    default_draft_head_path, load_model, model_files_dir, request_uses_w4, resolve_weights,
 };
 use crate::config::{HeadMode, RunnerConfig};
 
@@ -41,11 +41,17 @@ pub struct Files {
     pub packed_exact: FileStatus,
     pub packed_near_exact: FileStatus,
     pub packed_fast: FileStatus,
+    #[serde(default = "missing_packed_w4")]
+    pub packed_w4: FileStatus,
     pub checkpoint: FileStatus,
     pub overlay: FileStatus,
     pub tokenizer: FileStatus,
     #[serde(default = "missing_draft_head")]
     pub draft_head: FileStatus,
+}
+
+fn missing_packed_w4() -> FileStatus {
+    FileStatus::of(PathBuf::from(Mode::W4.packed_file_name().unwrap_or_default()))
 }
 
 fn missing_draft_head() -> FileStatus {
@@ -98,14 +104,21 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         packed_exact: FileStatus::of(dir.join(Mode::Exact.packed_file_name().unwrap_or_default())),
         packed_near_exact: FileStatus::of(dir.join(Mode::NearExact.packed_file_name().unwrap_or_default())),
         packed_fast: FileStatus::of(dir.join(Mode::Fast.packed_file_name().unwrap_or_default())),
+        packed_w4: FileStatus::of(dir.join(Mode::W4.packed_file_name().unwrap_or_default())),
         checkpoint: FileStatus::of(dir.join("model.safetensors")),
         overlay: FileStatus::of(
             request
-                .w8_artifact
+                .w4_artifact
+                .or(request.w8_artifact)
                 .map_or_else(|| dir.join(DEFAULT_OVERLAY), Path::to_path_buf),
         ),
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
-        draft_head: FileStatus::of(model_files_dir(request).join(DRAFT_HEAD_FILE)),
+        draft_head: {
+            let mdir = model_files_dir(request);
+            let w4 = request_uses_w4(request);
+            let fallback = mdir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
+            FileStatus::of(default_draft_head_path(&mdir, w4).unwrap_or(fallback))
+        },
     };
     let (mut plan, mut load_report) = (None, None);
     let error = match resolve_weights(request) {
@@ -114,8 +127,10 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
             files.tokenizer = FileStatus::of(tokenizer_dir.join("tokenizer.json"));
             let (facts, overlay_error) = ModelFacts::from_plan_with_overlay_error(&weights)?;
+            let mut config = config.clone();
+            config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
-            plan = Some(Resolved::new(&host, config, &facts, &tokenizer_dir));
+            plan = Some(Resolved::new(&host, &config, &facts, &tokenizer_dir));
             if load {
                 let started = Instant::now();
                 let model = load_model(&weights, false)?;
@@ -126,9 +141,14 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                     load_ms: started.elapsed().as_secs_f64() * 1000.0,
                     screened_head_bytes: model.screened_head_bytes(),
                 });
-                plan = Some(Resolved::new(&host, config, &model.facts(), &tokenizer_dir));
+                plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
             }
-            overlay_error.map(|e| format!("W8 overlay header: {e:#}"))
+            overlay_error.map(|e| {
+                format!(
+                    "{} overlay header: {e:#}",
+                    if request.w4_artifact.is_some() { "W4" } else { "W8" }
+                )
+            })
         }
     };
     let probe = probe.then(|| {
@@ -177,6 +197,7 @@ impl std::fmt::Display for Doctor {
             ("packed exact", Some(&self.files.packed_exact)),
             ("packed near-exact", Some(&self.files.packed_near_exact)),
             ("packed fast", Some(&self.files.packed_fast)),
+            ("packed w4", Some(&self.files.packed_w4)),
             ("checkpoint", Some(&self.files.checkpoint)),
             ("overlay", Some(&self.files.overlay)),
             ("tokenizer", Some(&self.files.tokenizer)),

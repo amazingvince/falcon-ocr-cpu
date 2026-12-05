@@ -83,6 +83,24 @@ fn fixture_kernel_mismatches_require_an_explicit_skip() {
     assert!(!compare_fixture_kernels("different", &fp32, &bf16, true));
 }
 
+#[test]
+fn mode_fixtures_parse_and_cover_near_exact_fast_and_w4() {
+    for (name, expected_mode, expected_profile) in [
+        ("near-exact-journal-300", Mode::NearExact, Profile::W16_BODY_KV_Q16),
+        ("fast-journal-300", Mode::Fast, Profile::W8_BODY_KV_Q8),
+        ("w4-journal-300", Mode::W4, Profile::W4_BODY_KV_Q4R),
+    ] {
+        let f = fixture(name);
+        assert_eq!(f.mode, expected_mode, "{name}");
+        assert_eq!(f.profile, expected_profile, "{name}");
+        assert_eq!(f.page, JOURNAL, "{name}");
+        assert_eq!(f.max_new_tokens, 300, "{name}");
+        assert_eq!(f.token_ids.len(), 300, "{name}");
+    }
+    let w4 = fixture("w4-journal-300");
+    assert!(w4.overlay_sha256.as_deref().is_some_and(|s| s.len() == 64));
+}
+
 fn fixture(name: &str) -> Fixture {
     let text = std::fs::read_to_string(format!("tests/fixtures/modes/{name}.json")).unwrap();
     serde_json::from_str(&text).unwrap()
@@ -96,6 +114,7 @@ fn options(max_new_tokens: usize) -> GenerationOptions {
         fit_budget: false,
         route: false,
         crop_margins: None,
+        prune_patches: None,
     }
 }
 
@@ -183,6 +202,7 @@ fn exact_mode_under_the_automatic_config_matches_the_gpu_smoke_tokens() {
                 fit_budget: false,
                 route: false,
                 crop_margins: None,
+                prune_patches: None,
             },
         )
         .unwrap();
@@ -223,12 +243,241 @@ fn near_exact_and_fast_reproduce_the_recorded_journal_tokens() {
                     fit_budget: false,
                     route: false,
                     crop_margins: None,
+                    prune_patches: None,
                 },
             )
             .unwrap();
         assert_eq!(result.token_ids, fixture.token_ids, "{name}");
         assert_eq!(result.precision, fixture.profile.label(), "{name}");
     }
+}
+
+#[test]
+#[ignore = "needs artifacts/packed with falcon-ocr-v1.5-int4-qat-g32.safetensors, W4 draft head, and corpus"]
+fn w4_packed_file_reproduces_the_recorded_journal_tokens_and_round_trips() {
+    let allow_skip = std::env::var("FALCON_OCR_ALLOW_FIXTURE_KERNEL_SKIP").as_deref() == Ok("1");
+    let fixture = fixture("w4-journal-300");
+    let published = Path::new(PACKED_DIR).join(Mode::W4.packed_file_name().unwrap());
+    let plan = resolve_weights(&ModelRequest {
+        model_dir: Path::new(PACKED_DIR),
+        mode: Some(Mode::W4),
+        ..ModelRequest::default()
+    })
+    .unwrap();
+    let model = Arc::new(load_model(&plan, true).unwrap());
+    assert_eq!(model.profile(), fixture.profile);
+    assert_eq!(model.overlay_sha256(), fixture.overlay_sha256.as_deref());
+
+    let head_cfg = with_default_draft_head(RunnerConfig::default(), Path::new(PACKED_DIR), Some(Mode::W4), false);
+    assert_eq!(head_cfg.drafter, Drafter::Head);
+    assert_eq!(
+        head_cfg
+            .draft_head
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str()),
+        Some("falcon-ocr-v1.5-draft-head-w4.safetensors")
+    );
+    let spec_runner = runner(model.clone(), PACKED_DIR, head_cfg);
+    assert_eq!(spec_runner.resolved().mode, Some(Mode::W4));
+    assert!(spec_runner.resolved().experimental);
+    assert!(!spec_runner.resolved().unverified_weights);
+    assert_eq!(
+        spec_runner.resolved().tuning.kv_q8_layers,
+        (1 << 13) | (1 << 14) | (1 << 16)
+    );
+
+    // Verify `write_packed` reproduces the published W4 header and tensor SHA-256 bit-for-bit.
+    let dir = tempfile::tempdir().unwrap();
+    let repacked = dir.path().join(Mode::W4.packed_file_name().unwrap());
+    model.write_packed(&repacked).unwrap();
+    let (ours, theirs) = (safetensors_metadata(&repacked), safetensors_metadata(&published));
+    for key in [
+        "format",
+        "profile",
+        "weight_bits",
+        "tensors_sha256",
+        "source_sha256",
+        "w4_artifact_sha256",
+        "kv_q8_layers",
+    ] {
+        assert_eq!(ours[key], theirs[key], "w4 packed metadata {key}");
+    }
+    let reloaded = Arc::new(Model::load_packed(&repacked, true).unwrap());
+
+    let planned = serde_json::to_value(spec_runner.resolved().prefill).unwrap();
+    let planned_kinds = prefill_kinds(&spec_runner, &planned);
+    let recorded_kinds = prefill_kinds(&spec_runner, &fixture.prefill);
+    if !compare_fixture_kernels("w4-journal-300", &planned_kinds, &recorded_kinds, allow_skip) {
+        return;
+    }
+
+    let gen_opts = GenerationOptions {
+        max_new_tokens: fixture.max_new_tokens,
+        min_dimension: fixture.min_dimension,
+        max_dimension: fixture.max_dimension,
+        fit_budget: false,
+        route: false,
+        crop_margins: None,
+        prune_patches: None,
+    };
+    let image = image::open(&fixture.page).unwrap().to_rgb8();
+    let mut probe = SpeculationProbe::default();
+    let result = spec_runner.recognize_with_trace(&image, &gen_opts, &mut probe).unwrap();
+    assert_eq!(result.token_ids, fixture.token_ids, "w4 speculative tokens");
+    assert_eq!(result.precision, fixture.profile.label());
+    assert!(probe.verifies > 0, "w4 draft head must propose trees: {probe:?}");
+    assert!(
+        result.output_tokens > probe.steps + 1,
+        "w4 draft head must accept tokens: {probe:?}"
+    );
+
+    let plain_runner = runner(
+        reloaded,
+        PACKED_DIR,
+        RunnerConfig {
+            speculation: None,
+            ..RunnerConfig::default()
+        },
+    );
+    let plain = plain_runner.recognize(&image, &gen_opts).unwrap();
+    assert_eq!(plain.token_ids, fixture.token_ids, "w4 repacked non-speculative parity");
+}
+
+/// Reconstructs a `falcon-ocr-w4g32-asym-v2` overlay from the published W4
+/// kernel-ready file, runs direct `--w4-artifact` inference against the FP32
+/// checkpoint, packs to a new W4 file, reloads, and verifies identical
+/// `tensors_sha256`, `MemoryReport` scan bytes, output tokens, stop reason, and
+/// `--resume` metadata on `754444afd4659b07`.
+#[test]
+#[ignore = "needs artifacts/model, artifacts/packed/falcon-ocr-v1.5-int4-qat-g32.safetensors, and corpus v3"]
+fn w4_direct_overlay_pack_and_reload_produce_identical_tokens() {
+    use safetensors::{Dtype, SafeTensors, tensor::TensorView};
+
+    let published_path = Path::new(PACKED_DIR).join(Mode::W4.packed_file_name().unwrap());
+    let published_bytes = std::fs::read(&published_path).unwrap();
+    let st = SafeTensors::deserialize(&published_bytes).unwrap();
+    let pub_meta = safetensors_metadata(&published_path);
+
+    let mut owned_tensors: Vec<(String, Dtype, Vec<usize>, Vec<u8>)> = Vec::new();
+    for name in st.names() {
+        let t = st.tensor(name).unwrap();
+        if name == "img_projector.weight"
+            || name == "norm.weight"
+            || (name.starts_with("layers.") && name.ends_with(".attention.sinks"))
+        {
+            owned_tensors.push(((*name).to_owned(), t.dtype(), t.shape().to_vec(), t.data().to_vec()));
+        } else if let Some(prefix) = name.strip_suffix(".__qweight") {
+            owned_tensors.push((
+                format!("{prefix}.qweight"),
+                Dtype::U8,
+                t.shape().to_vec(),
+                t.data().to_vec(),
+            ));
+            let sz = st.tensor(&format!("{prefix}.__sz")).unwrap();
+            let mut scales = Vec::with_capacity(sz.data().len() / 2);
+            let mut zeros = Vec::with_capacity(sz.data().len() / 2);
+            for word in sz.data().chunks_exact(4) {
+                scales.extend_from_slice(&word[0..2]);
+                zeros.extend_from_slice(&word[2..4]);
+            }
+            owned_tensors.push((format!("{prefix}.scales"), Dtype::BF16, sz.shape().to_vec(), scales));
+            owned_tensors.push((format!("{prefix}.zeros"), Dtype::BF16, sz.shape().to_vec(), zeros));
+        } else if let Some(prefix) = name.strip_suffix(".__codes")
+            && prefix.starts_with("layers.")
+        {
+            owned_tensors.push((
+                format!("{prefix}.w8_codes"),
+                Dtype::I8,
+                t.shape().to_vec(),
+                t.data().to_vec(),
+            ));
+            let sc = st.tensor(&format!("{prefix}.__scales")).unwrap();
+            owned_tensors.push((
+                format!("{prefix}.w8_scales"),
+                Dtype::F32,
+                sc.shape().to_vec(),
+                sc.data().to_vec(),
+            ));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let overlay_path = dir.path().join("reconstructed-v2-overlay.safetensors");
+    let mut ov_meta = std::collections::HashMap::from([
+        ("format".to_owned(), "falcon-ocr-w4g32-asym-v2".to_owned()),
+        (
+            "source_sha256".to_owned(),
+            pub_meta["source_sha256"].as_str().unwrap().to_owned(),
+        ),
+    ]);
+    if let Some(kv) = pub_meta.get("kv_q8_layers").and_then(|v| v.as_str()) {
+        ov_meta.insert("kv_q8_layers".to_owned(), kv.to_owned());
+    }
+    let views: Vec<_> = owned_tensors
+        .iter()
+        .map(|(n, dt, sh, d)| (n.clone(), TensorView::new(*dt, sh.clone(), d).unwrap()))
+        .collect();
+    safetensors::serialize_to_file(views, Some(ov_meta), &overlay_path).unwrap();
+
+    let direct_plan = resolve_weights(&ModelRequest {
+        model_dir: Path::new(MODEL_DIR),
+        mode: Some(Mode::W4),
+        w4_artifact: Some(&overlay_path),
+        ..ModelRequest::default()
+    })
+    .unwrap();
+    let direct = Arc::new(load_model(&direct_plan, true).unwrap());
+
+    let repacked_path = dir.path().join("repacked-w4.safetensors");
+    direct.write_packed(&repacked_path).unwrap();
+    let repacked_meta = safetensors_metadata(&repacked_path);
+    assert_eq!(
+        repacked_meta["tensors_sha256"], pub_meta["tensors_sha256"],
+        "packing reconstructed v2 overlay must reproduce published tensors_sha256"
+    );
+
+    let reloaded = Arc::new(Model::load_packed(&repacked_path, true).unwrap());
+    let rep_direct = direct.memory_report();
+    let rep_packed = reloaded.memory_report();
+    assert_eq!(
+        rep_packed.source_mapping_bytes,
+        std::fs::metadata(&repacked_path).unwrap().len() as usize
+    );
+    assert_eq!(rep_packed.quantized_weight_payload_bytes, 118_849_536);
+    assert_eq!(
+        rep_packed.logical_decode_weight_scan_bytes,
+        118_849_536 + 65_536 * 768 * 4
+    );
+    assert_eq!(
+        rep_direct.logical_decode_weight_scan_bytes,
+        rep_packed.logical_decode_weight_scan_bytes
+    );
+
+    let cfg = RunnerConfig {
+        decode_threads: DecodeThreads::Fixed(8),
+        speculation: None,
+        ..RunnerConfig::default()
+    };
+    let page = "artifacts/corpus/v3/754444afd4659b07/canonical-rgb.png";
+    let gen_opts = GenerationOptions {
+        max_dimension: 512,
+        ..options(384)
+    };
+    let direct_runner = runner(direct, MODEL_DIR, cfg.clone());
+    let packed_runner = runner(reloaded, MODEL_DIR, cfg);
+    assert_eq!(
+        direct_runner.resolved().weights_sha256,
+        packed_runner.resolved().weights_sha256
+    );
+    assert_eq!(
+        direct_runner.resolved().overlay_sha256,
+        packed_runner.resolved().overlay_sha256
+    );
+    let direct_res = direct_runner.recognize_file(page, &gen_opts).unwrap();
+    let packed_res = packed_runner.recognize_file(page, &gen_opts).unwrap();
+    assert_eq!(direct_res.token_ids, packed_res.token_ids);
+    assert_eq!(direct_res.finish_reason, packed_res.finish_reason);
 }
 
 /// HILLCLIMB T12: a kernel-ready file holds what the checkpoint loader
@@ -359,7 +608,7 @@ fn speculative_drafters_verify_accept_and_preserve_tokens_in_every_mode() {
         }),
         ..RunnerConfig::default()
     };
-    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), false);
+    let head = with_default_draft_head(base.clone(), Path::new(PACKED_DIR), None, false);
     assert_eq!(head.drafter, Drafter::Head, "the published head must be discovered");
     assert!(head.draft_head.is_some());
     for mode in [Mode::Exact, Mode::NearExact, Mode::Fast] {

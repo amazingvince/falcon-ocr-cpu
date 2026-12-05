@@ -27,11 +27,12 @@ mod pool_tests;
 mod profile;
 mod rope;
 
+use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
-pub use load::MemoryReport;
-pub(crate) use load::overlay_facts;
+pub use load::{MemoryReport, QatOverlayFacts};
+pub(crate) use load::{overlay_facts, packed_w4_matrix};
 pub(crate) use packed::packed_facts;
-pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32};
+pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32, PACKED_FORMAT_W4};
 
 /// Where a model's weights came from.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -71,6 +72,7 @@ use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
 #[derive(Clone)]
 struct Weight {
     range: Range<usize>,
+    owned: Option<Arc<[f32]>>,
     quantized: Option<Arc<crate::quant::linear::QuantLinear>>,
 }
 struct Layer {
@@ -125,8 +127,10 @@ pub struct Model {
     profile: crate::quant::Profile,
     quantize_ms: f64,
     overlay_sha256: Option<String>,
+    pub(crate) qat_overlay: Option<QatOverlayFacts>,
     source: WeightsSource,
     pub(crate) weights_sha256: String,
+    pub(crate) unverified_weights: bool,
 }
 
 impl Model {
@@ -272,8 +276,11 @@ impl Model {
         Ok(())
     }
 
-    fn w(&self, weight: &Weight) -> &[f32] {
-        bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()])
+    fn w<'a>(&'a self, weight: &'a Weight) -> &'a [f32] {
+        weight
+            .owned
+            .as_deref()
+            .unwrap_or_else(|| bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()]))
     }
 
     /// The input embedding of `token`.
@@ -387,12 +394,14 @@ impl Model {
         if screen
             && !trace.enabled()
             && let Some(head) = self.screened.get()
-            && !work.selected.is_empty()
         {
             let dot = kernels::dot_kernel(simd.resolved());
-            match head.select(norm, self.w(&self.output), dot, &mut work.head) {
+            match head.select(norm, self.w(&self.output), simd, dot, &mut work.head) {
                 Screened::Token { token, candidates } => {
                     trace.head_screen(candidates, false);
+                    if work.selected.is_empty() {
+                        work.selected.resize(1, 0);
+                    }
                     work.selected[0] = token;
                     return Ok(Next::Tokens(&work.selected[..1]));
                 }
@@ -519,6 +528,20 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
     ) -> Result<()> {
+        self.forward_layers_inner(h, positions, positions_hw, None, session, trace, phase)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layers_inner(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        positions_hw: &[[f32; 2]],
+        tree_masks: Option<&[u8]>,
+        session: &mut Session,
+        trace: &mut dyn Trace,
+        phase: &str,
+    ) -> Result<()> {
         let (c, rows) = (&self.config, positions.len());
         ensure!(
             rows > 0 && h.len() == rows * c.dim && positions_hw.len() == rows,
@@ -533,8 +556,12 @@ impl Model {
             "RoPE position exceeds context"
         );
         let qdim = c.query_dim();
-        let (offset, simd, exp, tuning) = (session.len, session.simd, session.exp, session.tuning);
+        let (offset, simd, exp, mut tuning) = (session.len, session.simd, session.exp, session.tuning);
         let seal = session.seal && offset == 0;
+        if seal {
+            tuning.apply_qat_overlay(self.qat_overlay, self.profile.kv)?;
+            tuning.check_kv_layers(self.profile.kv, c.n_layers)?;
+        }
         ensure!(
             !seal || session.layers[0].compact_prefix_len() == Some(rows),
             "a sealing session must forward its whole prefix first"
@@ -543,7 +570,7 @@ impl Model {
         let work = &mut session.workspace;
         work.resize(rows, c);
         if let Some(capture) = session.features.as_mut() {
-            capture.begin(rows, c.dim);
+            capture.begin(rows, c.dim, offset == 0 && rows > 1);
         }
         if trace.enabled() {
             trace.tensor(&format!("{phase}.embedding"), &[rows, c.dim], h)?;
@@ -626,23 +653,35 @@ impl Model {
             } else {
                 Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
             };
-            cache.attention(
-                &work.q,
-                rows,
-                offset + rows,
-                c,
-                kernels::Geometry::new(offset, session.image_start, session.image_end),
-                self.w(&layer.sinks),
-                &mut work.attn,
-                simd,
-                bf16_kv,
-                kernels::PrefillOptions {
-                    exp,
-                    profile: tuning.prefill_profile,
-                    softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
-                    fp32_softmax,
-                },
-            );
+            if let Some(masks) = tree_masks {
+                cache.attention_tree(
+                    &work.q,
+                    rows,
+                    masks,
+                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    simd,
+                );
+            } else {
+                cache.attention(
+                    &work.q,
+                    rows,
+                    offset + rows,
+                    c,
+                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    simd,
+                    bf16_kv,
+                    kernels::PrefillOptions {
+                        exp,
+                        profile: tuning.prefill_profile,
+                        softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
+                        fp32_softmax,
+                    },
+                );
+            }
             clock.mark(4);
             if seal {
                 let started = Instant::now();
@@ -655,6 +694,7 @@ impl Model {
                     self.profile.kv,
                     exp,
                     &tuning,
+                    simd,
                 )?;
                 before = before.max(after + bytes.0);
                 after += bytes.1;
@@ -703,13 +743,49 @@ impl Model {
         session: &'s mut Session,
         screen: bool,
     ) -> Result<Next<'s>> {
+        self.verify_with_masks(h, positions, None, session, screen)
+    }
+
+    /// Verify a speculative draft tree: `h` holds the embeddings of the root
+    /// verified token followed by up to `MAX_ROWS - 1` drafted tree nodes,
+    /// `positions[r]` is each node's RoPE text position (`base_pos + depth[r]`),
+    /// and `masks[r]` is its ancestor bitmask within `0..rows`. Per node, the
+    /// output is bitwise identical to single-row decode along its ancestor path.
+    pub(crate) fn verify_tree_next<'s>(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        masks: &[u8],
+        session: &'s mut Session,
+        screen: bool,
+    ) -> Result<Next<'s>> {
+        ensure!(masks.len() == positions.len(), "tree mask count mismatch");
+        self.verify_with_masks(h, positions, Some(masks), session, screen)
+    }
+
+    fn verify_with_masks<'s>(
+        &self,
+        h: &mut [f32],
+        positions: &[usize],
+        tree_masks: Option<&[u8]>,
+        session: &'s mut Session,
+        screen: bool,
+    ) -> Result<Next<'s>> {
         let rows = positions.len();
         ensure!(
             (2..=crate::head_screen::MAX_ROWS).contains(&rows),
             "verification needs 2..=8 rows"
         );
-        let text = vec![[f32::NAN; 2]; rows];
-        self.forward_layers(h, positions, &text, session, &mut crate::trace::NoTrace, "")?;
+        let text = [[f32::NAN; 2]; crate::head_screen::MAX_ROWS];
+        self.forward_layers_inner(
+            h,
+            positions,
+            &text[..rows],
+            tree_masks,
+            session,
+            &mut crate::trace::NoTrace,
+            "",
+        )?;
         let _head_clock = HeadClock::new(rows, session.tuning.phases);
         let c = &self.config;
         let simd = session.simd;
@@ -723,7 +799,15 @@ impl Model {
             }
             let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
             let dot = kernels::dot_kernel(simd.resolved());
-            head.select_rows(norm, rows, self.w(&self.output), dot, &mut work.head_rows, &mut results);
+            head.select_rows(
+                norm,
+                rows,
+                self.w(&self.output),
+                simd,
+                dot,
+                &mut work.head_rows,
+                &mut results,
+            );
             if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
                 if work.selected.len() < rows {
                     work.selected.resize(rows, 0);
@@ -801,6 +885,7 @@ impl Model {
         let h = &mut batch.hidden;
         let work = &mut batch.work;
         work.resize(rows, c);
+        let mut clock = PhaseClock::new(rows, sessions[active[0]].tuning.phases);
         rotary_factors(
             c,
             &batch.positions,
@@ -813,8 +898,12 @@ impl Model {
             trace.tensor(&format!("{phase}.embedding"), &[rows, c.dim], h)?;
         }
         let qdim = c.query_dim();
-        // Batch steps report no phases.
-        let mut clock = PhaseClock::new(rows, false);
+        for &index in active {
+            if let Some(capture) = sessions[index].features.as_mut() {
+                capture.begin(1, c.dim, false);
+            }
+        }
+        clock.mark(0);
         for (i, layer) in self.layers.iter().enumerate() {
             let step = LayerStep {
                 index: i,
@@ -823,7 +912,9 @@ impl Model {
                 capture: false,
             };
             self.project_qkv(layer, h, rows, work, &step, trace)?;
+            clock.mark(1);
             split_norm_rope(c, rows, work, false);
+            clock.mark(2);
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.q"), &[rows, c.n_heads, c.head_dim], &work.q)?;
                 trace.tensor(&format!("{phase}.layer.{i}.k"), &[rows, c.n_heads, c.head_dim], &work.k)?;
@@ -832,29 +923,70 @@ impl Model {
             for (row, &index) in active.iter().enumerate() {
                 let session = &mut sessions[index];
                 let offset = session.len;
-                let cache = &mut session.layers[i];
                 let range = row * qdim..(row + 1) * qdim;
-                cache.append(&work.k[range.clone()], &work.v[range.clone()], offset, c);
-                cache.attention(
-                    &work.q[range.clone()],
-                    1,
-                    offset + 1,
-                    c,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                session.layers[i].append(&work.k[range.clone()], &work.v[range], offset, c);
+            }
+            clock.mark(3);
+            let all_split = rows > 1
+                && rows <= crate::head_screen::MAX_ROWS
+                && active.iter().all(|&index| {
+                    let s = &sessions[index];
+                    s.len >= s.image_end && matches!(s.layers[i], LayerCache::Split(_))
+                });
+            if all_split {
+                let first_cache = match &sessions[active[0]].layers[i] {
+                    LayerCache::Split(cache) => cache,
+                    _ => unreachable!(),
+                };
+                let mut caches = [first_cache; crate::head_screen::MAX_ROWS];
+                let mut lens = [0_usize; crate::head_screen::MAX_ROWS];
+                for (row, &index) in active.iter().enumerate() {
+                    let LayerCache::Split(cache) = &sessions[index].layers[i] else {
+                        unreachable!()
+                    };
+                    caches[row] = cache;
+                    lens[row] = sessions[index].len + 1;
+                }
+                crate::quant::kv::SplitPrefix::attention_decode_batch(
+                    &caches[..rows],
+                    &work.q[..rows * qdim],
+                    &lens[..rows],
                     self.w(&layer.sinks),
-                    &mut work.attn[range],
+                    &mut work.attn[..rows * qdim],
                     simd,
-                    None,
-                    kernels::PrefillOptions {
-                        exp: session.exp,
-                        ..kernels::PrefillOptions::EXACT
-                    },
                 );
+            } else {
+                for (row, &index) in active.iter().enumerate() {
+                    let session = &sessions[index];
+                    let offset = session.len;
+                    let range = row * qdim..(row + 1) * qdim;
+                    session.layers[i].attention(
+                        &work.q[range.clone()],
+                        1,
+                        offset + 1,
+                        c,
+                        kernels::Geometry::new(offset, session.image_start, session.image_end),
+                        self.w(&layer.sinks),
+                        &mut work.attn[range],
+                        simd,
+                        None,
+                        kernels::PrefillOptions {
+                            exp: session.exp,
+                            ..kernels::PrefillOptions::EXACT
+                        },
+                    );
+                }
             }
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.attention"), &[rows, qdim], &work.attn)?;
             }
+            clock.mark(4);
             self.attention_out_ffn(layer, h, rows, work, &step, trace, &mut clock)?;
+            for (row, &index) in active.iter().enumerate() {
+                if let Some(capture) = sessions[index].features.as_mut() {
+                    capture.record(i, &h[row * c.dim..(row + 1) * c.dim], 1);
+                }
+            }
             if trace.enabled() {
                 trace.tensor(&format!("{phase}.layer.{i}.hidden"), &[rows, c.dim], h)?;
             }
@@ -867,24 +999,46 @@ impl Model {
         if screen
             && !trace.enabled()
             && let Some(head) = self.screened.get()
-            && work.selected.len() >= rows
         {
+            if work.selected.len() < rows {
+                work.selected.resize(rows, 0);
+            }
+            let slots = rows.min(crate::head_screen::MAX_ROWS);
+            if work.head_rows.len() < slots {
+                work.head_rows.resize_with(slots, Default::default);
+            }
             let dot = kernels::dot_kernel(simd.resolved());
             let fp32 = self.w(&self.output);
             let mut complete = true;
-            for row in 0..rows {
-                let x = &work.normalized[row * c.dim..(row + 1) * c.dim];
-                match head.select(x, fp32, dot, &mut work.head) {
-                    Screened::Token { token, candidates } => {
-                        trace.head_screen(candidates, false);
-                        work.selected[row] = token;
-                    }
-                    Screened::Fallback { candidates } => {
-                        trace.head_screen(candidates, true);
-                        complete = false;
-                        break;
+            let mut offset = 0;
+            while offset < rows {
+                let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
+                let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+                head.select_rows(
+                    &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
+                    chunk,
+                    fp32,
+                    simd,
+                    dot,
+                    &mut work.head_rows,
+                    &mut results,
+                );
+                for (r, &result) in results[..chunk].iter().enumerate() {
+                    match result {
+                        Screened::Token { token, candidates } => {
+                            trace.head_screen(candidates, false);
+                            work.selected[offset + r] = token;
+                        }
+                        Screened::Fallback { candidates } => {
+                            trace.head_screen(candidates, true);
+                            complete = false;
+                        }
                     }
                 }
+                if !complete {
+                    break;
+                }
+                offset += chunk;
             }
             if complete {
                 return Ok(Next::Tokens(&work.selected[..rows]));
@@ -906,6 +1060,225 @@ impl Model {
             trace.tensor(&format!("{phase}.logits"), &[rows, c.vocab_size], &work.logits)?;
         }
         Ok(Next::Logits(&work.logits))
+    }
+
+    /// Joint speculative verification across multiple active split-cache
+    /// requests: `tokens`, `positions`, and `masks` pack `row_counts[p]` tree
+    /// rows for each request `active[p]` (`sum(row_counts) <= MAX_ROWS`).
+    /// Projections, tree attention, and the screened LM head each run once
+    /// across all packed rows; caller compacts each session after walking its
+    /// tree.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_batch_trees_next<'w>(
+        &self,
+        tokens: &[u32],
+        positions: &[usize],
+        row_counts: &[usize],
+        masks: &[u8],
+        active: &[usize],
+        sessions: &mut [Session],
+        batch: &'w mut BatchWorkspace,
+        weight_layout: WeightLayout,
+        screen: bool,
+    ) -> Result<Next<'w>> {
+        let c = &self.config;
+        let pages = active.len();
+        let total_rows = tokens.len();
+        ensure!(
+            (1..=crate::head_screen::MAX_ROWS).contains(&pages)
+                && row_counts.len() == pages
+                && (1..=crate::head_screen::MAX_ROWS).contains(&total_rows)
+                && positions.len() == total_rows
+                && masks.len() == total_rows
+                && row_counts.iter().sum::<usize>() == total_rows,
+            "invalid speculative batch decode dimensions"
+        );
+        let packed = if weight_layout == WeightLayout::PhasePacked && total_rows > 1 {
+            Some(
+                self.packed
+                    .get()
+                    .context("phase-packed weights must be prepared before decoding")?,
+            )
+        } else {
+            None
+        };
+        let simd = sessions[active[0]].simd;
+        let mut row_off = [0_usize; crate::head_screen::MAX_ROWS];
+        let mut off = 0;
+        for (p, &index) in active.iter().enumerate() {
+            let n = row_counts[p];
+            row_off[p] = off;
+            let session = &mut sessions[index];
+            ensure!(session.simd == simd, "batched sessions must share one SIMD backend");
+            ensure!(
+                session.len.checked_add(n).is_some_and(|len| len <= session.capacity),
+                "KV context exhausted"
+            );
+            ensure!(
+                session.len >= session.image_end && session.is_split(),
+                "speculative batch decode requires split caches past the image prefix"
+            );
+            for &pos in &positions[off..off + n] {
+                ensure!(pos < c.max_seq_len, "RoPE position exceeds context");
+            }
+            if let Some(capture) = session.features.as_mut() {
+                capture.begin(n, c.dim, false);
+            }
+            off += n;
+        }
+        batch.spatial.resize(total_rows, [f32::NAN; 2]);
+        batch.spatial.fill([f32::NAN; 2]);
+        self.embed(tokens, None, simd, &mut batch.hidden)?;
+        let h = &mut batch.hidden;
+        let work = &mut batch.work;
+        work.resize(total_rows, c);
+        let mut clock = PhaseClock::new(total_rows, sessions[active[0]].tuning.phases);
+        rotary_factors(
+            c,
+            positions,
+            &batch.spatial,
+            self.w(&self.golden),
+            &self.temporal,
+            &mut work.rope,
+        );
+        let qdim = c.query_dim();
+        clock.mark(0);
+        let mut no_trace = crate::trace::NoTrace;
+        for (i, layer) in self.layers.iter().enumerate() {
+            let step = LayerStep {
+                index: i,
+                packed: packed.map(|p| &p.layers[i]),
+                simd,
+                capture: false,
+            };
+            self.project_qkv(layer, h, total_rows, work, &step, &mut no_trace)?;
+            clock.mark(1);
+            split_norm_rope(c, total_rows, work, false);
+            clock.mark(2);
+            for (p, &index) in active.iter().enumerate() {
+                let n = row_counts[p];
+                let start = row_off[p] * qdim;
+                let end = (row_off[p] + n) * qdim;
+                let session = &mut sessions[index];
+                let offset = session.len;
+                session.layers[i].append(&work.k[start..end], &work.v[start..end], offset, c);
+            }
+            clock.mark(3);
+            let first_cache = match &sessions[active[0]].layers[i] {
+                LayerCache::Split(cache) => cache,
+                _ => unreachable!(),
+            };
+            let mut caches = [first_cache; crate::head_screen::MAX_ROWS];
+            for (p, &index) in active.iter().enumerate() {
+                let LayerCache::Split(cache) = &sessions[index].layers[i] else {
+                    unreachable!()
+                };
+                caches[p] = cache;
+            }
+            crate::quant::kv::SplitPrefix::attention_decode_batch_trees(
+                &caches[..pages],
+                &work.q[..total_rows * qdim],
+                row_counts,
+                masks,
+                self.w(&layer.sinks),
+                &mut work.attn[..total_rows * qdim],
+                simd,
+            );
+            clock.mark(4);
+            self.attention_out_ffn(layer, h, total_rows, work, &step, &mut no_trace, &mut clock)?;
+            for (p, &index) in active.iter().enumerate() {
+                if let Some(capture) = sessions[index].features.as_mut() {
+                    let n = row_counts[p];
+                    let start = row_off[p] * c.dim;
+                    capture.record(i, &h[start..start + n * c.dim], n);
+                }
+            }
+        }
+        for (p, &index) in active.iter().enumerate() {
+            sessions[index].len += row_counts[p];
+        }
+        kernels::rms_norm(h, &mut work.normalized, c.dim, c.norm_eps, Some(self.w(&self.norm)));
+        if screen && let Some(head) = self.screened.get() {
+            if work.selected.len() < total_rows {
+                work.selected.resize(total_rows, 0);
+            }
+            if work.head_rows.len() < crate::head_screen::MAX_ROWS {
+                work.head_rows
+                    .resize_with(crate::head_screen::MAX_ROWS, Default::default);
+            }
+            let dot = kernels::dot_kernel(simd.resolved());
+            let fp32 = self.w(&self.output);
+            let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+            head.select_rows(
+                &work.normalized[..total_rows * c.dim],
+                total_rows,
+                fp32,
+                simd,
+                dot,
+                &mut work.head_rows,
+                &mut results,
+            );
+            // If only a subset of rows fell back (e.g., 1 ambiguous row out of 8),
+            // evaluate full FP32 logits only for those fallback rows instead of
+            // discarding the other screened tokens.
+            let mut all_ok = true;
+            for (r, &result) in results[..total_rows].iter().enumerate() {
+                match result {
+                    Screened::Token { token, .. } => work.selected[r] = token,
+                    Screened::Fallback { .. } => {
+                        let x_row = &work.normalized[r * c.dim..(r + 1) * c.dim];
+                        if !x_row.iter().all(|v| v.is_finite()) {
+                            all_ok = false;
+                            break;
+                        }
+                        work.logits.resize(c.vocab_size, 0.);
+                        self.linear(
+                            x_row,
+                            1,
+                            c.dim,
+                            &self.output,
+                            None,
+                            c.vocab_size,
+                            &mut work.logits[..c.vocab_size],
+                            &mut work.quant_scratch,
+                            simd,
+                        )?;
+                        let mut best = (0usize, f32::NEG_INFINITY);
+                        let mut finite = true;
+                        for (idx, &v) in work.logits[..c.vocab_size].iter().enumerate() {
+                            if !v.is_finite() {
+                                finite = false;
+                                break;
+                            }
+                            if v > best.1 {
+                                best = (idx, v);
+                            }
+                        }
+                        if !finite {
+                            all_ok = false;
+                            break;
+                        }
+                        work.selected[r] = best.0 as u32;
+                    }
+                }
+            }
+            if all_ok {
+                return Ok(Next::Tokens(&work.selected[..total_rows]));
+            }
+        }
+        work.logits.resize(total_rows * c.vocab_size, 0.);
+        self.linear(
+            &work.normalized[..total_rows * c.dim],
+            total_rows,
+            c.dim,
+            &self.output,
+            None,
+            c.vocab_size,
+            &mut work.logits,
+            &mut work.quant_scratch,
+            simd,
+        )?;
+        Ok(Next::Logits(&work.logits[..total_rows * c.vocab_size]))
     }
 }
 

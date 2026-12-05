@@ -1,18 +1,21 @@
-//! INT16-activation prefill projections for 8-bit weights.
+//! INT16-activation prefill projections for 8-bit and 4-bit weights.
 //!
 //! Every row of `A` is quantized per 64-input group to INT16 codes with one
 //! FP32 step, `absmax / 32767` (round to nearest, ties to even; the RMS-norm
-//! row factor multiplies the step, not the values). The 8-bit weight codes
-//! are sign-extended into INT16 panels, so a group's dot product is an exact
-//! INT32 sum (`64 * 32767 * 127 < 2^31`). Per group and output that sum
+//! row factor multiplies the step, not the values). 8-bit group-64 weight codes
+//! are sign-extended into INT16 panels (`64 * 32767 * 127 < 2^31`), and
+//! asymmetric 4-bit group-32 weights are dequantized and repacked per 64-input
+//! group as signed 10-bit codes in `[-1020, 1020]` (`64 * 32767 * 1020 < 2^31`),
+//! so a group's dot product is an exact INT32 sum. Per group and output that sum
 //! converts to FP32 and adds `sum * (s_w * s_a)` with one FMA, in ascending
 //! group order. The integer part is exact, so the AVX512-VNNI (`vpdpwssd`),
 //! AVX2 (`vpmaddwd`) and scalar kernels agree bit for bit.
 //!
-//! Only activation rounding separates this from the FP32 panels. With a
-//! normal FP32 step, the maximum error is about half a step, 1/65534 of the
+//! Only activation rounding (plus `< 5e-4` 10-bit weight repack rounding on
+//! `W4G32-Asym` rows) separates this from the FP32 panels. With a
+//! normal FP32 step, the maximum activation error is about half a step, 1/65534 of the
 //! group's absmax, against BF16's 2^-8 of every value. INT16 activations are
-//! the default for 8-bit models (`Tuning::prefill_projections`).
+//! the default for 8-bit and 4-bit models (`Tuning::prefill_projections`).
 //! FP32 exception columns are zeroed before activation quantization and add
 //! one FMA per column, in ascending order, after the integer groups.
 use rayon::prelude::*;
@@ -103,6 +106,70 @@ pub(crate) fn pack<const NR: usize>(n: usize, k: usize, codes: &[i8], scales: &[
             for col in 0..NR {
                 for g in 0..groups {
                     sdst[g * NR + col] = scales[(panel * NR + col) * groups + g];
+                }
+            }
+        });
+}
+
+/// Pack `n x k` 4-bit asymmetric group-32 weights (`packed` `[n, k / 2]`, `sz`
+/// `[n, k / 32]`) into `NR`-column INT16 panels using signed 10-bit codes in
+/// `[-1020, 1020]` per 64-input group (`64 * 32767 * 1020 < i32::MAX`, so the
+/// INT32 `vpdpwssd` accumulator cannot overflow and relative error is `< 5e-4`).
+pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz: &[u32], out: &mut Panels) {
+    assert!(n.is_multiple_of(NR) && k.is_multiple_of(GROUP), "INT16 panel shape");
+    assert_eq!(packed.len(), n * (k / 2));
+    let groups32 = k / 32;
+    let groups64 = k / GROUP;
+    assert_eq!(sz.len(), n * groups32);
+    const W10_QMAX: f32 = 1020.0;
+    out.nr = NR;
+    out.columns.clear();
+    out.values.clear();
+    out.codes.resize(n * k, 0);
+    out.scales.resize(n * groups64, 0.0);
+    let row_bytes = k / 2;
+    out.codes
+        .par_chunks_mut(NR * k)
+        .zip(out.scales.par_chunks_mut(NR * groups64))
+        .enumerate()
+        .for_each(|(panel, (dst, sdst))| {
+            let mut w = [0.0f32; GROUP];
+            for col in 0..NR {
+                let row = panel * NR + col;
+                let row_p = &packed[row * row_bytes..(row + 1) * row_bytes];
+                let row_sz = &sz[row * groups32..(row + 1) * groups32];
+                for g64 in 0..groups64 {
+                    for half in 0..2 {
+                        let g32 = g64 * 2 + half;
+                        let word = row_sz[g32];
+                        let scale = f32::from_bits((word & 0xFFFF) << 16);
+                        let zero = f32::from_bits(word & 0xFFFF_0000);
+                        let bytes = &row_p[g32 * 16..(g32 + 1) * 16];
+                        let dst_w = &mut w[half * 32..(half + 1) * 32];
+                        for j in 0..16 {
+                            let b = bytes[j];
+                            dst_w[j] = ((b & 0x0F) as f32).mul_add(scale, zero);
+                            dst_w[16 + j] = ((b >> 4) as f32).mul_add(scale, zero);
+                        }
+                    }
+                    let mut absmax = 0.0f32;
+                    for &v in &w {
+                        assert!(v.is_finite(), "nonfinite W4G32 weight in INT16 panel pack");
+                        absmax = absmax.max(v.abs());
+                    }
+                    let scale64 = if absmax == 0.0 {
+                        0.0
+                    } else {
+                        (absmax / W10_QMAX).max(f32::from_bits(1))
+                    };
+                    sdst[g64 * NR + col] = scale64;
+                    let inv = if scale64 > 0.0 { 1.0 / scale64 } else { 0.0 };
+                    for p in 0..PAIRS {
+                        let kp = g64 * PAIRS + p;
+                        let off = kp * (2 * NR) + col * 2;
+                        dst[off] = (w[2 * p] * inv).round_ties_even().clamp(-W10_QMAX, W10_QMAX) as i16;
+                        dst[off + 1] = (w[2 * p + 1] * inv).round_ties_even().clamp(-W10_QMAX, W10_QMAX) as i16;
+                    }
                 }
             }
         });

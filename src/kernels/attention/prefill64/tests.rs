@@ -411,9 +411,21 @@ fn pv_lanes_match_gemm_main_path_for_every_tile_shape() {
                     gemm::Parallelism::None,
                 );
             }
+            #[target_feature(enable = "avx2,fma")]
+            unsafe fn call_pv_avx2(
+                probs: &[f32; 4096],
+                queries: usize,
+                keys: usize,
+                v: *const f32,
+                v_stride: usize,
+                out: *mut f32,
+                out_stride: usize,
+            ) {
+                unsafe { pv_lanes::<crate::simd::Avx2>(probs, queries, keys, v, v_stride, out, out_stride) }
+            }
             let mut actual = initial.clone();
             unsafe {
-                pv_lanes::<crate::simd::Avx2>(
+                call_pv_avx2(
                     &key_major,
                     queries,
                     keys,

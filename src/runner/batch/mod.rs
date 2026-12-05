@@ -15,14 +15,20 @@
 //! chunk to its smallest fitted budget; here every page keeps its own, as it
 //! would alone.
 //!
-//! Rows decode without drafts. A page that starts with no other page
-//! decoding or left to start (a single input, or the last page once the
-//! others are done) runs as a single page does, drafts included, unless its
-//! prefill has already run on the second pool (`--pipeline`): it then
-//! decodes as a row on its own. Finished rows feed the document history in
-//! the order they finish, so such a page drafts from every earlier page, as
-//! in a sequential run, though the history may hold them in another order
-//! (drafts never change tokens).
+//! When speculation is active on a split KV cache and fewer than `MAX_ROWS` (8)
+//! pages are in flight, active rows propose speculative trees up to the
+//! remaining `MAX_ROWS - pages` row budget (`draft_trees_global_batch` with
+//! `DraftHead`, or linear chains packed as trees when n-gram drafting is
+//! selected) and verify them in one joint `forward_batch_trees` pass (falling
+//! back to 1-token joint steps when all `MAX_ROWS` slots are occupied or
+//! speculation is off).
+//! A page that starts with no other page decoding or left to start (a single
+//! input, or the last page once the others are done) runs as a single page
+//! does, unless its prefill has already run on the second pool (`--pipeline`),
+//! in which case it decodes as a single active row with full speculative budget.
+//! Finished rows feed the document history in the order they finish, so later
+//! single-page n-gram runs draft from every earlier page (drafts never change
+//! tokens).
 //!
 //! Without the pipeline, a page is read and prefilled on the runner's pool
 //! when a row frees, which pauses the other rows for that prefill. With it,
@@ -39,7 +45,10 @@ use super::{
     pipeline::{PREFETCH, Pipeline, SidePool},
     stream::Emitter,
 };
-use crate::config::GenerationOptions;
+use crate::{
+    config::GenerationOptions,
+    trace::{NoTrace, Trace},
+};
 use feed::{Ahead, Inline};
 use rows::Rows;
 use schedule::drive;
@@ -50,11 +59,12 @@ mod schedule;
 
 impl Runner {
     /// Continuous batching of `paths`, each page read and prefilled as it
-    /// starts.
+    /// starts, reporting joint decode steps to `trace`.
     pub(super) fn stream_rows<P: AsRef<Path>>(
         &self,
         paths: &[P],
         options: &GenerationOptions,
+        trace: &mut dyn Trace,
         emit: &mut Emitter<'_, Result<OcrResult>>,
     ) {
         // Each call is one document for cross-page drafts.
@@ -67,7 +77,7 @@ impl Runner {
             options,
         };
         let _ = drive(
-            &mut Rows::new(self, options, paths.len(), feed),
+            &mut Rows::new(self, options, paths.len(), feed, trace),
             self.config.batch_size,
             paths.len(),
             emit,
@@ -91,6 +101,7 @@ impl Runner {
         let side_pool = SidePool::new();
         let side = || self.side_pool(&side_pool, pipeline);
         let prefill = |prepared| self.prefill_row(prepared, options);
+        let mut no_trace = NoTrace;
         std::thread::scope(|scope| {
             let (sender, queue) = mpsc::sync_channel(PREFETCH);
             scope.spawn(move || self.read_pages(paths, options, sender));
@@ -99,7 +110,7 @@ impl Runner {
             // thread even when the run stopped early.
             let feed = Ahead::new(scope, &prefill, &self.pool, &side, paths.len(), queue);
             let _ = drive(
-                &mut Rows::new(self, options, paths.len(), feed),
+                &mut Rows::new(self, options, paths.len(), feed, &mut no_trace),
                 self.config.batch_size,
                 paths.len(),
                 emit,

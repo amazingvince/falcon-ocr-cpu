@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-11-11. Host, unless a section says otherwise:
+Status: current as of 2026-12-03. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -26,7 +26,9 @@ Prefill is compute-bound (about 6.1 TFLOP per full page).
 
 (Floors add the 6,544-position cache: 740, 380 and 196 MB.) Decode runs at
 about 90% of the bandwidth floor in every mode; the remaining decode lever is
-fewer bytes, and the 4-bit formats cost too much fidelity for this model.
+fewer bytes, and round-to-nearest 4-bit formats cost too much fidelity for
+this model (an experimental QAT-retrained mixed 4/8-bit tier is documented in
+[MODES.md](MODES.md#experimental-4-bit-qat-mode)).
 
 Where a fast-mode page went with its earlier prefill kernels (prefill
 2.9 s, decode 8.5 ms/token): prefill attention 1.3 s (BF16 tiles, online
@@ -312,8 +314,9 @@ rows.
 #### Automatic decode team
 
 The automatic team is limited to half the runner's threads beside a
-pipeline on three or more threads. A choice above that becomes the largest
-candidate within the limit; smaller choices stand. The limit preserves
+pipeline on three or more threads. It picks the smallest allowed team
+within 2% of the fastest measurement. If all allowed teams fall outside
+that tolerance, it picks the fastest allowed team. The limit preserves
 prefill capacity when the tuner's similar timings would otherwise leave too
 few threads. [ARCHITECTURE.md](ARCHITECTURE.md#execution-order) describes
 the pool and reserve behavior.
@@ -479,9 +482,11 @@ tokens, with and without speculation:
 | near-exact | `q8r`, `--tune decode-exp=exact` | 10.98 | 8.01 |
 
 Rounds differ by up to 5%, so the rotation's 32-point transforms and the
-exception columns' fused multiply-adds cost nothing measurable. `q4r`
-streams fewer bytes than `q8` but decodes its codes through the 8-bit loads,
-and is 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
+exception columns' fused multiply-adds cost nothing measurable. In that 7700X
+run (before the AVX-512 `load32_wide` nibble unpack in
+[W4 QAT kernels, AVX-512 wide paths, and batched tree verification](#w4-qat-kernels-avx-512-wide-paths-and-batched-tree-verification)),
+`q4r` streamed fewer bytes than `q8` but unpacked its 4-bit codes to the 8-bit
+loads (`load8`/`load32`), as 8-lane paths still do, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
 step than `q16`; with the platform exp that its agreement run used, it
 decodes 21% faster without speculation and 7% faster with the draft head.
 The exception-column file had no draft head beside it, so its speculative
@@ -639,6 +644,61 @@ against the 16 cycles that its 256 multiply-adds take at 16 FMA lanes per
 cycle. Not adopted: a batched horizontal sum of eight keys on 8-lane
 vectors (about 3% at 5-8 rows), two rows per PV pass sharing value loads
 (no gain; the kernels are FMA-bound) and 16-key sub-tiles (mixed).
+
+### W4 QAT kernels, AVX-512 wide paths, and batched tree verification
+
+Journal page (`6,544` input tokens, `--max-new-tokens 300 --decode-threads 12
+--tune phases=1`, packed catalog files on the Ryzen 9 7950X, 3 interleaved
+rounds of fresh processes on an idle host). Medians in milliseconds (with
+`[min–max]` range on `total_ms`); `pre_proj` and `dec_proj` sum `norm+qkv`,
+`wo+residual`, `norm+w13+gate` and `w2+residual`:
+
+| Arm | `total_ms` `[range]` | Transformer prefill | `pre_attn` | `pre_proj` | `pre_seal` | Decode (`ms/tok`) | `dec_attn` | `dec_proj` | `dec_head` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `near-exact` (`auto` AVX-512, `--speculate 0`) | 8,415 `[8,241–8,428]` | 3,525 | 2,058 | 1,313 | 51.2 | 4,745 (`15.87`) | 7.71 | 6.96 | 1.05 |
+| `near-exact` (`--backend avx2`, `--speculate 0`) | 8,714 `[8,713–8,999]` | 3,818 | 2,300 | 1,361 | 54.4 | 4,787 (`16.01`) | 7.97 | 6.90 | 1.04 |
+| `fast --kv-cache q4r` (`auto` AVX-512, `--speculate 0`) | 4,138 `[4,138–4,266]` | 1,879 | 1,013 | 705 | 35.8 | 2,189 (`7.32`) | 2.68 | 3.52 | 1.01 |
+| `fast --kv-cache q4r` (`--backend avx2`, `--speculate 0`) | 6,081 `[6,026–6,127]` | 3,616 | 2,542 | 938 | 32.6 | 2,348 (`7.85`) | 3.25 | 3.48 | 1.01 |
+| `w4` (`--tune prefill-projections=fp32 --speculate 0`) | 4,589 `[4,453–4,606]` | 2,476 | 1,035 | 1,284 | 37.6 | 2,000 (`6.69`) | 2.99 | 2.54 | 1.02 |
+| `w4` (`panel-i16-vnni`, `--speculate 0`) | 3,847 `[3,822–3,848]` | 1,872 | 1,007 | 704 | 37.5 | 1,857 (`6.21`) | 2.79 | 2.37 | 0.98 |
+| `w4` (default: `panel-i16-vnni` + W4 `DraftHead`) | 3,147 `[3,125–3,151]` | 1,874 | 1,015 | 700 | 37.1 | 1,175 (`3.93`) | — | — | — |
+
+What each comparison shows:
+
+- **AVX-512 vs AVX2 on `near-exact` (bitwise-identical tokens):** `panel-avx512`
+  saves 3.5% over `panel-avx2` on FP32 prefill projections (`1,361 → 1,313 ms`)
+  and `avx512-wide-static` saves 10.5% on FP32 prefill attention
+  (`2,300 → 2,058 ms`); single-row decode projections and `ScreenedHead` (~1.0
+  ms/step) are memory-bandwidth bound at one row, while 512-bit `q16` cache scan
+  trims 3.3% off decode attention (`7.97 → 7.71 ms/step`).
+- **AVX-512 vs AVX2 `q4r` decode attention (`fast --kv-cache q4r`):**
+  The 512-bit `q4r` decode attention path (wide two-key QK/PV accumulation plus
+  `load32_wide` nibble unpack, against the 8-lane AVX2 QK/PV path and
+  byte-nibble unpack; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
+  decode attention by 17.4% (`3.25 → 2.68 ms/step`), taking
+  `fast --kv-cache q4r --speculate 0` decode from `7.85` to `7.32 ms/token`
+  (below `fast` `q8`'s `8.28 ms/token`). SIMD `SealIsa` prefix sealing
+  (`seal.rs`, `codec.rs`) seals all 22 rotated layers × 8 KV groups
+  (`1,151,744` group-records—`143,968` per KV group—and `5,758,720` 32-point
+  Hadamard transforms, `719,840` per KV group) in `32.6–37.6 ms` with no gain
+  of AVX-512 over AVX2 (`cache_append` `0.042–0.055 ms/step`).
+- **10-bit `pack_u4g32` INT16 panels and `W4G32-Asym` decode (`--mode w4`):**
+  Repacking `W4G32-Asym` body matrices into signed 10-bit `[-1020, 1020]` INT16
+  panels (`panel-i16-vnni`) cuts prefill projections by 45.2% against
+  `panel-avx512` FP32 panels (`1,284 → 704 ms`, `-24.4%` transformer prefill).
+  Mixed `W4G32-Asym` + `W8G64` decode projections run in `2.37 ms/step`
+  (`-32.8%` vs `fast` `W8G64`'s `3.52 ms/step`, `-66.0%` vs `near-exact`
+  `W16G64`'s `6.96 ms/step`), giving `6.21 ms/token` unspeculated decode on the
+  published `323 MB` file (`q4r` with `q8` on layers `13, 14, 16`). With the
+  prepacked `14.8 MB` W4 `DraftHead`, speculative tree verification cuts decode
+  by 36.7% (`1,857 → 1,175 ms`, `3.93 ms/token`, identical 300 tokens).
+- **Batched EAGLE-2/3 tree verification with cross-page budget rollover:** On a
+  two-page batch (`[journal, short]`, `--batch-size 2 --max-new-tokens 300 --decode-threads 12`,
+  3 interleaved rounds, token-identical on both pages), joint tree verification
+  cuts process wall time by 22.9% in `near-exact` (`9,975 [9,945–10,066] →
+  7,688 [7,683–7,689] ms`; `299 → 140` steps, `502` proposed nodes, `337`
+  matched) and by 8.1% in `w4` (`5,081 [5,078–5,084] → 4,672 [4,661–4,705] ms`;
+  `299 → 137` steps, `488` proposed, `339` matched).
 
 ## Measuring
 

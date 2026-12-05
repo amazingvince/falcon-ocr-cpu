@@ -124,6 +124,9 @@ pub(super) unsafe fn head<A: Arith>(
             block_max = block_max.max(*logit);
         }
         let new_max = running_max.max(block_max);
+        if new_max == f32::NEG_INFINITY {
+            continue;
+        }
         let rescale = if running_max == f32::NEG_INFINITY {
             0.0
         } else {
@@ -141,6 +144,10 @@ pub(super) unsafe fn head<A: Arith>(
             unsafe { arith.axpy(probability, kv.value(start + j, kv_head), out) };
         }
         running_max = new_max;
+    }
+    if denominator == 0.0 {
+        out.fill(0.0);
+        return;
     }
     let logsumexp = running_max + denominator.ln();
     let sink_scale = 1.0 / (1.0 + (sinks[head] - logsumexp).exp());

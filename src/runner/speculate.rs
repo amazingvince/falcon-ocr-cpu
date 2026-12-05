@@ -24,8 +24,9 @@ impl Runner {
     ) -> Result<()> {
         let c = &self.model.config;
         let mut ngram = crate::draft::NgramDrafter::new(min_match);
-        let mut history = self.document_history();
+        let history = self.document_history();
         let mut draft = Vec::with_capacity(max_draft);
+        let mut tree = crate::draft_head::DraftTree::default();
         let mut inputs = Vec::with_capacity(max_draft + 1);
         let mut positions = Vec::with_capacity(max_draft + 1);
         // (single steps, their ms, verify steps, their ms, drafted, accepted)
@@ -41,31 +42,46 @@ impl Runner {
             kv: self.config.tuning.draft_kv,
             path_gate: self.config.tuning.draft_path_gate,
         };
-        let mut head_state = head.map(|_| crate::draft_head::DraftState::new(options));
+        let mut head_state = head.map(|h| h.new_state(options, d.generation.max_new_tokens));
         // Tokens whose features the latest forward left for the head: the
-        // accepted drafts of a verify step, then the next token (row r's
-        // output is fed[r]).
+        // accepted drafts of a verify step, then the next token (row
+        // `fed_rows[r]`'s output is `fed[r]`).
         let mut fed = Vec::with_capacity(max_draft + 1);
+        let mut fed_rows = Vec::with_capacity(max_draft + 1);
+        let mut last_feature_row = 0_usize;
         'decode: loop {
             let token = d.next_token;
             if d.generation.push(token, d.stops) {
                 break;
             }
+            d.team.select();
             if let (Some(h), Some(state)) = (head, head_state.as_mut()) {
                 fed.push(token);
+                fed_rows.push(last_feature_row);
                 let features = d.session.features().expect("captured");
                 let model = &self.model;
-                h.push_rows(state, &fed, |r| features.row(r), |t| model.embedding_row(t), d.simd)?;
+                h.push_rows(
+                    state,
+                    &fed,
+                    |r| features.row(fed_rows[r]),
+                    |t| model.embedding_row(t),
+                    d.simd,
+                )?;
                 fed.clear();
+                fed_rows.clear();
             }
             // Accepted drafts plus the next token stay within the budget
             // and the cache.
-            let limit = max_draft
-                .min(d.generation.max_new_tokens - d.generation.len() - 1)
-                .min(d.session.remaining_capacity().saturating_sub(1));
-            // Drafting time counts toward the step (the policy weighs it).
+            let rem_budget = d.generation.max_new_tokens - d.generation.len() - 1;
+            let rem_cache = d.session.remaining_capacity().saturating_sub(1);
+            let limit = max_draft.min(rem_budget).min(rem_cache);
+            let tree_nodes = max_draft.min(rem_cache);
+            let tree_depth = rem_budget.min(tree_nodes);
+            // Drafting time counts toward the step (the policy weighs it);
+            // the thread tuner measures the target step alone.
             let step_started = Instant::now();
             draft.clear();
+            tree.clear();
             if policy.should_draft() {
                 use crate::config::Drafter;
                 if drafter != Drafter::Head || head.is_none() {
@@ -76,11 +92,18 @@ impl Runner {
                     && let (Some(h), Some(state)) = (head, head_state.as_mut())
                 {
                     let model = &self.model;
-                    h.draft(state, limit, |t| model.embedding_row(t), &mut draft, d.simd)?;
+                    h.draft_tree(
+                        state,
+                        tree_nodes,
+                        tree_depth,
+                        |t| model.embedding_row(t),
+                        &mut tree,
+                        d.simd,
+                    )?;
                 }
             }
-            d.team.select();
-            if draft.is_empty() {
+            let target_started = Instant::now();
+            if draft.is_empty() && tree.drafted() == 0 {
                 self.model.embed(&[token], None, d.simd, d.hidden)?;
                 let next = self.model.forward_next(
                     d.hidden,
@@ -91,13 +114,68 @@ impl Runner {
                     "",
                     d.screen,
                 )?;
+                let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-                d.team.record(step_ms, 1);
+                d.team.record(target_ms, 1);
                 stats.0 += 1;
                 stats.1 += step_ms;
                 policy.single_step(step_ms);
+                last_feature_row = 0;
                 d.next_token = select(&next, 0, c.vocab_size)?;
                 d.trace.decode_step(1, step_ms, d.session.cache_bytes());
+                continue;
+            }
+            if tree.drafted() > 0 {
+                let rows = tree.len;
+                tree.tokens[0] = token;
+                let base_pos = d.session.next_position;
+                let base_len = d.session.len;
+                positions.clear();
+                positions.extend((0..rows).map(|r| base_pos + tree.depth[r] as usize));
+                self.model.embed(&tree.tokens[..rows], None, d.simd, d.hidden)?;
+                let next =
+                    self.model
+                        .verify_tree_next(d.hidden, &positions, &tree.mask[..rows], d.session, d.screen)?;
+                let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
+                for (r, slot) in predicted[..rows].iter_mut().enumerate() {
+                    *slot = select(&next, r, c.vocab_size)?;
+                }
+                let mut keep = [0_usize; crate::draft_head::MAX_TREE];
+                let mut keep_len = 1_usize;
+                let mut accepted_tokens = [0_u32; crate::draft_head::MAX_TREE];
+                let mut accepted = 0_usize;
+                let mut cur = 0_usize;
+                while let Some(child) =
+                    (cur + 1..rows).find(|&r| tree.parent[r] as usize == cur && tree.tokens[r] == predicted[cur])
+                {
+                    keep[keep_len] = child;
+                    keep_len += 1;
+                    accepted_tokens[accepted] = predicted[cur];
+                    accepted += 1;
+                    cur = child;
+                }
+                if head.is_some() {
+                    fed.extend_from_slice(&accepted_tokens[..accepted]);
+                    fed_rows.extend_from_slice(&keep[..accepted]);
+                    last_feature_row = cur;
+                }
+                d.session.compact(base_len, base_pos, &keep[..keep_len])?;
+                let drafted = tree.drafted();
+                let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
+                let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                d.team.record_verify(target_ms, rows);
+                stats.2 += 1;
+                stats.3 += step_ms;
+                stats.4 += drafted;
+                stats.5 += accepted;
+                policy.verify_step(step_ms, drafted, accepted);
+                d.trace.decode_step(rows, step_ms, d.session.cache_bytes());
+                for &tok in &accepted_tokens[..accepted] {
+                    if d.generation.push(tok, d.stops) {
+                        break 'decode;
+                    }
+                }
+                d.next_token = predicted[cur];
                 continue;
             }
             inputs.clear();
@@ -123,10 +201,13 @@ impl Runner {
             // output is draft[r]); they are fed with the next token.
             if head.is_some() {
                 fed.extend_from_slice(&draft[..accepted]);
+                fed_rows.extend(0..accepted);
+                last_feature_row = accepted;
             }
             d.session.truncate(kept + 1 + accepted)?;
+            let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
-            d.team.record_verify(step_ms);
+            d.team.record_verify(target_ms, rows);
             stats.2 += 1;
             stats.3 += step_ms;
             stats.4 += draft.len();
@@ -141,9 +222,6 @@ impl Runner {
                 }
             }
             d.next_token = predicted[accepted];
-        }
-        if let Some(history) = history.as_mut() {
-            history.push_page(&d.generation.tokens);
         }
         if self.config.tuning.phases {
             let (singles, single_ms, verifies, verify_ms, drafted, accepted) = stats;

@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-11-11.
+Status: current as of 2026-12-03.
 
 ## Toolchain
 
@@ -28,8 +28,9 @@ bash tools/check.sh
 
 `tools/check.ps1` is the Windows equivalent. The gate runs
 `cargo fmt --all -- --check`,
-`cargo clippy --release --all-targets --locked -- -D warnings`, and
-`cargo test --release --lib --locked`. With `--smoke` it also rebuilds the
+`cargo clippy --release --all-targets --locked -- -D warnings`,
+`cargo test --release --tests --locked`, and `python tools/check_links.py`.
+With `--smoke` it also rebuilds the
 binary and checks the exact-mode CPU smoke trace hash recorded on Windows
 (`e2dad223…`), requiring the pinned GPU smoke fixture. Lints: `Cargo.toml`
 sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn (denied in the check),
@@ -384,6 +385,10 @@ The page needs the restored corpus. Choose a new `OUT` for another run;
 phase split, with a `seal` phase, and on Linux memory samples, `memory
 <label>: rss=<MB> hwm=<MB> anon=<MB> file=<MB>`, at load, preprocess,
 embed, layers 5, 10, 15 and 20, forward, sealed, released and decode;
+`run --batch-size 4` with phase timing also reports the verifier phases by
+packed row count. The `batch drafts` line counts all proposed tree nodes
+and the matching children along the verified paths, excluding the bonus token.
+Its elapsed time covers draft updates, proposals and packing.
 `--tune prefill-profile=1` prints prefill-attention stage cycles. Use
 explicit profiles or `--model-file` and runner flags to measure the
 configuration you intend.
@@ -437,7 +442,7 @@ near-exact rerun's softmax under `--escalate`; see
 `decode-exp=exact|fast` (the exp of decode attention over split caches;
 overrides the cache-mode and `--exp` default; pin it when comparing caches, see
 [MODES.md](MODES.md#rotated-kv-cache-experimental)), `kv-layers=0,3` (whole
-layers at Q8 in a Q16 cache; see
+layers at Q8 in a Q16 or `q4r` cache; see
 [MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental)),
 `phases=1` (phase split of forwards on stderr, with a `seal` phase, and on
 Linux memory samples), `prefill-profile=1` (prefill attention stage

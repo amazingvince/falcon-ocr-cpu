@@ -305,8 +305,9 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
 /// The same guarantee in the configuration `falcon-ocr run` uses, with the
 /// published packed near-exact and fast files: the automatic configuration
 /// (screened head, speculation with the published draft head, the decode
-/// tuner), where rows decode without drafts and a page that runs alone
-/// drafts. Continuous batching (rows of 3), the page pipeline (one page at a
+/// tuner), where active rows below `MAX_ROWS` verify speculative trees jointly
+/// (`DraftHead` trees or n-gram chains) and a page that runs alone drafts
+/// with the full row budget. Continuous batching (rows of 3), the page pipeline (one page at a
 /// time and over rows of 3, with a fixed decode team so the next page
 /// prefills beside it) and the router's safety net must give each page the
 /// tokens of a sequential run.
@@ -348,6 +349,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
                     ..RunnerConfig::default()
                 },
                 packed,
+                Some(mode),
                 false,
             )
         };
@@ -392,4 +394,68 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
             }
         }
     }
+}
+
+/// `--batch-size 8 --pipeline` over seven long pages while short and medium
+/// pages join and leave the eighth row: the active count crosses the
+/// batched-draft threshold in both directions while the long pages speculate,
+/// so feature rows a tree step recorded must be consumed before the next
+/// plain step's forward.
+#[test]
+#[ignore = "requires the published packed files in artifacts/packed and corpus v3 pages"]
+fn pipelined_batch_of_eight_crosses_the_draft_threshold_in_both_directions() {
+    let packed = Path::new("artifacts/packed");
+    let corpus = |id: &str| PathBuf::from(format!("artifacts/corpus/v3/{id}/canonical-rgb.png"));
+    let smoke = PathBuf::from("artifacts/reference/smoke-fp32/canonical-rgb.png");
+    let mut paths: Vec<PathBuf> = vec![corpus("754444afd4659b07"); 7];
+    for id in [
+        "539f9422d3c1a563",
+        "696f39cdc7378704",
+        "204617788e13cc1f",
+        "92fe997f26aa2304",
+    ] {
+        paths.push(smoke.clone());
+        paths.push(corpus(id));
+    }
+    let options = GenerationOptions {
+        max_new_tokens: 2048,
+        ..Default::default()
+    };
+    let model = Arc::new(
+        Model::load_packed(
+            packed.join(falcon_ocr::Mode::NearExact.packed_file_name().unwrap()),
+            false,
+        )
+        .unwrap(),
+    );
+    let config = |batch_size: usize| {
+        falcon_ocr::auto::with_default_draft_head(
+            RunnerConfig {
+                batch_size,
+                ..RunnerConfig::default()
+            },
+            packed,
+            Some(falcon_ocr::Mode::NearExact),
+            false,
+        )
+    };
+    let sequential = Runner::new(model.clone(), packed, config(1)).unwrap();
+    let mut alone = std::collections::HashMap::<PathBuf, OcrResult>::new();
+    let expected: Vec<OcrResult> = paths
+        .iter()
+        .map(|p| {
+            alone
+                .entry(p.clone())
+                .or_insert_with(|| sequential.recognize_file(p, &options).unwrap())
+                .clone()
+        })
+        .collect();
+    drop(sequential);
+    let batched = Runner::new(model, packed, config(8)).unwrap();
+    let actual = collect(|on_page| {
+        batched
+            .recognize_files_pipelined(&paths, &options, &Pipeline::default(), on_page)
+            .unwrap()
+    });
+    assert_same_pages("near-exact, pipelined, batch 8 across 7<->8 rows", &actual, &expected);
 }

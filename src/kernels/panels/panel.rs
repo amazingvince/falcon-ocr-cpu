@@ -32,24 +32,61 @@ pub(crate) enum Epilogue<'a> {
     Add(&'a mut [f32]),
 }
 
+/// The floating-point panel micro-kernel ISA. All variants agree bit for bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Isa {
+    /// 16-lane AVX-512F 6x16 tile (`avx512f`, `avx2`, `fma`).
+    Avx512,
+    /// 8-lane AVX2/FMA 6x16 tile (`avx2`, `fma`).
+    Avx2,
+    /// 8-lane NEON 6x16 tile (`aarch64`).
+    Neon,
+}
+
+impl Isa {
+    /// Whether this CPU runs `self` natively (detected once per process).
+    pub(crate) fn available(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+            let (avx512, avx2) = *FEATURES.get_or_init(|| {
+                (
+                    std::is_x86_feature_detected!("avx512f"),
+                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
+                )
+            });
+            match self {
+                Self::Avx512 => avx512 && avx2,
+                Self::Avx2 => avx2,
+                Self::Neon => false,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            matches!(self, Self::Neon)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    /// Resolve the FP32 panel ISA for `simd` (`None` for `Scalar` or unsupported hosts).
+    pub(crate) fn for_simd(simd: crate::kernels::Simd) -> Option<Self> {
+        match simd {
+            crate::kernels::Simd::Auto if Self::Avx512.available() => Some(Self::Avx512),
+            crate::kernels::Simd::Auto | crate::kernels::Simd::Avx2 if Self::Avx2.available() => Some(Self::Avx2),
+            crate::kernels::Simd::Auto | crate::kernels::Simd::Neon if Self::Neon.available() => Some(Self::Neon),
+            _ => None,
+        }
+    }
+}
+
 /// Whether [`gemm`] runs natively here for this backend (otherwise callers
 /// keep their existing path).
 pub(crate) fn available(simd: crate::kernels::Simd) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        simd.resolved() != crate::kernels::Simd::Scalar
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        simd.resolved() == crate::kernels::Simd::Neon
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = simd;
-        false
-    }
+    Isa::for_simd(simd).is_some()
 }
 
 /// Dequantize an `n x k` matrix into panels: `row(r, dst)` writes output
@@ -58,20 +95,33 @@ pub(crate) fn pack_panels(n: usize, k: usize, row: impl Fn(usize, &mut [f32]) + 
     assert_eq!(n % NR, 0, "panel GEMM needs whole panels");
     panels.resize(n * k, 0.0);
     panels.par_chunks_mut(k * NR).enumerate().for_each_init(
-        || vec![0.0_f32; k],
-        |values, (panel, dst)| {
+        || vec![0.0_f32; NR * k],
+        |rows, (panel, dst)| {
             for j in 0..NR {
-                row(panel * NR + j, values);
-                for (kk, &v) in values.iter().enumerate() {
-                    dst[kk * NR + j] = v;
+                row(panel * NR + j, &mut rows[j * k..(j + 1) * k]);
+            }
+            // Block `k` in 64-element strips (16 * 64 * 4 = 4 KB in L1) so
+            // both the 16 source strips and sequential `dst` writes stay hot.
+            const K_TILE: usize = 64;
+            for k0 in (0..k).step_by(K_TILE) {
+                let k1 = (k0 + K_TILE).min(k);
+                for kk in k0..k1 {
+                    let out = &mut dst[kk * NR..(kk + 1) * NR];
+                    for (j, slot) in out.iter_mut().enumerate() {
+                        *slot = rows[j * k + kk];
+                    }
                 }
             }
         },
     );
 }
 
-/// FP32 weight panels from [`pack_panels`] (`[n / 16][k][16]`).
-struct F32Panels<'a>(&'a [f32]);
+/// FP32 weight panels from [`pack_panels`] (`[n / 16][k][16]`) paired with
+/// the once-resolved tile [`Isa`].
+struct F32Panels<'a> {
+    panels: &'a [f32],
+    isa: Isa,
+}
 
 impl PanelKernel<NR> for F32Panels<'_> {
     type Packed = f32;
@@ -105,17 +155,19 @@ impl PanelKernel<NR> for F32Panels<'_> {
         }
     }
     unsafe fn tile(&self, k: usize, a: &[f32], panel: usize, tile: &mut [[f32; NR]; MR]) {
-        let b = &self.0[panel * k * NR..(panel + 1) * k * NR];
-        // SAFETY: the caller's contract; both packed operands hold `k` steps.
-        unsafe { kernel(k, a, b, tile) }
+        let b = &self.panels[panel * k * NR..(panel + 1) * k * NR];
+        // SAFETY: `gemm` verified `self.isa.available()`; both packed operands hold `k` steps.
+        unsafe { kernel(self.isa, k, a, b, tile) }
     }
 }
 
 /// `C = A * W^T` for `a` (`m x k`, row-major) and `panels` from
-/// [`pack_panels`], written through `epilogue`. With `row_scale`, row `r` of
-/// `A` is used as `a[r][k] * row_scale[r]` (an RMS norm folded into packing:
-/// the same product `rms_norm_row` stores). Requires [`available`].
+/// [`pack_panels`], written through `epilogue` on `isa`. With `row_scale`, row
+/// `r` of `A` is used as `a[r][k] * row_scale[r]` (an RMS norm folded into
+/// packing: the same product `rms_norm_row` stores).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm(
+    isa: Isa,
     a: &[f32],
     m: usize,
     k: usize,
@@ -124,25 +176,72 @@ pub(crate) fn gemm(
     row_scale: Option<&[f32]>,
     epilogue: Epilogue<'_>,
 ) {
+    assert!(isa.available(), "panel GEMM ISA {isa:?} unavailable on this CPU");
     assert_eq!(panels.len(), n * k, "panel GEMM weight shape");
-    driver::tiled_gemm(&F32Panels(panels), a, m, k, n, row_scale, epilogue);
+    driver::tiled_gemm(&F32Panels { panels, isa }, a, m, k, n, row_scale, epilogue);
 }
 
-/// One 6x16 tile over the whole reduction, on the native instruction set.
+/// One 6x16 tile over the whole reduction on `isa` (no per-tile CPUID).
 #[inline(always)]
-unsafe fn kernel(k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile)
+unsafe fn kernel(isa: Isa, k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx512 => unsafe { kernel_avx512(k, a.as_ptr(), b.as_ptr(), tile) },
+        #[cfg(target_arch = "x86_64")]
+        Isa::Avx2 => unsafe { kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile) },
+        #[cfg(target_arch = "aarch64")]
+        Isa::Neon => unsafe { kernel_generic::<crate::simd::Neon>(k, a.as_ptr(), b.as_ptr(), tile) },
+        _ => {
+            let _ = (k, a, b, tile);
+            unreachable!("panel GEMM ISA {isa:?} checked by caller")
+        }
     }
-    #[cfg(target_arch = "aarch64")]
+}
+
+/// 16-lane AVX-512F 6x16 tile: one ZMM load of `B` and six ZMM FMAs per `k`
+/// step (EVEX broadcast on `A`). Bitwise identical to [`kernel_avx2`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn kernel_avx512(k: usize, a: *const f32, b: *const f32, tile: &mut [[f32; NR]; MR]) {
+    use std::arch::x86_64::*;
     unsafe {
-        kernel_generic::<crate::simd::Neon>(k, a.as_ptr(), b.as_ptr(), tile)
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (k, a, b, tile);
-        unreachable!("panel GEMM needs AVX2 or NEON")
+        let mut c0 = _mm512_setzero_ps();
+        let mut c1 = _mm512_setzero_ps();
+        let mut c2 = _mm512_setzero_ps();
+        let mut c3 = _mm512_setzero_ps();
+        let mut c4 = _mm512_setzero_ps();
+        let mut c5 = _mm512_setzero_ps();
+        let mut kk = 0;
+        while kk + 4 <= k {
+            for u in 0..4 {
+                let bv = _mm512_loadu_ps(b.add((kk + u) * NR));
+                let ap = a.add((kk + u) * MR);
+                c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap), bv, c0);
+                c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(1)), bv, c1);
+                c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(2)), bv, c2);
+                c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(3)), bv, c3);
+                c4 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(4)), bv, c4);
+                c5 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(5)), bv, c5);
+            }
+            kk += 4;
+        }
+        while kk < k {
+            let bv = _mm512_loadu_ps(b.add(kk * NR));
+            let ap = a.add(kk * MR);
+            c0 = _mm512_fmadd_ps(_mm512_set1_ps(*ap), bv, c0);
+            c1 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(1)), bv, c1);
+            c2 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(2)), bv, c2);
+            c3 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(3)), bv, c3);
+            c4 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(4)), bv, c4);
+            c5 = _mm512_fmadd_ps(_mm512_set1_ps(*ap.add(5)), bv, c5);
+            kk += 1;
+        }
+        _mm512_storeu_ps(tile[0].as_mut_ptr(), c0);
+        _mm512_storeu_ps(tile[1].as_mut_ptr(), c1);
+        _mm512_storeu_ps(tile[2].as_mut_ptr(), c2);
+        _mm512_storeu_ps(tile[3].as_mut_ptr(), c3);
+        _mm512_storeu_ps(tile[4].as_mut_ptr(), c4);
+        _mm512_storeu_ps(tile[5].as_mut_ptr(), c5);
     }
 }
 
@@ -241,9 +340,9 @@ mod tests {
 
     #[test]
     fn matches_f64_reference_and_glu_is_gated_store() {
-        if !available(Simd::Auto) {
+        let Some(isa) = Isa::for_simd(Simd::Auto) else {
             return;
-        }
+        };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(7).build().unwrap();
         for (m, k, n) in [(1, 64, 16), (13, 768, 48), (97, 1024, 32), (200, 2304, 64), (9, 7, 16)] {
             let a = matrix(m * k, 1);
@@ -251,7 +350,7 @@ mod tests {
             let mut panels = Vec::new();
             pool.install(|| pack_panels(n, k, |r, dst| dst.copy_from_slice(&w[r * k..(r + 1) * k]), &mut panels));
             let mut out = vec![f32::NAN; m * n];
-            pool.install(|| gemm(&a, m, k, &panels, n, None, Epilogue::Store(&mut out)));
+            pool.install(|| gemm(isa, &a, m, k, &panels, n, None, Epilogue::Store(&mut out)));
             for row in 0..m {
                 for col in 0..n {
                     let (mut exact, mut magnitude) = (0.0_f64, 0.0_f64);
@@ -268,18 +367,18 @@ mod tests {
                 }
             }
             let mut gated = vec![f32::NAN; m * n / 2];
-            pool.install(|| gemm(&a, m, k, &panels, n, None, Epilogue::Glu(&mut gated)));
+            pool.install(|| gemm(isa, &a, m, k, &panels, n, None, Epilogue::Glu(&mut gated)));
             // Row scales equal pre-scaled rows; Add equals Store then +=.
             let scale: Vec<f32> = (0..m).map(|r| 0.5 + r as f32 / 7.0).collect();
             let scaled: Vec<f32> = a.iter().enumerate().map(|(i, v)| v * scale[i / k]).collect();
             let mut direct = vec![f32::NAN; m * n];
-            pool.install(|| gemm(&scaled, m, k, &panels, n, None, Epilogue::Store(&mut direct)));
+            pool.install(|| gemm(isa, &scaled, m, k, &panels, n, None, Epilogue::Store(&mut direct)));
             let mut folded = vec![f32::NAN; m * n];
-            pool.install(|| gemm(&a, m, k, &panels, n, Some(&scale), Epilogue::Store(&mut folded)));
+            pool.install(|| gemm(isa, &a, m, k, &panels, n, Some(&scale), Epilogue::Store(&mut folded)));
             assert!(direct.iter().zip(&folded).all(|(x, y)| x.to_bits() == y.to_bits()));
             let base: Vec<f32> = (0..m * n).map(|i| (i % 17) as f32 - 8.0).collect();
             let mut added = base.clone();
-            pool.install(|| gemm(&a, m, k, &panels, n, None, Epilogue::Add(&mut added)));
+            pool.install(|| gemm(isa, &a, m, k, &panels, n, None, Epilogue::Add(&mut added)));
             for ((x, b), c) in added.iter().zip(&base).zip(&out) {
                 assert_eq!(x.to_bits(), (b + c).to_bits());
             }
@@ -289,16 +388,21 @@ mod tests {
                     assert_eq!(gated[row * (n / 2) + i].to_bits(), expected.to_bits());
                 }
             }
-            // Thread count never changes the result.
+            // Thread count and explicit Avx2 backend never change the result.
             let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
             let mut again = vec![f32::NAN; m * n];
-            single.install(|| gemm(&a, m, k, &panels, n, None, Epilogue::Store(&mut again)));
+            single.install(|| gemm(isa, &a, m, k, &panels, n, None, Epilogue::Store(&mut again)));
             assert!(out.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()));
+            if Isa::Avx2.available() && isa != Isa::Avx2 {
+                let mut avx2_out = vec![f32::NAN; m * n];
+                pool.install(|| gemm(Isa::Avx2, &a, m, k, &panels, n, None, Epilogue::Store(&mut avx2_out)));
+                assert!(out.iter().zip(&avx2_out).all(|(x, y)| x.to_bits() == y.to_bits()));
+            }
         }
     }
 
-    /// The generic kernel on the native instruction set against the
-    /// portable instantiation and, on x86, the original intrinsics.
+    /// Every available ISA kernel (AVX-512, AVX2, NEON) against the portable
+    /// instantiation and, on x86, the original handwritten AVX2 intrinsics.
     #[test]
     fn generic_kernel_is_bitwise_the_portable_and_handwritten_kernels() {
         if !available(Simd::Auto) {
@@ -307,19 +411,24 @@ mod tests {
         for k in [7, 64, 768, 2304] {
             let a = matrix(k * MR, 5);
             let b = matrix(k * NR, 6);
-            let mut native = [[f32::NAN; NR]; MR];
-            let mut portable = native;
+            let mut portable = [[f32::NAN; NR]; MR];
             unsafe {
-                kernel(k, &a, &b, &mut native);
                 kernel_generic::<crate::simd::Portable>(k, a.as_ptr(), b.as_ptr(), &mut portable);
             }
             let bits = |tile: &[[f32; NR]; MR]| tile.map(|row| row.map(f32::to_bits));
-            assert_eq!(bits(&native), bits(&portable), "k {k}");
+            for isa in [Isa::Avx512, Isa::Avx2, Isa::Neon] {
+                if !isa.available() {
+                    continue;
+                }
+                let mut got = [[f32::NAN; NR]; MR];
+                unsafe { kernel(isa, k, &a, &b, &mut got) };
+                assert_eq!(bits(&got), bits(&portable), "{isa:?} k {k}");
+            }
             #[cfg(target_arch = "x86_64")]
             {
                 let mut reference = [[f32::NAN; NR]; MR];
                 unsafe { kernel_avx2_reference(k, a.as_ptr(), b.as_ptr(), &mut reference) };
-                assert_eq!(bits(&native), bits(&reference), "k {k}");
+                assert_eq!(bits(&portable), bits(&reference), "k {k}");
             }
         }
     }
@@ -328,6 +437,9 @@ mod tests {
     #[test]
     #[ignore = "timing probe; run in release with --nocapture"]
     fn prefill_throughput_probe() {
+        let Some(isa) = Isa::for_simd(Simd::Auto) else {
+            return;
+        };
         let m = 6544;
         for (name, k, n) in [
             ("qkv", 768, 2048),
@@ -348,7 +460,7 @@ mod tests {
             let t = std::time::Instant::now();
             for _ in 0..3 {
                 pack_panels(n, k, |r, dst| dst.copy_from_slice(&w[r * k..(r + 1) * k]), &mut panels);
-                gemm(&a, m, k, &panels, n, None, Epilogue::Store(&mut out));
+                gemm(isa, &a, m, k, &panels, n, None, Epilogue::Store(&mut out));
             }
             let panel_s = t.elapsed().as_secs_f64() / 3.0;
             println!(

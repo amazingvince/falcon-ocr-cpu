@@ -18,7 +18,10 @@ pub(crate) enum Buf<T: bytemuck::Pod> {
 impl<T: bytemuck::Pod> Buf<T> {
     /// A typed view of `range` in `map`; `len` elements expected.
     pub(crate) fn mapped(map: &Arc<Mmap>, range: Range<usize>, len: usize) -> Result<Self> {
-        ensure!(range.end <= map.len(), "mapped tensor out of bounds");
+        ensure!(
+            range.start <= range.end && range.end <= map.len(),
+            "mapped tensor out of bounds"
+        );
         let typed: &[T] = bytemuck::try_cast_slice(&map[range.clone()])
             .map_err(|e| anyhow::anyhow!("mapped tensor size/alignment: {e}"))?;
         ensure!(typed.len() == len, "mapped tensor length {} != {len}", typed.len());

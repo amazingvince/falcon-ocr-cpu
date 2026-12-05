@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     config::{CacheLayout, ExpMode, ModelConfig, PrefillSoftmax, Tuning},
-    kernels::{self, Bf16Kv, Geometry, PrefillOptions, PrefillProjection as Projection, Simd, test_values as values},
+    kernels::{self, Bf16Kv, Geometry, PrefillOptions, Simd, test_values as values},
     quant::{Kv, linear::QuantLinear},
 };
 
@@ -37,6 +37,7 @@ fn bits(x: &[f32]) -> Vec<u32> {
 fn weight(matrix: Option<QuantLinear>) -> Weight {
     Weight {
         range: 0..0,
+        owned: None,
         quantized: matrix.map(Arc::new),
     }
 }
@@ -97,6 +98,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
     // BF16 attention copies where the CPU has AVX512-BF16, and the INT16
     // panels where the plan has them.
     let bf16 = kernels::prefill_bf16_rows_available();
+    let fp32_panel = kernels::prefill_plan(Some(16), false, Simd::Auto, &Tuning::default()).projection;
     let i16 = kernels::prefill_plan(Some(8), false, Simd::Auto, &Tuning::default()).projection;
     let bodies = [(8, layer(&c, 8)), (16, layer(&c, 16))];
     let session = || {
@@ -119,14 +121,15 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
         pool.install(|| {
             let mut out = Vec::new();
             for (bits_per_code, layer) in &bodies {
-                let code_only = (i16 != Projection::PanelAvx2).then_some(i16);
-                for kernel in std::iter::once(Projection::PanelAvx2).chain(code_only) {
-                    if kernel != Projection::PanelAvx2 && *bits_per_code != 8 {
+                let code_only = (i16 != fp32_panel).then_some(i16);
+                for kernel in std::iter::once(fp32_panel).chain(code_only) {
+                    if kernel != fp32_panel && *bits_per_code != 8 {
                         continue;
                     }
-                    let body = match kernel {
-                        Projection::PanelAvx2 => format!("W{bits_per_code}"),
-                        _ => format!("W{bits_per_code} {kernel}"),
+                    let body = if kernel == fp32_panel {
+                        format!("W{bits_per_code}")
+                    } else {
+                        format!("W{bits_per_code} {kernel}")
                     };
                     let mut push = |stage: &str, value: Vec<u32>| out.push((format!("{body}: {stage}"), value));
                     let mut work = Workspace::default();
@@ -243,6 +246,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
                             mode,
                             ExpMode::Fast,
                             &sealed.tuning,
+                            Simd::Auto,
                         )
                         .unwrap();
                         let LayerCache::Split(split) = &sealed.layers[0] else {
@@ -276,7 +280,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
     // The BF16 and INT16 stages ran where the CPU has them: their outputs
     // are not the FP32 ones.
     let output = |stage: &str| &single.iter().find(|(name, _)| name == stage).expect(stage).1;
-    if i16 != Projection::PanelAvx2 {
+    if i16 != fp32_panel {
         assert_ne!(
             output("W8: QKV projection"),
             output(&format!("W8 {i16}: QKV projection"))
@@ -331,7 +335,18 @@ fn kv_layers_seal_the_chosen_layers_at_q8() {
             kv_q8_layers: mask,
             ..Tuning::default()
         };
-        super::cache::seal_layer(&mut layers, layer, rows, rows + 8, &c, mode, ExpMode::Fast, &tuning).unwrap();
+        super::cache::seal_layer(
+            &mut layers,
+            layer,
+            rows,
+            rows + 8,
+            &c,
+            mode,
+            ExpMode::Fast,
+            &tuning,
+            Simd::Auto,
+        )
+        .unwrap();
         let LayerCache::Split(split) = &layers[layer] else {
             unreachable!("sealed");
         };
@@ -340,6 +355,9 @@ fn kv_layers_seal_the_chosen_layers_at_q8() {
     let (q8, _) = seal(0, 1, Kv::Q8);
     let (q16, _) = seal(0, 0, Kv::Q16);
     assert_ne!(q8, q16);
+    assert_eq!(seal(0b10, 1, Kv::Q4Rot).0, q8);
+    assert_eq!(seal(0b10, 0, Kv::Q4Rot), seal(0, 0, Kv::Q4Rot));
+    assert_ne!(seal(0, 0, Kv::Q4Rot).0, q8);
     assert_eq!(seal(0b10, 1, Kv::Q16), (q8, false));
     assert_eq!(seal(0b10, 0, Kv::Q16), (q16, false));
     // A whole Q8 cache under `ExpMode::Fast` takes the polynomial exp.
@@ -369,6 +387,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         stored.extend(data.iter().map(|x| x.to_bits()));
         Weight {
             range: start..4 * stored.len(),
+            owned: None,
             quantized: None,
         }
     };
@@ -393,6 +412,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         screened: Default::default(),
         profile: Profile::W8_BODY_KV_Q8,
         quantize_ms: 0.0,
+        qat_overlay: None,
         overlay_sha256: None,
         source: WeightsSource::Checkpoint {
             dir: "unused".into(),
@@ -400,6 +420,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
             rtn: true,
         },
         weights_sha256: String::new(),
+        unverified_weights: false,
     };
     for (mode, mask) in [(Kv::F32Split, 0), (Kv::Q16, 0), (Kv::Q16, 0b010), (Kv::Q8, 0)] {
         model.profile.kv = mode;
@@ -473,6 +494,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 mode,
                 ExpMode::Fast,
                 &tuning,
+                Simd::Auto,
             )
             .unwrap();
         }
@@ -512,4 +534,156 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
             .unwrap();
         assert_eq!(bits(&decode), bits(&expected), "{mode:?} mask={mask}: decode");
     }
+}
+
+/// W4 checkpoint loading rounds `tok_embeddings.weight` and `output.weight` to
+/// BF16 precision (matching `write_packed` + `load_packed`), and `memory_report`
+/// counts the widened FP32 slice size for `logical_decode_weight_scan_bytes`
+/// while keeping `source_mapping_bytes` at the on-disk mapping size.
+#[test]
+fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
+    let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    c.n_layers = 1;
+    c.vocab_size = 64;
+    c.dim = 64;
+    c.n_heads = 2;
+    c.n_kv_heads = 1;
+    c.head_dim = 32;
+    c.ffn_dim = 128;
+
+    let n = c.vocab_size * c.dim;
+    // Pick FP32 values with non-zero lower-16-bit mantissa bits, ties, and -0.0
+    // so unrounded FP32 differs bitwise from BF16-rounded values.
+    let raw_emb: Vec<f32> = (0..n)
+        .map(|i| match i {
+            0 => -0.0,
+            1 => f32::from_bits(0x3F80_8000), // halfway tie -> 1.0
+            2 => f32::from_bits(0x3F80_8001), // above tie -> 1.0 + 2^-7
+            _ => f32::from_bits(0x3E80_0000 + ((i as u32 * 7919 + 0x1234) & 0x0007_FFFF)),
+        })
+        .collect();
+    let raw_out: Vec<f32> = (0..n)
+        .map(|i| f32::from_bits(0xBF00_0000 + ((i as u32 * 6151 + 0x5678) & 0x0007_FFFF)))
+        .collect();
+
+    let mut words = Vec::with_capacity(2 * n);
+    words.extend(raw_emb.iter().map(|x| x.to_bits()));
+    words.extend(raw_out.iter().map(|x| x.to_bits()));
+
+    let q4 = |out: usize, inp: usize| {
+        let vals = values(out * inp, 17);
+        weight(Some(QuantLinear::quantize_w4g32_asym(&vals, out, inp).unwrap()))
+    };
+    let make_layer = || Layer {
+        qkv: q4(c.query_dim() + 2 * c.kv_dim(), c.dim),
+        wo: q4(c.dim, c.query_dim()),
+        w13: q4(2 * c.ffn_dim, c.dim),
+        w2: q4(c.dim, c.ffn_dim),
+        sinks: weight(None),
+    };
+    let layer = make_layer();
+    let body_bytes = layer.qkv.quantized.as_ref().unwrap().payload_bytes()
+        + layer.wo.quantized.as_ref().unwrap().payload_bytes()
+        + layer.w13.quantized.as_ref().unwrap().payload_bytes()
+        + layer.w2.quantized.as_ref().unwrap().payload_bytes();
+
+    let mut direct = super::Model {
+        config: c.clone(),
+        map: super::Store::Owned(words),
+        embedding: Weight {
+            range: 0..n * 4,
+            owned: None,
+            quantized: None,
+        },
+        projector: weight(None),
+        norm: weight(None),
+        output: Weight {
+            range: n * 4..2 * n * 4,
+            owned: None,
+            quantized: None,
+        },
+        golden: weight(None),
+        temporal: vec![[1.0, 0.0]; 8],
+        layers: vec![layer],
+        packed: std::sync::OnceLock::new(),
+        screened: std::sync::OnceLock::new(),
+        profile: crate::quant::Profile::W4_BODY_KV_Q4R,
+        quantize_ms: 0.0,
+        qat_overlay: None,
+        overlay_sha256: None,
+        source: super::WeightsSource::Checkpoint {
+            dir: std::path::PathBuf::new(),
+            overlay: None,
+            rtn: false,
+        },
+        weights_sha256: String::new(),
+        unverified_weights: false,
+    };
+    assert_ne!(
+        bits(direct.w(&direct.embedding))[2],
+        super::load::round_bf16_bits(raw_emb[2].to_bits())
+    );
+    direct.round_w4_embedding_and_head_to_bf16();
+
+    // Simulate `write_packed` (BF16 on disk) -> `load_packed` (widened FP32 in `owned`
+    // while `range` keeps the 2-byte-per-element BF16 byte span).
+    let pack_and_widen = |src: &[f32]| -> Vec<f32> {
+        src.iter()
+            .map(|&x| {
+                let bf16 = (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16;
+                f32::from_bits((bf16 as u32) << 16)
+            })
+            .collect()
+    };
+    assert_eq!(bits(direct.w(&direct.embedding)), bits(&pack_and_widen(&raw_emb)));
+    assert_eq!(bits(direct.w(&direct.output)), bits(&pack_and_widen(&raw_out)));
+
+    let bf16_disk_words = vec![0u32; n]; // 2 * n BF16 elements == n * 4 bytes on disk
+    let packed_sim = super::Model {
+        config: c.clone(),
+        map: super::Store::Owned(bf16_disk_words),
+        embedding: Weight {
+            range: 0..n * 2,
+            owned: direct.embedding.owned.clone(),
+            quantized: None,
+        },
+        projector: weight(None),
+        norm: weight(None),
+        output: Weight {
+            range: n * 2..n * 4,
+            owned: direct.output.owned.clone(),
+            quantized: None,
+        },
+        golden: weight(None),
+        temporal: vec![[1.0, 0.0]; 8],
+        layers: vec![make_layer()],
+        packed: std::sync::OnceLock::new(),
+        screened: std::sync::OnceLock::new(),
+        profile: crate::quant::Profile::W4_BODY_KV_Q4R,
+        quantize_ms: 0.0,
+        qat_overlay: None,
+        overlay_sha256: None,
+        source: super::WeightsSource::Packed {
+            path: std::path::PathBuf::new(),
+        },
+        weights_sha256: String::new(),
+        unverified_weights: false,
+    };
+    let rep_direct = direct.memory_report();
+    let rep_packed = packed_sim.memory_report();
+    assert_eq!(
+        rep_packed.source_mapping_bytes,
+        n * 4,
+        "on-disk BF16 mapping size stays separate"
+    );
+    assert_eq!(rep_packed.quantized_weight_payload_bytes, body_bytes);
+    assert_eq!(
+        rep_packed.logical_decode_weight_scan_bytes,
+        body_bytes + n * std::mem::size_of::<f32>(),
+        "logical decode scan counts widened FP32 head slice"
+    );
+    assert_eq!(
+        rep_direct.logical_decode_weight_scan_bytes,
+        rep_packed.logical_decode_weight_scan_bytes
+    );
 }

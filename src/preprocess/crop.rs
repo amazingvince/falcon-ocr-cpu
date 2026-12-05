@@ -1,7 +1,7 @@
 //! The opt-in margin crop (`GenerationOptions::crop_margins`): the content
 //! box of a first-resized page from integer luma statistics, and the page's
 //! preparation cut to it.
-use super::{PreparedImage, aligned_dimensions, luma, prepare_resized_rgb, round_to_patch};
+use super::{BlankPatchPrune, PreparedImage, aligned_dimensions, luma, prepare_resized_rgb_pruned, round_to_patch};
 use anyhow::Result;
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
@@ -26,13 +26,23 @@ pub struct Crop {
 /// model input changes, so the runner does this only on request. `None`, or a
 /// page that stays whole, gives exactly `prepare_first(first)`.
 pub fn prepare_first_cropped(first: &RgbImage, crop_margins: Option<u32>) -> Result<PreparedImage> {
+    prepare_first_cropped_pruned(first, crop_margins, None)
+}
+
+/// [`prepare_first_cropped`] with optional blank-patch pruning
+/// ([`BlankPatchPrune`]), preserving exact original 2D spatial RoPE positions.
+pub fn prepare_first_cropped_pruned(
+    first: &RgbImage,
+    crop_margins: Option<u32>,
+    prune_patches: Option<BlankPatchPrune>,
+) -> Result<PreparedImage> {
     let Some(crop) = crop_margins.and_then(|pad| margin_crop(first, pad)) else {
-        return prepare_resized_rgb(first);
+        return prepare_resized_rgb_pruned(first, prune_patches);
     };
     let cropped = image::imageops::crop_imm(first, crop.x, crop.y, crop.width, crop.height).to_image();
     Ok(PreparedImage {
         crop: Some(crop),
-        ..prepare_resized_rgb(&cropped)?
+        ..prepare_resized_rgb_pruned(&cropped, prune_patches)?
     })
 }
 

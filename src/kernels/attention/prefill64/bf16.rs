@@ -35,6 +35,7 @@ const PAIRS: usize = HEAD_DIM / 2;
 /// AVX-512F, AVX512-BF16 and AVX512-BW must be available; `keys` holds
 /// `heads * total * 32` and `values` `kv_heads * total.div_ceil(2) * 64`
 /// elements.
+#[cfg(test)]
 #[target_feature(enable = "avx512f,avx512bf16,avx512bw")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn store_row(
@@ -62,6 +63,57 @@ pub(crate) unsafe fn store_row(
                 let lanes = if odd { _mm512_slli_epi32::<16>(lanes) } else { lanes };
                 _mm512_mask_storeu_epi16(dst.add(16 * c).cast(), mask, lanes);
             }
+        }
+    }
+}
+
+/// Writes an even/odd pair of prefill rows (`pair * 2`, and `pair * 2 + 1`
+/// when `odd` is `Some`) in the BF16 attention layouts with unmasked 512-bit
+/// stores, eliminating read-modify-write masked stores and cross-thread false
+/// sharing on `values`.
+///
+/// # Safety
+/// AVX-512F and AVX512-BF16 must be available; `keys` holds
+/// `heads * total * 32` and `values` `kv_heads * total.div_ceil(2) * 64`
+/// elements; each caller writes a distinct `pair`.
+#[target_feature(enable = "avx512f,avx512bf16")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn store_row_pair(
+    k_even: &[f32],
+    v_even: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    pair: usize,
+    total: usize,
+    heads: usize,
+    kv_heads: usize,
+    keys: *mut u32,
+    values: *mut u32,
+) {
+    let row = 2 * pair;
+    debug_assert!(k_even.len() == heads * HEAD_DIM && v_even.len() == kv_heads * HEAD_DIM && row < total);
+    unsafe {
+        for h in 0..heads {
+            to_bf16(
+                k_even.as_ptr().add(h * HEAD_DIM),
+                keys.add((h * total + row) * PAIRS).cast(),
+            );
+        }
+        if let Some((k_odd, _)) = odd {
+            debug_assert!(k_odd.len() == heads * HEAD_DIM && row + 1 < total);
+            for h in 0..heads {
+                to_bf16(
+                    k_odd.as_ptr().add(h * HEAD_DIM),
+                    keys.add((h * total + row + 1) * PAIRS).cast(),
+                );
+            }
+        }
+        let pairs = total.div_ceil(2);
+        let v_odd = odd.map(|(_, v)| v);
+        for g in 0..kv_heads {
+            let dst = values.add((g * pairs + pair) * HEAD_DIM);
+            let even_ptr = v_even.as_ptr().add(g * HEAD_DIM);
+            let odd_ptr = v_odd.map(|v| v.as_ptr().add(g * HEAD_DIM));
+            pair_rows::<4>(even_ptr, odd_ptr, dst);
         }
     }
 }
@@ -132,7 +184,7 @@ pub(in crate::kernels) unsafe fn compact_prefill(
                         let odd = (2 * p + 1 < total)
                             .then(|| v[(2 * p + 1) * shape.kv_width + kv_head * HEAD_DIM..].as_ptr());
                         // SAFETY: as above; both rows hold 64 values.
-                        unsafe { pair_rows::<4>(even, odd, row.as_mut_ptr()) };
+                        unsafe { pair_row_64(even, odd, row.as_mut_ptr()) };
                     }
                 });
             (&keys_bf16[..], &value_pairs[..])
@@ -200,8 +252,15 @@ unsafe fn to_bf16(src: *const f32, dst: *mut u16) {
     }
 }
 
+/// `dst[i] = bf16(even[i]) | bf16(odd[i]) << 16` for 64 values; safe entry
+/// point across the `avx512f,avx512bf16` target-feature boundary.
+#[target_feature(enable = "avx512f,avx512bf16")]
+unsafe fn pair_row_64(even: *const f32, odd: Option<*const f32>, dst: *mut u32) {
+    unsafe { pair_rows::<4>(even, odd, dst) }
+}
+
 /// `dst[i] = bf16(even[i]) | bf16(odd[i]) << 16` for `16 * V` values; a
-/// missing odd row is zero.
+/// missing odd row is zero. Callers must already have `avx512f,avx512bf16` enabled.
 #[inline(always)]
 unsafe fn pair_rows<const V: usize>(even: *const f32, odd: Option<*const f32>, dst: *mut u32) {
     unsafe {
@@ -720,7 +779,7 @@ mod tests {
                 for p in 0..pairs {
                     let even = v[(2 * p * kv_heads + kv_head) * 64..].as_ptr();
                     let odd = (2 * p + 1 < total).then(|| v[((2 * p + 1) * kv_heads + kv_head) * 64..].as_ptr());
-                    unsafe { pair_rows::<4>(even, odd, value_pairs[(kv_head * pairs + p) * 64..].as_mut_ptr()) };
+                    unsafe { pair_row_64(even, odd, value_pairs[(kv_head * pairs + p) * 64..].as_mut_ptr()) };
                 }
             }
             let mut fused = vec![f32::NAN; q.len()];
@@ -813,6 +872,38 @@ mod tests {
                     )
                 };
             }
+            let mut keys_pair = vec![u32::MAX; heads * query_len * 32];
+            let mut value_pairs_pair = vec![u32::MAX; kv_heads * pairs * 64];
+            for pair in (0..pairs).rev() {
+                let row0 = 2 * pair;
+                let odd = (row0 + 1 < query_len).then(|| {
+                    (
+                        &k[(row0 + 1) * heads * 64..(row0 + 2) * heads * 64],
+                        &v[(row0 + 1) * kv_heads * 64..(row0 + 2) * kv_heads * 64],
+                    )
+                });
+                unsafe {
+                    store_row_pair(
+                        &k[row0 * heads * 64..(row0 + 1) * heads * 64],
+                        &v[row0 * kv_heads * 64..(row0 + 1) * kv_heads * 64],
+                        odd,
+                        pair,
+                        query_len,
+                        heads,
+                        kv_heads,
+                        keys_pair.as_mut_ptr(),
+                        value_pairs_pair.as_mut_ptr(),
+                    )
+                };
+            }
+            assert_eq!(
+                keys_pair, keys,
+                "store_row_pair keys mismatch for query_len {query_len}"
+            );
+            assert_eq!(
+                value_pairs_pair, value_pairs,
+                "store_row_pair values mismatch for query_len {query_len}"
+            );
             let mut own = vec![f32::NAN; q.len()];
             let mut stored = vec![f32::NAN; q.len()];
             let (mut scratch_keys, mut scratch_values) = (Vec::new(), Vec::new());

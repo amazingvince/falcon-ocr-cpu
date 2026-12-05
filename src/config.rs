@@ -17,11 +17,11 @@ pub const CONFIG_SHA256: &str = "ba4aec622ec2954e22c76d7ced80817c34d91e26970884e
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
-    /// The fastest kernels this CPU runs: AVX2/FMA decode, 16-lane AVX-512F
-    /// prefill tiles, and for 8-bit bodies BF16 prefill attention and
-    /// AVX512-VNNI INT16 projections where present, NEON on aarch64. Records
-    /// written with the retired `avx512` backend read as `auto`, which is
-    /// what it computed.
+    /// The fastest kernels this CPU runs: 16-lane AVX-512F / AVX2 decode,
+    /// 16-lane AVX-512F prefill tiles, and for 8-bit bodies BF16 prefill
+    /// attention and AVX512-VNNI INT16 projections where present, NEON on
+    /// aarch64. Records written with the retired `avx512` backend read as
+    /// `auto`, which is what it computed.
     #[default]
     #[serde(alias = "avx512")]
     Auto,
@@ -198,6 +198,12 @@ pub struct GenerationOptions {
     /// smallest size: a larger one never crops.
     #[serde(default)]
     pub crop_margins: Option<u32>,
+    /// Opt-in pruning of uniform blank-background 16x16 patches while
+    /// preserving each kept patch's exact 2D spatial RoPE coordinate
+    /// (`--prune-patches`). Changes the model input and output, so off by
+    /// default; results report `OcrResult::pruned_patches`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_patches: Option<crate::preprocess::BlankPatchPrune>,
 }
 impl Default for GenerationOptions {
     fn default() -> Self {
@@ -208,6 +214,7 @@ impl Default for GenerationOptions {
             fit_budget: false,
             route: false,
             crop_margins: None,
+            prune_patches: None,
         }
     }
 }
@@ -220,8 +227,8 @@ impl GenerationOptions {
             "require 0 < min_dimension <= max_dimension"
         );
         ensure!(
-            self.max_dimension >= 16 && self.max_dimension.is_multiple_of(16),
-            "max_dimension must be a positive multiple of 16"
+            (16..=16384).contains(&self.max_dimension) && self.max_dimension.is_multiple_of(16),
+            "max_dimension must be a multiple of 16 in 16..=16384"
         );
         ensure!(self.max_new_tokens > 0, "max_new_tokens must be positive");
         if let Some(pad) = self.crop_margins {

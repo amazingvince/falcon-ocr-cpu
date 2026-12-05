@@ -66,10 +66,11 @@ pub(crate) struct FeatureCapture {
     data: Vec<f32>,
 }
 impl FeatureCapture {
-    /// Size the capture for a forward of `rows` rows.
-    pub(super) fn begin(&mut self, rows: usize, dim: usize) {
+    /// Size the capture for a forward of `rows` rows (`last_only` keeps only
+    /// the final row, as prefill needs).
+    pub(super) fn begin(&mut self, rows: usize, dim: usize, last_only: bool) {
         self.dim = dim;
-        self.rows = if rows > crate::head_screen::MAX_ROWS { 1 } else { rows };
+        self.rows = if last_only { 1 } else { rows };
         self.data.resize(self.rows * self.layers.len() * dim, 0.0);
     }
     /// Copy layer `layer`'s output rows `h` (all `rows` of the forward).
@@ -195,6 +196,30 @@ impl LayerCache {
             }
         }
     }
+
+    /// Tree-masked attention for speculative verification on a split cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_tree(
+        &self,
+        q: &[f32],
+        rows: usize,
+        masks: &[u8],
+        geometry: kernels::Geometry,
+        sinks: &[f32],
+        output: &mut [f32],
+        simd: kernels::Simd,
+    ) {
+        match self {
+            Self::Split(cache) => {
+                assert!(
+                    geometry.query_offset >= geometry.image_end,
+                    "cannot treat a partial image as causal decode"
+                );
+                cache.attention_decode_tree(q, rows, masks, sinks, output, simd);
+            }
+            _ => panic!("tree speculative verification requires a split cache"),
+        }
+    }
 }
 
 /// Store one original GQA head from each duplicated group. This runs after the
@@ -215,6 +240,7 @@ fn append_unique_heads(output: &mut Vec<f32>, expanded: &[f32], c: &ModelConfig)
 }
 /// Seal one complete layer prefix and pass its FP32 buffers to the next
 /// compact layer. Returns the layer's allocated bytes before and after.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seal_layer(
     layers: &mut [LayerCache],
     i: usize,
@@ -224,6 +250,7 @@ pub(super) fn seal_layer(
     mode: crate::quant::Kv,
     exp: ExpMode,
     tuning: &Tuning,
+    simd: kernels::Simd,
 ) -> Result<(usize, usize)> {
     if mode == crate::quant::Kv::Compact {
         return Ok((0, 0));
@@ -248,7 +275,7 @@ pub(super) fn seal_layer(
         .checked_shr(i as u32)
         .is_some_and(|mask| mask & 1 != 0);
     let format = if q8 { crate::quant::Kv::Q8 } else { mode };
-    let packed = crate::quant::kv::SplitPrefix::from_compact(
+    let packed = crate::quant::kv::SplitPrefix::from_compact_with_simd(
         prefix_k,
         v,
         *prefix_len,
@@ -256,6 +283,7 @@ pub(super) fn seal_layer(
         c,
         format,
         tuning.split_chunks,
+        simd,
     )?
     .with_fast_exp(crate::quant::kv::default_fast_exp(
         mode,
@@ -297,9 +325,44 @@ impl Session {
         self.next_position -= dropped;
         Ok(())
     }
+    /// Compact accepted tree-speculation nodes starting at `base_len` (whose
+    /// RoPE position was `base_pos`): `keep` holds strictly increasing offsets
+    /// within the just-appended tree nodes (`keep[0] == 0` for the root token).
+    pub(crate) fn compact(&mut self, base_len: usize, base_pos: usize, keep: &[usize]) -> Result<()> {
+        ensure!(
+            base_len >= self.image_end && base_len <= self.len,
+            "compaction must keep the prompt"
+        );
+        let appended = self.len - base_len;
+        ensure!(
+            !keep.is_empty() && keep.len() <= appended,
+            "invalid tree compaction length"
+        );
+        for layer in &self.layers {
+            match layer {
+                LayerCache::Split(cache) => {
+                    ensure!(cache.tail_len() >= appended, "compaction past the prefix");
+                }
+                _ => anyhow::bail!("speculative decoding needs the split cache"),
+            }
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::Split(cache) = layer {
+                let base_tail = cache.tail_len() - appended;
+                cache.compact_tail(base_tail, keep);
+            }
+        }
+        self.len = base_len + keep.len();
+        self.next_position = base_pos + keep.len();
+        Ok(())
+    }
     /// Whether every layer uses the split cache (required by `truncate`).
     pub(crate) fn is_split(&self) -> bool {
         self.layers.iter().all(|l| matches!(l, LayerCache::Split(_)))
+    }
+    /// Resolved SIMD backend of this session.
+    pub(crate) fn simd(&self) -> kernels::Simd {
+        self.simd
     }
     /// Number of positions still available in the cache.
     pub(crate) fn remaining_capacity(&self) -> usize {
@@ -321,27 +384,31 @@ impl Session {
             })
             .sum()
     }
-    /// Release all layer caches and return their previously allocated bytes.
+    /// Release all layer caches and feature captures, returning previously allocated KV bytes.
     pub(crate) fn retire_cache(&mut self) -> usize {
         let bytes = self.cache_bytes();
         self.layers = Vec::new();
+        self.features = None;
         self.capacity = 0;
         bytes
     }
-    /// Replace prefill scratch with one-row buffers, retaining head scratch.
-    pub(crate) fn prepare_small_decode(&mut self, c: &ModelConfig) {
+    /// Replace prefill scratch with `rows`-row decode buffers, retaining head scratch.
+    pub(crate) fn prepare_small_decode(&mut self, c: &ModelConfig, rows: usize) {
+        let rows = rows.max(1);
         let head = std::mem::take(&mut self.workspace.head);
         let selected = std::mem::take(&mut self.workspace.selected);
+        let head_rows = std::mem::take(&mut self.workspace.head_rows);
         self.workspace = Workspace::default();
         self.workspace.head = head;
         self.workspace.selected = selected;
-        self.workspace.resize(1, c);
-        self.workspace.rope.resize(c.query_dim() / 2, [1.0, 0.0]);
-        self.workspace.logits.resize(c.vocab_size, 0.0);
+        self.workspace.head_rows = head_rows;
+        self.workspace.resize(rows, c);
+        self.workspace.rope.resize(rows * c.query_dim() / 2, [1.0, 0.0]);
+        self.workspace.logits.resize(rows * c.vocab_size, 0.0);
     }
-    /// Reserve screened-head scratch so warm decode steps never allocate.
-    pub(crate) fn reserve_screened_head(&mut self, model: &Model) {
-        self.workspace.reserve_screened_head(model, 1);
+    /// Reserve screened-head scratch for up to `rows` rows so warm decode steps never allocate.
+    pub(crate) fn reserve_screened_head(&mut self, model: &Model, rows: usize) {
+        self.workspace.reserve_screened_head(model, rows.max(1));
     }
     /// Sequential batch prefills share one scratch allocation. The preceding
     /// request has already consumed its logits; only its KV cache is retained.
@@ -419,12 +486,12 @@ impl Session {
         })
     }
     /// Capture the outputs of `layers` on every forward (for a draft head).
-    pub(crate) fn capture_features(&mut self, layers: &[usize]) {
+    pub(crate) fn capture_features(&mut self, layers: &[usize], dim: usize) {
         self.features = Some(FeatureCapture {
             layers: layers.to_vec(),
-            dim: 0,
+            dim,
             rows: 0,
-            data: Vec::new(),
+            data: Vec::with_capacity(crate::head_screen::MAX_ROWS * layers.len() * dim),
         });
     }
     /// Captured layer outputs, if feature capture has been enabled.
@@ -476,6 +543,15 @@ impl Workspace {
             if self.selected.len() < rows {
                 self.selected.resize(rows, 0);
             }
+            if rows > 1 {
+                let slots = rows.min(crate::head_screen::MAX_ROWS);
+                if self.head_rows.len() < slots {
+                    self.head_rows.resize_with(slots, Default::default);
+                }
+                for scratch in &mut self.head_rows[..slots] {
+                    scratch.reserve(head);
+                }
+            }
         }
     }
     /// Size the layer intermediates for `rows`; head and RoPE buffers are
@@ -490,5 +566,47 @@ impl Workspace {
         sized(&mut self.projected, rows * c.dim);
         sized(&mut self.ffn_packed, rows * 2 * c.ffn_dim);
         sized(&mut self.gated, rows * c.ffn_dim);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::{Kv, kv::SplitPrefix};
+
+    #[test]
+    fn compact_validates_every_layer_before_mutating_any() {
+        let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        let pk = vec![0.0f32; c.query_dim()];
+        let pv = vec![0.0f32; c.kv_dim()];
+        let mut l0 = SplitPrefix::from_compact(&pk, &pv, 1, 16, &c, Kv::F32Split, None).unwrap();
+        let mut l1 = SplitPrefix::from_compact(&pk, &pv, 1, 16, &c, Kv::F32Split, None).unwrap();
+        let row = vec![0.25f32; c.query_dim()];
+        for _ in 0..3 {
+            l0.append(&row, &row);
+        }
+        // Layer 1 has only 1 tail position, fewer than `appended = 3`.
+        l1.append(&row, &row);
+
+        let mut session = Session {
+            layers: vec![LayerCache::Split(l0), LayerCache::Split(l1)],
+            workspace: Workspace::default(),
+            len: 4,
+            next_position: 4,
+            capacity: 16,
+            seal: false,
+            image_start: 0,
+            image_end: 1,
+            simd: kernels::Simd::Scalar,
+            exp: ExpMode::Fast,
+            tuning: Tuning::default(),
+            features: None,
+        };
+        assert!(session.compact(1, 1, &[0, 2]).is_err());
+        let LayerCache::Split(after_l0) = &session.layers[0] else {
+            unreachable!()
+        };
+        assert_eq!(after_l0.tail_len(), 3, "layer 0 must stay untouched when layer 1 fails");
+        assert_eq!((session.len, session.next_position), (4, 4));
     }
 }

@@ -3,7 +3,10 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use falcon_ocr::{
     CacheLayout, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig, WeightLayout,
-    auto::{ModelRequest, WeightsPlan, load_model, model_files_dir, resolve_weights, with_default_draft_head},
+    auto::{
+        ModelRequest, WeightsPlan, load_model, model_files_dir, request_uses_w4, resolve_weights,
+        with_default_draft_head,
+    },
     book::{self, Existing, Sink, Summary},
     cli::{RunnerArgs, print_doctor},
     model::WeightsSource,
@@ -35,13 +38,14 @@ macro_rules! note {
 #[command(version, about = "Falcon-OCR v1.5 CPU runner")]
 struct Cli {
     /// Model directory: the FP32 checkpoint and/or the published kernel-ready
-    /// files (fp32, int16-g64 or int8-gptq-g64).
+    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32).
     #[arg(long, default_value = "artifacts/model", global = true)]
     model: PathBuf,
     /// What to optimize for [default: near-exact]. Loads the kernel-ready
     /// file for the mode from --model when present, otherwise the FP32
-    /// checkpoint. Near-exact and fast quantize at load; fast needs the
-    /// GPTQ overlay.
+    /// checkpoint. Near-exact and fast quantize at load (fast needs the
+    /// GPTQ overlay); experimental `w4` requires the packed QAT file
+    /// (`falcon-ocr-v1.5-int4-qat-g32.safetensors`).
     #[arg(long, value_enum, global = true)]
     mode: Option<Mode>,
     /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
@@ -59,10 +63,10 @@ struct Cli {
     /// Experimental extra weight copy for AVX2 batch decode; prefill/row1 unchanged.
     #[arg(long, value_enum, default_value = "unpacked", global = true, hide = true)]
     weight_layout: WeightLayout,
-    /// Kernel-ready model file written by `pack` (exact, near-exact or fast;
-    /// the file decides the mode). Mapped and used in place: fast startup, no
-    /// FP32 checkpoint needed. The tokenizer is read from the file's folder
-    /// when it holds tokenizer.json, otherwise from --model.
+    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
+    /// experimental w4; the file decides the mode). Mapped and used in place:
+    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
+    /// file's folder when it holds tokenizer.json, otherwise from --model.
     #[arg(long, global = true)]
     model_file: Option<PathBuf>,
     /// With --model-file: check the digest of every tensor first.
@@ -73,6 +77,18 @@ struct Cli {
     /// name the profile that ran.
     #[arg(long, value_enum, global = true, hide = true)]
     kv_cache: Option<Kv>,
+    /// Research: W4G32 asymmetric overlay (`falcon-ocr-w4g32-asym-v1`) produced
+    /// by `research/qat/train_qat.py`; selects 4-bit body weights (defaulting
+    /// KV cache to `q4r` unless `--kv-cache` is passed). Its metadata must
+    /// carry the `source_sha256` of the pinned checkpoint, which the QAT
+    /// exporters record; an overlay without it needs
+    /// `--allow-unverified-weights`.
+    #[arg(long, global = true, hide = true)]
+    w4_artifact: Option<PathBuf>,
+    /// Research: load a local unverified (e.g. QAT) `model.safetensors` from
+    /// `--model` without enforcing the pinned v1.5 SHA-256 digest.
+    #[arg(long, global = true, hide = true)]
+    allow_unverified_weights: bool,
     #[command(flatten)]
     runner: RunnerArgs,
     #[command(subcommand)]
@@ -96,8 +112,8 @@ enum Command {
     },
     /// Verify the checkpoint hash and tensor contract.
     Inspect,
-    /// Write a kernel-ready model file for --mode exact, near-exact (default)
-    /// or fast.
+    /// Write a kernel-ready model file for --mode exact, near-exact (default),
+    /// fast or w4.
     Pack {
         #[arg(long)]
         output: PathBuf,
@@ -136,6 +152,12 @@ enum Command {
         /// its crop (docs/MODES.md).
         #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
         crop_margins: Option<u32>,
+        /// Prune uniform blank-background 16x16 patches while keeping exact 2D
+        /// spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
+        /// `aggressive` = no halo + stride-3 anchor). Changes the model input
+        /// and output, so off by default; each result reports `pruned_patches`.
+        #[arg(long, value_enum)]
+        prune_patches: Option<PrunePatchesArg>,
         /// Print each page's text instead of its JSON record (with --output,
         /// the records still go to the file, and the run goes on if stdout
         /// closes).
@@ -174,6 +196,10 @@ enum Command {
         /// file, else the checkpoint).
         #[arg(long)]
         escalate: bool,
+        /// Print a one-line progress update to stderr after each completed
+        /// page (useful on long multi-page runs writing to --output).
+        #[arg(long)]
+        progress: bool,
     },
     /// Capture tensors using canonical GPU-exported input patches.
     Trace {
@@ -207,7 +233,11 @@ fn main() -> Result<()> {
                 cli.model_file.is_none(),
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
-            Some(mode.unwrap_or(Mode::NearExact))
+            if cli.w4_artifact.is_some() && mode.is_none() {
+                Some(Mode::W4)
+            } else {
+                Some(mode.unwrap_or(Mode::NearExact))
+            }
         }
         (_, mode) => mode,
     };
@@ -220,6 +250,8 @@ fn main() -> Result<()> {
         model_file: cli.model_file.as_deref(),
         mode,
         w8_artifact: cli.w8_artifact.as_deref(),
+        w4_artifact: cli.w4_artifact.as_deref(),
+        allow_unverified_weights: cli.allow_unverified_weights,
         allow_rtn: cli.allow_rtn,
         split_exact,
         from_checkpoint: matches!(cli.command, Command::Pack { .. }),
@@ -230,7 +262,12 @@ fn main() -> Result<()> {
     // The published draft head next to the model files drafts unless a
     // drafter was chosen; traces run without speculation, so never use it.
     let explicit = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
-    let config = with_default_draft_head(config, &model_files_dir(&request), explicit);
+    let draft_mode = if request_uses_w4(&request) {
+        Some(Mode::W4)
+    } else {
+        request.mode
+    };
+    let config = with_default_draft_head(config, &model_files_dir(&request), draft_mode, explicit);
     if let Command::Doctor { text, load, probe } = &cli.command {
         return print_doctor(&request, &config, *text, *load, *probe);
     }
@@ -240,11 +277,14 @@ fn main() -> Result<()> {
     // run that cannot start leaves no output.
     let job = RunJob::new(&cli.command, &config)?;
     let plan = resolve_weights(&request)?;
-    let escalation = match &job {
-        Some(job) if job.escalate => Some(escalation(&plan, &request, &config, &cli.model, cli.verify_model_file)?),
+    let escalation_plan = match &job {
+        Some(job) if job.escalate => Some(escalation_weights(&plan, &request)?),
         _ => None,
     };
-    if matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
+    if plan.allow_unverified_weights {
+        note!("unverified weights: skipping pinned checkpoint SHA-256 check (--allow-unverified-weights)");
+    }
+    if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
     let model = Arc::new(load_model(&plan, cli.verify_model_file)?);
@@ -270,7 +310,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let tokenizer_dir = plan.source.tokenizer_dir(&cli.model);
-    let runner = Runner::new(model, &tokenizer_dir, config)?;
+    let runner = Runner::new(model, &tokenizer_dir, config.clone())?;
+    let escalation = escalation_plan.map(|near_exact| {
+        escalation(
+            near_exact,
+            &config,
+            &cli.model,
+            cli.verify_model_file,
+            runner.shared_draft_head(),
+        )
+    });
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
         let output = job.open_output()?;
@@ -314,6 +363,21 @@ fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
     })
 }
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum PrunePatchesArg {
+    Safe,
+    Aggressive,
+}
+
+impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
+    fn from(arg: PrunePatchesArg) -> Self {
+        match arg {
+            PrunePatchesArg::Safe => Self::Safe,
+            PrunePatchesArg::Aggressive => Self::Aggressive,
+        }
+    }
+}
+
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`) and `--pipeline`; `None`
 /// for other commands.
@@ -323,6 +387,7 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         min_dimension,
         max_dimension,
         crop_margins,
+        prune_patches,
         pipeline,
         prefill_threads,
         ..
@@ -336,6 +401,7 @@ fn run_settings(command: &Command) -> Option<(GenerationOptions, Option<Pipeline
         // Without an explicit cap, long pages get what the context leaves.
         fit_budget: max_new_tokens.is_none(),
         crop_margins: *crop_margins,
+        prune_patches: prune_patches.map(Into::into),
         ..GenerationOptions::default()
     };
     max_dimension.apply(&mut options);
@@ -356,6 +422,7 @@ struct RunJob {
     keep_going: bool,
     pipeline: Option<Pipeline>,
     escalate: bool,
+    progress: bool,
 }
 
 impl RunJob {
@@ -374,6 +441,7 @@ impl RunJob {
                 keep_going,
                 prefill_threads,
                 escalate,
+                progress,
                 ..
             },
         ) = (run_settings(command), command)
@@ -476,6 +544,7 @@ impl RunJob {
             keep_going: *keep_going,
             pipeline,
             escalate: *escalate,
+            progress: *progress,
         }))
     }
 
@@ -516,7 +585,8 @@ impl RunJob {
             &self.options,
             book::Kernels::of(resolved),
             self.escalate,
-        );
+        )
+        .with_weights_sha256(resolved.weights_sha256.as_deref());
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
             && let Some(warning) = book::resume_warning(existing, &this)
         {
@@ -571,7 +641,26 @@ impl RunJob {
                 Ok(result) => {
                     let written = sink.page(path, page, &result);
                     match written {
-                        Ok(()) => summary.done += 1,
+                        Ok(()) => {
+                            summary.done += 1;
+                            if self.progress {
+                                let elapsed = started.elapsed().as_secs_f64();
+                                let rate = if elapsed > 0.0 {
+                                    summary.done as f64 * 3600.0 / elapsed
+                                } else {
+                                    0.0
+                                };
+                                note!(
+                                    "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
+                                    summary.done + summary.failed,
+                                    todo.len(),
+                                    path.display(),
+                                    result.output_tokens,
+                                    result.timings.total_ms / 1000.0,
+                                    rate
+                                );
+                            }
+                        }
                         Err(_) => summary.failed += 1,
                     }
                     written
@@ -617,16 +706,9 @@ fn print_tuning(result: &OcrResult) {
     }
 }
 
-/// `run --escalate` in fast mode: the near-exact weights are found now (no
-/// tensors read), and the runner loads when a page first needs it, with this
-/// run's configuration and one page at a time.
-fn escalation(
-    plan: &WeightsPlan,
-    request: &ModelRequest<'_>,
-    config: &RunnerConfig,
-    model_dir: &Path,
-    verify: bool,
-) -> Result<Escalation<'static>> {
+/// Validate `--escalate` and locate its near-exact weights before loading the
+/// primary model (reads no tensors).
+fn escalation_weights(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     match plan.mode {
         Some(Mode::Fast) => {}
         Some(mode) => bail!(
@@ -642,23 +724,39 @@ fn escalation(
     }
     // Only the model files are shared: the near-exact run gets its own
     // weights and cache (no --w8-artifact, no --kv-cache).
-    let near_exact = escalate::near_exact_weights(request).context("--escalate needs a near-exact model")?;
+    escalate::near_exact_weights(request).context("--escalate needs a near-exact model")
+}
+
+/// `run --escalate` in fast mode: the near-exact runner loads when a page
+/// first needs it, sharing the primary runner's loaded draft head when present.
+fn escalation(
+    near_exact: WeightsPlan,
+    config: &RunnerConfig,
+    model_dir: &Path,
+    verify: bool,
+    draft_head: Option<falcon_ocr::runner::SharedDraftHead>,
+) -> Escalation<'static> {
     let config = RunnerConfig {
         batch_size: 1,
         ..config.clone()
     };
     let model_dir = model_dir.to_path_buf();
-    Ok(Escalation::new(move || {
+    Escalation::new(move || {
         let started = Instant::now();
         let model = Arc::new(load_model(&near_exact, verify)?);
-        let runner = Runner::new(model, near_exact.source.tokenizer_dir(&model_dir), config.clone())?;
+        let runner = Runner::new_with_draft_head(
+            model,
+            near_exact.source.tokenizer_dir(&model_dir),
+            config.clone(),
+            draft_head.clone(),
+        )?;
         note!(
             "escalation: {} | loaded in {:.0} ms",
             runner.resolved(),
             started.elapsed().as_secs_f64() * 1000.
         );
         Ok(runner)
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -719,11 +817,12 @@ mod tests {
         assert_eq!(pipeline, None);
         assert_eq!(runner_config(&cli).unwrap().batch_size, 1);
         // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
-        // second pool from the decode team.
-        let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline"]);
+        // second pool from the decode team; --progress toggles per-page updates.
+        let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
         let (options, pipeline) = run_settings(&cli.command).unwrap();
         assert_eq!(options.crop_margins, Some(24));
         assert_eq!(pipeline, Some(Pipeline::default()));
+        assert!(matches!(cli.command, Command::Run { progress: true, .. }));
         assert!(run_settings(&parse(&["doctor"]).command).is_none());
     }
 }

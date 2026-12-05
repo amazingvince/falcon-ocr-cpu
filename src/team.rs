@@ -14,7 +14,8 @@
 //! and every other caller keep their existing behaviour. Scheduling never
 //! changes arithmetic: each task computes the same values either way.
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{JoinHandle, Thread};
@@ -37,6 +38,8 @@ struct Shared {
     next: AtomicUsize,
     pending: AtomicUsize,
     stop: AtomicBool,
+    panicked: AtomicBool,
+    panic: Mutex<Option<Box<dyn Any + Send>>>,
     sleeping: Vec<AtomicBool>,
     threads: OnceLock<Vec<Thread>>,
 }
@@ -50,20 +53,39 @@ pub(crate) struct Team {
     busy: Mutex<()>,
 }
 
+#[derive(Clone)]
+struct ActiveTeam {
+    id: u64,
+    shared: Arc<Shared>,
+    size: usize,
+}
+
+static NEXT_ENTER_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
-    static ACTIVE: Cell<*const Team> = const { Cell::new(std::ptr::null()) };
+    /// Stack of entered teams on this thread; `Arc<Shared>` keeps `Shared`
+    /// heap-valid even if a caller forgets `Entered` or drops guards out of LIFO order.
+    static ACTIVE: RefCell<Vec<ActiveTeam>> = const { RefCell::new(Vec::new()) };
+    /// Cached participant count of the top of `ACTIVE` (`0` when empty) for fast checks.
+    static ACTIVE_SIZE: Cell<usize> = const { Cell::new(0) };
     /// Set while this thread executes a task; nested loops then run serially.
     static IN_TASK: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Makes the team the current thread's executor until dropped.
 pub(crate) struct Entered<'a> {
-    previous: *const Team,
+    id: u64,
     _busy: MutexGuard<'a, ()>,
 }
 impl Drop for Entered<'_> {
     fn drop(&mut self) {
-        ACTIVE.with(|active| active.set(self.previous));
+        ACTIVE.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|entry| entry.id == self.id) {
+                stack.remove(pos);
+            }
+            ACTIVE_SIZE.with(|sz| sz.set(stack.last().map_or(0, |top| top.size)));
+        });
     }
 }
 
@@ -77,6 +99,8 @@ impl Team {
             next: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            panicked: AtomicBool::new(false),
+            panic: Mutex::new(None),
             sleeping: (1..size).map(|_| AtomicBool::new(false)).collect(),
             threads: OnceLock::new(),
         });
@@ -107,16 +131,27 @@ impl Team {
     /// Returns `None` (keep using Rayon) if another thread holds the team.
     pub(crate) fn enter(&self) -> Option<Entered<'_>> {
         let busy = self.busy.try_lock().ok()?;
-        let previous = ACTIVE.with(|active| active.replace(self as *const Team));
-        Some(Entered { previous, _busy: busy })
+        let id = NEXT_ENTER_ID.fetch_add(1, Ordering::Relaxed);
+        ACTIVE.with(|stack| {
+            stack.borrow_mut().push(ActiveTeam {
+                id,
+                shared: Arc::clone(&self.shared),
+                size: self.size,
+            });
+        });
+        ACTIVE_SIZE.with(|sz| sz.set(self.size));
+        Some(Entered { id, _busy: busy })
     }
+}
 
-    fn run(&self, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
-        if self.workers.is_empty() || tasks <= 1 {
+impl Shared {
+    fn run(&self, size: usize, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
+        let worker_count = size.saturating_sub(1);
+        if worker_count == 0 || tasks <= 1 || self.stop.load(Ordering::Acquire) {
             run_tasks(tasks, task, None);
             return;
         }
-        let shared = &*self.shared;
+        let shared = self;
         // SAFETY: only the lifetime is erased; `run` does not return until
         // every worker has finished with `job` (pending == 0).
         let task_static: &'static (dyn Fn(usize) + Sync) =
@@ -127,9 +162,39 @@ impl Team {
         };
         shared.job.store(&job as *const Job as *mut Job, Ordering::Relaxed);
         shared.next.store(0, Ordering::Relaxed);
-        shared.pending.store(self.workers.len(), Ordering::Relaxed);
+        shared.panicked.store(false, Ordering::Relaxed);
+        shared.pending.store(worker_count, Ordering::Relaxed);
+        // Declared after `job` so it drops before `job`: even if the caller's
+        // `run_tasks` unwinds, every worker finishes reading `job` before the
+        // stack frame leaves.
+        struct WaitWorkers<'a> {
+            shared: &'a Shared,
+            tasks: usize,
+            completed: bool,
+        }
+        impl Drop for WaitWorkers<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    // Caller panicked: stop workers from claiming more tasks.
+                    self.shared.next.fetch_max(self.tasks, Ordering::Relaxed);
+                }
+                while self.shared.pending.load(Ordering::Acquire) != 0 {
+                    std::hint::spin_loop();
+                }
+                if !self.completed && self.shared.panicked.swap(false, Ordering::AcqRel) {
+                    // Caller is already unwinding; discard any worker payload so
+                    // the next loop starts clean.
+                    let _ = self.shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+        }
         // SeqCst pairs with the workers' sleeping flag protocol below.
         shared.epoch.fetch_add(1, Ordering::SeqCst);
+        let mut wait = WaitWorkers {
+            shared,
+            tasks,
+            completed: false,
+        };
         if let Some(threads) = shared.threads.get() {
             for (flag, thread) in shared.sleeping.iter().zip(threads) {
                 if flag.load(Ordering::SeqCst) {
@@ -138,8 +203,12 @@ impl Team {
             }
         }
         run_tasks(tasks, task, Some(&shared.next));
-        while shared.pending.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+        wait.completed = true;
+        drop(wait);
+        if shared.panicked.swap(false, Ordering::AcqRel)
+            && let Some(payload) = shared.panic.lock().unwrap_or_else(|e| e.into_inner()).take()
+        {
+            std::panic::resume_unwind(payload);
         }
     }
 }
@@ -158,9 +227,17 @@ impl Drop for Team {
     }
 }
 
+/// Restores `IN_TASK` on both normal return and unwind.
+struct ResetInTask(bool);
+impl Drop for ResetInTask {
+    fn drop(&mut self) {
+        IN_TASK.with(|flag| flag.set(self.0));
+    }
+}
+
 /// Execute tasks claimed from `next` (or all of them in order without one).
 fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUsize>) {
-    let nested = IN_TASK.with(|flag| flag.replace(true));
+    let _reset = ResetInTask(IN_TASK.with(|flag| flag.replace(true)));
     match next {
         Some(next) => loop {
             let index = next.fetch_add(1, Ordering::Relaxed);
@@ -171,7 +248,6 @@ fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUs
         },
         None => (0..tasks).for_each(task),
     }
-    IN_TASK.with(|flag| flag.set(nested));
 }
 
 fn worker(shared: &Shared, index: usize) {
@@ -204,7 +280,18 @@ fn worker(shared: &Shared, index: usize) {
         // `pending` reaches zero, which requires this worker's decrement.
         let job = unsafe { &*shared.job.load(Ordering::Acquire) };
         let task = unsafe { &*job.task };
-        run_tasks(job.tasks, task, Some(&shared.next));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_tasks(job.tasks, task, Some(&shared.next));
+        }));
+        if let Err(payload) = result {
+            shared.next.fetch_max(job.tasks, Ordering::Relaxed);
+            let mut slot = shared.panic.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+            drop(slot);
+            shared.panicked.store(true, Ordering::Release);
+        }
         shared.pending.fetch_sub(1, Ordering::Release);
     }
 }
@@ -216,23 +303,26 @@ pub(crate) fn for_each(tasks: usize, task: impl Fn(usize) + Sync + Send) {
         (0..tasks).for_each(task);
         return;
     }
-    let team = ACTIVE.with(Cell::get);
-    if team.is_null() {
+    if ACTIVE_SIZE.with(Cell::get) == 0 {
         (0..tasks).into_par_iter().for_each(task);
-    } else {
-        // SAFETY: `Entered` keeps the team alive and active on this thread.
-        unsafe { &*team }.run(tasks, &task);
+        return;
+    }
+    let active = ACTIVE.with(|stack| stack.borrow().last().cloned());
+    match active {
+        Some(active) if !active.shared.stop.load(Ordering::Acquire) => {
+            active.shared.run(active.size, tasks, &task);
+        }
+        _ => (0..tasks).into_par_iter().for_each(task),
     }
 }
 
 /// Participants available to [`for_each`] on this thread.
 pub(crate) fn threads() -> usize {
-    let team = ACTIVE.with(Cell::get);
-    if team.is_null() {
+    let size = ACTIVE_SIZE.with(Cell::get);
+    if size == 0 {
         rayon::current_num_threads().max(1)
     } else {
-        // SAFETY: as in `for_each`.
-        unsafe { &*team }.size()
+        size
     }
 }
 
@@ -247,6 +337,11 @@ impl<T> SharedMut<T> {
     /// must keep the buffer alive and coordinate all access through it.
     pub(crate) fn new(slice: &mut [T]) -> Self {
         Self(slice.as_mut_ptr())
+    }
+    /// A dangling placeholder for unused fixed-size array slots that will never
+    /// be dereferenced.
+    pub(crate) fn dangling() -> Self {
+        Self(std::ptr::NonNull::dangling().as_ptr())
     }
     /// The base pointer, for writers of interleaved (non-contiguous) parts.
     pub(crate) fn ptr(&self) -> *mut T {
@@ -305,5 +400,63 @@ mod tests {
             hits.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(hits.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn task_panic_propagates_without_deadlock_or_poisoning() {
+        let team = Team::new(4).unwrap();
+        let _entered = team.enter().unwrap();
+        // Panic across many tasks so both caller and worker threads can hit it.
+        for target in [0, 1, 7, 15] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for_each(32, |i| {
+                    if i == target {
+                        panic!("boom-{target}");
+                    }
+                    std::hint::black_box(i * 3);
+                });
+            }));
+            assert!(res.is_err(), "expected panic for target {target}");
+        }
+        // Team and IN_TASK remain healthy after panics.
+        let hits = AtomicU32::new(0);
+        for_each(16, |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 16);
+        assert!(!IN_TASK.with(Cell::get));
+    }
+
+    #[test]
+    fn out_of_order_drop_and_forgotten_guard_never_dangles() {
+        let team_a = Team::new(2).unwrap();
+        let g_a = team_a.enter().unwrap();
+        {
+            let team_b = Team::new(3).unwrap();
+            let g_b = team_b.enter().unwrap();
+            assert_eq!(threads(), 3);
+            drop(g_a);
+            drop(team_a);
+            assert_eq!(threads(), 3);
+            drop(g_b);
+        }
+        assert_eq!(ACTIVE_SIZE.with(Cell::get), 0);
+        assert!(ACTIVE.with(|s| s.borrow().is_empty()));
+        assert_eq!(threads(), rayon::current_num_threads().max(1));
+
+        // Even if a guard is forgotten and its Team is dropped, `for_each` falls
+        // back cleanly through the live `Arc<Shared>` (`stop == true`) without UB.
+        {
+            let team_c = Team::new(2).unwrap();
+            let g_c = team_c.enter().unwrap();
+            std::mem::forget(g_c);
+        }
+        let hits = AtomicU32::new(0);
+        for_each(8, |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 8);
+        ACTIVE.with(|s| s.borrow_mut().clear());
+        ACTIVE_SIZE.with(|sz| sz.set(0));
     }
 }

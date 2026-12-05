@@ -24,6 +24,49 @@ pub(super) struct Queries {
     q1: [__m512; 8],
 }
 
+/// Duplicates 8 `f32` values `q[8 * c..8 * c + 8]` across both 256-bit halves of a ZMM.
+///
+/// # Safety
+/// AVX-512F must be enabled, and `8 * c + 8 <= q.len()`.
+#[inline(always)]
+unsafe fn dup_half(q: &[f32], c: usize) -> __m512 {
+    // SAFETY: the caller checked AVX-512F and `8 * c + 8 <= q.len()`.
+    unsafe {
+        let half = _mm256_castps_pd(_mm256_loadu_ps(q.as_ptr().add(8 * c)));
+        _mm512_castpd_ps(_mm512_broadcast_f64x4(half))
+    }
+}
+
+/// Adds low and high 128-bit lanes across two ZMM vectors.
+///
+/// # Safety
+/// AVX-512F must be enabled.
+#[inline(always)]
+unsafe fn reduce_halves(x: __m512, y: __m512) -> __m512 {
+    // SAFETY: register-only AVX-512F shuffle and add.
+    unsafe { _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(x, y), _mm512_shuffle_f32x4::<0xDD>(x, y)) }
+}
+
+/// Horizontal pair addition across two ZMM vectors within 128-bit lanes.
+///
+/// # Safety
+/// AVX-512F must be enabled.
+#[inline(always)]
+unsafe fn reduce_hadd(x: __m512, y: __m512) -> __m512 {
+    // SAFETY: register-only AVX-512F shuffle and add.
+    unsafe { _mm512_add_ps(_mm512_shuffle_ps::<0xDD>(x, y), _mm512_shuffle_ps::<0x88>(x, y)) }
+}
+
+/// Reduces four ZMM dot accumulators down to one ZMM of 4-lane partial sums.
+///
+/// # Safety
+/// AVX-512F must be enabled.
+#[inline(always)]
+unsafe fn reduce_pairs(t: [__m512; 4]) -> __m512 {
+    // SAFETY: AVX-512F is enabled by the caller.
+    unsafe { reduce_hadd(reduce_halves(t[0], t[1]), reduce_halves(t[2], t[3])) }
+}
+
 impl Queries {
     /// Loads the 64-value queries `q0` and `q1`.
     ///
@@ -34,17 +77,13 @@ impl Queries {
         debug_assert!(q0.len() >= 64 && q1.len() >= 64);
         // SAFETY: 8 chunks of 8 values lie inside each 64-value query.
         unsafe {
-            let dup = |q: &[f32], c: usize| {
-                let half = _mm256_castps_pd(_mm256_loadu_ps(q.as_ptr().add(8 * c)));
-                _mm512_castpd_ps(_mm512_broadcast_f64x4(half))
-            };
             let mut queries = Self {
                 q0: [_mm512_setzero_ps(); 8],
                 q1: [_mm512_setzero_ps(); 8],
             };
             for c in 0..8 {
-                queries.q0[c] = dup(q0, c);
-                queries.q1[c] = dup(q1, c);
+                queries.q0[c] = dup_half(q0, c);
+                queries.q1[c] = dup_half(q1, c);
             }
             queries
         }
@@ -88,15 +127,9 @@ pub(super) unsafe fn qk8(keys: *const f32, q: &Queries) -> __m512 {
             *t1 = _mm512_add_ps(_mm512_add_ps(b[0], b[1]), _mm512_add_ps(b[2], b[3]));
         }
         // Halves: the low plus the high 128 bits of each key, keys 0-3 from
-        // the first two pairs and 4-7 from the last two.
-        let halves = |x: __m512, y: __m512| {
-            _mm512_add_ps(_mm512_shuffle_f32x4::<0x88>(x, y), _mm512_shuffle_f32x4::<0xDD>(x, y))
-        };
-        // Horizontal pair additions within 128-bit lanes (`haddps`).
-        let hadd =
-            |x: __m512, y: __m512| _mm512_add_ps(_mm512_shuffle_ps::<0xDD>(x, y), _mm512_shuffle_ps::<0x88>(x, y));
-        let pairs = |t: [__m512; 4]| hadd(halves(t[0], t[1]), halves(t[2], t[3]));
-        let sums = hadd(pairs(t[0]), pairs(t[1]));
+        // the first two pairs and 4-7 from the last two, then two horizontal
+        // pair additions within 128-bit lanes (`haddps`).
+        let sums = reduce_hadd(reduce_pairs(t[0]), reduce_pairs(t[1]));
         _mm512_permutexvar_ps(_mm512_loadu_si512(IDX.as_ptr().cast()), sums)
     }
 }
@@ -186,6 +219,75 @@ pub(super) unsafe fn pv(
         for c in 0..4 {
             _mm512_storeu_ps(o0.as_mut_ptr().add(16 * c), a[c]);
             _mm512_storeu_ps(o1.as_mut_ptr().add(16 * c), b[c]);
+        }
+    }
+}
+
+/// [`pv`] for two rows simultaneously over the same decoded `values` slice
+/// (`p0_a.len() == p0_b.len()`), reading each 64-value row once for both rows
+/// (16 output ZMMs + 4 value ZMMs + 4 probability broadcasts = 24 ZMMs).
+///
+/// # Safety
+/// AVX-512F must be enabled; `values` must hold `p_a[0].len()` rows of 64
+/// values, and all four probability slices must share the same length.
+#[inline(always)]
+pub(super) unsafe fn pv_pair(
+    values: *const f32,
+    p_a: [&[f32]; 2],
+    p_b: [&[f32]; 2],
+    denom_a: &mut [f32; 2],
+    denom_b: &mut [f32; 2],
+    out_a: &mut [[f32; 64]; 2],
+    out_b: &mut [[f32; 64]; 2],
+) {
+    let len = p_a[0].len();
+    debug_assert_eq!(p_a[1].len(), len);
+    debug_assert_eq!(p_b[0].len(), len);
+    debug_assert_eq!(p_b[1].len(), len);
+    // SAFETY: all four output slices hold 64 values, all four probability slices
+    // have length `len`, and `values` holds `len` rows of 64 values.
+    unsafe {
+        let mut a0 = [_mm512_setzero_ps(); 4];
+        let mut a1 = [_mm512_setzero_ps(); 4];
+        let mut b0 = [_mm512_setzero_ps(); 4];
+        let mut b1 = [_mm512_setzero_ps(); 4];
+        for c in 0..4 {
+            a0[c] = _mm512_loadu_ps(out_a[0].as_ptr().add(16 * c));
+            a1[c] = _mm512_loadu_ps(out_a[1].as_ptr().add(16 * c));
+            b0[c] = _mm512_loadu_ps(out_b[0].as_ptr().add(16 * c));
+            b1[c] = _mm512_loadu_ps(out_b[1].as_ptr().add(16 * c));
+        }
+        let [mut da0, mut da1] = *denom_a;
+        let [mut db0, mut db1] = *denom_b;
+        for j in 0..len {
+            let xa0 = *p_a[0].get_unchecked(j);
+            let xa1 = *p_a[1].get_unchecked(j);
+            let xb0 = *p_b[0].get_unchecked(j);
+            let xb1 = *p_b[1].get_unchecked(j);
+            da0 += xa0;
+            da1 += xa1;
+            db0 += xb0;
+            db1 += xb1;
+            let fa0 = _mm512_set1_ps(xa0);
+            let fa1 = _mm512_set1_ps(xa1);
+            let fb0 = _mm512_set1_ps(xb0);
+            let fb1 = _mm512_set1_ps(xb1);
+            let v = values.add(64 * j);
+            for c in 0..4 {
+                let value = _mm512_loadu_ps(v.add(16 * c));
+                a0[c] = _mm512_fmadd_ps(fa0, value, a0[c]);
+                a1[c] = _mm512_fmadd_ps(fa1, value, a1[c]);
+                b0[c] = _mm512_fmadd_ps(fb0, value, b0[c]);
+                b1[c] = _mm512_fmadd_ps(fb1, value, b1[c]);
+            }
+        }
+        *denom_a = [da0, da1];
+        *denom_b = [db0, db1];
+        for c in 0..4 {
+            _mm512_storeu_ps(out_a[0].as_mut_ptr().add(16 * c), a0[c]);
+            _mm512_storeu_ps(out_a[1].as_mut_ptr().add(16 * c), a1[c]);
+            _mm512_storeu_ps(out_b[0].as_mut_ptr().add(16 * c), b0[c]);
+            _mm512_storeu_ps(out_b[1].as_mut_ptr().add(16 * c), b1[c]);
         }
     }
 }
