@@ -12,7 +12,7 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
 };
 
@@ -143,7 +143,8 @@ impl Held {
     }
 
     /// Verify the actual opened file before changing an existing sidecar.
-    fn has_header(file: &File, header: &str) -> Result<bool> {
+    fn has_header(mut file: &File, header: &str) -> Result<bool> {
+        file.rewind()?;
         let mut line = String::new();
         BufReader::new(file)
             .take((header.len() + 2) as u64)
@@ -415,6 +416,12 @@ mod tests {
         assert_eq!(taken.results["p1.png"].text, "new");
         // The failed page and the final record are not first attempts.
         assert_eq!(taken.unused, 2);
+
+        // A read/append handle may start at EOF on some platforms.
+        let mut file = File::open(held.path()).unwrap();
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        assert!(Held::has_header(&file, &header).unwrap());
+        drop(file);
 
         // A page held after the cut record starts on its own line.
         held.hold(Path::new("p5.png"), 5, &test_result("five"), Some(&options));
