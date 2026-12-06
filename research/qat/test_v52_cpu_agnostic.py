@@ -59,6 +59,74 @@ class TestV52CpuAgnostic(unittest.TestCase):
             call.assert_called_once()
             self.assertEqual(results["1536_dense"]["page"]["text"], "refreshed")
 
+    def test_interrupted_resweep_finishes_before_an_ordinary_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            page = {"id": "p", "path": str(root / "p.png")}
+            features = {"p": {"capped_dims": [100, 100]}}
+            labels = root / "labels.jsonl"
+            tiers = root / "tiers"
+            tiers.mkdir()
+            stale = {"path": page["path"], "finish_reason": "length", "text": "stale"}
+            views = {vn: {"path": page["path"], "finish_reason": "eos"} for vn, *_ in rw4.ALL_VIEWS}
+            views["1536_dense"] = stale
+            for vn, row in views.items():
+                (tiers / f"{vn}.jsonl").write_text(json.dumps(row) + "\n")
+            labels.write_text(json.dumps({**page, "views": views}) + "\n")
+            args = ([page], features, pathlib.Path(sys.executable), root, root, labels,
+                    8192, "1", 0.01, 0.01, True, False, 1)
+            replace = pathlib.Path.replace
+
+            def interrupt(src, dest):
+                if pathlib.Path(dest) == labels and (root / "resweep-pending.json").exists():
+                    raise InterruptedError
+                return replace(src, dest)
+
+            with patch.object(pathlib.Path, "replace", interrupt), self.assertRaises(InterruptedError):
+                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+            self.assertIn("stale", labels.read_text())
+            self.assertEqual((tiers / "1536_dense.jsonl").read_text(), "")
+
+            def refresh(cmd, check):
+                self.assertEqual(labels.read_text(), "")
+                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+                out.write_text(json.dumps({**stale, "finish_reason": "eos", "text": "fresh"}) + "\n")
+                return rw4.subprocess.CompletedProcess(cmd, 0)
+
+            with patch.object(rw4.subprocess, "run", side_effect=refresh) as call:
+                records, _ = rw4.step_b_rust_sweep(*args)
+            call.assert_called_once()
+            self.assertEqual(records["1536_dense"]["p"]["text"], "fresh")
+            self.assertFalse((root / "resweep-pending.json").exists())
+
+    def test_refresh_records_crop_and_prune_on_tiers_and_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            page = {"id": "p", "path": str(root / "p.png")}
+            fc = {"crop_box": [0, 0, 96, 96], "legacy_crop_box": None, "halo_prune": "scan-safe",
+                  "crop_dims": [96, 96], "capped_dims": [100, 100], "crop_path": str(root / "crop.png")}
+            labels = root / "labels.jsonl"
+            args = ([page], {"p": fc}, pathlib.Path(sys.executable), root, root, labels,
+                    8192, "1", 0.01, 0.01, True, False, 1)
+            def decode(cmd, check):
+                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+                path = pathlib.Path(cmd[cmd.index("--list") + 1]).read_text().strip()
+                with out.open("a") as f:
+                    f.write(json.dumps({"path": path, "finish_reason": "eos", "text": "fresh"}) + "\n")
+                return rw4.subprocess.CompletedProcess(cmd, 0)
+            with patch.object(rw4.subprocess, "run", side_effect=decode) as call:
+                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                self.assertEqual(call.call_count, 7)
+                call.reset_mock()
+                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                call.assert_not_called()
+                labels.unlink()  # An interrupted sweep may have only tier records.
+                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                call.assert_not_called()
+                fc["halo_prune"] = "safe"
+                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                self.assertEqual(call.call_count, sum(mode == "safe" for _, _, _, mode in rw4.ALL_VIEWS))
+
     def test_margin_box_adaptive_peels_dark_scanner_bezel(self) -> None:
         """Dark scanner bezel + white paper moat peels cleanly while `margin_box` stays uncropped."""
         w, h = 800, 1000

@@ -502,6 +502,21 @@ fn dense_adaptive_pages_keep_their_routes_across_batch_sizes() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the published fast model and /dev/full"]
+fn first_failed_write_counts_the_other_two_pages_as_not_run() {
+    let case = Case::new();
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
+    let page = arg(&case.valid);
+    let result = case.run_with(
+        &packed,
+        &["--mode", "fast", "--threads", "2", "--batch-size", "1"],
+        &["--max-new-tokens", "2", "--output", "/dev/full", page, page, page],
+    );
+    assert_error(&result, "0 done, 1 failed, 0 skipped, 2 not run");
+}
+
 #[test]
 #[ignore = "requires the published near-exact and fast files in artifacts/packed"]
 fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
@@ -544,7 +559,9 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     // The second page finished behind a queued page before an interruption.
     // Only its held record is needed to append it to the output.
     fs::write(&output, &written).unwrap();
-    fs::write(case.path("book.jsonl.held"), format!("{}\n", resumed[1])).unwrap();
+    let held = case.path("book.jsonl.held");
+    let legacy_bytes = format!("{}\n", resumed[1]);
+    fs::write(&held, &legacy_bytes).unwrap();
     fs::remove_file(second).unwrap();
     let stderr = run(&[first, second]);
     assert!(stderr.contains("took over 1 finished page"), "{stderr}");
@@ -552,11 +569,24 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         records(&fs::read_to_string(&output).unwrap())[1]["text"],
         resumed[1]["text"]
     );
-    assert!(!case.path("book.jsonl.held").exists());
+    assert_eq!(fs::read_to_string(&held).unwrap(), legacy_bytes);
+    // An incompatible saved attempt with a missing source must leave the output untouched.
+    let torn = format!("{written}{{\"path\":");
+    fs::write(&output, &torn).unwrap();
+    let result = case.run_with(
+        &packed,
+        &[],
+        &[second, "--resume", "--max-new-tokens", "7", "--output", arg(&output)],
+    );
+    assert_error(&result, "reading image");
+    assert_eq!(fs::read_to_string(&output).unwrap(), torn);
+    fs::remove_file(&held).unwrap();
+
     // A separate page failure does not keep a sidecar whose own page was written.
     fs::write(&output, &written).unwrap();
-    let held = case.path("book.jsonl.held");
-    fs::write(&held, format!("{}\n", resumed[1])).unwrap();
+    let result = serde_json::from_value(resumed[1].clone()).unwrap();
+    let opts = serde_json::from_value(resumed[1]["options"].clone()).unwrap();
+    falcon_ocr::book::Held::open(&output).hold(Path::new(second), 1, &result, Some(&opts));
     let cut = case.write("cut.png", &fs::read(first).unwrap()[..24]);
     let result = case.run_with(
         &packed,

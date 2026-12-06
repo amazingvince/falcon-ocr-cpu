@@ -12,11 +12,11 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 
 use super::{Run, append, record_line, resume::record_run};
@@ -33,6 +33,12 @@ pub fn held_path(output: &Path) -> PathBuf {
 /// this run saves the pages it holds back.
 pub struct Held {
     path: PathBuf,
+    /// The first line identifies the format and the sibling output this file belongs to.
+    header: String,
+    /// Whether the selected file already contained our header at startup.
+    owned: bool,
+    /// Unmarked records from older releases may be read, but never modified.
+    legacy: HashMap<String, Map<String, Value>>,
     /// Open for appending once this run holds its first page.
     file: Option<File>,
     /// What the file held ends without a newline (a record cut by a crash):
@@ -59,66 +65,97 @@ impl Held {
     /// The held file beside `output`, read without creating or changing it.
     /// A file that cannot be read is a warning: the run goes on without it.
     pub fn open(output: &Path) -> Self {
-        let path = held_path(output);
+        let primary = held_path(output);
+        let mut alternate = primary.as_os_str().to_owned();
+        alternate.push(".v1");
+        let alternate = PathBuf::from(alternate);
+        let header = serde_json::json!({
+            "falcon_ocr_held_v1": output.file_name().map(|s| s.as_encoded_bytes())
+        })
+        .to_string();
         let mut held = Self {
-            path,
+            path: primary,
+            header,
+            owned: false,
+            legacy: HashMap::new(),
             file: None,
             unterminated: false,
             failed: false,
             found: HashMap::new(),
         };
-        if std::fs::symlink_metadata(&held.path).is_ok_and(|m| !m.file_type().is_file()) {
-            held.failed = true;
-            crate::note!(
-                "warning: {} is not a regular held file; leaving it alone",
-                held.path.display()
-            );
-            return held;
+        match held.read_file(true) {
+            Ok(true) if held.owned => return held,
+            Ok(false) if std::fs::symlink_metadata(&alternate).is_err() => return held,
+            Ok(_) => {}
+            Err(error) => crate::note!("warning: {}: {error:#}", held.path.display()),
         }
-        match std::fs::read(&held.path) {
-            Ok(bytes) => {
-                held.unterminated = bytes.last().is_some_and(|&byte| byte != b'\n');
-                // A record cut short by a crash, inside a character or not,
-                // is a line that does not parse: it is skipped.
-                held.found = String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .filter_map(|line| match serde_json::from_str::<Value>(line) {
-                        Ok(Value::Object(record)) => {
-                            let path = record.get("path")?.as_str()?.to_owned();
-                            Some((path, record))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                // Held files use the output record format. Identify them by a complete OCR
-                // record before appending to or removing an existing file.
-                if !held.found.iter().any(|(_, rec)| {
-                    rec.get("page").is_some_and(Value::is_u64)
-                        && serde_json::from_value::<OcrResult>(Value::Object(rec.clone())).is_ok()
-                }) {
-                    held.found.clear();
-                    held.failed = true;
-                    crate::note!(
-                        "warning: {} has no recognizable held records; leaving it alone",
-                        held.path.display()
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
+        // A legacy sidecar and a separately named OCR output have the same
+        // bytes. Save new attempts separately while keeping compatible old
+        // records available for resume. Check the alternate on later runs too.
+        held.path = alternate;
+        match held.read_file(false) {
+            Ok(true) if !held.owned => {
                 held.failed = true;
                 crate::note!(
-                    "warning: {}: {error}; pages held for escalation are not saved for --resume",
+                    "warning: {} is occupied; new held pages cannot be saved",
                     held.path.display()
                 );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                held.failed = true;
+                crate::note!("warning: {}: {error:#}", held.path.display());
             }
         }
         held
     }
 
+    /// Load complete lines and return whether the file exists. Only the header establishes ownership.
+    fn read_file(&mut self, allow_legacy: bool) -> Result<bool> {
+        let metadata = match std::fs::symlink_metadata(&self.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            other => other?,
+        };
+        ensure!(metadata.is_file(), "not a regular held file");
+        let bytes = std::fs::read(&self.path)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines = text.lines();
+        self.owned = lines.clone().next() == Some(self.header.as_str());
+        if self.owned {
+            lines.next();
+            self.unterminated = !bytes.ends_with(b"\n");
+        } else if !allow_legacy
+            || lines.clone().next().is_some_and(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|v| v.get("falcon_ocr_held_v1").is_some())
+            })
+        {
+            return Ok(true);
+        }
+        let records = if self.owned { &mut self.found } else { &mut self.legacy };
+        for line in lines {
+            if let Ok(Value::Object(rec)) = serde_json::from_str(line)
+                && let Some(path) = rec.get("path").and_then(Value::as_str)
+            {
+                records.insert(path.to_owned(), rec);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Verify the actual opened file before changing an existing sidecar.
+    fn has_header(file: &File, header: &str) -> Result<bool> {
+        let mut line = String::new();
+        BufReader::new(file)
+            .take((header.len() + 2) as u64)
+            .read_line(&mut line)?;
+        Ok(line.trim_end_matches(['\r', '\n']) == header)
+    }
+
     /// Whether an earlier run left a record for this input to match against the resolved plan.
     pub fn contains(&self, input: &Path) -> bool {
-        input.to_str().is_some_and(|path| self.found.contains_key(path))
+        input
+            .to_str()
+            .is_some_and(|path| self.found.contains_key(path) || self.legacy.contains_key(path))
     }
 
     /// Where the held pages are saved.
@@ -137,7 +174,11 @@ impl Held {
     /// records). The last record of a page counts.
     pub fn take(&self, this: &Run, needs: impl Fn(&str) -> bool) -> Taken {
         let mut taken = Taken::default();
-        for (path, record) in &self.found {
+        for (path, record) in self
+            .found
+            .iter()
+            .chain(self.legacy.iter().filter(|(p, _)| !self.found.contains_key(*p)))
+        {
             if !needs(path) {
                 continue;
             }
@@ -187,12 +228,19 @@ impl Held {
             Some(file) => file,
             None => {
                 let mut file = OpenOptions::new()
-                    .create_new(self.found.is_empty())
+                    .create_new(!self.owned)
+                    .read(true)
                     .append(true)
                     .open(&self.path)
                     .context("opening the held pages")?;
-                if self.unterminated {
-                    file.write_all(b"\n")?;
+                if !self.owned {
+                    append(&mut file, &self.header)?;
+                    self.owned = true;
+                } else {
+                    ensure!(Self::has_header(&file, &self.header)?, "held file was replaced");
+                    if self.unterminated {
+                        file.write_all(b"\n")?;
+                    }
                 }
                 self.file.insert(file)
             }
@@ -205,13 +253,15 @@ impl Held {
     /// (one the output has no record of and this run did not read), which a
     /// later `--resume` can still take over.
     pub fn finish(self, settled: impl Fn(&str) -> bool) {
-        if self.failed
-            || (self.file.is_none() && self.found.is_empty())
-            || !self.found.iter().all(|(path, _)| settled(path))
-        {
+        if self.failed || !self.owned || !self.found.iter().all(|(path, _)| settled(path)) {
             return;
         }
         drop(self.file);
+        if !std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+            || !File::open(&self.path).is_ok_and(|file| Self::has_header(&file, &self.header).unwrap_or(false))
+        {
+            return;
+        }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -253,7 +303,7 @@ mod tests {
         held.hold(Path::new("p2.png"), 2, &test_result("two"), Some(&options));
         drop(held);
         let text = std::fs::read_to_string(held_path(&output)).unwrap();
-        assert_eq!(text.lines().count(), 2);
+        assert_eq!(text.lines().count(), 3);
         assert!(text.ends_with('\n') && text.contains("\"path\":\"p1.png\""));
 
         // A resumed run takes over the pages it still needs, whole.
@@ -302,6 +352,37 @@ mod tests {
     }
 
     #[test]
+    fn unmarked_ocr_outputs_are_read_only_and_new_recovery_survives_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("book.jsonl");
+        let primary = held_path(&output);
+        let options = GenerationOptions::default();
+        let original = record_line(Path::new("old.png"), 0, Ok(&test_result("old")), Some(&options)).unwrap();
+        std::fs::write(&primary, &original).unwrap();
+        let mut held = Held::open(&output);
+        let alternate = held.path().to_owned();
+        assert_ne!(alternate, primary);
+        held.hold(Path::new("new.png"), 1, &test_result("new"), Some(&options));
+        drop(held);
+        let held = Held::open(&output);
+        let taken = held.take(&run_of(&options), |_| true);
+        assert_eq!(taken.results.len(), 2);
+        held.finish(|path| path == "new.png");
+        assert!(!alternate.exists());
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), original);
+
+        // A file replaced after preflight must survive cleanup as well.
+        std::fs::remove_file(&primary).unwrap();
+        let mut held = Held::open(&output);
+        held.hold(Path::new("new.png"), 1, &test_result("new"), Some(&options));
+        drop(held);
+        let held = Held::open(&output);
+        std::fs::write(&primary, &original).unwrap();
+        held.finish(|_| true);
+        assert_eq!(std::fs::read_to_string(primary).unwrap(), original);
+    }
+
+    #[test]
     fn a_held_file_cut_by_a_crash_keeps_its_whole_records() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("book.jsonl");
@@ -316,8 +397,9 @@ mod tests {
         // An older record of p1, a newer one, a failed page, a final record
         // (not a first attempt), a line that is not a record, and a record
         // cut inside a multi-byte character.
+        let header = Held::open(&output).header;
         let mut bytes = format!(
-            "{}\n{}\n{}\n{escalated}\nnot json\n",
+            "{header}\n{}\n{}\n{}\n{escalated}\nnot json\n",
             line("p1.png", "old").unwrap(),
             line("p1.png", "new").unwrap(),
             r#"{"path":"p3.png","page":3,"error":"boom"}"#,

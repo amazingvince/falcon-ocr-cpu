@@ -181,6 +181,9 @@ target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pa
   are saved in `book.jsonl.held` as they finish: an interrupted run loses
   none of them, `--resume` takes them over instead of reading them again,
   and the file is removed once their records are in the output.
+  New recovery files identify the output they belong to. Unmarked files from
+  older runs are read-only. If the normal name is occupied, new recovery
+  records go to `book.jsonl.held.v1` beside it.
 
 Record format and resume matching:
 [long runs](docs/ARCHITECTURE.md#long-runs).

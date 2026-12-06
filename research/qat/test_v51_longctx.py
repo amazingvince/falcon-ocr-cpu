@@ -56,7 +56,7 @@ class V51LongCtxTests(unittest.TestCase):
             ]
             cache.write_text("".join(json.dumps(row) + "\n" for row in rows))
             eligible = blti.eligible_transcriptions(cache, candidates, {src: ("current", ())})
-            self.assertEqual(set(eligible), {"legacy", "good"})
+            self.assertEqual(set(eligible), {"good"})
 
     def test_protected_manifest_changes_invalidate_the_blocklist_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

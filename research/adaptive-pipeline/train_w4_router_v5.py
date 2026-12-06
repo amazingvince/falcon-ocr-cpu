@@ -43,6 +43,7 @@ import subprocess
 import sys
 import time
 import tempfile
+from contextlib import contextmanager
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -469,9 +470,11 @@ def step_a_feature_cache(
 
 def _compact_view_record(rec: dict[str, Any]) -> dict[str, Any]:
     """Keep only the sweep fields needed to recompute tier labels and regret weights."""
+    signature = {"router_view": rec["router_view"]} if "router_view" in rec else {}
     if "error" in rec:
-        return {"error": rec["error"]}
+        return {**signature, "error": rec["error"]}
     return {
+        **signature,
         "text": str(rec.get("text", "")),
         "finish_reason": str(rec.get("finish_reason", "")),
         "output_tokens": int(rec.get("output_tokens", 0)),
@@ -513,22 +516,105 @@ def load_completed_label_records(labels_out: pathlib.Path) -> tuple[dict[str, di
     return completed, needs_compaction
 
 
-def _replace_lines(path: pathlib.Path, lines: Iterable[str]) -> None:
-    """Replace one resume file after its complete filtered contents have been written."""
-    out = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent, delete=False)
+def _stage_lines(path: pathlib.Path, lines: Iterable[str]) -> pathlib.Path:
+    """Write a complete replacement on the same filesystem as its destination."""
+    out = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="", dir=path.parent, prefix=f".{path.name}.resweep-", delete=False,
+    )
     temporary = pathlib.Path(out.name)
     try:
         with out:
             out.writelines(lines)
-        temporary.replace(path)
-    finally:
+        return temporary
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
+
+
+def _finish_resweep(journal: pathlib.Path, labels_out: pathlib.Path) -> None:
+    """Finish a published invalidation before any label or tier is reused."""
+    if journal.exists():
+        replacements = [(pathlib.Path(src), pathlib.Path(dst))
+                        for src, dst in json.loads(journal.read_text(encoding="utf-8"))]
+        tiers = (journal.parent / "tiers").resolve()
+        for staged, target in replacements:
+            is_tier = target.parent == tiers and target.suffix == ".jsonl"
+            if (target != labels_out.resolve() and not is_tier
+                    or staged.parent != target.parent or not staged.name.startswith(f".{target.name}.resweep-")):
+                raise ValueError(f"Unexpected resweep destination in {journal}: {target}. Check --labels-out.")
+        for staged, target in replacements:
+            if staged.exists():  # A missing staged file was already renamed.
+                staged.replace(target)
+        journal.unlink()
+
+
+@contextmanager
+def _resweep_transaction(journal: pathlib.Path, labels_out: pathlib.Path):
+    staged = []
+
+    def stage(path, lines):
+        staged.append((str(_stage_lines(path, lines).resolve()), str(path.resolve())))
+
+    try:
+        yield stage
+        if staged:
+            _stage_lines(journal, [json.dumps(staged)]).replace(journal)
+    finally:
+        if not journal.exists():
+            for source, _ in staged:
+                pathlib.Path(source).unlink(missing_ok=True)
+    _finish_resweep(journal, labels_out)
+
+
+def _view_signature(features: dict, crop_first: bool, prune_mode: str | None) -> dict:
+    pruning = features.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
+    crop = features.get("crop_box") if crop_first else None
+    return {"crop": crop, "prune": pruning}
+
+
+def _existing_line_count(path: pathlib.Path) -> int:
+    """Count rows the CLI preserves when repairing an unterminated final record."""
+    if not path.exists():
+        return 0
+    with path.open("rb") as src:
+        count = 0
+        for line in src:
+            if not line.endswith(b"\n"):
+                try:
+                    json.loads(line)
+                except (ValueError, UnicodeDecodeError):
+                    break
+            count += 1
+        return count
+
+
+def _stamp_new_views(path: pathlib.Path, previous_lines: int, signatures: dict) -> None:
+    """Attach the actual crop and prune policy only to rows this decoder invocation appended."""
+    if not path.exists():
+        return
+    def stamped():
+        with path.open(encoding="utf-8") as src:
+            for i, line in enumerate(src):
+                if i >= previous_lines:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:  # The CLI may have stopped during the last write.
+                        yield line
+                        continue
+                    if row.get("path") in signatures:
+                        row["router_view"] = signatures[row["path"]]
+                        line = json.dumps(row) + "\n"
+                yield line
+    _stage_lines(path, stamped()).replace(path)
 
 
 def _needs_resweep(record: dict, features: dict, crop_first: bool, prune_mode: str | None) -> bool:
     """Whether the cached decode is truncated or used an obsolete input view."""
     if record.get("finish_reason") == "length":
         return True
+    if "router_view" in record:
+        return record["router_view"] != _view_signature(features, crop_first, prune_mode)
+    # Older runs used the legacy crop and safe halo.
     if not crop_first and prune_mode is None:
         return False
     crop_changed = features.get("crop_box") != features.get("legacy_crop_box")
@@ -540,6 +626,7 @@ def _load_tier_records(
     view_name: str,
     input_path_to_pid: dict[str, str],
     discard: Callable[[str, dict], bool] | None = None,
+    stage: Callable[[pathlib.Path, Iterable[str]], None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load a view's tier records, atomically removing invalidated rows before CLI resume."""
     records_by_pid: dict[str, dict[str, Any]] = {}
@@ -571,7 +658,8 @@ def _load_tier_records(
                 else:
                     records_by_pid[pid] = rec
         if removed:
-            _replace_lines(jsonl_path, (line for i, line in enumerate(lines) if i not in removed))
+            assert stage is not None
+            stage(jsonl_path, (line for i, line in enumerate(lines) if i not in removed))
     return records_by_pid
 
 
@@ -598,6 +686,9 @@ def step_b_rust_sweep(
     lists_dir.mkdir(parents=True, exist_ok=True)
     labels_out.parent.mkdir(parents=True, exist_ok=True)
 
+    journal = work_dir / "resweep-pending.json"
+    _finish_resweep(journal, labels_out)
+
     if relabel_all:
         for old_jsonl in tiers_dir.glob("*.jsonl"):
             old_jsonl.unlink()
@@ -607,7 +698,7 @@ def step_b_rust_sweep(
     preloaded_by_id: dict[str, dict[str, Any]] = {}
     partial_views_kept = 0
     needs_compaction = False
-    if resume_sweeps and not relabel_all:
+    if (resume_sweeps or resweep_truncated) and not relabel_all:
         raw_preloaded, needs_compaction = load_completed_label_records(labels_out)
         if resweep_truncated and raw_preloaded:
             invalidated_pages = 0
@@ -656,23 +747,28 @@ def step_b_rust_sweep(
             input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
 
     if resweep_truncated:
-        for vn, _, crop_first, prune_mode in ALL_VIEWS:
-            # The label and every subgroup JSONL are independent resume sources.
-            # Also handle interrupted tier sweeps that never produced a label.
-            def discard(pid: str, record: dict) -> bool:
-                return pid in feat_cache and (
-                    (pid in partial_seed and vn not in partial_seed[pid])
-                    or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode)
-                )
-            _load_tier_records(tiers_dir, vn, input_path_to_pid, discard)
+        with _resweep_transaction(journal, labels_out) as stage:
+            for vn, _, crop_first, prune_mode in ALL_VIEWS:
+                # The label and every subgroup JSONL are independent resume sources.
+                # Also handle interrupted tier sweeps that never produced a label.
+                def discard(pid: str, record: dict) -> bool:
+                    return pid in feat_cache and (
+                        (pid in partial_seed and vn not in partial_seed[pid])
+                        or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode)
+                    )
+                _load_tier_records(tiers_dir, vn, input_path_to_pid, discard, stage)
 
-        if partial_seed:
-            # A subsequent ordinary resume must not revive the obsolete complete
-            # labels if a refreshed decode fails or this sweep is interrupted.
-            _replace_lines(
-                labels_out,
-                (json.dumps(rec) + "\n" for pid, rec in raw_preloaded.items() if pid not in partial_seed),
-            )
+            if partial_seed:
+                # A subsequent ordinary resume must not revive the obsolete complete
+                # labels if a refreshed decode fails or this sweep is interrupted.
+                stage(
+                    labels_out,
+                    (json.dumps(rec) + "\n" for pid, rec in raw_preloaded.items() if pid not in partial_seed),
+                )
+
+    if not resume_sweeps:
+        preloaded_by_id.clear()
+        partial_seed.clear()
 
     all_records: dict[str, dict[str, dict[str, Any]]] = {vn: {} for vn, _, _, _ in ALL_VIEWS}
     for p in pages:
@@ -794,10 +890,14 @@ def step_b_rust_sweep(
                         cmd.extend(["--prune-patches", eff_prune])
 
                     print(f"[step-b] running {view_name} ({len(group_paths)} pages): {' '.join(cmd)}", flush=True)
+                    previous_lines = _existing_line_count(out_jsonl)
                     proc = subprocess.run(cmd, check=False)
+                    group_ids = [input_path_to_pid[p.lower() if os.name == "nt" else p] for p in group_paths]
+                    signatures = {raw: _view_signature(feat_cache[pid], crop_first, prune_mode)
+                                  for raw, pid in zip(cli_group_paths, group_ids)}
+                    _stamp_new_views(out_jsonl, previous_lines, signatures)
                     after = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
-                    group_ids = {input_path_to_pid[path.lower() if os.name == "nt" else path] for path in group_paths}
-                    missing_after = group_ids.difference(after)
+                    missing_after = set(group_ids).difference(after)
                     if missing_after:
                         raise RuntimeError(
                             f"falcon-ocr exited with code {proc.returncode} on {view_name} "

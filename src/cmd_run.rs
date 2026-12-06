@@ -263,11 +263,11 @@ impl RunJob {
     /// `--output`, open for appending, and what it already held; a record
     /// that a crash cut short is removed first. Opened once every other
     /// check has passed.
-    pub(crate) fn open_output(&self) -> Result<Option<(File, Existing)>> {
+    fn open_output(&self, check: impl FnOnce(&Existing) -> Result<()>) -> Result<Option<(File, Existing)>> {
         let Some(path) = &self.output else {
             return Ok(None);
         };
-        let (file, existing) = book::open_output(path)?;
+        let (file, existing) = book::open_output_checked(path, check)?;
         if existing.cut > 0 {
             note!(
                 "{}: removed a last record cut short ({} bytes)",
@@ -420,14 +420,7 @@ impl RunJob {
     /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
     /// Pass 1 finishes and drops the primary runner), then print the summary.
     /// Fails at the end when a page failed.
-    pub(crate) fn run(
-        self,
-        runner: Runner,
-        output: Option<(File, Existing)>,
-        escalation: Option<DeferredEscalation>,
-    ) -> Result<()> {
-        let (file, existing) = output.map_or((None, None), |(file, existing)| (Some(file), Some(existing)));
-        let done = existing.as_ref().filter(|_| self.resume).map(|existing| &existing.done);
+    pub(crate) fn run(self, runner: Runner, escalation: Option<DeferredEscalation>) -> Result<()> {
         let resolved = runner.resolved();
         let this = book::this_run(
             resolved.mode,
@@ -438,6 +431,30 @@ impl RunJob {
             self.escalate,
         )
         .with_weights_sha256(resolved.weights_sha256.as_deref());
+        let mut taken = book::Taken::default();
+        let needs_escalation = |result: &OcrResult| escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result));
+        let output = self.open_output(|existing| {
+            if self.resume
+                && let Some(held) = &self.held
+            {
+                let needed: std::collections::HashSet<&str> = self
+                    .inputs
+                    .iter()
+                    .filter_map(|p| p.to_str())
+                    .filter(|p| !existing.done.contains(*p))
+                    .collect();
+                taken = held.take(&this, |path| needed.contains(path));
+                for path in needed {
+                    if held.contains(Path::new(path)) && taken.results.get(path).is_none_or(&needs_escalation) {
+                        book::check_input(Path::new(path))?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let (file, existing) = output.map_or((None, None), |(file, existing)| (Some(file), Some(existing)));
+        let done = existing.as_ref().filter(|_| self.resume).map(|existing| &existing.done);
+
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
             && let Some(warning) = book::resume_warning(existing, &this)
         {
@@ -472,30 +489,22 @@ impl RunJob {
         // (`book::Held`). A resumed run takes them over instead of reading
         // their pages again, so a run that is killed loses none of them.
         let mut held = self.held;
-        if self.resume
-            && let Some(held) = &held
-        {
-            // A record names its input by its path, which is UTF-8 with --output.
-            let needed: std::collections::HashSet<&str> = todo.iter().filter_map(|(_, input)| input.to_str()).collect();
-            let mut taken = held.take(&this, |path| needed.contains(path));
-            let (resumed, queued) = take_over_held(&mut taken.results, &todo, &mut slots, &mut pending_esc, |result| {
-                escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result))
-            });
-            for ((_, path), slot) in todo.iter().zip(&slots) {
-                if held.contains(path) && !matches!(slot, Some(PageSlot::Ready(_))) {
-                    book::check_input(path)?;
-                }
-            }
+        if self.resume && held.is_some() {
+            let (resumed, queued) = take_over_held(
+                &mut taken.results,
+                &todo,
+                &mut slots,
+                &mut pending_esc,
+                needs_escalation,
+            );
             if resumed > 0 {
                 note!(
-                    "{}: took over {resumed} finished page(s) an earlier run held back ({queued} queued for escalation)",
-                    held.path().display()
+                    "resume: took over {resumed} finished page(s) an earlier run held back ({queued} queued for escalation)"
                 );
             }
             if taken.unused > 0 {
                 note!(
-                    "warning: {}: {} held page(s) ran otherwise than this run or cannot be read; they run again",
-                    held.path().display(),
+                    "warning: {} held page(s) ran otherwise than this run or cannot be read; they run again",
                     taken.unused
                 );
             }
@@ -507,11 +516,13 @@ impl RunJob {
         let mut write_failed = false;
         // An emitted error line does not settle a saved OCR result for that input.
         let mut error_records = std::collections::HashSet::new();
+        summary.not_run = remaining.len();
         let run_result = {
             let on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&index) = remaining.get(index) else {
                     return ControlFlow::Continue(());
                 };
+                summary.not_run -= 1;
                 let (page, path) = todo[index];
                 match result {
                     Ok(result) => {
@@ -703,7 +714,6 @@ impl RunJob {
             _ => {}
         }
         summary.seconds = started.elapsed().as_secs_f64();
-        summary.not_run = todo.len().saturating_sub(summary.done + summary.failed + buffered);
         note!("{summary}");
         if let Some(error) = failure {
             return Err(error);

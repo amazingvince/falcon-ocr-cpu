@@ -969,9 +969,8 @@ def eligible_transcriptions(cache_path: pathlib.Path, candidates: list[dict], fi
         if source is None or str(to_wsl_path(row["path"])) != source:
             continue
         digest = fingerprints[source][0]
-        # Legacy rows predate image_sha256. Their ID and path must still match
-        # a page that passed the current fingerprint and manifest checks.
-        if row.get("image_sha256", digest) == digest:
+        # A legacy transcription has no trusted link to the current image bytes.
+        if row.get("image_sha256") == digest:
             result[row["id"]] = row
     return result
 

@@ -422,8 +422,7 @@ fn main() -> Result<()> {
     });
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
-        let output = job.open_output()?;
-        return job.run(runner, output, escalation);
+        return job.run(runner, escalation);
     }
     match cli.command {
         Command::Trace {

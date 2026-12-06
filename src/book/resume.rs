@@ -704,8 +704,14 @@ fn starts_like_a_record(text: &str) -> bool {
 /// a directory is refused by its type, not by a failed open (which reads
 /// differently on Windows).
 pub fn open_output(path: &Path) -> Result<(File, Existing)> {
+    open_output_checked(path, |_| Ok(()))
+}
+
+/// Inspect the latest output and validate remaining inputs before creating or repairing it.
+pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<()>) -> Result<(File, Existing)> {
     ensure!(!path.is_dir(), "the output {} is a directory", path.display());
     if !is_file_or_missing(path) {
+        check(&Existing::default())?;
         let file = OpenOptions::new()
             .append(true)
             .open(path)
@@ -713,6 +719,7 @@ pub fn open_output(path: &Path) -> Result<(File, Existing)> {
         return Ok((file, Existing::default()));
     }
     let (bytes, existing) = read_existing(path)?;
+    check(&existing)?;
     if existing.keep < bytes.len() {
         OpenOptions::new()
             .write(true)
