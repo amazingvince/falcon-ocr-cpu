@@ -448,8 +448,8 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
                 dot_kernel(Simd::Auto.resolved()),
                 &mut scratch,
             ) {
-                crate::head_screen::Screened::Token { token, candidates, .. } => [token as f32, candidates as f32],
-                crate::head_screen::Screened::Fallback { candidates } => [-1.0, candidates as f32],
+                crate::head_screen::Screened::Token { token, verified, .. } => [token as f32, verified as f32],
+                crate::head_screen::Screened::Fallback { verified } => [-1.0, verified as f32],
             };
             outputs.push(chosen.to_vec());
             if let Some(isa) = panel_gemm::Isa::for_simd(Simd::Auto) {

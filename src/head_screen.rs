@@ -112,20 +112,20 @@ impl HeadScratch {
 /// Outcome of one screened selection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Screened {
-    /// Exact argmax over the full FP32 logits, the number of certified candidates,
+    /// Exact argmax over the full FP32 logits, the number of exact verification dots,
     /// and optional top-1 minus top-2 logit margin when probed.
     Token {
         /// Winning vocabulary token ID.
         token: u32,
-        /// Number of surviving screen candidates.
-        candidates: usize,
+        /// Number of exact dots evaluated by the screen.
+        verified: usize,
         /// Exact `L_top1 - L_top2` margin, `None` when margin probing was not requested.
         margin: Option<f32>,
     },
     /// Outside the proof's assumptions; evaluate the full FP32 head instead.
     Fallback {
-        /// Number of candidates seen before falling back.
-        candidates: usize,
+        /// Number of exact dots evaluated before falling back.
+        verified: usize,
     },
 }
 
@@ -315,7 +315,7 @@ impl ScreenedHead {
         if !isa.beats_full_head() {
             assert_eq!(x.len(), self.dim, "screened head input width");
             assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
-            return Screened::Fallback { candidates: 0 };
+            return Screened::Fallback { verified: 0 };
         }
         self.select_isa(x, weights, isa, dot, scratch, probe_margin)
     }
@@ -333,7 +333,7 @@ impl ScreenedHead {
     ) -> Screened {
         assert_eq!(x.len(), self.dim, "screened head input width");
         assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
-        let fallback = Screened::Fallback { candidates: 0 };
+        let fallback = Screened::Fallback { verified: 0 };
         if !self.prepare(x, scratch) {
             return fallback;
         }
@@ -408,10 +408,10 @@ impl ScreenedHead {
         scratch: &mut HeadScratch,
         probe_margin: bool,
     ) -> Screened {
-        /// Maximum non-candidate rows evaluated to certify exact `L_top2`.
+        /// Number of non-candidate rows staged before verifying them as they arrive.
         const MARGIN_PROBE_LIMIT: usize = 64;
 
-        let fallback = Screened::Fallback { candidates: 0 };
+        let fallback = Screened::Fallback { verified: 0 };
         let dim = self.dim;
         let tau = scratch.lower_max.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         if !tau.is_finite() {
@@ -421,34 +421,37 @@ impl ScreenedHead {
         for (row, &hi) in scratch.upper.iter().enumerate() {
             if hi >= tau {
                 if scratch.candidates.len() == CANDIDATE_LIMIT {
-                    return Screened::Fallback {
-                        candidates: CANDIDATE_LIMIT + 1,
-                    };
+                    return fallback;
                 }
                 scratch.candidates.push(row as u32);
             }
         }
+        let mut verified = 0;
+        let mut verify = |row| {
+            verified += 1;
+            Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf)
+        };
         // Every possible maximizer survives the bound, including tied rows.
         let (best_token, best_val, mut second_cand_val) = if let &[token] = scratch.candidates.as_slice() {
             if !probe_margin {
                 return Screened::Token {
                     token,
-                    candidates: 1,
+                    verified,
                     margin: None,
                 };
             }
-            let val = Self::verify_dot(x, weights, token, dim, dot, &mut scratch.row_buf);
+            let val = verify(token);
             if !val.is_finite() {
-                return fallback;
+                return Screened::Fallback { verified };
             }
             (token, val, f32::NEG_INFINITY)
         } else {
             let mut best: Option<(u32, f32)> = None;
             let mut second = f32::NEG_INFINITY;
             for &row in &scratch.candidates {
-                let logit = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                let logit = verify(row);
                 if !logit.is_finite() {
-                    return fallback;
+                    return Screened::Fallback { verified };
                 }
                 // Ascending candidates plus strict `>` keep the first-index tie break.
                 match best {
@@ -468,7 +471,7 @@ impl ScreenedHead {
             if !probe_margin {
                 return Screened::Token {
                     token,
-                    candidates: scratch.candidates.len(),
+                    verified,
                     margin: None,
                 };
             }
@@ -478,7 +481,7 @@ impl ScreenedHead {
         if self.vocab <= 1 {
             return Screened::Token {
                 token: best_token,
-                candidates: scratch.candidates.len(),
+                verified,
                 margin: Some(0.0),
             };
         }
@@ -499,9 +502,9 @@ impl ScreenedHead {
         let u_val = if scratch.candidates.binary_search(&u_row).is_ok() {
             second_cand_val
         } else {
-            let val = Self::verify_dot(x, weights, u_row, dim, dot, &mut scratch.row_buf);
+            let val = verify(u_row);
             if !val.is_finite() {
-                return fallback;
+                return Screened::Fallback { verified };
             }
             val
         };
@@ -529,17 +532,17 @@ impl ScreenedHead {
                         if scratch.upper[row as usize] <= l2 {
                             continue;
                         }
-                        let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                        let val = verify(row);
                         if !val.is_finite() {
-                            return fallback;
+                            return Screened::Fallback { verified };
                         }
                         l2 = l2.max(val);
                     }
                 }
                 if hi > l2 {
-                    let val = Self::verify_dot(x, weights, v_u32, dim, dot, &mut scratch.row_buf);
+                    let val = verify(v_u32);
                     if !val.is_finite() {
-                        return fallback;
+                        return Screened::Fallback { verified };
                     }
                     l2 = l2.max(val);
                 }
@@ -550,16 +553,16 @@ impl ScreenedHead {
                 if scratch.upper[row as usize] <= l2 {
                     continue;
                 }
-                let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
+                let val = verify(row);
                 if !val.is_finite() {
-                    return fallback;
+                    return Screened::Fallback { verified };
                 }
                 l2 = l2.max(val);
             }
         }
         Screened::Token {
             token: best_token,
-            candidates: scratch.candidates.len(),
+            verified,
             margin: Some((best_val - l2).max(0.0)),
         }
     }
@@ -620,7 +623,7 @@ impl ScreenedHead {
             assert!(rows <= MAX_ROWS && rows <= out.len());
             assert_eq!(xs.len(), rows * self.dim, "screened head input shape");
             assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
-            out[..rows].fill(Screened::Fallback { candidates: 0 });
+            out[..rows].fill(Screened::Fallback { verified: 0 });
             return;
         }
         self.select_rows_isa(xs, rows, probe_mask, weights, isa, dot, scratch, out);
@@ -646,7 +649,7 @@ impl ScreenedHead {
         let mut live = [0_usize; MAX_ROWS];
         let mut n = 0;
         for r in 0..rows {
-            out[r] = Screened::Fallback { candidates: 0 };
+            out[r] = Screened::Fallback { verified: 0 };
             if self.prepare(&xs[r * dim..(r + 1) * dim], &mut scratch[r]) {
                 live[n] = r;
                 n += 1;

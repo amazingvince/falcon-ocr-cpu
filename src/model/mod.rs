@@ -647,10 +647,10 @@ impl Model {
             match screened {
                 Screened::Token {
                     token,
-                    candidates,
+                    verified,
                     margin,
                 } => {
-                    trace.head_screen(candidates, false);
+                    trace.head_screen(verified, false);
                     if work.selected.is_empty() {
                         work.selected.resize(1, 0);
                     }
@@ -667,7 +667,7 @@ impl Model {
                     }
                     return Ok(Next::Tokens(&work.selected[..1]));
                 }
-                Screened::Fallback { candidates } => trace.head_screen(candidates, true),
+                Screened::Fallback { verified } => trace.head_screen(verified, true),
             }
         }
         work.logits.resize(c.vocab_size, 0.);
@@ -1075,7 +1075,7 @@ impl Model {
                 work.head_rows
                     .resize_with(crate::head_screen::MAX_ROWS, Default::default);
             }
-            let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+            let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
             let dot = kernels::dot_kernel(simd.resolved());
             head.select_rows_probed(
                 norm,
@@ -1319,7 +1319,7 @@ impl Model {
                         }
                     }
                 }
-                let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+                let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
                 head.select_rows_probed(
                     &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
                     chunk,
@@ -1334,17 +1334,17 @@ impl Model {
                     match result {
                         Screened::Token {
                             token,
-                            candidates,
+                            verified,
                             margin,
                         } => {
-                            trace.head_screen(candidates, false);
+                            trace.head_screen(verified, false);
                             work.selected[offset + r] = token;
                             if probing {
                                 work.margins[offset + r] = margin.unwrap_or(f32::NAN);
                             }
                         }
-                        Screened::Fallback { candidates } => {
-                            trace.head_screen(candidates, true);
+                        Screened::Fallback { verified } => {
+                            trace.head_screen(verified, true);
                             complete = false;
                         }
                     }
@@ -1538,7 +1538,7 @@ impl Model {
             }
             let dot = kernels::dot_kernel(simd.resolved());
             let head_weights = self.head_weights(&self.output);
-            let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+            let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
             head.select_rows_probed(
                 &work.normalized[..total_rows * c.dim],
                 total_rows,

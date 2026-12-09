@@ -76,9 +76,11 @@ pub struct Telemetry {
     /// Screened vocabulary-head selections and full-head fallbacks.
     pub head_screen_steps: usize,
     pub head_screen_fallbacks: usize,
+    /// Total exact dots evaluated inside the screen.
     pub head_candidates_sum: usize,
+    /// Most exact dots evaluated inside the screen for one input.
     pub head_candidates_max: usize,
-    /// Recomputed-row buckets: 1, 2-4, 5-16, 17-64, 65-256, 257-1024, >1024.
+    /// Exact-dot buckets: 0-1, 2-4, 5-16, 17-64, 65-256, 257-1024, >1024.
     pub head_candidates_histogram: [usize; 7],
 }
 impl falcon_ocr::trace::Trace for Telemetry {
@@ -107,12 +109,12 @@ impl falcon_ocr::trace::Trace for Telemetry {
     fn cache_retired(&mut self, bytes: usize) {
         self.retired_cache_bytes_sum += bytes;
     }
-    fn head_screen(&mut self, candidates: usize, fallback: bool) {
+    fn head_screen(&mut self, verified: usize, fallback: bool) {
         self.head_screen_steps += 1;
         self.head_screen_fallbacks += usize::from(fallback);
-        self.head_candidates_sum += candidates;
-        self.head_candidates_max = self.head_candidates_max.max(candidates);
-        let bucket = match candidates {
+        self.head_candidates_sum += verified;
+        self.head_candidates_max = self.head_candidates_max.max(verified);
+        let bucket = match verified {
             0..=1 => 0,
             2..=4 => 1,
             5..=16 => 2,

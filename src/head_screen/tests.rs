@@ -61,7 +61,7 @@ fn unique_certified_candidate_needs_no_reference_dot() {
         outcome,
         Screened::Token {
             token: 1,
-            candidates: 1,
+            verified: 0,
             margin: None,
         }
     );
@@ -102,11 +102,11 @@ fn screened_argmax_equals_full_argmax_including_ties() {
             ) {
                 Screened::Token {
                     token,
-                    candidates,
+                    verified,
                     margin,
                 } => {
                     assert_eq!(token, expected, "{simd:?} trial {trial}");
-                    assert!(candidates >= 1);
+                    assert!(verified <= CANDIDATE_LIMIT);
                     assert!(margin.is_none());
                 }
                 Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} trial {trial}"),
@@ -137,7 +137,7 @@ fn select_rows_equals_select_per_row() {
                 xs[2 * dim + 5] = f32::NAN;
             }
             let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
-            let mut joint = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+            let mut joint = [Screened::Fallback { verified: 0 }; MAX_ROWS];
             let isa = ScreenIsa::for_simd(simd);
             screened.select_rows_isa(
                 &xs,
@@ -234,13 +234,13 @@ fn scalar_backend_falls_back_to_the_full_head() {
         let single_probed = screened.select_probed(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0]);
         let mut joint = [Screened::Token {
             token: 0,
-            candidates: 0,
+            verified: 0,
             margin: None,
         }; 3];
         screened.select_rows(&xs, 3, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
         let mut joint_probed = [Screened::Token {
             token: 0,
-            candidates: 0,
+            verified: 0,
             margin: None,
         }; 3];
         screened.select_rows_probed(
@@ -260,9 +260,9 @@ fn scalar_backend_falls_back_to_the_full_head() {
                     let x = &xs[row.saturating_sub(1) * dim..][..dim];
                     assert_eq!(token, full_argmax(x, &head, dim, dot), "{simd:?} row {row}");
                 }
-                Screened::Fallback { candidates } => {
+                Screened::Fallback { verified } => {
                     assert!(!vector, "{simd:?} fell back on row {row}");
-                    assert_eq!(candidates, 0);
+                    assert_eq!(verified, 0);
                 }
             }
         }
@@ -274,9 +274,9 @@ fn scalar_backend_falls_back_to_the_full_head() {
                     let x = &xs[row.saturating_sub(1) * dim..][..dim];
                     assert_eq!(token, full_argmax(x, &head, dim, dot), "{simd:?} probed row {row}");
                 }
-                Screened::Fallback { candidates } => {
+                Screened::Fallback { verified } => {
                     assert!(!vector, "{simd:?} probed fell back on row {row}");
-                    assert_eq!(candidates, 0);
+                    assert_eq!(verified, 0);
                 }
             }
         }
@@ -406,11 +406,11 @@ fn bf16_screened_argmax_equals_full_bf16_argmax_including_ties() {
             match screened_bf16.select_isa(&x, HeadWeights::Bf16(&head_bf16), isa, dot, &mut scratch, false) {
                 Screened::Token {
                     token,
-                    candidates,
+                    verified,
                     margin,
                 } => {
                     assert_eq!(token, expected, "{simd:?} trial {trial}");
-                    assert!(candidates >= 1);
+                    assert!(verified <= CANDIDATE_LIMIT);
                     assert!(margin.is_none());
                     assert_eq!(scratch.row_buf.as_ptr(), row_buf_ptr);
                     assert_eq!(scratch.row_buf.capacity(), row_buf_cap);
@@ -420,7 +420,7 @@ fn bf16_screened_argmax_equals_full_bf16_argmax_including_ties() {
         }
         let mut batch_scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
         let xs: Vec<f32> = (0..3 * dim).map(|_| rng.next() * 2.0).collect();
-        let mut joint = [Screened::Fallback { candidates: 0 }; 3];
+        let mut joint = [Screened::Fallback { verified: 0 }; 3];
         screened_bf16.select_rows_isa(
             &xs,
             3,
@@ -487,7 +487,7 @@ fn select_rows_twelve_matches_full_argmax_all_backends() {
         let dot = dot_kernel(simd.resolved());
         let isa = ScreenIsa::for_simd(simd);
         let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
-        let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+        let mut out = [Screened::Fallback { verified: 0 }; MAX_ROWS];
         screened.select_rows_isa(
             &xs,
             MAX_ROWS,
@@ -561,7 +561,7 @@ fn select_probed_returns_exact_margin_f32_and_bf16() {
         }
 
         let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
-        let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+        let mut out = [Screened::Fallback { verified: 0 }; MAX_ROWS];
         screened_f32.select_rows_isa(
             &xs,
             MAX_ROWS,
@@ -713,11 +713,11 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         match screened.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut scratch, true) {
             Screened::Token {
                 token,
-                candidates,
+                verified,
                 margin,
             } => {
                 assert_eq!(token, 0);
-                assert_eq!(candidates, 1);
+                assert!(verified > 64, "only {verified} exact dots recorded");
                 assert_eq!(
                     margin.expect("probed margin").to_bits(),
                     exp_margin.to_bits(),
@@ -728,7 +728,7 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         }
 
         let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
-        let mut out = [Screened::Fallback { candidates: 0 }; MAX_ROWS];
+        let mut out = [Screened::Fallback { verified: 0 }; MAX_ROWS];
         screened.select_rows_isa(
             &xs,
             MAX_ROWS,
