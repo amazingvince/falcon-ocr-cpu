@@ -76,7 +76,12 @@ ALL_VIEWS: tuple[tuple[str, int, bool, str | None], ...] = (
     *TIERS,
 )
 
-NUM_PAT = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*")
+NUM_PAT = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
+
+
+def _numeric_tokens(text: str) -> list[str]:
+    """Compare mathematical minus and ASCII negative signs as the same sign."""
+    return NUM_PAT.findall(re.sub(r"−\s*(?=\d)", "-", text))
 
 
 def to_cli_arg(p: str | pathlib.Path, is_windows_exe: bool) -> str:
@@ -1010,7 +1015,7 @@ def evaluate_page_tiers(
         return None
     dense_finish = str(d_rec.get("finish_reason", ""))
     ref_loop = dense_finish in ("repetition", "length")
-    dense_nums = NUM_PAT.findall(dense_text)
+    dense_nums = _numeric_tokens(dense_text)
 
     gt_path = pathlib.Path(page_path).with_name("ground-truth.txt")
     gt_text: str | None = None
@@ -1065,7 +1070,7 @@ def evaluate_page_tiers(
         regret_edits = max(0, cand_dist - ref_1536_dist)
 
         if len(dense_nums) >= 3:
-            tier_nums = NUM_PAT.findall(tier_text)
+            tier_nums = _numeric_tokens(tier_text)
             num_err = _levenshtein(tier_nums, dense_nums) / len(dense_nums)
             num_ok = num_err <= num_tol
         else:
