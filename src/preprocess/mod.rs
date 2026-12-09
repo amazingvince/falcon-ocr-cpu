@@ -16,10 +16,7 @@ use image::{DynamicImage, ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub use crop::{
-    Crop, margin_crop, margin_crop_adaptive, prepare_first_cropped, prepare_first_cropped_pruned,
-    prepare_first_cropped_pruned_adaptive,
-};
+pub use crop::{Crop, margin_crop, margin_crop_adaptive, prepare_first_cropped};
 pub use gutter::{
     GutterSplitConfig, PlannedTile, ZoneKind, crop_tiles, expected_min_non_ws_chars, plan_gutter_tiles,
     plan_gutter_zones, should_tile_multicol_page,

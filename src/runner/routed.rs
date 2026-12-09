@@ -9,7 +9,7 @@ use crate::{
     config::GenerationOptions,
     preprocess::{
         BlankPatchPrune, Crop, PATCH_SIZE, PreparedImage, aligned_dimensions, decode_file, first_resize_rgb,
-        margin_crop_adaptive, prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive,
+        margin_crop, margin_crop_adaptive, prepare_first_cropped,
     },
     router::{self, Route, RoutePolicy, RoutedAttempt},
     tokenizer::OcrTokenizer,
@@ -123,15 +123,17 @@ pub(super) fn has_broken_structure(text: &str) -> bool {
         .any(|&(open, close)| text.contains(open) && text.matches(open).count() > text.matches(close).count())
 }
 
-/// Prepare `first` with bezel-aware adaptive cropping whenever `options` runs
-/// under [`RoutePolicy::Adaptive`] or [`BlankPatchPrune::ScanSafe`], falling
-/// back to standard [`prepare_first_cropped_pruned`] otherwise.
+/// Prepare `first` with bezel-aware margin cropping under
+/// [`RoutePolicy::Adaptive`] or [`BlankPatchPrune::ScanSafe`].
 pub(super) fn prepare_first_for_options(first: &RgbImage, options: &GenerationOptions) -> Result<PreparedImage> {
-    if options.route_policy == RoutePolicy::Adaptive || options.prune_patches == Some(BlankPatchPrune::ScanSafe) {
-        prepare_first_cropped_pruned_adaptive(first, options.crop_margins, options.prune_patches)
-    } else {
-        prepare_first_cropped_pruned(first, options.crop_margins, options.prune_patches)
-    }
+    let crop = options.crop_margins.and_then(|pad| {
+        if options.route_policy == RoutePolicy::Adaptive || options.prune_patches == Some(BlankPatchPrune::ScanSafe) {
+            margin_crop_adaptive(first, pad)
+        } else {
+            margin_crop(first, pad)
+        }
+    });
+    prepare_first_cropped(first, crop, options.prune_patches)
 }
 
 /// Count non-whitespace Unicode scalar values in `text`.
@@ -356,7 +358,17 @@ impl Runner {
         });
         let mut scoped = PrefixedTrace::new(trace, "rerun");
         let rerun_options = safety_net_rerun_options(options);
-        let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
+        let mut rerun = self
+            .recognize_first_with_crop(
+                capped,
+                None,
+                0.,
+                &rerun_options,
+                RoutedStop::Off,
+                &mut scoped,
+                Instant::now(),
+            )?
+            .0;
         rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
         rerun.timings.total_ms += routed.timings.total_ms;
         match gutter_capped {
@@ -387,7 +399,18 @@ impl Runner {
         };
         while let Some((image, tile_options)) = pass.next_tile() {
             let mut scoped = PrefixedTrace::new(trace, "tile");
-            pass.push(self.recognize_first(image, 0.0, &tile_options, &mut scoped, Instant::now())?);
+            pass.push(
+                self.recognize_first_with_crop(
+                    image,
+                    None,
+                    0.0,
+                    &tile_options,
+                    RoutedStop::Off,
+                    &mut scoped,
+                    Instant::now(),
+                )?
+                .0,
+            );
         }
         route.gutter_rescued = pass.merge(&mut base, &self.tokenizer)?;
         Ok(base)

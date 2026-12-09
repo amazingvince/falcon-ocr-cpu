@@ -25,41 +25,14 @@ pub struct Crop {
     pub first_height: u32,
 }
 
-/// [`super::prepare_first`] of the page cut to its [`margin_crop`] with `pad`
-/// pixels of padding when `crop_margins` is `Some(pad)` and the page has a crop
-/// worth taking; the crop is reported in `PreparedImage::crop`. Text keeps its
-/// size in first-resize pixels and only the image token count drops, but the
-/// model input changes, so the runner does this only on request. `None`, or a
-/// page that stays whole, gives exactly `prepare_first(first)`.
-pub fn prepare_first_cropped(first: &RgbImage, crop_margins: Option<u32>) -> Result<PreparedImage> {
-    prepare_first_cropped_pruned(first, crop_margins, None)
-}
-
-/// [`prepare_first_cropped`] with optional blank-patch pruning
-/// ([`BlankPatchPrune`]), preserving exact original 2D spatial RoPE positions.
-pub fn prepare_first_cropped_pruned(
+/// Prepare the first-resized page with the chosen margin crop and optional
+/// blank-patch pruning, preserving original 2D spatial RoPE positions.
+pub fn prepare_first_cropped(
     first: &RgbImage,
-    crop_margins: Option<u32>,
+    crop: Option<Crop>,
     prune_patches: Option<BlankPatchPrune>,
 ) -> Result<PreparedImage> {
-    let Some(crop) = crop_margins.and_then(|pad| margin_crop(first, pad)) else {
-        return prepare_resized_rgb_pruned(first, prune_patches);
-    };
-    let cropped = image::imageops::crop_imm(first, crop.x, crop.y, crop.width, crop.height).to_image();
-    Ok(PreparedImage {
-        crop: Some(crop),
-        ..prepare_resized_rgb_pruned(&cropped, prune_patches)?
-    })
-}
-
-/// [`prepare_first_cropped_pruned`] using [`margin_crop_adaptive`] so outer
-/// dark scanner bezels or photocopy frames are peeled before margin cropping.
-pub fn prepare_first_cropped_pruned_adaptive(
-    first: &RgbImage,
-    crop_margins: Option<u32>,
-    prune_patches: Option<BlankPatchPrune>,
-) -> Result<PreparedImage> {
-    let Some(crop) = crop_margins.and_then(|pad| margin_crop_adaptive(first, pad)) else {
+    let Some(crop) = crop else {
         return prepare_resized_rgb_pruned(first, prune_patches);
     };
     let cropped = image::imageops::crop_imm(first, crop.x, crop.y, crop.width, crop.height).to_image();
@@ -533,15 +506,15 @@ mod tests {
         let first = page(800, 1000, (150, 200, 650, 700));
         let whole = prepare_first(&first).unwrap();
         // Off (the default): bitwise the uncropped input, and no crop reported.
-        let off = prepare_first_cropped(&first, None).unwrap();
+        let off = prepare_first_cropped(&first, None, None).unwrap();
         assert_eq!((bits(&off), off.crop), (bits(&whole), None));
         // On, for a page that stays whole: the same.
         let full = page(800, 1000, (10, 10, 790, 990));
-        let kept = prepare_first_cropped(&full, Some(24)).unwrap();
+        let kept = prepare_first_cropped(&full, margin_crop(&full, 24), None).unwrap();
         assert_eq!((bits(&kept), kept.crop), (bits(&prepare_first(&full).unwrap()), None));
         // A crop is the unchanged second resize and packing of the cut page:
         // 34 x 34 patches instead of 50 x 62.
-        let cropped = prepare_first_cropped(&first, Some(24)).unwrap();
+        let cropped = prepare_first_cropped(&first, margin_crop(&first, 24), None).unwrap();
         assert_eq!(cropped.crop, crop(126, 176, 548, 548, 800, 1000));
         let cut = image::imageops::crop_imm(&first, 126, 176, 548, 548).to_image();
         assert_eq!(bits(&cropped), bits(&prepare_first(&cut).unwrap()));
@@ -565,10 +538,10 @@ mod tests {
                 }
             }
         }
-        let prepared = prepare_first_cropped_pruned(&img, Some(24), Some(BlankPatchPrune::ScanSafe)).unwrap();
+        let prepared = prepare_first_cropped(&img, margin_crop(&img, 24), Some(BlankPatchPrune::ScanSafe)).unwrap();
         assert!(prepared.crop.is_some());
         assert!(prepared.pruned_patches.is_some());
-        let unpruned = prepare_first_cropped_pruned(&img, None, Some(BlankPatchPrune::ScanSafe)).unwrap();
+        let unpruned = prepare_first_cropped(&img, None, Some(BlankPatchPrune::ScanSafe)).unwrap();
         assert!(unpruned.pruned_patches.unwrap() > 0);
     }
 
@@ -602,7 +575,8 @@ mod tests {
         }
         assert_eq!(margin_crop_adaptive(&wide_tb, 120), crop(12, 100, 776, 800, 800, 1000));
 
-        let prepared = prepare_first_cropped_pruned_adaptive(&img, Some(24), Some(BlankPatchPrune::ScanSafe)).unwrap();
+        let prepared =
+            prepare_first_cropped(&img, margin_crop_adaptive(&img, 24), Some(BlankPatchPrune::ScanSafe)).unwrap();
         assert_eq!(prepared.crop, crop(68, 68, 664, 864, 800, 1000));
     }
 

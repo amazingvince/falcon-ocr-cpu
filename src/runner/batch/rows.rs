@@ -18,7 +18,7 @@ use super::{
 use crate::{
     config::{GenerationOptions, HeadMode},
     model::{BatchWorkspace, Session},
-    preprocess::{Crop, prepare_first_cropped_pruned},
+    preprocess::{Crop, margin_crop, prepare_first_cropped},
     router::{RoutePolicy, RoutedAttempt},
     trace::{NoTrace, Trace},
 };
@@ -392,7 +392,8 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     ) -> Result<bool> {
         self.team = None;
         let start = Instant::now();
-        let prepared = prepare_first_cropped_pruned(image, options.crop_margins, options.prune_patches)?;
+        let crop = options.crop_margins.and_then(|pad| margin_crop(image, pad));
+        let prepared = prepare_first_cropped(image, crop, options.prune_patches)?;
         validate_prepared_bounds(&prepared, options)?;
         let tokens = self.runner.tokenizer.prompt(prepared.positions_hw.len())?;
         let input = BatchInput {

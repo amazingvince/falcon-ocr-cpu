@@ -523,7 +523,8 @@ impl Runner {
             let first = source.first_resize(options.min_dimension, options.max_dimension)?;
             // Free the decoded page before generation; only its first resize is needed.
             drop(source);
-            self.recognize_first(first, decode_ms, options, trace, start)?
+            self.recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
+                .0
         };
         self.record_document_page(&result, trace);
         Ok(result)
@@ -549,7 +550,9 @@ impl Runner {
         let (prepared, _) = prepare_file_timed(path.as_ref(), options.min_dimension, options.max_dimension)?;
         validate_prepared_bounds(&prepared, options)?;
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
-        self.run_prepared_scoped(prepared, tokens, options, 0.0, trace, teacher)
+        Ok(self
+            .run_attempt(prepared, tokens, options, 0.0, RoutedStop::Off, trace, teacher)?
+            .0)
     }
     /// Recognize a decoded RGB image, reporting zero file-decode time.
     /// Returns option-validation, preprocessing or inference failures.
@@ -571,31 +574,15 @@ impl Runner {
             self.recognize_routed(&first_at, 0., options, trace, start)?
         } else {
             let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
-            self.recognize_first(first, 0., options, trace, start)?
+            self.recognize_first_with_crop(first, None, 0., options, RoutedStop::Off, trace, start)?
+                .0
         };
         self.record_document_page(&result, trace);
         Ok(result)
     }
 
-    /// Prepare (with the margin crop `options` asks for) and run a
-    /// first-resized page, which is freed before generation; timings count
-    /// from `start`, which `decode_ms` of file decoding preceded.
-    pub(super) fn recognize_first(
-        &self,
-        first: RgbImage,
-        decode_ms: f64,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-        start: Instant,
-    ) -> Result<OcrResult> {
-        Ok(self
-            .recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
-            .0)
-    }
-
-    /// [`Self::recognize_first`] with an optional pre-applied crop (`pre_crop`),
-    /// avoiding double-cropping when crop-first adaptive routing already cut
-    /// the margins at `router::CAP`.
+    /// Prepare and recognize a first-resized page. `pre_crop` records a crop
+    /// that adaptive routing already applied to avoid cropping it twice.
     #[allow(clippy::too_many_arguments)]
     fn recognize_first_with_crop(
         &self,
@@ -625,21 +612,6 @@ impl Runner {
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
         Ok((result, margin64))
-    }
-
-    /// Prefill and decode `prepared` on `self.pool` without early routed loop stopping.
-    fn run_prepared_scoped(
-        &self,
-        prepared: PreparedImage,
-        tokens: Vec<u32>,
-        options: &GenerationOptions,
-        prep_ms: f64,
-        trace: &mut dyn Trace,
-        teacher: &[u32],
-    ) -> Result<OcrResult> {
-        Ok(self
-            .run_attempt(prepared, tokens, options, prep_ms, RoutedStop::Off, trace, teacher)?
-            .0)
     }
 
     /// Prefill and decode `prepared` on `self.pool` with an explicit
@@ -994,7 +966,9 @@ impl Runner {
             max_new_tokens,
             ..Default::default()
         };
-        self.run_prepared_scoped(prepared, tokens, &options, 0., trace, &teacher_tokens)
+        Ok(self
+            .run_attempt(prepared, tokens, &options, 0., RoutedStop::Off, trace, &teacher_tokens)?
+            .0)
     }
 }
 
