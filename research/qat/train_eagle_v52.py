@@ -34,7 +34,7 @@ sys.path.insert(0, str(ROOT / "research" / "draft-head" / "train"))
 sys.path.insert(0, str(ROOT))
 
 import research.qat.train_eagle_v5 as ev5  # noqa: E402
-from research.qat.eagle_head import EagleLabHead, load_backbone_weights  # noqa: E402
+from research.qat.eagle_head import EagleLabHead, export_draft_safetensors, load_backbone_weights  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
@@ -363,8 +363,8 @@ def main():
     m0, best_sel = ev5.evaluate_training_step(
         draft, val_cache, long_val_cache, args.steps, device, args.run, 0, blend_tail=True,
     )
-    ev5.export_v5_safetensors(draft, args.run / "best-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0))
-    ev5.export_v5_safetensors(draft, args.run / "last-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0))
+    export_draft_safetensors(draft, args.run / "best-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0), pack_w4=True)
+    export_draft_safetensors(draft, args.run / "last-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0), pack_w4=True)
 
     qat = ev5.EagleDraftQAT(draft)
     trainable = [p for p in draft.parameters() if p.requires_grad]

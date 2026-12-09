@@ -9,9 +9,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors import safe_open
+from safetensors.torch import save_file
+
+from research.qat import pack_draft_head
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "draft-head" / "train"))
-from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, q8_prefix_row, rope  # noqa: E402
+from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, LAYERS, DraftHead, q8_prefix_row, rope  # noqa: E402
 
 
 def pool_visual_tokens_exact(img_feats: torch.Tensor, max_tokens: int) -> torch.Tensor:
@@ -245,3 +248,81 @@ def load_eagle_head(init_path, student, feature_layers, num_layers, vis_mode, vi
     ).to(output.device)
     draft.warm_start_from_v1(state, target_layers=student.model.layers, source_layers=source_layers)
     return draft
+
+
+def export_draft_safetensors(
+    draft: DraftHead | EagleLabHead,
+    out_path: pathlib.Path,
+    extra_meta: dict[str, str],
+    *,
+    pack_w4: bool,
+    lab_metadata: bool = False,
+):
+    stacked = isinstance(draft, EagleLabHead)
+    layers = draft.feature_layers if stacked else LAYERS
+    is_v1 = not stacked or (draft.num_layers == 1 and layers == LAYERS and draft.vis_mode == "none")
+    state = {
+        name: tensor.detach().cpu().to(torch.int32 if name == "vocab_ids" else torch.float32).contiguous()
+        for name, tensor in draft.state_dict().items()
+        if name != "embedding.weight"
+    }
+    if is_v1:
+        if stacked:
+            for name in ("qkv", "o", "w13", "w2"):
+                state[f"{name}.weight"] = state.pop(f"blocks.0.{name}.weight")
+        else:
+            names = ("fc", "qkv", "o", "w13", "w2", "norm")
+            tensors = {f"{name}.weight": state[f"{name}.weight"] for name in names}
+            tensors["vocab_ids"] = state["vocab_ids"]
+            if "head.0.weight" in state:
+                tensors["head_down.weight"] = state["head.0.weight"]
+                tensors["head_up.weight"] = state["head.1.weight"]
+            else:
+                tensors["head.weight"] = state["head.weight"]
+            state = tensors
+
+    meta = {
+        "format": "falcon-ocr-draft-head-v1" if is_v1 else "falcon-ocr-draft-head-v2",
+        "layers": ",".join(map(str, layers)),
+        "dim": str(DIM),
+        "heads": str(HEADS),
+        "kv_heads": str(KV_HEADS),
+        "head_dim": str(HEAD_DIM),
+        "ffn": str(FFN),
+        "rope_theta": "10000",
+        "norm_eps": "1e-5",
+        "draft_vocab": str(len(state["vocab_ids"])),
+        "image": "false",
+    }
+    if stacked:
+        w4_bytes_est = sum(
+            (t.numel() * 0.5625) if (k.endswith(".weight") and t.ndim == 2 and t.shape[1] % 32 == 0) else (t.numel() * 4)
+            for k, t in state.items()
+        )
+        meta.update({
+            "num_layers": str(draft.num_layers),
+            "vis_mode": draft.vis_mode,
+            "vis_tokens": str(draft.vis_tokens),
+            "image": "false" if draft.vis_mode == "none" else "pooled",
+            "trainable_params": str(sum(t.numel() for k, t in state.items() if k != "vocab_ids")),
+            "est_w4_mb": f"{w4_bytes_est / (1024 * 1024):.2f}",
+        })
+        if not lab_metadata:
+            meta["draft_window"] = str(draft.draft_window)
+        if lab_metadata or not is_v1:
+            meta["n_feat_layers"] = str(len(layers))
+        sink_tokens = int(getattr(draft, "draft_sink_tokens", 0))
+        if sink_tokens > 0:
+            meta["draft_sink_tokens"] = str(sink_tokens)
+    else:
+        meta["acceptance_metric"] = "verified_teacher_forced_prefix_full_vocab_w4_draft_q8_kv"
+    meta.update(extra_meta)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".partial")
+    save_file(state, str(tmp), metadata=meta)
+    tmp.replace(out_path)
+
+    if pack_w4 and stacked and draft.num_layers == 1 and draft.vis_mode == "none":
+        w4_path = out_path.with_name(f"{out_path.stem}-w4{out_path.suffix}")
+        pack_draft_head.pack(out_path, w4_path)

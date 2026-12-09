@@ -11,7 +11,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 
 from research.qat import train_qat as tq, train_qat_v2 as v2, train_qat_v3_sparse as sp, train_draft_qat as draft
-from research.qat import trim_draft_vocab
+from research.qat import eagle_head, trim_draft_vocab
 from research.qat.crop_views import paired_split, margin_box
 from research.qat import paired_run
 from research.qat.pack_draft_head import pack
@@ -140,7 +140,7 @@ class QatRegressions(unittest.TestCase):
             for factored in (False, True):
                 if factored:
                     model.head = nn.Sequential(nn.Linear(draft.DIM, 64, bias=False), nn.Linear(64, 3, bias=False))
-                draft.export_safetensors(model, path, {})
+                eagle_head.export_draft_safetensors(model, path, {}, pack_w4=False)
                 state = load_file(str(path))
                 packed = Path(tmp) / "draft-w4.safetensors"
                 pack(path, packed)

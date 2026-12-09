@@ -425,7 +425,7 @@ class V51LongCtxTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "draft.safetensors"
             dst = pathlib.Path(tmp) / "draft-w4.safetensors"
-            draft.export_safetensors(model, src, {"draft_window": "1024"})
+            eagle_head.export_draft_safetensors(model, src, {"draft_window": "1024"}, pack_w4=False)
             pack_draft_head.pack(src, dst)
             with safe_open(str(dst), framework="pt") as f:
                 self.assertEqual(f.metadata().get("draft_window"), "1024")
@@ -464,7 +464,7 @@ class V51LongCtxTests(unittest.TestCase):
                     head = ev52.EagleV52Head(ids, embed, embed, norm, draft_window=window)
                     self.assertEqual(head.draft_sink_tokens, sinks)
                     path = pathlib.Path(tmp) / f"window-{window}.safetensors"
-                    ev5.export_v5_safetensors(head, path, {})
+                    eagle_head.export_draft_safetensors(head, path, {}, pack_w4=True)
                     packed = path.with_name(f"{path.stem}-w4.safetensors")
                     with safe_open(str(packed), framework="pt") as f:
                         self.assertEqual(int(f.metadata()["draft_window"]), window)
@@ -494,6 +494,18 @@ class V51LongCtxTests(unittest.TestCase):
                     load()
                     for name in names:
                         torch.testing.assert_close(getattr(block, name).weight, state[f"{prefix}{name}.weight"])
+
+    def test_eagle_lab_export_preserves_legacy_metadata(self):
+        embed = torch.randn(4, eagle_head.DIM)
+        ids = torch.tensor([0, 2])
+        head = eagle_head.EagleLabHead(ids, embed, embed, torch.ones(eagle_head.DIM))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "lab.safetensors"
+            eagle_head.export_draft_safetensors(head, path, {}, pack_w4=False, lab_metadata=True)
+            with safe_open(str(path), framework="pt") as f:
+                self.assertEqual(f.metadata()["n_feat_layers"], "3")
+                self.assertNotIn("draft_window", f.metadata())
+            self.assertFalse(path.with_name("lab-w4.safetensors").exists())
 
     def test_eagle_sparse_features_follow_requested_layer_order(self):
         weights = SimpleNamespace(weight=torch.eye(2))
@@ -539,7 +551,7 @@ class V51LongCtxTests(unittest.TestCase):
             tmp_p = pathlib.Path(tmp)
 
             # 1. 3-layer v2 head (`feature_layers=(0, 10, 21)`, `draft_sink_tokens=4`):
-            #    export_v5_safetensors stamps `n_feat_layers="3"` & `draft_sink_tokens="4"`,
+            #    The exporter stamps `n_feat_layers="3"` & `draft_sink_tokens="4"`,
             #    and pack_draft_head preserves `falcon-ocr-draft-head-w4g32-v2`.
             head_v2_3l = ev52.EagleV52Head(
                 ids,
@@ -553,7 +565,7 @@ class V51LongCtxTests(unittest.TestCase):
                 draft_sink_tokens=4,
             )
             fp32_3l = tmp_p / "v2-3l.safetensors"
-            ev5.export_v5_safetensors(head_v2_3l, fp32_3l, {})
+            eagle_head.export_draft_safetensors(head_v2_3l, fp32_3l, {}, pack_w4=True)
             with safe_open(str(fp32_3l), framework="pt") as f:
                 meta_fp32 = f.metadata()
                 self.assertEqual(meta_fp32.get("format"), "falcon-ocr-draft-head-v2")
@@ -583,7 +595,7 @@ class V51LongCtxTests(unittest.TestCase):
                 draft_window=0,
             )
             fp32_4l = tmp_p / "v2-4l.safetensors"
-            ev5.export_v5_safetensors(head_v2_4l, fp32_4l, {})
+            eagle_head.export_draft_safetensors(head_v2_4l, fp32_4l, {}, pack_w4=True)
             with safe_open(str(fp32_4l), framework="pt") as f:
                 self.assertEqual(f.metadata().get("n_feat_layers"), "4")
                 self.assertNotIn("draft_sink_tokens", f.metadata())

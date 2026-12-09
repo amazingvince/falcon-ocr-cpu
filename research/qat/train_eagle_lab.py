@@ -33,7 +33,6 @@ import time
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from safetensors.torch import save_file
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -43,14 +42,10 @@ sys.path.insert(0, str(ROOT))
 
 import research.qat.train_qat as tq  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
-from research.qat.eagle_head import EagleLabHead, load_eagle_head  # noqa: E402
+from research.qat.eagle_head import export_draft_safetensors, load_eagle_head  # noqa: E402
 from research.qat.train_eagle_v5 import extract_student_features_sparse, load_frozen_student_overlay  # noqa: E402
-from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS  # noqa: E402
 
 import research.qat.train_eagle_v5 as ev5  # noqa: E402
-
-FORMAT_V1 = "falcon-ocr-draft-head-v1"
-FORMAT_V2 = "falcon-ocr-draft-head-v2"
 
 
 class MultiViewDraftDataset(ev5.DraftDataset):
@@ -75,60 +70,6 @@ class MultiViewDraftDataset(ev5.DraftDataset):
             return None
         prune_mode = "safe" if view == "1280-crop-safe" else ("aggr" if view == "1280-crop-aggr" else None)
         return batch, prune_mode
-
-
-def export_lab_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_meta: dict[str, str]):
-    """Export FP32 safetensors. Uses exact `v1` tensor schema when compatible (`1L, 3feat, none`)."""
-    is_v1 = (draft.num_layers == 1) and (draft.feature_layers == (2, 11, 19)) and (draft.vis_mode == "none")
-    state = {k: v.detach().cpu() for k, v in draft.state_dict().items() if k != "embedding.weight"}
-    tensors: dict[str, torch.Tensor] = {}
-    if is_v1:
-        tensors["fc.weight"] = state["fc.weight"].float().contiguous()
-        tensors["qkv.weight"] = state["blocks.0.qkv.weight"].float().contiguous()
-        tensors["o.weight"] = state["blocks.0.o.weight"].float().contiguous()
-        tensors["w13.weight"] = state["blocks.0.w13.weight"].float().contiguous()
-        tensors["w2.weight"] = state["blocks.0.w2.weight"].float().contiguous()
-        tensors["norm.weight"] = state["norm.weight"].float().contiguous()
-        tensors["head.weight"] = state["head.weight"].float().contiguous()
-        tensors["vocab_ids"] = state["vocab_ids"].to(torch.int32).contiguous()
-        fmt = FORMAT_V1
-    else:
-        for k, v in state.items():
-            if k == "vocab_ids":
-                tensors[k] = v.to(torch.int32).contiguous()
-            else:
-                tensors[k] = v.float().contiguous()
-        fmt = FORMAT_V2
-
-    n_params = sum(t.numel() for k, t in tensors.items() if k != "vocab_ids")
-    w4_bytes_est = sum(
-        (t.numel() * 0.5625) if (k.endswith(".weight") and t.ndim == 2 and t.shape[1] % 32 == 0) else (t.numel() * 4)
-        for k, t in tensors.items()
-    )
-    meta = {
-        "format": fmt,
-        "layers": ",".join(map(str, draft.feature_layers)),
-        "n_feat_layers": str(len(draft.feature_layers)),
-        "num_layers": str(draft.num_layers),
-        "vis_mode": draft.vis_mode,
-        "vis_tokens": str(draft.vis_tokens),
-        "dim": str(DIM),
-        "heads": str(HEADS),
-        "kv_heads": str(KV_HEADS),
-        "head_dim": str(HEAD_DIM),
-        "ffn": str(FFN),
-        "rope_theta": "10000",
-        "norm_eps": "1e-5",
-        "draft_vocab": str(len(state["vocab_ids"])),
-        "image": "false" if draft.vis_mode == "none" else "pooled",
-        "trainable_params": str(n_params),
-        "est_w4_mb": f"{w4_bytes_est / (1024 * 1024):.2f}",
-        **extra_meta,
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".partial")
-    save_file(tensors, str(tmp), metadata=meta)
-    tmp.replace(out_path)
 
 
 def main():
@@ -245,7 +186,7 @@ def main():
         return
 
     best_sel = m0["verified_045"]
-    export_lab_safetensors(draft, args.run / "best-draft-head.safetensors", {**meta_base, "step": "0", "verified_045": f"{best_sel:.4f}"})
+    export_draft_safetensors(draft, args.run / "best-draft-head.safetensors", {**meta_base, "step": "0", "verified_045": f"{best_sel:.4f}"}, pack_w4=False, lab_metadata=True)
 
     qat = ev5.EagleDraftQAT(draft)
     new_params, base_params = [], []
@@ -361,13 +302,15 @@ def main():
                 )
                 with (args.run / "metrics.jsonl").open("a", encoding="utf8") as f:
                     f.write(json.dumps({"step": step, **m}) + "\n")
-                export_lab_safetensors(draft, args.run / "last-draft-head.safetensors", {**meta_base, "step": str(step), "verified_045": f"{sel:.4f}"})
+                export_draft_safetensors(draft, args.run / "last-draft-head.safetensors", {**meta_base, "step": str(step), "verified_045": f"{sel:.4f}"}, pack_w4=False, lab_metadata=True)
                 if sel > best_sel:
                     best_sel = sel
-                    export_lab_safetensors(
+                    export_draft_safetensors(
                         draft,
                         args.run / "best-draft-head.safetensors",
                         {**meta_base, "step": str(step), "verified_045": f"{sel:.4f}", "mean_accept": f"{m['mean_accept']:.4f}"},
+                        pack_w4=False,
+                        lab_metadata=True,
                     )
                     print(f"[step {step:4d}] -> saved NEW BEST ({best_sel:.4f})", flush=True)
 

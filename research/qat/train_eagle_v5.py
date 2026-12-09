@@ -34,7 +34,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from transformers import AutoTokenizer
 
@@ -42,7 +42,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "research" / "draft-head" / "train"))
 sys.path.insert(0, str(ROOT))
 
-import research.qat.pack_draft_head as pack_draft_head  # noqa: E402
 import research.qat.train_draft_qat as tdq  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
@@ -51,11 +50,8 @@ import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
 import research.qat.train_qat_v51_longctx as v51  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
-from research.qat.eagle_head import EagleLabHead, load_eagle_head  # noqa: E402
-from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, gated_speedups, q8_prefix_row  # noqa: E402
-
-FORMAT_V1 = "falcon-ocr-draft-head-v1"
-FORMAT_V2 = "falcon-ocr-draft-head-v2"
+from research.qat.eagle_head import EagleLabHead, export_draft_safetensors, load_eagle_head  # noqa: E402
+from eagle3 import gated_speedups, q8_prefix_row  # noqa: E402
 
 V5_DRAFT_VIEWS = tuple(v4.V4_NAMES)
 V5_DRAFT_PROBS = (0.18, 0.10, 0.20, 0.12, 0.22, 0.10, 0.08)
@@ -669,69 +665,6 @@ def evaluate_eagle(
     return out
 
 
-def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_meta: dict[str, str]):
-    """Export FP32 safetensors (`v1` or `v2` schema) and prepack W4G32-Asym when `1L, vis_mode=none`."""
-    is_v1 = (draft.num_layers == 1) and (draft.feature_layers == (2, 11, 19)) and (draft.vis_mode == "none")
-    state = {k: v.detach().cpu() for k, v in draft.state_dict().items() if k != "embedding.weight"}
-    tensors: dict[str, torch.Tensor] = {}
-    if is_v1:
-        tensors["fc.weight"] = state["fc.weight"].float().contiguous()
-        tensors["qkv.weight"] = state["blocks.0.qkv.weight"].float().contiguous()
-        tensors["o.weight"] = state["blocks.0.o.weight"].float().contiguous()
-        tensors["w13.weight"] = state["blocks.0.w13.weight"].float().contiguous()
-        tensors["w2.weight"] = state["blocks.0.w2.weight"].float().contiguous()
-        tensors["norm.weight"] = state["norm.weight"].float().contiguous()
-        tensors["head.weight"] = state["head.weight"].float().contiguous()
-        tensors["vocab_ids"] = state["vocab_ids"].to(torch.int32).contiguous()
-        fmt = FORMAT_V1
-    else:
-        for k, v in state.items():
-            if k == "vocab_ids":
-                tensors[k] = v.to(torch.int32).contiguous()
-            else:
-                tensors[k] = v.float().contiguous()
-        fmt = FORMAT_V2
-
-    n_params = sum(t.numel() for k, t in tensors.items() if k != "vocab_ids")
-    w4_bytes_est = sum(
-        (t.numel() * 0.5625) if (k.endswith(".weight") and t.ndim == 2 and t.shape[1] % 32 == 0) else (t.numel() * 4)
-        for k, t in tensors.items()
-    )
-    meta = {
-        "format": fmt,
-        "layers": ",".join(map(str, draft.feature_layers)),
-        "num_layers": str(draft.num_layers),
-        "vis_mode": draft.vis_mode,
-        "vis_tokens": str(draft.vis_tokens),
-        "dim": str(DIM),
-        "heads": str(HEADS),
-        "kv_heads": str(KV_HEADS),
-        "head_dim": str(HEAD_DIM),
-        "ffn": str(FFN),
-        "rope_theta": "10000",
-        "norm_eps": "1e-5",
-        "draft_vocab": str(len(state["vocab_ids"])),
-        "draft_window": str(draft.draft_window),
-        "image": "false" if draft.vis_mode == "none" else "pooled",
-        "trainable_params": str(n_params),
-        "est_w4_mb": f"{w4_bytes_est / (1024 * 1024):.2f}",
-    }
-    if not is_v1:
-        meta["n_feat_layers"] = str(len(draft.feature_layers))
-    sink_tokens = int(getattr(draft, "draft_sink_tokens", 0))
-    if sink_tokens > 0:
-        meta["draft_sink_tokens"] = str(sink_tokens)
-    meta.update(extra_meta)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(".partial")
-    save_file(tensors, str(tmp), metadata=meta)
-    tmp.replace(out_path)
-
-    if draft.num_layers == 1 and draft.vis_mode == "none":
-        w4_path = out_path.with_name(f"{out_path.stem}-w4{out_path.suffix}")
-        pack_draft_head.pack(out_path, w4_path)
-
-
 def build_validation_caches(
     val_base,
     long_val_records,
@@ -840,9 +773,9 @@ def evaluate_and_save(draft, val_cache, long_val_cache, steps, device, run, step
         blend_tail=blend_tail, best_so_far=best_sel,
     )
     metadata = step_metadata(meta_base, step, metrics)
-    export_v5_safetensors(draft, run / "last-draft-head.safetensors", metadata)
+    export_draft_safetensors(draft, run / "last-draft-head.safetensors", metadata, pack_w4=True)
     if selection > best_sel:
-        export_v5_safetensors(draft, run / "best-draft-head.safetensors", metadata)
+        export_draft_safetensors(draft, run / "best-draft-head.safetensors", metadata, pack_w4=True)
         print(f"[step {step:4d}] -> saved NEW BEST ({selection:.4f})", flush=True)
         return selection
     return best_sel
@@ -1004,10 +937,11 @@ def main():
         (args.run / "summary.json").write_text(json.dumps(m0, indent=2), encoding="utf8")
         return
 
-    export_v5_safetensors(
+    export_draft_safetensors(
         draft,
         args.run / "best-draft-head.safetensors",
         step_metadata(meta_base, 0, m0),
+        pack_w4=True,
     )
 
     qat = EagleDraftQAT(draft)
