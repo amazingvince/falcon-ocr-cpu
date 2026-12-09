@@ -104,18 +104,13 @@ def _strip_has_reverse_video_text(luma_arr, x0, y0, x1, y1, core_bg):
     if x1 <= x0 or y1 <= y0:
         return False
     sub = luma_arr[y0:y1, x0:x1]
-    area = int(sub.size)
     bright_thresh = max(0, int(core_bg) - 25)
-    bright_pixels = int(np.count_nonzero(sub >= bright_thresh))
-    if bright_pixels * 1000 < area * 15:
-        return False
-    if sub.shape[1] >= 2:
-        row_diffs = np.abs(sub[:, 1:].astype(np.int16) - sub[:, :-1].astype(np.int16)) >= 70
-        if int(np.count_nonzero(row_diffs.sum(axis=1) >= 6)) >= 3:
-            return True
-    if sub.shape[0] >= 2:
-        col_diffs = np.abs(sub[1:, :].astype(np.int16) - sub[:-1, :].astype(np.int16)) >= 70
-        if int(np.count_nonzero(col_diffs.sum(axis=0) >= 6)) >= 3:
+    # Measure brightness on the same lines as the strokes. A short title
+    # can occupy only a small fraction of a tall black banner.
+    for lines in (sub, sub.T):
+        bright = (lines >= bright_thresh).sum(axis=1)
+        edges = (np.abs(np.diff(lines.astype(np.int16), axis=1)) >= 70).sum(axis=1)
+        if np.count_nonzero((bright * 1000 >= lines.shape[1] * 15) & (edges >= 6)) >= 3:
             return True
     return False
 
