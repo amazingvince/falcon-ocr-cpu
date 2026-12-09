@@ -43,6 +43,7 @@ class TestV52CpuAgnostic(unittest.TestCase):
                 )
 
             def decode(cmd, check):
+                self.assertNotIn("--resume", cmd)
                 out = pathlib.Path(cmd[cmd.index("--output") + 1])
                 for tier in tiers.glob("*.jsonl"):
                     self.assertEqual([json.loads(line) for line in tier.read_text().splitlines()], [other])

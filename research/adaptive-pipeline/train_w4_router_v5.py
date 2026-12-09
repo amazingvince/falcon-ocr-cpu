@@ -891,6 +891,8 @@ def step_b_rust_sweep(
                     win_exe = str(binary).lower().endswith(".exe")
                     cli_group_paths = [to_cli_arg(gp, win_exe) for gp in group_paths]
                     list_file.write_text("\n".join(cli_group_paths) + "\n", encoding="utf-8")
+                    # Only the sweep can validate the image and model signatures.
+                    # CLI resume could reuse a held page from an older sweep.
                     cmd = [
                         str(binary),
                         "--model", to_cli_arg(model_dir, win_exe),
@@ -903,7 +905,6 @@ def step_b_rust_sweep(
                         "--min-dimension", str(min_dim),
                         "--max-dimension", str(eff_dim),
                         "--output", to_cli_arg(out_jsonl, win_exe),
-                        "--resume",
                         "--keep-going",
                         "--progress",
                     ]
