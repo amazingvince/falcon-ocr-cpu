@@ -382,57 +382,7 @@ impl Model {
                 packed.is_none(),
                 "phase-packed FP32 weights cannot override BF16 weights"
             );
-            assert_eq!(input.len(), rows * input_dim, "linear input shape");
-            assert_eq!(output.len(), rows * output_dim, "linear output shape");
-            let w16 = self.w16(w);
-            assert_eq!(w16.len(), output_dim * input_dim, "linear bf16 weight shape");
-            if output.is_empty() {
-                return Ok(());
-            }
-            if input_dim == 0 {
-                output.fill(0.0);
-                return Ok(());
-            }
-            let dot = kernels::dot_kernel(simd.resolved());
-            let eval_chunk = |out_chunk: &mut [f32], ch_start: usize, x: &[f32]| {
-                let mut stack_buf = [0.0_f32; 768];
-                let mut heap_buf = if input_dim > stack_buf.len() {
-                    vec![0.0_f32; input_dim]
-                } else {
-                    Vec::new()
-                };
-                let row_buf = if input_dim > stack_buf.len() {
-                    &mut heap_buf[..input_dim]
-                } else {
-                    &mut stack_buf[..input_dim]
-                };
-                for (offset, dst) in out_chunk.iter_mut().enumerate() {
-                    let ch = ch_start + offset;
-                    let w_row = &w16[ch * input_dim..(ch + 1) * input_dim];
-                    for (d, &u) in row_buf.iter_mut().zip(w_row) {
-                        *d = f32::from_bits((u as u32) << 16);
-                    }
-                    *dst = dot(x, row_buf);
-                }
-            };
-            /// Output rows evaluated per parallel task on BF16 head fallback.
-            const CHUNK: usize = 512;
-            for r in 0..rows {
-                let x = &input[r * input_dim..(r + 1) * input_dim];
-                let out_row = &mut output[r * output_dim..(r + 1) * output_dim];
-                if output_dim >= 4096 {
-                    let shared = crate::team::SharedMut::new(out_row);
-                    crate::team::for_each(output_dim.div_ceil(CHUNK), |c| {
-                        let start = c * CHUNK;
-                        let len = (output_dim - start).min(CHUNK);
-                        // SAFETY: each task `c` writes only its disjoint subslice `[start..start + len)` of `out_row`.
-                        let chunk = unsafe { shared.slice(start, len) };
-                        eval_chunk(chunk, start, x);
-                    });
-                } else {
-                    eval_chunk(out_row, 0, x);
-                }
-            }
+            kernels::linear_bf16(input, rows, input_dim, self.w16(w), output_dim, output, simd);
             Ok(())
         } else {
             decode_linear(input, rows, input_dim, self.w(w), packed, output_dim, output, simd);

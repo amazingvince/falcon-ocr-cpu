@@ -8,6 +8,8 @@
 use rayon::prelude::*;
 
 mod attention;
+mod linear_bf16;
+pub(crate) use linear_bf16::linear_bf16;
 /// Exponential kernels, including a platform-expf-equivalent softmax path.
 pub(crate) mod exp;
 mod panels;
