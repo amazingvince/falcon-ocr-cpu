@@ -163,7 +163,11 @@ def load_excluded_ids(paths: list[pathlib.Path]) -> set[str]:
         text = path.read_text(encoding="utf-8").strip()
         if not text:
             continue
-        rows = json.loads(text) if text.startswith("[") else [json.loads(line) for line in text.splitlines() if line.strip()]
+        if path.suffix.lower() == ".json" or text.startswith("["):
+            payload = json.loads(text)
+            rows = payload.get("pages", [payload]) if isinstance(payload, dict) else payload
+        else:
+            rows = [json.loads(line) for line in text.splitlines() if line.strip()]
         for row in rows:
             if isinstance(row, dict):
                 if "id" in row:
