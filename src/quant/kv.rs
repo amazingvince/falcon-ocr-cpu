@@ -868,7 +868,29 @@ impl SplitPrefix {
             let wide = kernels::wide_rows(simd);
             #[cfg(not(target_arch = "x86_64"))]
             let wide = false;
-            self.attention_pairs_tree(q, rows, masks, last, sinks, output, wide);
+            let base = last - rows;
+            let mut ancestors = [[0_u8; MAX_ROWS]; MAX_ROWS];
+            let mut totals = [0_usize; MAX_ROWS];
+            for (r, &mask) in masks.iter().enumerate() {
+                let (anc, count) = unpack_mask(mask);
+                ancestors[r] = anc;
+                totals[r] = base + count;
+            }
+            self.attention_verification_pairs(
+                rows,
+                |r| totals[r],
+                sinks,
+                output,
+                |g, start, limit, members, local| {
+                    // SAFETY: the vector ISA and wide features were checked above,
+                    // and the query shape and masks were validated before entering.
+                    unsafe {
+                        self.run_tree_chunk(
+                            q, width, g, start, limit, base, members, &totals, &ancestors, wide, local,
+                        );
+                    }
+                },
+            );
             return;
         }
         let base = last - rows;
@@ -1074,29 +1096,20 @@ impl SplitPrefix {
         }
     }
 
-    /// Vector path for speculative tree verification over `rows` nodes (`masks`).
+    /// Group verification rows by chunk plan, run their attention chunks, and
+    /// merge the partials in chunk order.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[allow(clippy::needless_range_loop)]
-    fn attention_pairs_tree(
+    fn attention_verification_pairs(
         &self,
-        q: &[f32],
         rows: usize,
-        masks: &[u8],
-        last: usize,
+        total: impl Fn(usize) -> usize,
         sinks: &[f32],
         output: &mut [f32],
-        wide: bool,
+        run_chunk: impl Fn(usize, usize, usize, &[usize], &mut [Partial]) + Sync,
     ) {
         let width = self.heads * 64;
         let groups = self.kv_heads;
-        let base = last - rows;
-        let mut ancestors = [[0_u8; MAX_ROWS]; MAX_ROWS];
-        let mut totals = [0_usize; MAX_ROWS];
-        for (r, &mask) in masks.iter().enumerate() {
-            let (anc, count) = unpack_mask(mask);
-            ancestors[r] = anc;
-            totals[r] = base + count;
-        }
         let partition = |total: usize| {
             let tiles = total.div_ceil(TILE);
             let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
@@ -1109,12 +1122,12 @@ impl SplitPrefix {
                 if assigned[first] {
                     continue;
                 }
-                let key = partition(totals[first]);
+                let key = partition(total(first));
                 let (chunks, per_chunk) = key;
                 let mut members = [0_usize; MAX_ROWS];
                 let mut n = 0;
                 for r in first..rows {
-                    if !assigned[r] && partition(totals[r]) == key {
+                    if !assigned[r] && partition(total(r)) == key {
                         assigned[r] = true;
                         members[n] = r;
                         n += 1;
@@ -1131,23 +1144,7 @@ impl SplitPrefix {
                     let chunk_start = chunk * per_chunk * TILE;
                     let chunk_limit = (chunk + 1) * per_chunk * TILE;
                     let mut local = [Partial::EMPTY; MAX_ROWS];
-                    // SAFETY: `tree_stored` checked the native/wide vector ISA, query
-                    // shapes, and tree masks before calling `attention_pairs_tree`.
-                    unsafe {
-                        self.run_tree_chunk(
-                            q,
-                            width,
-                            g,
-                            chunk_start,
-                            chunk_limit,
-                            base,
-                            &members[..n],
-                            &totals,
-                            &ancestors,
-                            wide,
-                            &mut local[..n],
-                        );
-                    }
+                    run_chunk(g, chunk_start, chunk_limit, &members[..n], &mut local[..n]);
                     for (i, part) in local[..n].iter().enumerate() {
                         // SAFETY: each `(g, chunk)` task writes its own disjoint slot per row `i`.
                         unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
@@ -1193,7 +1190,21 @@ impl SplitPrefix {
             let wide = kernels::wide_rows(simd);
             #[cfg(not(target_arch = "x86_64"))]
             let wide = false;
-            self.attention_pairs_rows(q, rows, last, sinks, output, wide);
+            let total = |r| last + 1 + r - rows;
+            self.attention_verification_pairs(rows, total, sinks, output, |g, start, limit, members, local| {
+                let spans = self.build_row_spans(q, width, g, start, limit, members, total);
+                // SAFETY: the vector ISA and wide features were checked above.
+                // The spans share `(g, prefix_len, tail_base)` and start together
+                // because every member shares the same chunk partition.
+                unsafe {
+                    self.dispatch(&mut RowsKernel {
+                        spans: &spans[..members.len()],
+                        parts: local,
+                        fast_exp: self.fast_exp,
+                        wide,
+                    });
+                }
+            });
             return;
         }
         for r in 0..rows {
@@ -1205,82 +1216,6 @@ impl SplitPrefix {
                 selected,
             );
         }
-    }
-
-    /// Vector path for linear-chain verification over the last `rows` cached positions.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[allow(clippy::needless_range_loop)]
-    fn attention_pairs_rows(&self, q: &[f32], rows: usize, last: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
-        let width = self.heads * 64;
-        let groups = self.kv_heads;
-        let partition = |total: usize| {
-            let tiles = total.div_ceil(TILE);
-            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
-            (chunks, tiles.div_ceil(chunks))
-        };
-        let total = |r: usize| last + 1 + r - rows;
-        let mut assigned = [false; MAX_ROWS];
-        VERIFY_PARTS.with(|cell| {
-            let mut parts_buf = cell.borrow_mut();
-            for first in 0..rows {
-                if assigned[first] {
-                    continue;
-                }
-                let key = partition(total(first));
-                let (chunks, per_chunk) = key;
-                let mut members = [0_usize; MAX_ROWS];
-                let mut n = 0;
-                for r in first..rows {
-                    if !assigned[r] && partition(total(r)) == key {
-                        assigned[r] = true;
-                        members[n] = r;
-                        n += 1;
-                    }
-                }
-                let needed = n * groups * chunks;
-                if parts_buf.len() < MAX_VERIFY_PARTS {
-                    parts_buf.resize(MAX_VERIFY_PARTS, Partial::EMPTY);
-                }
-                let parts = &mut parts_buf[..needed];
-                let shared = crate::team::SharedMut::new(parts);
-                crate::team::for_each(groups * chunks, |index| {
-                    let (g, chunk) = (index / chunks, index % chunks);
-                    let spans = self.build_row_spans(
-                        q,
-                        width,
-                        g,
-                        chunk * per_chunk * TILE,
-                        (chunk + 1) * per_chunk * TILE,
-                        &members[..n],
-                        total,
-                    );
-                    let mut local = [Partial::EMPTY; MAX_ROWS];
-                    // SAFETY: `rows_stored` checked the native/wide vector ISA; all
-                    // `n` spans share `(g, prefix_len, tail_base)` and start together
-                    // because every member shares the same `(chunks, per_chunk)` partition.
-                    unsafe {
-                        self.dispatch(&mut RowsKernel {
-                            spans: &spans[..n],
-                            parts: &mut local[..n],
-                            fast_exp: self.fast_exp,
-                            wide,
-                        })
-                    };
-                    for (i, part) in local[..n].iter().enumerate() {
-                        // SAFETY: each `(g, chunk)` task writes its own disjoint slot per row `i`.
-                        unsafe { shared.slice((i * groups + g) * chunks + chunk, 1)[0] = *part };
-                    }
-                });
-                for (i, &r) in members[..n].iter().enumerate() {
-                    self.merge(
-                        &parts[i * groups * chunks..(i + 1) * groups * chunks],
-                        chunks,
-                        sinks,
-                        &mut output[r * width..(r + 1) * width],
-                    );
-                }
-            }
-        });
     }
 
     /// Decodes one query per active page across `1..=MAX_ROWS` independent
