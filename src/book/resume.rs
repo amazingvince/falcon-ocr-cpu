@@ -12,7 +12,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::{GenerationOptions, Mode, preprocess::BlankPatchPrune, router::RoutePolicy};
+use crate::{
+    GenerationOptions, Mode,
+    preprocess::BlankPatchPrune,
+    quant::{Profile, Weights},
+    router::RoutePolicy,
+};
 
 /// The generation options a record's page was asked to run with (its
 /// `options`) that change the output: the output cap and whether it is
@@ -260,6 +265,16 @@ fn strict_digit_threshold(value: Option<&Value>) -> Option<u32> {
         .filter(|&n| n > 0)
 }
 
+fn has_w4_weights(mode: Option<&str>, precision: Option<&str>) -> bool {
+    match mode {
+        Some(mode) => mode == Mode::W4.label(),
+        // A cache override can leave Int4 weights without a product mode.
+        None => precision
+            .and_then(Profile::parse)
+            .is_some_and(|profile| profile.weights == Weights::Int4),
+    }
+}
+
 /// How a page ran, as far as `--resume` compares records with a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Run {
@@ -321,9 +336,9 @@ impl Run {
         self
     }
 
-    /// Attach the digest of the packed tensor payload.
+    /// Attach the packed tensor digest when the run uses W4 weights.
     pub fn with_packed_tensors_sha256(mut self, digest: Option<&str>) -> Self {
-        if self.mode.as_deref() == Some("w4") {
+        if has_w4_weights(self.mode.as_deref(), self.precision.as_deref()) {
             self.packed_tensors_sha256 = digest.map(str::to_owned);
         }
         self
@@ -350,7 +365,7 @@ impl Run {
             })
             && self.routed == run.routed
             && weights_match
-            && (self.mode.as_deref() != Some("w4") || self.packed_tensors_sha256 == run.packed_tensors_sha256)
+            && self.packed_tensors_sha256 == run.packed_tensors_sha256
             && self
                 .precision
                 .as_ref()
@@ -431,9 +446,7 @@ impl std::fmt::Display for Run {
         {
             details.push("round-to-nearest".to_owned());
         }
-        if self.mode.as_deref() == Some("w4")
-            && let Some(digest) = &self.packed_tensors_sha256
-        {
+        if let Some(digest) = &self.packed_tensors_sha256 {
             let short: String = digest.chars().take(12).collect();
             details.push(format!("packed tensors {short}"));
         }
@@ -578,6 +591,7 @@ impl Existing {
         // in an old attempt stay missing, so they match any run's weights.
         let original = |key: &str| attempt.map_or_else(|| record.get(key), |attempt| attempt.get(key));
         let mode = original("mode").and_then(Value::as_str);
+        let precision = original("precision").and_then(Value::as_str);
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
         if attempt.is_none() && matches!(mode, Some("fast" | "w4")) {
             let reason = record.get("finish_reason").and_then(Value::as_str);
@@ -629,9 +643,11 @@ impl Existing {
             });
         let run = Run {
             mode: mode.map(str::to_owned),
-            precision: text(original("precision")),
+            precision: precision.map(str::to_owned),
             weights_sha256: text(weights_sha256),
-            packed_tensors_sha256: (mode == Some("w4")).then(|| text(packed_tensors_sha256)).flatten(),
+            packed_tensors_sha256: has_w4_weights(mode, precision)
+                .then(|| text(packed_tensors_sha256))
+                .flatten(),
             overlay: text(overlay),
             routed: record.get("route").is_some_and(|route| !route.is_null()),
             settings,

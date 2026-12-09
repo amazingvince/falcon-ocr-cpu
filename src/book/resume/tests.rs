@@ -1112,23 +1112,18 @@ fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
 #[test]
 fn w4_recovery_distinguishes_packed_tensors_from_the_same_overlay() {
     let options = GenerationOptions::default();
-    let record = serde_json::json!({
-        "path": "p1.png", "text": "w4 text", "mode": "w4",
-        "precision": "w4-body-kv-q4r",
-        "plan": {"packed_tensors_sha256": "old-tensors", "overlay_sha256": "same-overlay"}
-    });
-    let existing = scan_output(&line_with_options(&record, &options));
-    let saved = existing.runs.keys().next().unwrap();
-    let current = this_run(
-        Some(Mode::W4),
-        "w4-body-kv-q4r",
-        Some("same-overlay"),
-        &options,
-        None,
-        false,
-    );
-    assert!(saved.matches(&current.clone().with_packed_tensors_sha256(Some("old-tensors"))));
-    assert!(!saved.matches(&current.with_packed_tensors_sha256(Some("new-tensors"))));
+    for (mode, precision) in [(Some(Mode::W4), "w4-body-kv-q4r"), (None, "w4-body-kv-q8")] {
+        let record = serde_json::json!({
+            "path": "p1.png", "text": "w4 text", "mode": mode.map(Mode::label),
+            "precision": precision,
+            "plan": {"packed_tensors_sha256": "old-tensors", "overlay_sha256": "same-overlay"}
+        });
+        let existing = scan_output(&line_with_options(&record, &options));
+        let saved = existing.runs.keys().next().unwrap();
+        let current = this_run(mode, precision, Some("same-overlay"), &options, None, false);
+        assert!(saved.matches(&current.clone().with_packed_tensors_sha256(Some("old-tensors"))));
+        assert!(!saved.matches(&current.with_packed_tensors_sha256(Some("new-tensors"))));
+    }
 }
 
 #[test]
