@@ -359,6 +359,18 @@ def mode_seeking_chunked_loss(
 
 
 class SparseMultiViewDataset(Dataset):
+    views = VIEWS
+    view_probs = VIEW_PROBS
+    view_specs = {
+        "1280-crop": (1280, True, None),
+        "1280-crop-safe": (1280, True, "safe"),
+        "1280-crop-aggr": (1280, True, "aggr"),
+    }
+    force_rgb = True
+    student_min_dimension = 64
+    build_student_image = staticmethod(student_image)
+    augment_image = staticmethod(v2.maybe_augment_camera)
+
     def __init__(
         self,
         records: list[dict],
@@ -385,9 +397,12 @@ class SparseMultiViewDataset(Dataset):
     def __getitem__(self, idx: int):
         r = self.records[idx]
         try:
-            image = Image.open(r["path"]).convert("RGB")
+            image = Image.open(r["path"])
+            image.load()
+            if self.force_rgb or self.aug_prob > 0.0:
+                image = image.convert("RGB")
             if self.aug_prob > 0.0:
-                image = v2.maybe_augment_camera(image, self.aug_prob)
+                image = self.augment_image(image, self.aug_prob)
             # Teacher ALWAYS sees full uncropped 1536px!
             t_batch = self.mod.process_batch(
                 self.tokenizer, self.config, [(image, tq.PROMPT)],
@@ -406,20 +421,22 @@ class SparseMultiViewDataset(Dataset):
             extra_ids.extend([0] * (256 - len(extra_ids)))
 
         t_view = pack_sparse_view(self.config, t_batch, extra_ids, prune_mode=None)
-        view_name = self.fixed_view if self.fixed_view is not None else random.choices(VIEWS, weights=VIEW_PROBS, k=1)[0]
+        view_name = self.fixed_view if self.fixed_view is not None else random.choices(self.views, weights=self.view_probs, k=1)[0]
 
         if view_name == "1536":
             same_view = True
             s_view = None
         else:
             same_view = False
+            dim, crop_first, prune_mode = self.view_specs[view_name]
             try:
-                img_s = student_image(self.mod, image, 1280, True)
+                img_s = self.build_student_image(self.mod, image, dim, crop_first)
                 s_batch = self.mod.process_batch(
                     self.tokenizer, self.config, [(img_s, tq.PROMPT)],
-                    max_length=self.config.max_seq_len, min_dimension=64, max_dimension=1280,
+                    max_length=self.config.max_seq_len,
+                    min_dimension=self.student_min_dimension,
+                    max_dimension=max(dim, *img_s.size),
                 )
-                prune_mode = "safe" if view_name == "1280-crop-safe" else ("aggr" if view_name == "1280-crop-aggr" else None)
                 s_view = pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
             except Exception:
                 return None

@@ -31,7 +31,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -166,81 +166,13 @@ def weighted_mode_seeking_loss(
     return total_loss / max(weight_sum, 1.0), fkl_sum, flips, n, num_flips, num_toks
 
 
-class AdaptiveMultiViewDataset(Dataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        fixed_view: str | None = None,
-        aug_prob: float = 0.0,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.fixed_view = fixed_view
-        self.aug_prob = aug_prob
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, idx: int):
-        r = self.records[idx]
-        try:
-            raw_image = Image.open(r["path"])
-            raw_image.load()
-            image = raw_image.convert("RGB") if self.aug_prob > 0.0 else raw_image
-            if self.aug_prob > 0.0:
-                image = v2.maybe_augment_camera(image, self.aug_prob)
-            t_batch = self.mod.process_batch(
-                self.tokenizer, self.config, [(image, tq.PROMPT)],
-                max_length=self.config.max_seq_len, min_dimension=64, max_dimension=1536,
-            )
-        except Exception:
-            return None
-
-        t_pl = t_batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_pl)
-        if max_gen < 8:
-            return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
-
-        t_view = v3.pack_sparse_view(self.config, t_batch, extra_ids, prune_mode=None)
-        view_name = self.fixed_view if self.fixed_view is not None else random.choices(V4_NAMES, weights=V4_PROBS, k=1)[0]
-
-        if view_name == "1536":
-            same_view = True
-            s_view = None
-        else:
-            same_view = False
-            dim, crop_first, prune_mode = V4_BY_NAME[view_name]
-            try:
-                img_s = crop_first_student_image(self.mod, image, dim, crop_first)
-                s_batch = self.mod.process_batch(
-                    self.tokenizer, self.config, [(img_s, tq.PROMPT)],
-                    max_length=self.config.max_seq_len, min_dimension=16, max_dimension=max(dim, max(img_s.size)),
-                )
-                s_view = v3.pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
-            except Exception:
-                return None
-
-        return {
-            "id": r["id"],
-            "view_name": view_name,
-            "t_view": t_view,
-            "s_view": s_view,
-            "same_view": same_view,
-            "n_y": len(y),
-        }
+class AdaptiveMultiViewDataset(v3.SparseMultiViewDataset):
+    views = V4_NAMES
+    view_probs = V4_PROBS
+    view_specs = V4_BY_NAME
+    force_rgb = False
+    student_min_dimension = 16
+    build_student_image = staticmethod(crop_first_student_image)
 
 
 @torch.no_grad()

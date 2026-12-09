@@ -22,6 +22,7 @@ Upgrades over V5.1 (`train_qat_v51_longctx.py`):
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import io
 import json
 import pathlib
@@ -35,7 +36,7 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -102,93 +103,12 @@ def maybe_augment_scan_and_camera(img: Image.Image, prob: float) -> Image.Image:
     return v2.maybe_augment_camera(img, 1.0)
 
 
-class AdaptiveMultiViewV52Dataset(Dataset):
-    """V5.2 dataset adding `1280-scansafe` / `1024-scansafe` and gray/tinted scan aug."""
-
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        fixed_view: str | None = None,
-        aug_prob: float = 0.0,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.fixed_view = fixed_view
-        self.aug_prob = aug_prob
-
-    def __len__(self):
-        return len(self.records)
-
-    def __getitem__(self, idx: int):
-        r = self.records[idx]
-        try:
-            raw_image = Image.open(r["path"])
-            raw_image.load()
-            image = raw_image.convert("RGB") if self.aug_prob > 0.0 else raw_image
-            if self.aug_prob > 0.0:
-                image = maybe_augment_scan_and_camera(image, self.aug_prob)
-            t_batch = self.mod.process_batch(
-                self.tokenizer,
-                self.config,
-                [(image, tq.PROMPT)],
-                max_length=self.config.max_seq_len,
-                min_dimension=64,
-                max_dimension=1536,
-            )
-        except Exception:
-            return None
-
-        t_pl = t_batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_pl)
-        if max_gen < 8:
-            return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
-
-        t_view = v3.pack_sparse_view(self.config, t_batch, extra_ids, prune_mode=None)
-        view_name = self.fixed_view if self.fixed_view is not None else random.choices(V52_NAMES, weights=V52_PROBS, k=1)[0]
-
-        if view_name == "1536":
-            same_view = True
-            s_view = None
-        else:
-            same_view = False
-            dim, crop_first, prune_mode = V52_BY_NAME[view_name]
-            try:
-                img_s = v4.crop_first_student_image(
-                    self.mod, image, dim, crop_first, crop_detector=margin_box_adaptive,
-                )
-                s_batch = self.mod.process_batch(
-                    self.tokenizer,
-                    self.config,
-                    [(img_s, tq.PROMPT)],
-                    max_length=self.config.max_seq_len,
-                    min_dimension=16,
-                    max_dimension=max(dim, max(img_s.size)),
-                )
-                s_view = v3.pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
-            except Exception:
-                return None
-
-        return {
-            "id": r["id"],
-            "view_name": view_name,
-            "t_view": t_view,
-            "s_view": s_view,
-            "same_view": same_view,
-            "n_y": len(y),
-        }
+class AdaptiveMultiViewV52Dataset(v4.AdaptiveMultiViewDataset):
+    views = V52_NAMES
+    view_probs = V52_PROBS
+    view_specs = V52_BY_NAME
+    build_student_image = staticmethod(partial(v4.crop_first_student_image, crop_detector=margin_box_adaptive))
+    augment_image = staticmethod(maybe_augment_scan_and_camera)
 
 
 def v52_mode_seeking_loss(
