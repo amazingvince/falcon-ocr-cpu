@@ -160,6 +160,12 @@ class EagleBlock(nn.Module):
         return h
 
 
+def copy_first_block_weights(block: EagleBlock, state: dict[str, torch.Tensor]):
+    prefix = "blocks.0." if "blocks.0.qkv.weight" in state else ""
+    for name in ("qkv", "o", "w13", "w2"):
+        getattr(block, name).weight.copy_(state[f"{prefix}{name}.weight"].float())
+
+
 class EagleLabHead(nn.Module):
     """Composable EAGLE-3 draft head supporting 1..N layers, 3..4 feature layers, and pooled visual KV."""
 
@@ -236,10 +242,7 @@ class EagleLabHead(nn.Module):
             raise ValueError(f"cannot warm-start fc {self.fc.weight.shape} from {src_fc.shape}")
 
         b0 = self.blocks[0]
-        b0.qkv.weight.copy_(init_state.get("blocks.0.qkv.weight", init_state["qkv.weight"]).float())
-        b0.o.weight.copy_(init_state.get("blocks.0.o.weight", init_state["o.weight"]).float())
-        b0.w13.weight.copy_(init_state.get("blocks.0.w13.weight", init_state["w13.weight"]).float())
-        b0.w2.weight.copy_(init_state.get("blocks.0.w2.weight", init_state["w2.weight"]).float())
+        copy_first_block_weights(b0, init_state)
         if self.vis_kv is not None and "vis_kv.weight" in init_state:
             self.vis_kv.weight.copy_(init_state["vis_kv.weight"].float())
         if b0.vis_xattn and "blocks.0.q2.weight" in init_state and "blocks.0.o2.weight" in init_state:

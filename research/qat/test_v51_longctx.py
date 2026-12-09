@@ -446,6 +446,31 @@ class V51LongCtxTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 pack_draft_head.check_draft_window(meta)
 
+    def test_eagle_warm_starts_from_v1_and_v2_block_keys(self):
+        names = ("qkv", "o", "w13", "w2")
+        matrix = lambda: nn.Linear(2, 2, bias=False)
+        block = SimpleNamespace(vis_xattn=False, **{name: matrix() for name in names})
+        head = SimpleNamespace(
+            blocks=[block], num_layers=1, fc=matrix(), vis_kv=None,
+            norm=nn.RMSNorm(2), head=matrix(),
+        )
+        vocab_ids = torch.tensor([0, 1])
+        for version, prefix in ((1, ""), (2, "blocks.0.")):
+            state = {"fc.weight": torch.eye(2), "head.weight": torch.eye(2), "norm.weight": torch.ones(2)}
+            for i, name in enumerate(names):
+                state[f"{prefix}{name}.weight"] = torch.full((2, 2), float(i + version))
+            for load in (
+                lambda: ev5.EagleLabHead.warm_start_from_v1(head, state),
+                lambda: ev52.warm_start_refreshed_head(head, state, vocab_ids, vocab_ids, torch.eye(2)),
+            ):
+                with self.subTest(version=version):
+                    with torch.no_grad():
+                        for name in names:
+                            getattr(block, name).weight.zero_()
+                    load()
+                    for name in names:
+                        torch.testing.assert_close(getattr(block, name).weight, state[f"{prefix}{name}.weight"])
+
     def test_eagle_v5_v2_metadata_and_pack_draft_head_3layer_v2_and_duplicate_layers(self):
         from safetensors.torch import load_file, save_file
 
