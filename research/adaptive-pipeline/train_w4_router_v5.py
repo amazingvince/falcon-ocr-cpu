@@ -75,7 +75,7 @@ ALL_VIEWS: tuple[tuple[str, int, bool, str | None], ...] = (
     *TIERS,
 )
 
-NUM_PAT = re.compile(r"\d+(?:[.,]\d+)*")
+NUM_PAT = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*")
 
 
 def to_cli_arg(p: str | pathlib.Path, is_windows_exe: bool) -> str:
