@@ -451,6 +451,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut partial,
                 &positions[..rows - 1],
                 &spatial[..rows - 1],
+                None,
                 &mut handed,
                 &mut NoTrace,
                 "partial",
@@ -470,13 +471,14 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         let mut h = values(rows * c.dim, 5);
         let mut expected = h.clone();
         model
-            .forward_layers(&mut h, &positions, &spatial, &mut handed, &mut NoTrace, "prefill")
+            .forward_layers(&mut h, &positions, &spatial, None, &mut handed, &mut NoTrace, "prefill")
             .unwrap();
         model
             .forward_layers(
                 &mut expected,
                 &positions,
                 &spatial,
+                None,
                 &mut independent,
                 &mut NoTrace,
                 "prefill",
@@ -517,6 +519,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut decode,
                 &[rows],
                 &[[f32::NAN; 2]],
+                None,
                 &mut handed,
                 &mut NoTrace,
                 "decode",
@@ -527,6 +530,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut expected,
                 &[rows],
                 &[[f32::NAN; 2]],
+                None,
                 &mut independent,
                 &mut NoTrace,
                 "decode",

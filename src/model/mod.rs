@@ -575,27 +575,9 @@ impl Model {
         Ok(image_projection_ms)
     }
 
-    /// Run the supplied hidden rows and positions through the model, updating
-    /// the session cache and returning full logits borrowed from its workspace.
-    /// Forward and trace errors propagate to the caller.
-    pub(crate) fn forward<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        positions_hw: &[[f32; 2]],
-        session: &'s mut Session,
-        trace: &mut dyn Trace,
-        phase: &str,
-    ) -> Result<&'s [f32]> {
-        match self.forward_next(h, positions, positions_hw, session, trace, phase, false, false)? {
-            Next::Logits(logits) => Ok(logits),
-            Next::Tokens(_) | Next::ProbedTokens { .. } => unreachable!("full head requested"),
-        }
-    }
-
-    /// `forward`, optionally selecting the greedy token through the exact
-    /// screened head (and probing its Cauchy-Schwarz `L_top1 - L_top2` margin
-    /// when `probe_margin` is set). Tracing always evaluates and records the full logits.
+    /// Update the session and return the final row's logits or screened token.
+    /// Probe the exact top-two logit margin when `probe_margin` is set.
+    /// Tracing always evaluates and records the full logits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_next<'s>(
         &self,
@@ -608,7 +590,7 @@ impl Model {
         screen: bool,
         probe_margin: bool,
     ) -> Result<Next<'s>> {
-        self.forward_layers(h, positions, positions_hw, session, trace, phase)?;
+        self.forward_layers(h, positions, positions_hw, None, session, trace, phase)?;
         let c = &self.config;
         let rows = positions.len();
         // Decode steps only (prefill reports its own phases).
@@ -662,22 +644,35 @@ impl Model {
                 Screened::Fallback { verified } => trace.head_screen(verified, true),
             }
         }
-        work.logits.resize(c.vocab_size, 0.);
-        self.linear(
-            norm,
-            1,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
+        self.project_logits(work, 0..1, None, simd)?;
         if trace.enabled() {
             trace.tensor(&format!("{phase}.logits"), &[c.vocab_size], &work.logits)?;
         }
         Ok(Next::Logits(&work.logits))
+    }
+
+    /// Project the specified normalized hidden rows into `work.logits`.
+    fn project_logits(
+        &self,
+        work: &mut cache::Workspace,
+        rows: Range<usize>,
+        packed: Option<&PhasePackedLinear>,
+        simd: kernels::Simd,
+    ) -> Result<()> {
+        let c = &self.config;
+        let count = rows.len();
+        work.logits.resize(count * c.vocab_size, 0.);
+        self.linear(
+            &work.normalized[rows.start * c.dim..rows.end * c.dim],
+            count,
+            c.dim,
+            &self.output,
+            packed,
+            c.vocab_size,
+            &mut work.logits,
+            &mut work.quant_scratch,
+            simd,
+        )
     }
 
     /// RMS norm of `h` and the fused QKV projection into `work.qkv`.
@@ -771,23 +766,9 @@ impl Model {
         Ok(())
     }
 
-    /// The transformer layers of `forward_next`: appends the rows' keys and
-    /// values to the session and leaves the final hidden states in `h`.
-    fn forward_layers(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        positions_hw: &[[f32; 2]],
-        session: &mut Session,
-        trace: &mut dyn Trace,
-        phase: &str,
-    ) -> Result<()> {
-        self.forward_layers_inner(h, positions, positions_hw, None, session, trace, phase)
-    }
-
     /// Execute all transformer layers for `h` (`rows` rows, optionally masked by `tree_masks`).
     #[allow(clippy::too_many_arguments)]
-    fn forward_layers_inner(
+    fn forward_layers(
         &self,
         h: &mut [f32],
         positions: &[usize],
@@ -1017,7 +998,7 @@ impl Model {
             );
         }
         let text = [[f32::NAN; 2]; crate::head_screen::MAX_ROWS];
-        self.forward_layers_inner(
+        self.forward_layers(
             h,
             positions,
             &text[..rows],
@@ -1080,19 +1061,8 @@ impl Model {
                 });
             }
         }
-        work.logits.resize(rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized[..rows * c.dim],
-            rows,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
-        Ok(Next::Logits(&work.logits[..rows * c.vocab_size]))
+        self.project_logits(work, 0..rows, None, simd)?;
+        Ok(Next::Logits(&work.logits))
     }
 
     /// Advance one generated token per active request. Linear projections share
@@ -1333,18 +1303,7 @@ impl Model {
                 });
             }
         }
-        work.logits.resize(rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized,
-            rows,
-            c.dim,
-            &self.output,
-            packed.and_then(|p| p.output.as_ref()),
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
+        self.project_logits(work, 0..rows, packed.and_then(|p| p.output.as_ref()), simd)?;
         if trace.enabled() {
             trace.tensor(&format!("{phase}.logits"), &[rows, c.vocab_size], &work.logits)?;
         }
@@ -1535,18 +1494,7 @@ impl Model {
                             all_ok = false;
                             break;
                         }
-                        work.logits.resize(c.vocab_size, 0.);
-                        self.linear(
-                            x_row,
-                            1,
-                            c.dim,
-                            &self.output,
-                            None,
-                            c.vocab_size,
-                            &mut work.logits[..c.vocab_size],
-                            &mut work.quant_scratch,
-                            simd,
-                        )?;
+                        self.project_logits(work, r..r + 1, None, simd)?;
                         let mut best = (0usize, f32::NEG_INFINITY);
                         let mut second_val = f32::NEG_INFINITY;
                         let mut finite = true;
@@ -1592,19 +1540,8 @@ impl Model {
                 });
             }
         }
-        work.logits.resize(total_rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized[..total_rows * c.dim],
-            total_rows,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
-        Ok(Next::Logits(&work.logits[..total_rows * c.vocab_size]))
+        self.project_logits(work, 0..total_rows, None, simd)?;
+        Ok(Next::Logits(&work.logits))
     }
 }
 

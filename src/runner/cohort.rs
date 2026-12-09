@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     config::{GenerationOptions, HeadMode},
-    model::{BatchWorkspace, Session, image_range, positions},
+    model::{BatchWorkspace, Next, Session, image_range, positions},
     preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_resized_rgb_pruned},
     router::Route,
     trace::{NoTrace, PrefixedTrace, Trace},
@@ -418,9 +418,12 @@ impl Runner {
                 String::new()
             };
             let transformer_started = Instant::now();
-            let logits = self
-                .model
-                .forward(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase)?;
+            let Next::Logits(logits) =
+                self.model
+                    .forward_next(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase, false, false)?
+            else {
+                unreachable!("full head requested");
+            };
             let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
             let digit_cap = (!trace.enabled()).then(|| self.digit_probe_cap()).flatten();
             let (token, first_margin) = if early != RoutedStop::Off || digit_cap.is_some() {
