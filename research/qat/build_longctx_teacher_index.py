@@ -545,15 +545,7 @@ def load_teacher_models(model_dir: pathlib.Path, device: torch.device):
     source = load_file(str(model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
 
-    t_model = mod.FalconOCRForCausalLM(config)
-    t_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in t_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    t_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    t_model._weights_fused = False
-    t_model._ensure_device_buffers()
-    t_model.eval()
+    t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     t_model._pad_token_id = tokenizer.convert_tokens_to_ids("<|pad|>")
     # Bypass BF16 output linear; compute logits on last token in FP32 via fp32_out.
     t_model.output = nn.Identity()
@@ -726,15 +718,7 @@ def run_parity_sanity_check(
     assert len(short_pages) == 2, "Need 2 short pages (len < 300) for parity check"
 
     # Build train_qat_v5's exact non-cached teacher wrapper
-    t_v5 = mod.FalconOCRForCausalLM(config)
-    t_v5.load_state_dict(source, strict=True, assign=True)
-    for _, param in t_v5.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    t_v5.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    t_v5._weights_fused = False
-    t_v5._ensure_device_buffers()
-    t_v5.eval()
+    t_v5 = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     rot_mats = tq.build_kv_rotation_matrices(device)
     teacher_v5 = v2.QATFalconV2(t_v5, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
     teacher_v5.fp32_output_weight = fp32_out
