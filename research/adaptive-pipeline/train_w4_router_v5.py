@@ -644,9 +644,14 @@ def _stamp_new_views(path: pathlib.Path, previous_lines: int, signatures: dict) 
 
 def _needs_resweep(
     record: dict, features: dict, dim: int, crop_first: bool, prune_mode: str | None, model_sha256: str | None,
-    resweep_truncated: bool,
+    resweep_truncated: bool, max_new_tokens: int,
 ) -> bool:
     """Reject changed inputs or weights and optionally refresh truncated or changed views."""
+    # A completed view fits any cap that reaches its last token. A length
+    # stop only describes the cap at which the sweep actually stopped.
+    tokens = record.get("output_tokens", 0)
+    if tokens > max_new_tokens or (record.get("finish_reason") == "length" and tokens != max_new_tokens):
+        return True
     signature = _view_signature(features, dim, crop_first, prune_mode, model_sha256)
     recorded = record.get("router_view", {})
     if any(recorded.get(key) != signature.get(key) for key in ("source", "model_sha256")):
@@ -758,7 +763,9 @@ def step_b_rust_sweep(
         kept_for_page = {
             vn: rec["views"][vn]
             for vn, dim, crop_first, prune_mode in ALL_VIEWS
-            if not _needs_resweep(rec["views"][vn], fc, dim, crop_first, prune_mode, model_sha256, resweep_truncated)
+            if not _needs_resweep(
+                rec["views"][vn], fc, dim, crop_first, prune_mode, model_sha256, resweep_truncated, max_new_tokens,
+            )
         }
         if len(kept_for_page) == len(ALL_VIEWS):
             preloaded_by_id[pid] = rec
@@ -794,6 +801,7 @@ def step_b_rust_sweep(
                         (pid in partial_seed and vn not in partial_seed[pid])
                         or _needs_resweep(
                             record, feat_cache[pid], dim, crop_first, prune_mode, model_sha256, resweep_truncated,
+                            max_new_tokens,
                         )
                     )
                 _load_tier_records(tiers_dir, vn, input_path_to_pid, discard, stage)
