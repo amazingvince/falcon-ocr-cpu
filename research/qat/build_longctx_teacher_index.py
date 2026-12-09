@@ -711,32 +711,6 @@ def kv_greedy_transcribe_batch(
     return results
 
 
-@torch.inference_mode()
-def kv_greedy_transcribe(
-    t_model,
-    mod,
-    config,
-    tokenizer,
-    fp32_out: torch.Tensor,
-    image_path: str,
-    device: torch.device,
-    max_new_limit: int = 8192,
-    check_loop_early: bool = True,
-) -> dict:
-    """Single-page wrapper around kv_greedy_transcribe_batch."""
-    return kv_greedy_transcribe_batch(
-        t_model,
-        mod,
-        config,
-        tokenizer,
-        fp32_out,
-        [image_path],
-        device,
-        max_new_limit=max_new_limit,
-        check_loop_early=check_loop_early,
-    )[0]
-
-
 def run_parity_sanity_check(
     t_kv,
     mod,
@@ -769,9 +743,9 @@ def run_parity_sanity_check(
     b1_gens = []
     for r in short_pages:
         t0 = time.time()
-        res = kv_greedy_transcribe(
-            t_kv, mod, config, tokenizer, fp32_out, r["path"], device, max_new_limit=512
-        )
+        res = kv_greedy_transcribe_batch(
+            t_kv, mod, config, tokenizer, fp32_out, [r["path"]], device, max_new_limit=512
+        )[0]
         dt = time.time() - t0
         gen = res["token_ids"]
         b1_gens.append(gen)
@@ -877,11 +851,9 @@ def classify_long_stratum(rec: dict) -> str:
     return "multicolumn_prose"
 
 
-def build_stratified_long_val(
-    merged_records: list[dict], seed: int = 20261202
-) -> list[dict]:
+def build_stratified_long_val(merged_records: list[dict]) -> list[dict]:
     """Select 36 stratified long pages (2800..8192 tokens, >=20 pages >3500 tokens)."""
-    rng = random.Random(seed)
+    rng = random.Random(20261202)
     eligible = [
         r
         for r in merged_records
@@ -1127,7 +1099,8 @@ def main() -> None:
 
         # Group todo by exact estimated patch count so batches have zero left-padding
         # (prevents flex_attention left-padding slowdown and keeps steady ~49 step/s).
-        def _est_patches(rec: dict) -> int:
+        by_patches: dict[int, list[dict]] = defaultdict(list)
+        for rec in todo:
             try:
                 with Image.open(to_wsl_path(rec["path"])) as im:
                     w, h = im.size
@@ -1138,13 +1111,10 @@ def main() -> None:
                         nw, nh = 1536, int(1536 * h / w)
                 else:
                     nw, nh = w, h
-                return int(round(nh / 16.0) * round(nw / 16.0))
+                patches = int(round(nh / 16.0) * round(nw / 16.0))
             except Exception:
-                return 9216
-
-        by_patches: dict[int, list[dict]] = defaultdict(list)
-        for rec in todo:
-            by_patches[_est_patches(rec)].append(rec)
+                patches = 9216
+            by_patches[patches].append(rec)
         batches: list[list[dict]] = []
         for est_p, grp in sorted(by_patches.items(), key=lambda kv: (-len(kv[1]), kv[0])):
             grp.sort(key=candidate_priority, reverse=True)
