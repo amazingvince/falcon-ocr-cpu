@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-04. Host, unless a section says otherwise:
+Status: current as of 2026-12-09. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -700,6 +700,13 @@ What each comparison shows:
   7,688 [7,683–7,689] ms`; `299 → 140` steps, `502` proposed nodes, `337`
   matched) and by 8.1% in `w4` (`5,081 [5,078–5,084] → 4,672 [4,661–4,705] ms`;
   `299 → 137` steps, `488` proposed, `339` matched).
+
+- **Batched BF16 full head:** Widening each vocabulary weight row once for
+  the batch cuts joint decode from `297 ms [290–305]` to `180 ms [154–182]`
+  on a Ryzen 7 7700X under Linux. Three interleaved runs used eight copies
+  of the 256×128 smoke page, all producing identical 16-token outputs.
+  Flags were `--mode w4 --head full --threads 16 --decode-threads 8
+  --batch-size 8 --speculate 0` with a 256-pixel cap.
 
 ## Measuring
 
