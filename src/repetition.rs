@@ -77,16 +77,9 @@ impl RepetitionStop {
         }
     }
 
-    /// Call once after each token is appended to `generated`. Returns true
-    /// when the newest tokens form a loop long enough to stop.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn push(&mut self, generated: &[u32]) -> bool {
-        self.push_with_early_routed(generated, false)
-    }
-
-    /// [`Self::push`] with an optional shorter exact-cycle stop window
-    /// ([`EARLY_ROUTED_WINDOW`]) for routed/pruned attempts that carry a full
-    /// dense `1536` safety-net fallback.
+    /// Call after each token is appended to `generated`. Returns true when
+    /// the latest tokens form a loop long enough to stop. Routed/pruned attempts
+    /// with a full dense fallback may use the shorter [`EARLY_ROUTED_WINDOW`].
     pub(crate) fn push_with_early_routed(&mut self, generated: &[u32], early_routed: bool) -> bool {
         let Some((&last, earlier)) = generated.split_last() else {
             return false;
@@ -94,13 +87,6 @@ impl RepetitionStop {
         let exact = self.exact_with_early(last, earlier, early_routed);
         let cycles = self.counting.push(last, earlier.len());
         exact || cycles >= MIN_COUNT_REPEATS
-    }
-
-    /// The exact rule: true when `last` closes a periodic window long enough
-    /// to stop.
-    #[cfg(test)]
-    fn exact(&mut self, last: u32, earlier: &[u32]) -> bool {
-        self.exact_with_early(last, earlier, false)
     }
 
     /// The exact rule, optionally using [`EARLY_ROUTED_WINDOW`] on short cycles.

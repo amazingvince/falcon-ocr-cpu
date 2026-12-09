@@ -103,21 +103,10 @@ impl Generation {
     pub(super) fn mean_margin64(&self) -> Option<f32> {
         (self.margin64_count > 0).then(|| self.margin64_sum / self.margin64_count as f32)
     }
-    /// Count of low-margin (`< 1.25`) digit tokens observed when at least one
-    /// digit token was recorded with a finite margin.
-    #[allow(dead_code)]
-    pub(super) fn low_margin_digits(&self) -> Option<u32> {
-        (self.digit_tokens > 0).then_some(self.low_margin_digits)
-    }
     /// Count of low-margin (`< 1.25`) digit tokens for `OcrResult::low_margin_digits`,
     /// populated only when full-page digit probing (`probe_digits`) was active.
     pub(super) fn recorded_low_margin_digits(&self) -> Option<u32> {
         self.probe_digits.then_some(self.low_margin_digits)
-    }
-    /// Record `token` without a margin probe.
-    #[cfg(test)]
-    pub(super) fn push(&mut self, token: u32, stops: &[u32]) -> bool {
-        self.push_with_margin(token, None, stops)
     }
     /// Record `token` and optional `margin`. True once the page is finished:
     /// a stop token, a repetition loop (when enabled), low early-token margin
@@ -308,7 +297,7 @@ mod tests {
         let generate = |stop_loops| {
             let mut generation = Generation::new(tokens.len(), stop_loops);
             for &token in &tokens {
-                if generation.push(token, &[11]) {
+                if generation.push_with_margin(token, None, &[11]) {
                     break;
                 }
             }
@@ -358,7 +347,8 @@ mod tests {
     #[test]
     fn low_margin_digits_counts_only_finite_non_stop_digits_below_threshold() {
         let mut generation = Generation::new(32, true);
-        assert_eq!(generation.low_margin_digits(), None);
+        assert_eq!(generation.digit_tokens, 0);
+        assert_eq!(generation.low_margin_digits, 0);
         assert_eq!(generation.recorded_low_margin_digits(), None);
 
         // Non-digits never count, even with tiny margins.
@@ -367,22 +357,23 @@ mod tests {
         assert!(!generation.push_with_margin(DIGIT_ZERO, None, &[11]));
         assert!(!generation.push_with_margin(DIGIT_ZERO + 1, Some(f32::NAN), &[11]));
         assert!(!generation.push_with_margin(DIGIT_ZERO + 2, Some(f32::INFINITY), &[11]));
-        assert_eq!(generation.low_margin_digits(), None);
+        assert_eq!(generation.digit_tokens, 0);
+        assert_eq!(generation.low_margin_digits, 0);
 
         // Exactly 1.25 is not `< 1.25`, while strictly below 1.25 increments both counters.
         assert!(!generation.push_with_margin(DIGIT_ZERO + 3, Some(1.25), &[11]));
         assert_eq!(generation.digit_tokens, 1);
-        assert_eq!(generation.low_margin_digits(), Some(0));
+        assert_eq!(generation.low_margin_digits, 0);
 
         assert!(!generation.push_with_margin(DIGIT_ZERO + 4, Some(1.24), &[11]));
         assert!(!generation.push_with_margin(DIGIT_ZERO + 9, Some(0.0), &[11]));
         assert!(!generation.push_with_margin(DIGIT_ZERO + 5, Some(2.5), &[11]));
         assert_eq!(generation.digit_tokens, 4);
-        assert_eq!(generation.low_margin_digits(), Some(2));
+        assert_eq!(generation.low_margin_digits, 2);
         // Stop tokens do not count even if a digit were listed as a stop in a synthetic test.
         assert!(generation.push_with_margin(DIGIT_ZERO, Some(0.1), &[DIGIT_ZERO]));
         assert_eq!(generation.digit_tokens, 4);
-        assert_eq!(generation.low_margin_digits(), Some(2));
+        assert_eq!(generation.low_margin_digits, 2);
 
         // `recorded_low_margin_digits` is only populated when `probe_digits` is enabled.
         assert_eq!(generation.recorded_low_margin_digits(), None);

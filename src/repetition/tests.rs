@@ -19,7 +19,7 @@ fn fires_after(tokens: &[u32]) -> Option<usize> {
     let mut generated = Vec::new();
     for &t in tokens {
         generated.push(t);
-        if stop.push(&generated) {
+        if stop.push_with_early_routed(&generated, false) {
             return Some(generated.len());
         }
     }
