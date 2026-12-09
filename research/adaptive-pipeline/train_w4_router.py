@@ -110,7 +110,7 @@ def eval_page_tiers(
         gl = tok.shape[1] - pl
         pm = tq.make_prefill_mask(tok[0, :pl], config.image_cls_token_id, config.img_end_id, device)
         dm = tq.make_decode_mask(pl, gl, device)
-        h, _ = v3.forward_sparse_hidden_and_feats(student, tok, cos, sin, vp, pl, pm, dm, fm, ())
+        h, _ = v2.forward_sparse_hidden_and_feats(student, tok, cos, sin, vp, pl, pm, dm, fm, ())
         sel = h[0, pl - 1 : pl - 1 + n_y]
         # Chunked argmax + top-1 log-prob against FP32 LM head (matching Rust)
         args_list = []

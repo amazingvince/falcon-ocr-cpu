@@ -36,6 +36,7 @@ from PIL import Image, ImageEnhance
 from safetensors import safe_open
 from safetensors.torch import load, load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, flex_attention
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
@@ -242,7 +243,6 @@ class QATFalconV2(nn.Module):
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         m = self.model
         c = m.config
-        h = m.tok_embeddings(tokens).to(torch.bfloat16)
         pv = pixel_values.to(torch.bfloat16)
         pm = pixel_mask.to(torch.bfloat16)
         patches = E.rearrange(
@@ -260,45 +260,10 @@ class QATFalconV2(nn.Module):
             pw=c.spatial_patch_size,
         ).any(dim=-1)
         valid_patches = E.rearrange(patches, "n p c -> (n p) c")[patch_mask]
-        valid_feats = F.linear(valid_patches, m.img_projector.weight.to(torch.bfloat16))
-        img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
-        h = torch.masked_scatter(h, img_mask_h, valid_feats)
-
-        feats: dict[int, torch.Tensor] = {}
-        for i in range(c.n_layers):
-            layer = m.layers[str(i)]
-            a, f = layer.attention, layer.feed_forward
-            if self.is_teacher:
-                h = tq._compiled_teacher_layer(
-                    h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
-                )
-            else:
-                kv_mode = 2 if i in self.kv_q8_layers else 1
-                if self.lsq is None:
-                    h = tq._compiled_student_layer_split(
-                        h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
-                        cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                        self.rot_mats_t, self.rot_mats, self.weight_modes[i], kv_mode,
-                    )
-                else:
-                    def params(short):
-                        key = f"L{i}_{short}"
-                        return (self.lsq.scales[key], self.lsq.zeros[key]) if key in self.lsq.scales else (None, None)
-                    h = _compiled_student_layer_w4_lsq(
-                        h,
-                        a.wqkv.weight, *params("wqkv"),
-                        a.wo.weight, *params("wo"),
-                        a.sinks,
-                        f.w13.weight, *params("w13"),
-                        f.w2.weight, *params("w2"),
-                        cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                        self.rot_mats_t, self.rot_mats, kv_mode,
-                    )
-            if i in capture_layers:
-                feats[i] = h
-
-        h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-        return h_out, feats
+        return forward_sparse_hidden_and_feats(
+            self, tokens, cos_all, sin_all, valid_patches, prompt_len,
+            prefill_mask, decode_mask, full_mask, capture_layers,
+        )
 
     def head_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         if getattr(self, "fp32_student_head", False):
@@ -309,6 +274,76 @@ class QATFalconV2(nn.Module):
 # ---------------------------------------------------------------------------
 # Mild photoreal/camera augmentation (keeps text crisp while teaching shadows/JPEG/tilt)
 # ---------------------------------------------------------------------------
+
+def forward_sparse_hidden_and_feats(
+    wrapper: QATFalconV2,
+    tokens: torch.Tensor,
+    cos_all: torch.Tensor,
+    sin_all: torch.Tensor,
+    valid_patches: torch.Tensor,
+    prompt_len: int,
+    prefill_mask,
+    decode_mask,
+    full_mask,
+    capture_layers: tuple[int, ...],
+    *,
+    ckpt_seq_threshold: int = 0,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """Same compiled layers as QATFalconV2, taking pre-filtered `valid_patches` (N_kept, 768) directly."""
+    m = wrapper.model
+    c = m.config
+    h = m.tok_embeddings(tokens).to(torch.bfloat16)
+    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
+    img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
+    h = torch.masked_scatter(h, img_mask_h, valid_feats)
+
+    use_ckpt = (
+        not wrapper.is_teacher
+        and torch.is_grad_enabled()
+        and ckpt_seq_threshold > 0
+        and tokens.shape[1] >= ckpt_seq_threshold
+    )
+    feats: dict[int, torch.Tensor] = {}
+    for i in range(c.n_layers):
+        layer = m.layers[str(i)]
+        a, f = layer.attention, layer.feed_forward
+        if wrapper.is_teacher:
+            h = tq._compiled_teacher_layer(
+                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
+            )
+        elif wrapper.lsq is None:
+            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
+            w_mode = wrapper.weight_modes[i]
+            args = (
+                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
+                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
+                wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
+            )
+            if use_ckpt:
+                h = checkpoint(tq._compiled_student_layer_split, *args, use_reentrant=False)
+            else:
+                h = tq._compiled_student_layer_split(*args)
+        else:
+            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
+            def params(short):
+                key = f"L{i}_{short}"
+                return (wrapper.lsq.scales[key], wrapper.lsq.zeros[key]) if key in wrapper.lsq.scales else (None, None)
+            h = _compiled_student_layer_w4_lsq(
+                h,
+                a.wqkv.weight, *params("wqkv"),
+                a.wo.weight, *params("wo"),
+                a.sinks,
+                f.w13.weight, *params("w13"),
+                f.w2.weight, *params("w2"),
+                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
+                wrapper.rot_mats_t, wrapper.rot_mats, kv_mode,
+            )
+        if i in capture_layers:
+            feats[i] = h
+
+    h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
+    return h_out, feats
+
 
 def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
     if prob <= 0.0 or random.random() >= prob:

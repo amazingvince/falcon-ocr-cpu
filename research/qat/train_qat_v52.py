@@ -152,7 +152,7 @@ def run_kv_q8_sweep(
 
         t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
         t_fm = tq.make_full_mask(t_tok[0], config.image_cls_token_id, config.img_end_id, device)
-        t_h, _ = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
+        t_h, _ = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
         t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
 
         t_logp_chunks = []
@@ -193,7 +193,7 @@ def run_kv_q8_sweep(
         kl_toks = 0
         for c_it in cached:
             n_y = c_it["n_y"]
-            s_h, _ = v3.forward_sparse_hidden_and_feats(
+            s_h, _ = v2.forward_sparse_hidden_and_feats(
                 student, c_it["tok"], c_it["cos"], c_it["sin"], c_it["vp"], c_it["pl"],
                 c_it["pm"], c_it["dm"], c_it["fm"], ()
             )
@@ -634,14 +634,14 @@ def main():
                     acc_dagger_pages += 1
                     acc_dagger_subs += n_sub
 
-            cap = v3.FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = v3.forward_sparse_hidden_and_feats(
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(
                     teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap
                 )
             if 0 < args.ckpt_seq_threshold <= s_tok.shape[1]:
                 acc_ckpt_pages += 1
-            s_h, s_feats = v3.forward_sparse_hidden_and_feats(
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(
                 student,
                 s_tok,
                 s_cos,

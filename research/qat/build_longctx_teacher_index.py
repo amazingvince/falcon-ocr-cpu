@@ -761,7 +761,7 @@ def run_parity_sanity_check(
         t_cos, t_sin = tq.precompute_rope_real(mod, t_v5.freqs_cis, t_v5.freqs_cis_golden, t_pt, t_phw)
         t_fm = tq.make_full_mask(t_tok[0], config.image_cls_token_id, config.img_end_id, device)
         with torch.no_grad():
-            t_h, _ = v3.forward_sparse_hidden_and_feats(
+            t_h, _ = v2.forward_sparse_hidden_and_feats(
                 teacher_v5, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ()
             )
             v5_preds = F.linear(t_h[0, t_pl - 1 : t_pl - 1 + len(gen)].float(), fp32_out).argmax(dim=-1).tolist()

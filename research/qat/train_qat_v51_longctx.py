@@ -223,7 +223,7 @@ def apply_tail_process_dagger(
         for step_offset in range(rollout_len):
             if not any(active):
                 break
-            s_h_ng, _ = v3.forward_sparse_hidden_and_feats(
+            s_h_ng, _ = v2.forward_sparse_hidden_and_feats(
                 student, s_cur, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, (),
             )
             for i, anchor in enumerate(anchors):
@@ -752,14 +752,14 @@ def main():
                     acc_dagger_pages += 1
                     acc_dagger_subs += n_sub
 
-            cap = v3.FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = v3.forward_sparse_hidden_and_feats(
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(
                     teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap
                 )
             if 0 < args.ckpt_seq_threshold <= s_tok.shape[1]:
                 acc_ckpt_pages += 1
-            s_h, s_feats = v3.forward_sparse_hidden_and_feats(
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(
                 student,
                 s_tok,
                 s_cos,

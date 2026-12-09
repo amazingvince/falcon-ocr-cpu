@@ -28,7 +28,6 @@ import sys
 import time
 
 import torch
-import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
 from torch.utils.data import DataLoader, WeightedRandomSampler
@@ -306,10 +305,10 @@ def main():
             s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], config.image_cls_token_id, config.img_end_id, device)
             s_dm = tq.make_decode_mask(s_pl, s_gl, device)
 
-            cap = v3.FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
-            s_h, s_feats = v3.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]

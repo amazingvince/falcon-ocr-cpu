@@ -32,7 +32,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
-from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
@@ -42,7 +41,6 @@ import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
 
-FEAT_LAYERS = (2, 11, 19, 21)
 VIEWS = ("1536", "1280-crop", "1280-crop-safe", "1280-crop-aggr")
 VIEW_PROBS = (0.30, 0.20, 0.25, 0.25)
 
@@ -241,61 +239,6 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
         "valid_patches": valid_patches,
         "prompt_len": prompt_len,
     }
-
-
-def forward_sparse_hidden_and_feats(
-    wrapper: v2.QATFalconV2,
-    tokens: torch.Tensor,
-    cos_all: torch.Tensor,
-    sin_all: torch.Tensor,
-    valid_patches: torch.Tensor,
-    prompt_len: int,
-    prefill_mask,
-    decode_mask,
-    full_mask,
-    capture_layers: tuple[int, ...] = FEAT_LAYERS,
-    *,
-    ckpt_seq_threshold: int = 0,
-) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-    """Same compiled layers as QATFalconV2, taking pre-filtered `valid_patches` (N_kept, 768) directly."""
-    m = wrapper.model
-    c = m.config
-    h = m.tok_embeddings(tokens).to(torch.bfloat16)
-    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
-    img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
-    h = torch.masked_scatter(h, img_mask_h, valid_feats)
-
-    use_ckpt = (
-        not wrapper.is_teacher
-        and torch.is_grad_enabled()
-        and ckpt_seq_threshold > 0
-        and tokens.shape[1] >= ckpt_seq_threshold
-    )
-    feats: dict[int, torch.Tensor] = {}
-    for i in range(c.n_layers):
-        layer = m.layers[str(i)]
-        a, f = layer.attention, layer.feed_forward
-        if wrapper.is_teacher:
-            h = tq._compiled_teacher_layer(
-                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
-            )
-        else:
-            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
-            w_mode = wrapper.weight_modes[i]
-            args = (
-                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
-                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
-            )
-            if use_ckpt:
-                h = checkpoint(tq._compiled_student_layer_split, *args, use_reentrant=False)
-            else:
-                h = tq._compiled_student_layer_split(*args)
-        if i in capture_layers:
-            feats[i] = h
-
-    h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-    return h_out, feats
 
 
 def mode_seeking_loss(
@@ -532,7 +475,7 @@ def paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id
 
     t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
     t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
-    t_h, _ = forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
+    t_h, _ = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
 
     if item["same_view"] or item["s_view"] is None:
         s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
@@ -549,7 +492,7 @@ def paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id
     s_gl = s_tok.shape[1] - s_pl
     s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], img_cls_id, img_end_id, device)
     s_dm = tq.make_decode_mask(s_pl, s_gl, device)
-    s_h, _ = forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
+    s_h, _ = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
 
     t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
     s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
@@ -753,10 +696,10 @@ def main():
             s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], config.image_cls_token_id, config.img_end_id, device)
             s_dm = tq.make_decode_mask(s_pl, s_gl, device)
 
-            cap = FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
-            s_h, s_feats = forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]

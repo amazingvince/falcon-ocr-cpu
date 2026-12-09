@@ -128,7 +128,7 @@ def apply_dagger_prefix(
     student decode prefixes so the teacher supervises recovery from on-policy errors.
     """
     with torch.no_grad():
-        s_h_ng, _ = v3.forward_sparse_hidden_and_feats(
+        s_h_ng, _ = v2.forward_sparse_hidden_and_feats(
             student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ()
         )
         s_pred = predict_greedy_tokens(s_h_ng[0, s_pl - 1 : s_pl - 1 + n_y - 1], w_out)
@@ -416,10 +416,10 @@ def main():
                     acc_dagger_pages += 1
                     acc_dagger_subs += n_sub
 
-            cap = v3.FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
-            s_h, s_feats = v3.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]

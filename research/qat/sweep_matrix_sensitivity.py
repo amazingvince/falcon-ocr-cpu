@@ -25,7 +25,6 @@ from transformers import AutoTokenizer  # noqa: E402
 
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
-import research.qat.train_qat_v3_sparse as v3  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
 
@@ -135,7 +134,7 @@ def precompute_teacher_cache(
 
         t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
         t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
-        t_h, _ = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
+        t_h, _ = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
         t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y].detach()
 
         chunks = []
