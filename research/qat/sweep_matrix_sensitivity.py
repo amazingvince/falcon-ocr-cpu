@@ -114,13 +114,13 @@ def precompute_teacher_cache(
     img_cls_id: int,
     img_end_id: int,
     device: torch.device,
-    max_gpu_cache_bytes: int = 6 * 1024**3,
 ) -> dict[str, dict]:
     """Run the frozen 1536px BF16 teacher ONCE per unique dev page and cache
     `t_sel`, `t_logp`, `t_p`, `t_arg`, `is_num` per chunk.
     """
     w_out = teacher.fp32_output_weight
     cache: dict[str, dict] = {}
+    max_gpu_cache_bytes = 6 * 1024**3
     gpu_bytes = 0
     for item in val_pages:
         pid = item["id"]

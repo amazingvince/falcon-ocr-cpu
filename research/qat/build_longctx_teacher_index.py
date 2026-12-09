@@ -588,7 +588,6 @@ def kv_greedy_transcribe_batch(
     image_paths: list[str],
     device: torch.device,
     max_new_limit: int = 8192,
-    check_loop_early: bool = True,
 ) -> list[dict]:
     """Run exact BF16 + FP32 LM head KV-cached greedy transcription on a batch of pages."""
     pad_id = t_model._pad_token_id
@@ -654,7 +653,7 @@ def kv_greedy_transcribe_batch(
             if tok in STOP_TOKEN_IDS:
                 finished[b] = True
                 active[b] = False
-            elif check_loop_early and len(generated[b]) >= 64 and (step_idx % 16 == 15):
+            elif len(generated[b]) >= 64 and (step_idx % 16 == 15):
                 hit, per = detect_trailing_loop(generated[b], min_repeats=32, max_period=32)
                 if not hit and len(generated[b]) >= 160 and (step_idx % 32 == 31):
                     hit, per = detect_trailing_loop(generated[b], min_repeats=4, max_period=256)
