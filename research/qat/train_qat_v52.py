@@ -901,53 +901,12 @@ def main():
         "mode": "v52-cpu-agnostic-kvq8-bf16head-scansafe-final-eos",
     }
 
-    def _run_dual_eval(cur_step: int):
-        score_std, mean_df, mean_nf, mean_kl, vmap, vstr = eval_v52_views(
-            student, teacher, mod, val_by_view, num_mask, config.image_cls_token_id, config.img_end_id, device
-        )
-        long_metrics = None
-        if long_val_by_view:
-            long_metrics = eval_long_val_v52(
-                student,
-                teacher,
-                mod,
-                long_val_by_view,
-                num_mask,
-                stop_ids,
-                config.image_cls_token_id,
-                config.img_end_id,
-                device,
-            )
-            combined = 0.65 * score_std + 0.35 * (long_metrics["tail_3k_df"] + 0.5 * long_metrics["long_nf"])
-            long_str = (
-                f" || LONG long_df={long_metrics['long_df']:.2f}% tail_3k_df={long_metrics['tail_3k_df']:.2f}% "
-                f"long_nf={long_metrics['long_nf']:.2f}% long_kl={long_metrics['long_kl']:.5f} "
-                f"eos_flip={long_metrics['eos_flip']:.2f}% prem_stops={long_metrics['prem_stops']}"
-            )
-        else:
-            combined = score_std
-            long_str = ""
-        print(
-            f"[step {cur_step:4d}] VAL {vstr} || score_std={score_std:.3f} (mean_df={mean_df:.2f}% "
-            f"mean_nf={mean_nf:.2f}% kl={mean_kl:.5f}){long_str} || combined={combined:.3f}",
-            flush=True,
-        )
-        rec = {
-            "step": cur_step,
-            "score": combined,
-            "score_std": score_std,
-            "mean_df": mean_df,
-            "mean_nf": mean_nf,
-            "mean_kl": mean_kl,
-            "views": vmap,
-        }
-        if long_metrics is not None:
-            rec["long_val"] = long_metrics
-        with metrics_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
-        return combined, score_std, mean_df, mean_nf, long_metrics
+    run_validation = partial(
+        v51.run_dual_eval, student, teacher, mod, val_by_view, long_val_by_view, num_mask, stop_ids,
+        config.image_cls_token_id, config.img_end_id, device, metrics_path, eval_v52_views, eval_long_val_v52,
+    )
 
-    best_score, _, _, _, lm0 = _run_dual_eval(0)
+    best_score, _, _, _, lm0 = run_validation(0)
     best_tail_3k_df = lm0["tail_3k_df"] if lm0 is not None else float("inf")
     v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": "0"})
     v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
@@ -1146,7 +1105,7 @@ def main():
                     t_log = time.time()
 
                 if step % args.eval_every == 0 or step == args.max_steps:
-                    combined, score_std, mean_df, mean_nf, lm = _run_dual_eval(step)
+                    combined, score_std, mean_df, mean_nf, lm = run_validation(step)
                     v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
                     v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
                     v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
