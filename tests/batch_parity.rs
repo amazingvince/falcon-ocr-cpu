@@ -9,10 +9,14 @@ use falcon_ocr::{
     runner::ControlFlow,
 };
 use image::{Rgb, RgbImage, imageops};
+
+#[path = "support/synthetic_page.rs"]
+mod synthetic_page;
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+use synthetic_page::synthetic;
 
 /// The fixture pages: a full page, its first line, a blank page and the full
 /// page again (mixed stop lengths).
@@ -95,31 +99,6 @@ fn mixed_batches_preserve_tokens_order_stops_and_limits() {
             assert!(result.output_tokens <= 3);
         }
     }
-}
-
-/// The router's synthetic page (`router::tests::synthetic`,
-/// tests/generate_router_fixtures.py); at 700 x 950 with seed 1 the router
-/// sends it to 1024 (tests/fixtures/router.json).
-fn router_page(width: u32, height: u32, seed: u32) -> RgbImage {
-    let pitch = 18 + 5 * seed;
-    let glyph = 9 + 3 * seed;
-    RgbImage::from_fn(width, height, |x, y| {
-        let paper = (250 - (x * 7 + y * 13 + seed) % 6) as u8;
-        if (20..60).contains(&y) && (x / 40) % 2 == 0 {
-            return Rgb([200, 40 + (seed * 30) as u8, 40]);
-        }
-        let text = (60..width.saturating_sub(60)).contains(&x) && (80..height.saturating_sub(80)).contains(&y);
-        let gutter = seed == 2 && x.abs_diff(width / 2) < 20;
-        if text && !gutter && (y - 80) % pitch < glyph {
-            let (row, col) = ((y - 80) / pitch, (x - 60) / 7);
-            let blank = (col + row * 3) % 11 == 0;
-            if !blank && (x * 31 + y * 17 + row * 7 + col * 13 + seed) % 23 < 11 {
-                let v = (20 + (x + y) % 30) as u8;
-                return Rgb([v, v, v + (seed as u8) * 10]);
-            }
-        }
-        Rgb([paper, paper, paper])
-    })
 }
 
 /// The smoke page's first line tiled down a 700 x 950 white page. Unlike the
@@ -212,7 +191,7 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
     let routed_pages = [
         save("routed-text.png", &text_page),
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/rgb.png"),
-        save("routed-1024.png", &router_page(700, 950, 1)),
+        save("routed-1024.png", &synthetic(700, 950, 1)),
     ];
     // A safety net needs a page routed below the cap. The router reads only
     // the page, so this holds whatever the weights; checked before any page
@@ -326,7 +305,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
         .collect();
     let routed_pages = [
         save("routed-text.png", &tiled_text_page(&images[1])),
-        save("routed-1024.png", &router_page(700, 950, 1)),
+        save("routed-1024.png", &synthetic(700, 950, 1)),
     ];
     let options = GenerationOptions {
         max_dimension: 256,

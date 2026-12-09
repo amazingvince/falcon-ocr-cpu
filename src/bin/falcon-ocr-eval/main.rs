@@ -450,7 +450,8 @@ fn main() -> Result<()> {
             let route = falcon_ocr::router::route(&capped);
             let mut line = serde_json::json!({"path":path,"decode_ms":decode_ms,"route":route});
             if *statistics {
-                line["statistics"] = falcon_ocr::router::statistics(&capped).to_vec().into();
+                let statistics: falcon_ocr::router::Statistics = falcon_ocr::router::statistics(&capped);
+                line["statistics"] = statistics.to_vec().into();
             }
             println!("{line}");
         }

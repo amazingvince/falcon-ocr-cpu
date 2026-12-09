@@ -200,50 +200,29 @@ fn resample_loss(page: &[u8], width: u32, height: u32, ink_count: u64, size: u32
     (sum as f64 / ink_count as f64, lossy as f64 / ink_count as f64)
 }
 
-/// The 26 router statistics of a page after the first resize at `CAP`.
-/// The page-resolution passes run beside the analysis-image pass (rayon).
-pub fn statistics(page: &RgbImage) -> Statistics {
-    let (width, height) = page.dimensions();
-    if width == 0 || height == 0 {
-        return [0.0; FEATURES.len()];
-    }
-    let page_gray = gray(page);
-    let ((analysis, saturation), native) = rayon::join(
-        || rayon::join(|| analysis_statistics(&page_gray, width, height), || saturation(page)),
-        || native_statistics(&page_gray, width, height),
-    );
-    let mut x = [0.0; FEATURES.len()];
-    x[0] = width as f64;
-    x[1] = height as f64;
-    x[2] = width as f64 / height as f64;
-    x[3] = (width as u64 * height as u64) as f64 / 1e6;
-    x[4..8].copy_from_slice(&analysis[..4]);
-    x[8] = saturation;
-    x[9..20].copy_from_slice(&analysis[4..]);
-    x[20..].copy_from_slice(&native);
-    x
-}
-
-/// The 30 layout-aware router statistics of a page after the first resize at `CAP`.
+/// Router statistics after the first resize at `CAP`.
 ///
-/// Indices `0..26` are bit-for-bit identical to [`statistics`]; indices `26..30`
-/// add `col_gutter_valleys`, `h_rule_ratio`, `v_rule_ratio`, and `row_cell_gaps`.
-pub fn layout_statistics(page: &RgbImage) -> LayoutStatistics {
+/// The 26-feature [`Statistics`] form is the base. The 30-feature
+/// [`LayoutStatistics`] form adds four layout measurements with the same
+/// first 26 values. The page-resolution passes run beside the analysis-image
+/// pass.
+pub fn statistics<const N: usize>(page: &RgbImage) -> [f64; N] {
+    const { assert!(N == FEATURES.len() || N == LAYOUT_FEATURES.len()) };
     let (width, height) = page.dimensions();
     if width == 0 || height == 0 {
-        return [0.0; LAYOUT_FEATURES.len()];
+        return [0.0; N];
     }
     let page_gray = gray(page);
     let ((analysis, saturation), native) = rayon::join(
         || {
             rayon::join(
-                || analysis_statistics_core::<true>(&page_gray, width, height),
+                || analysis_statistics_core::<N>(&page_gray, width, height),
                 || saturation(page),
             )
         },
         || native_statistics(&page_gray, width, height),
     );
-    let mut x = [0.0; LAYOUT_FEATURES.len()];
+    let mut x = [0.0; N];
     x[0] = width as f64;
     x[1] = height as f64;
     x[2] = width as f64 / height as f64;
@@ -252,7 +231,9 @@ pub fn layout_statistics(page: &RgbImage) -> LayoutStatistics {
     x[8] = saturation;
     x[9..20].copy_from_slice(&analysis[4..15]);
     x[20..26].copy_from_slice(&native);
-    x[26..30].copy_from_slice(&analysis[15..19]);
+    if N == LAYOUT_FEATURES.len() {
+        x[26..].copy_from_slice(&analysis[15..]);
+    }
     x
 }
 
@@ -275,17 +256,9 @@ fn saturation(page: &RgbImage) -> f64 {
     total as f64 / samples as f64
 }
 
-/// Statistics 4-7 and 9-19 on the page scaled (bilinear) to a 1024-px long side.
-fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
-    let core = analysis_statistics_core::<false>(page, width, height);
-    core[..15].try_into().expect("15 base analysis statistics")
-}
-
 /// Core analysis-scale (1024-px long side) statistics pass.
-///
-/// When `WITH_LAYOUT` is `false`, skips the four extra layout counters and
-/// preserves the exact operations of [`statistics`].
-fn analysis_statistics_core<const WITH_LAYOUT: bool>(page: &[u8], width: u32, height: u32) -> [f64; 19] {
+fn analysis_statistics_core<const N: usize>(page: &[u8], width: u32, height: u32) -> [f64; 19] {
+    let with_layout = N == LAYOUT_FEATURES.len();
     let scale = ANALYSIS as f64 / width.max(height) as f64;
     let aw = ((width as f64 * scale).round_ties_even() as u32).max(1);
     let ah = ((height as f64 * scale).round_ties_even() as u32).max(1);
@@ -297,8 +270,8 @@ fn analysis_statistics_core<const WITH_LAYOUT: bool>(page: &[u8], width: u32, he
     let mut row_ink = vec![0u64; ah];
     let mut col_ink = vec![0u64; aw];
     let (mut dx, mut dy, mut transitions) = (0u64, 0u64, 0u64);
-    let mut cur_v_run = if WITH_LAYOUT { vec![0u32; aw] } else { Vec::new() };
-    let mut max_v_run = if WITH_LAYOUT { vec![0u32; aw] } else { Vec::new() };
+    let mut cur_v_run = if with_layout { vec![0u32; aw] } else { Vec::new() };
+    let mut max_v_run = if with_layout { vec![0u32; aw] } else { Vec::new() };
     let min_h_rule = (aw / 4).max(16);
     let min_v_rule = (ah / 6).max(16);
     let mut h_rule_rows = 0u64;
@@ -313,7 +286,7 @@ fn analysis_statistics_core<const WITH_LAYOUT: bool>(page: &[u8], width: u32, he
                 ink_count += 1;
                 row_ink[y] += 1;
                 col_ink[x] += 1;
-                if WITH_LAYOUT {
+                if with_layout {
                     cur_h_run += 1;
                     if cur_h_run > max_h_run {
                         max_h_run = cur_h_run;
@@ -323,12 +296,12 @@ fn analysis_statistics_core<const WITH_LAYOUT: bool>(page: &[u8], width: u32, he
                         max_v_run[x] = cur_v_run[x];
                     }
                 }
-            } else if WITH_LAYOUT {
+            } else if with_layout {
                 cur_h_run = 0;
                 cur_v_run[x] = 0;
             }
         }
-        if WITH_LAYOUT && max_h_run >= min_h_rule {
+        if with_layout && max_h_run >= min_h_rule {
             h_rule_rows += 1;
         }
         for pair in row.windows(2) {
@@ -389,7 +362,7 @@ fn analysis_statistics_core<const WITH_LAYOUT: bool>(page: &[u8], width: u32, he
         }
     }
 
-    let (col_gutter_valleys, h_rule_ratio, v_rule_ratio, row_cell_gaps) = if WITH_LAYOUT {
+    let (col_gutter_valleys, h_rule_ratio, v_rule_ratio, row_cell_gaps) = if with_layout {
         let col_active: Vec<bool> = col_ink.iter().map(|&c| c * 200 >= ah as u64).collect();
         let mut valleys = 0u64;
         if let (Some(first_x), Some(last_x)) = (col_active.iter().position(|&b| b), col_active.iter().rposition(|&b| b))
@@ -791,7 +764,7 @@ pub fn route(page: &RgbImage) -> Route {
         return empty_route();
     }
     let started = std::time::Instant::now();
-    let x = statistics(page);
+    let x: Statistics = statistics(page);
     let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
     let line = x[LINE_HEIGHT_PX];
     Route {
@@ -868,7 +841,7 @@ pub(crate) fn route_adaptive_with_crop(
         return empty_route();
     }
     let started = std::time::Instant::now();
-    let stats = layout_statistics(page);
+    let stats: LayoutStatistics = statistics(page);
     let line = stats[LINE_HEIGHT_PX];
     let content_long = crop.map_or_else(|| stats[0].max(stats[1]), |crop| crop.width.max(crop.height) as f64);
     let (raw_dim, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
@@ -915,32 +888,15 @@ pub(crate) fn route_adaptive_with_crop(
     }
 }
 
-/// Estimate a lower-bounded 75th-percentile paper luma from `(gray_mean, gray_std)`.
-#[inline]
-fn estimated_gray_p75(x: &LayoutStatistics) -> f64 {
-    x[GRAY_MEAN] + 0.6745 * x[GRAY_STD]
-}
-
 /// Returns `true` when optical layout statistics indicate ruled tables,
 /// borderless tabular grids, or multi-column layouts (calibrated against
 /// empirical 440-page layout percentiles so prose word-gaps, single header
 /// underlines, and medium-gray `120..160` background scans do not trigger table floors).
 fn is_tabular_or_multicol(x: &LayoutStatistics) -> bool {
-    let non_inverted_bg = x[GRAY_MEAN] >= 120.0 && estimated_gray_p75(x) >= 176.0 && x[INK_RATIO] < 0.65;
+    let non_inverted_bg = x[GRAY_MEAN] >= 120.0 && x[GRAY_MEAN] + 0.6745 * x[GRAY_STD] >= 176.0 && x[INK_RATIO] < 0.65;
     (non_inverted_bg && x[H_RULE_RATIO] >= 0.030 && x[V_RULE_RATIO] >= 0.008)
         || (x[INK_RATIO] < 0.65 && x[COL_GUTTER_VALLEYS] >= 3.0)
         || (non_inverted_bg && x[ROW_CELL_GAPS] >= 8.5)
-}
-
-/// Minimum allowed resolution tier under the optical table/multi-column guard.
-fn tabular_min_dimension(x: &LayoutStatistics) -> u32 {
-    if !is_tabular_or_multicol(x) {
-        768
-    } else if x[SMALL_BLOBS] >= 1.05 || x[LINE_HEIGHT_PX] < 14.0 {
-        1280
-    } else {
-        1024
-    }
 }
 
 /// Upgrade `Aggressive` pruning to `Safe` on tabular or multi-column pages
@@ -953,19 +909,53 @@ fn guard_tabular_prune(tabular: bool, prune: Option<BlankPatchPrune>) -> Option<
     }
 }
 
-/// Select the default 16-px-halo blank-patch pruning mode for `x`:
-/// - `None` on inverted/dark backgrounds (`GRAY_MEAN < 85`) or landscape colorful slides (`ASPECT > 1.15 && SATURATION > 15`),
-/// - `Safe` on clean bright low-saturation paper (`GRAY_MEAN >= 200 && SATURATION <= 15`),
-/// - `ScanSafe` on portrait high-saturation pages (`SATURATION > 15`) and gray/tinted scans (`85 <= GRAY_MEAN < 200`).
-fn default_halo_prune(x: &LayoutStatistics) -> Option<BlankPatchPrune> {
-    let gray_mean = x[GRAY_MEAN];
-    let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
-    if gray_mean < DARK_PAGE_MEAN_FLOOR || slide_like {
-        None
-    } else if gray_mean >= 200.0 && x[SATURATION] <= 15.0 {
-        Some(BlankPatchPrune::Safe)
-    } else {
-        Some(BlankPatchPrune::ScanSafe)
+struct AdaptiveFacts {
+    slide_like: bool,
+    dense_or_math: bool,
+    clean_prose: bool,
+    tabular: bool,
+    min_dim: u32,
+    halo_prune: Option<BlankPatchPrune>,
+    line_768: f64,
+    line_1024: f64,
+    line_1280: f64,
+}
+
+impl AdaptiveFacts {
+    fn new(x: &LayoutStatistics, content_long: f64) -> Self {
+        let gray_mean = x[GRAY_MEAN];
+        let saturation = x[SATURATION];
+        let slide_like = x[ASPECT] > 1.15 && saturation > 15.0;
+        let dense_or_math =
+            x[SMALL_BLOBS] >= 1.1 || x[LOSS_1024] >= 45.0 || x[LINE_HEIGHT_P10] < 0.0035 || gray_mean < 190.0;
+        let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
+        let tabular = is_tabular_or_multicol(x);
+        let min_dim = if !tabular {
+            768
+        } else if x[SMALL_BLOBS] >= 1.05 || x[LINE_HEIGHT_PX] < 14.0 {
+            1280
+        } else {
+            1024
+        };
+        let halo_prune = if gray_mean < DARK_PAGE_MEAN_FLOOR || slide_like {
+            None
+        } else if gray_mean >= 200.0 && saturation <= 15.0 {
+            Some(BlankPatchPrune::Safe)
+        } else {
+            Some(BlankPatchPrune::ScanSafe)
+        };
+        let eff_line = |size: f64| x[LINE_HEIGHT_PX] * (size / content_long.max(1.0)).min(1.0);
+        Self {
+            slide_like,
+            dense_or_math,
+            clean_prose,
+            tabular,
+            min_dim,
+            halo_prune,
+            line_768: eff_line(768.0),
+            line_1024: eff_line(1024.0),
+            line_1280: eff_line(1280.0),
+        }
     }
 }
 
@@ -985,29 +975,31 @@ fn choose_w4_adaptive(
     let pw = w4_scores.map(sigmoid);
     let p768_std = sigmoid(std_scores[0]);
     let p1024_std = sigmoid(std_scores[1]);
-    let line = x[LINE_HEIGHT_PX];
-    let eff_line = |size: u32| line * (size as f64 / content_long.max(1.0)).min(1.0);
-    let slide_like = x[ASPECT] > 1.15 && x[SATURATION] > 15.0;
-    let dense_or_math =
-        x[SMALL_BLOBS] >= 1.1 || x[LOSS_1024] >= 45.0 || x[LINE_HEIGHT_P10] < 0.0035 || x[GRAY_MEAN] < 190.0;
-    let clean_prose = !dense_or_math && !slide_like && x[SATURATION] < 12.0 && x[GRAY_MEAN] >= 200.0;
-    let tabular = is_tabular_or_multicol(x);
-    let min_dim = tabular_min_dimension(x);
-    let halo_prune = default_halo_prune(x);
+    let AdaptiveFacts {
+        slide_like,
+        clean_prose,
+        tabular,
+        min_dim,
+        halo_prune,
+        line_768,
+        line_1024,
+        line_1280,
+        dense_or_math,
+    } = AdaptiveFacts::new(x, content_long);
 
-    if min_dim <= 768 && pw[0] >= 0.52 && p768_std >= 0.50 && eff_line(768) >= 9.0 && !slide_like && !dense_or_math {
+    if min_dim <= 768 && pw[0] >= 0.52 && p768_std >= 0.50 && line_768 >= 9.0 && !slide_like && !dense_or_math {
         return (768, halo_prune);
     }
-    if min_dim <= 1024 && pw[1] >= 0.56 && p1024_std >= 0.55 && eff_line(1024) >= LINE_FLOOR_PX && clean_prose {
+    if min_dim <= 1024 && pw[1] >= 0.56 && p1024_std >= 0.55 && line_1024 >= LINE_FLOOR_PX && clean_prose {
         return (1024, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
     }
-    if min_dim <= 1024 && pw[2] >= 0.30 && p1024_std >= 0.48 && eff_line(1024) >= LINE_FLOOR_PX {
+    if min_dim <= 1024 && pw[2] >= 0.30 && p1024_std >= 0.48 && line_1024 >= LINE_FLOOR_PX {
         return (1024, halo_prune);
     }
-    if pw[3] >= 0.50 && p1024_std >= 0.38 && eff_line(1280) >= LINE_FLOOR_PX && clean_prose {
+    if pw[3] >= 0.50 && p1024_std >= 0.38 && line_1280 >= LINE_FLOOR_PX && clean_prose {
         return (1280, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
     }
-    if pw[4] >= 0.26 && p1024_std >= 0.30 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
+    if pw[4] >= 0.26 && p1024_std >= 0.30 && line_1280 >= LINE_FLOOR_PX && !slide_like {
         return (1280, halo_prune);
     }
     let allow_cap_prune = pw[5] >= 0.24 || (!tabular && (x[GRAY_MEAN] < 200.0 || x[SATURATION] > 15.0));
@@ -1028,31 +1020,23 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
     }
     let p768 = sigmoid(scores[0]);
     let p1024 = sigmoid(scores[1]);
-    let line = x[LINE_HEIGHT_PX];
-    let eff_line = |size: u32| line * (size as f64 / content_long.max(1.0)).min(1.0);
+    let AdaptiveFacts {
+        slide_like,
+        clean_prose,
+        tabular,
+        min_dim,
+        halo_prune,
+        line_768,
+        line_1024,
+        line_1280,
+        ..
+    } = AdaptiveFacts::new(x, content_long);
 
-    let aspect = x[ASPECT];
-    let gray_mean = x[GRAY_MEAN];
-    let saturation = x[SATURATION];
-    let line_p10 = x[LINE_HEIGHT_P10];
-    let small_blobs = x[SMALL_BLOBS];
-    let loss_1024 = x[LOSS_1024];
-
-    // Landscape colorful slides/charts stay unpruned (`None`) and skip 1280.
-    let slide_like = aspect > 1.15 && saturation > 15.0;
-    // Dense formulas, tiny subscripts/footnotes, tight tables, or dark/low-contrast
-    // scans avoid aggressive (no-halo) pruning and keep higher pixel resolution.
-    let dense_or_math = small_blobs >= 1.1 || loss_1024 >= 45.0 || line_p10 < 0.0035 || gray_mean < 190.0;
-    let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
-    let tabular = is_tabular_or_multicol(x);
-    let min_dim = tabular_min_dimension(x);
-    let halo_prune = default_halo_prune(x);
-
-    if min_dim <= 768 && p768 >= 0.55 && eff_line(768) >= LINE_FLOOR_PX && !slide_like {
+    if min_dim <= 768 && p768 >= 0.55 && line_768 >= LINE_FLOOR_PX && !slide_like {
         return (768, halo_prune);
     }
 
-    if min_dim <= 1024 && p1024 >= 0.60 && eff_line(1024) >= LINE_FLOOR_PX {
+    if min_dim <= 1024 && p1024 >= 0.60 && line_1024 >= LINE_FLOOR_PX {
         let prune = if clean_prose {
             guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
         } else {
@@ -1061,8 +1045,8 @@ fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (
         return (1024, prune);
     }
 
-    if p1024 >= 0.40 && eff_line(1280) >= LINE_FLOOR_PX && !slide_like {
-        let prune = if clean_prose && gray_mean >= 210.0 {
+    if p1024 >= 0.40 && line_1280 >= LINE_FLOOR_PX && !slide_like {
+        let prune = if clean_prose && x[GRAY_MEAN] >= 210.0 {
             guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
         } else {
             halo_prune

@@ -1,28 +1,9 @@
 //! Unit tests for 26- and 30-feature layout statistics, embedded GBDTs, and adaptive routing guards.
 use super::*;
 
-/// The synthetic page of tests/generate_router_fixtures.py.
-pub(crate) fn synthetic(width: u32, height: u32, seed: u32) -> RgbImage {
-    let pitch = 18 + 5 * seed;
-    let glyph = 9 + 3 * seed;
-    RgbImage::from_fn(width, height, |x, y| {
-        let paper = (250 - (x * 7 + y * 13 + seed) % 6) as u8;
-        if (20..60).contains(&y) && (x / 40) % 2 == 0 {
-            return image::Rgb([200, 40 + (seed * 30) as u8, 40]);
-        }
-        let text = (60..width.saturating_sub(60)).contains(&x) && (80..height.saturating_sub(80)).contains(&y);
-        let gutter = seed == 2 && x.abs_diff(width / 2) < 20;
-        if text && !gutter && (y - 80) % pitch < glyph {
-            let (row, col) = ((y - 80) / pitch, (x - 60) / 7);
-            let blank = (col + row * 3) % 11 == 0;
-            if !blank && (x * 31 + y * 17 + row * 7 + col * 13 + seed) % 23 < 11 {
-                let v = (20 + (x + y) % 30) as u8;
-                return image::Rgb([v, v, v + (seed as u8) * 10]);
-            }
-        }
-        image::Rgb([paper, paper, paper])
-    })
-}
+#[path = "../../tests/support/synthetic_page.rs"]
+mod synthetic_page;
+use synthetic_page::synthetic;
 
 fn fixtures() -> serde_json::Value {
     serde_json::from_str(include_str!("../../tests/fixtures/router.json")).unwrap()
@@ -30,7 +11,7 @@ fn fixtures() -> serde_json::Value {
 
 fn check(case: &serde_json::Value, page: &RgbImage) {
     let name = case["name"].as_str().unwrap();
-    let got = statistics(page);
+    let got = statistics::<{ FEATURES.len() }>(page);
     let want: Vec<f64> = case["features"]
         .as_array()
         .unwrap()
@@ -97,7 +78,7 @@ fn a_route_does_not_depend_on_the_pool() {
     let page = synthetic(1100, 1536, 1);
     let on = |threads: usize| {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| (statistics(&page), route(&page)))
+        pool.install(|| (statistics::<{ FEATURES.len() }>(&page), route(&page)))
     };
     let (want_statistics, want) = on(1);
     for threads in [2, 3, 7] {
@@ -336,8 +317,8 @@ fn route_adaptive_clears_pruning_on_non_w4_modes() {
 fn layout_statistics_base_26_match_statistics_bit_for_bit() {
     for (w, h, seed) in [(1187, 1536, 0), (1536, 1086, 1), (1200, 1553, 2), (700, 950, 1)] {
         let page = synthetic(w, h, seed);
-        let base = statistics(&page);
-        let layout = layout_statistics(&page);
+        let base = statistics::<{ FEATURES.len() }>(&page);
+        let layout = statistics::<{ LAYOUT_FEATURES.len() }>(&page);
         for i in 0..FEATURES.len() {
             assert_eq!(
                 base[i].to_bits(),
@@ -368,7 +349,7 @@ fn tabular_and_multicol_guards_on_synthetic_tables_and_gray_scans() {
         }
         image::Rgb([252, 252, 252])
     });
-    let ruled_stats = layout_statistics(&ruled);
+    let ruled_stats = statistics::<{ LAYOUT_FEATURES.len() }>(&ruled);
     assert!(
         ruled_stats[H_RULE_RATIO] >= 0.008,
         "expected h_rule_ratio >= 0.008, got {}",
@@ -395,7 +376,7 @@ fn tabular_and_multicol_guards_on_synthetic_tables_and_gray_scans() {
     // because INK = 160, and MUST NOT be misclassified as tabular/multicol!
     for g in [128u8, 155] {
         let gray_img = RgbImage::from_pixel(512, 512, image::Rgb([g, g, g]));
-        let gray_stats = layout_statistics(&gray_img);
+        let gray_stats = statistics::<{ LAYOUT_FEATURES.len() }>(&gray_img);
         assert_eq!(gray_stats[H_RULE_RATIO], 1.0);
         assert_eq!(gray_stats[V_RULE_RATIO], 1.0);
         assert!(
@@ -414,7 +395,7 @@ fn tabular_and_multicol_guards_on_synthetic_tables_and_gray_scans() {
         }
         image::Rgb([252, 252, 252])
     });
-    let borderless_stats = layout_statistics(&borderless);
+    let borderless_stats = statistics::<{ LAYOUT_FEATURES.len() }>(&borderless);
     assert!(
         borderless_stats[COL_GUTTER_VALLEYS] >= 2.0,
         "expected col_gutter_valleys >= 2.0, got {}",
@@ -539,11 +520,11 @@ fn zero_dimension_images_never_panic_or_produce_nan_or_inf() {
         assert_eq!(sat, 0.0);
         assert!(sat.is_finite());
 
-        let s26 = statistics(&empty);
+        let s26 = statistics::<{ FEATURES.len() }>(&empty);
         assert_eq!(s26, [0.0; FEATURES.len()]);
         assert!(s26.iter().all(|v| v.is_finite()));
 
-        let s30 = layout_statistics(&empty);
+        let s30 = statistics::<{ LAYOUT_FEATURES.len() }>(&empty);
         assert_eq!(s30, [0.0; LAYOUT_FEATURES.len()]);
         assert!(s30.iter().all(|v| v.is_finite()));
 
@@ -590,9 +571,11 @@ fn statistics_breakdown() {
     time("down 768", &mut || {
         _ = std::hint::black_box(resize_gray(&g, 1187, 1536, 593, 768, Filter::Bicubic))
     });
-    time("statistics", &mut || _ = std::hint::black_box(statistics(&page)));
+    time("statistics", &mut || {
+        _ = std::hint::black_box(statistics::<{ FEATURES.len() }>(&page))
+    });
     time("trees", &mut || {
-        _ = std::hint::black_box(trees().models[0].raw(&statistics(&page)))
+        _ = std::hint::black_box(trees().models[0].raw(&statistics::<{ FEATURES.len() }>(&page)))
     });
 }
 

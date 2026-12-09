@@ -237,7 +237,7 @@ def features(rgb: np.ndarray, *, with_layout: bool = False) -> list[float]:
 
 
 def extract_layout(page: Image.Image | np.ndarray) -> list[float]:
-    """Extract the 30 LAYOUT_FEATURES matching Rust layout_statistics bit-for-bit."""
+    """Extract the 30 LAYOUT_FEATURES matching Rust statistics::<30> bit-for-bit."""
     if isinstance(page, Image.Image):
         rgb = np.asarray(page.convert("RGB") if page.mode != "RGB" else page, dtype=np.uint8)
     else:
