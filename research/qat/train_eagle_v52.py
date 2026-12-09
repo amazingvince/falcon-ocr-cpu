@@ -2,7 +2,7 @@
 """EAGLE-3 V5.2 Sink-Pinned + Refreshed-Vocab Draft Head Trainer for Falcon-OCR.
 
 Upgrades over V5 / V5.1 (`train_eagle_v5.py`):
-  1. Domain-complete 16,383-token `vocab_ids` refresh over `v51_longctx_index.jsonl`
+  1. Domain-complete 16,383-token `vocab_ids` refresh over the filtered training records
      (2x weighting on table, math, and long `>2048` pages), warm-starting all
      overlapping `head.weight` rows directly from V5.1 and initializing newly
      swapped-in token rows via `0.05 * unit_norm(tok_embeddings)`.
@@ -604,9 +604,9 @@ def main():
     eos_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else -1
     eoq_id = int(tokenizer.get_vocab().get("<|end_of_query|>", -1))
     req_ids = tuple(tid for tid in (eos_id, eoq_id) if tid >= 0)
-    # Count frequencies across the index records (table/math/long weighted 2x)
+    # Count the filtered training records once per page (table/math/long weighted 2x).
     new_vocab_ids_cpu, vocab_stats = build_refreshed_vocab_ids(
-        [r for r in records if not r.get("crop_view", False)],
+        [r for r in train_records if not r.get("crop_view", False)],
         old_vocab_ids,
         config.vocab_size,
         required_ids=req_ids,
