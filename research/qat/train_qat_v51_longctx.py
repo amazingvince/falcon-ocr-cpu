@@ -524,8 +524,6 @@ def main():
     term_mask = build_termination_vocab_mask(tokenizer, config.vocab_size, device)
     eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else -1
     eoq_id = tokenizer.get_vocab().get("<|end_of_query|>", -1)
-    stop_ids = {tid for tid in (eos_id, eoq_id) if tid >= 0}
-    protected_ids = tuple(tid for tid in (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id) if tid >= 0)
     print(
         f"[v5.1-longctx] numeric/table vocab={int(num_mask.sum().item())} "
         f"term vocab={int(term_mask.sum().item())} / {config.vocab_size}",
@@ -551,8 +549,31 @@ def main():
     s_model._ensure_device_buffers()
     s_model.train()
 
+    student = v2.QATFalconV2(
+        s_model, mod, w8_layers, set(), rot_mats, lsq=None, is_teacher=False, w8_matrices=w8_matrices
+    ).train()
+
+    train_long_context(
+        args, student, teacher, tokenizer, num_mask, (eos_id, eoq_id), source_sha256,
+        dataset=v4.AdaptiveMultiViewDataset, bf16_student_head=False,
+        checkpoint_meta={"mode": "v51-longctx-process-dagger-unlikelihood"},
+        dev_pages=args.run / "internal_dev_pages.json",
+        loss_options=dict(term_mask=term_mask, stop_boost=2.0, tail_term_boost=args.tail_eos_boost),
+    )
+
+
+def train_long_context(
+    args, student, teacher, tokenizer, num_mask, stop_tokens, source_sha256, *,
+    dataset, bf16_student_head, loss_options, checkpoint_meta, dev_pages,
+):
+    mod, t_model = teacher.mod, teacher.model
+    config, device = t_model.config, num_mask.device
+    eos_id, eoq_id = stop_tokens
+    stop_ids = {tid for tid in stop_tokens if tid >= 0}
+    protected_ids = tuple(tid for tid in (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id) if tid >= 0)
+    draft_weight = student.bf16_output_weight if bf16_student_head else teacher.fp32_output_weight
     body_params, proj_params = [], []
-    for name, param in s_model.named_parameters():
+    for name, param in student.model.named_parameters():
         if name.startswith(("tok_embeddings.", "output.")):
             param.requires_grad_(False)
         elif name.startswith("img_projector."):
@@ -562,16 +583,12 @@ def main():
                 param.requires_grad_(False)
         else:
             body_params.append(param)
-    student = v2.QATFalconV2(
-        s_model, mod, w8_layers, set(), rot_mats, lsq=None, is_teacher=False, w8_matrices=w8_matrices
-    ).train()
-
     param_groups = [{"params": body_params, "lr": args.lr}]
     if proj_params:
         param_groups.append({"params": proj_params, "lr": args.lr * args.proj_lr_mult})
     trainable = body_params + proj_params
     print(
-        f"[v5.1-longctx] trainable: body={sum(p.numel() for p in body_params):,} "
+        f"[longctx] trainable: body={sum(p.numel() for p in body_params):,} "
         f"proj={sum(p.numel() for p in proj_params):,}",
         flush=True,
     )
@@ -592,14 +609,15 @@ def main():
     ]
     n_excluded = before_excl - len(train_records)
 
-    (args.run / "internal_dev_pages.json").write_text(
-        json.dumps([{"id": r["id"], "path": r["path"], "token_ids": r["token_ids"]} for r in val_records]),
-        encoding="utf-8",
-    )
+    if dev_pages is not None:
+        dev_pages.write_text(
+            json.dumps([{"id": r["id"], "path": r["path"], "token_ids": r["token_ids"]} for r in val_records]),
+            encoding="utf-8",
+        )
 
     sample_weights, w_stats = build_v51_sampling_weights(train_records, num_mask, config.vocab_size)
     print(
-        f"[v5.1-longctx] train={len(train_records)} (excluded_long_val={n_excluded}, "
+        f"[longctx] train={len(train_records)} (excluded_long_val={n_excluded}, "
         f"num>=0.12 2.0x: {w_stats['num_boosted']}, stress 1.8x: {w_stats['stress_boosted']}, "
         f">2048: {w_stats['cnt_gt_2048']} [{100*w_stats['share_gt_2048']:.2f}% share], "
         f">3072: {w_stats['cnt_gt_3072']} [{100*w_stats['share_gt_3072']:.2f}% share]) "
@@ -609,7 +627,7 @@ def main():
 
     val_by_view = {}
     for vn in VAL_VIEWS_V5:
-        vds = v4.AdaptiveMultiViewDataset(
+        vds = dataset(
             val_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=vn, aug_prob=0.0
         )
         val_by_view[vn] = [x for i in range(len(vds)) if (x := vds[i]) is not None]
@@ -619,12 +637,12 @@ def main():
         lv_total = max(args.max_total_tokens, 16384)
         lv_gen = max(args.max_gen_tokens, 8192)
         for vn in LONG_VAL_VIEWS:
-            lvds = v4.AdaptiveMultiViewDataset(
+            lvds = dataset(
                 long_val_records, mod, config, tokenizer, lv_total, lv_gen, fixed_view=vn, aug_prob=0.0
             )
             long_val_by_view[vn] = [x for i in range(len(lvds)) if (x := lvds[i]) is not None]
         print(
-            f"[v5.1-longctx] prepared long_val views: "
+            f"[longctx] prepared long_val views: "
             + ", ".join(f"{vn}={len(long_val_by_view[vn])}" for vn in LONG_VAL_VIEWS),
             flush=True,
         )
@@ -633,12 +651,12 @@ def main():
     meta = {
         "w8_layers": ",".join(map(str, sorted(student.w8_layers))),
         "w8_matrices": ",".join(sorted(student.w8_matrices)),
-        "mode": "v51-longctx-process-dagger-unlikelihood",
+        **checkpoint_meta,
     }
 
     run_validation = partial(
         run_dual_eval, student, teacher, mod, val_by_view, long_val_by_view, num_mask, stop_ids,
-        config.image_cls_token_id, config.img_end_id, device, metrics_path,
+        config.image_cls_token_id, config.img_end_id, device, metrics_path, bf16_student_head=bf16_student_head,
     )
 
     best_score, _, _, _, lm0 = run_validation(0)
@@ -646,13 +664,13 @@ def main():
     v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": "0"})
     v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
 
-    train_ds = v4.AdaptiveMultiViewDataset(
+    train_ds = dataset(
         train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=None, aug_prob=args.aug_prob
     )
 
     step = 0
     micro = 0
-    acc_fkl = acc_feat = acc_ul = 0.0
+    acc_fkl = acc_feat = acc_ul = acc_prem = 0.0
     acc_flips = acc_toks = acc_nflips = acc_ntoks = 0
     acc_dagger_pages = acc_dagger_subs = acc_tail_pages = acc_tail_subs = acc_ckpt_pages = log_pages = 0
     t_log = time.time()
@@ -709,7 +727,7 @@ def main():
                     eff_rollout = min(args.tail_rollout_len, 4) if s_tok.shape[1] >= 9000 else args.tail_rollout_len
                     t_tok, s_tok, n_sub = apply_tail_process_dagger(
                         student,
-                        fp32_out,
+                        draft_weight,
                         t_tok,
                         s_tok,
                         same_view,
@@ -732,7 +750,7 @@ def main():
             elif args.dagger_prob > 0.0 and n_y >= 16 and random.random() < args.dagger_prob:
                 t_tok, s_tok, n_sub = v5.apply_dagger_prefix(
                     student,
-                    fp32_out,
+                    draft_weight,
                     t_tok,
                     s_tok,
                     same_view,
@@ -777,18 +795,17 @@ def main():
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
             dec_prefix = s_tok[0, s_pl : s_pl + n_y - 1]
-            distill_loss, fkl_s, ul_v, _, fl, n, nfl, nt = v3.mode_seeking_loss(
+            distill_loss, fkl_s, ul_v, prem_v, fl, n, nfl, nt = v3.mode_seeking_loss(
                 student,
                 teacher,
                 s_sel,
                 t_sel,
                 num_mask,
-                term_mask=term_mask,
+                bf16_student_head=bf16_student_head,
                 stop_ids=(eos_id, eoq_id),
-                stop_boost=2.0,
                 dec_prefix=dec_prefix,
                 digit_boost=args.digit_boost,
-                tail_term_boost=args.tail_eos_boost,
+                **loss_options,
                 fkl_w=args.fkl_w,
                 rkl_w=args.rkl_w,
                 hard_ce_w=args.hard_ce_w,
@@ -808,6 +825,7 @@ def main():
 
             acc_fkl += fkl_s
             acc_ul += ul_v
+            acc_prem += prem_v
             acc_flips += fl
             acc_toks += n
             acc_nflips += nfl
@@ -828,14 +846,14 @@ def main():
                     lr = scheduler.get_last_lr()[0]
                     print(
                         f"[step {step:4d}/{args.max_steps}] ep={epoch} lr={lr:.2e} fkl={acc_fkl/max(acc_toks,1):.5f} "
-                        f"ul={acc_ul/max(log_pages,1):.4f} flip={100*acc_flips/max(acc_toks,1):.2f}% "
+                        f"ul={acc_ul/max(log_pages,1):.4f} prem={acc_prem/max(log_pages,1):.4f} flip={100*acc_flips/max(acc_toks,1):.2f}% "
                         f"num_flip={100*acc_nflips/max(acc_ntoks,1):.2f}% "
                         f"dag={acc_dagger_pages}/{log_pages}({acc_dagger_subs}) "
                         f"tail_dag={acc_tail_pages}/{log_pages}({acc_tail_subs}) ckpt={acc_ckpt_pages}/{log_pages} "
                         f"gnorm={grad_norm:.2f} {pages_s:.2f} pages/s",
                         flush=True,
                     )
-                    acc_fkl = acc_feat = acc_ul = 0.0
+                    acc_fkl = acc_feat = acc_ul = acc_prem = 0.0
                     acc_flips = acc_toks = acc_nflips = acc_ntoks = 0
                     acc_dagger_pages = acc_dagger_subs = acc_tail_pages = acc_tail_subs = acc_ckpt_pages = log_pages = 0
                     t_log = time.time()

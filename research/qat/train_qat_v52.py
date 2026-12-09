@@ -36,7 +36,6 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -44,14 +43,11 @@ sys.path.insert(0, str(ROOT))
 from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
-import research.qat.train_qat_v3_sparse as v3  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
 import research.qat.train_qat_v51_longctx as v51  # noqa: E402
 from research.qat.crop_views import margin_box_adaptive  # noqa: E402
 
-CYCLE_PERIODS = v51.CYCLE_PERIODS
-LONG_VAL_VIEWS = v51.LONG_VAL_VIEWS
 
 # (view_name, target_dim, crop_first, prune_mode, train_prob)
 # Includes 15% ScanSafe views (8% 1280-scansafe + 7% 1024-scansafe).
@@ -69,7 +65,6 @@ V52_SPECS = [
 V52_BY_NAME = {name: (dim, crop, prune) for name, dim, crop, prune, _ in V52_SPECS}
 V52_NAMES = [s[0] for s in V52_SPECS]
 V52_PROBS = [s[4] for s in V52_SPECS]
-VAL_VIEWS_V5 = v5.VAL_VIEWS_V5
 
 
 def maybe_augment_scan_and_camera(img: Image.Image, prob: float) -> Image.Image:
@@ -389,7 +384,6 @@ def main():
     stop_ids = {tid for tid in (eos_id, eoq_id) if tid >= 0}
     num_mask = v4.build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
     num_mask[list(stop_ids)] = False
-    protected_ids = tuple(tid for tid in (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id) if tid >= 0)
 
     # Frozen BF16 teacher with exact FP32 LM head
     source_sha256 = file_sha256(args.model_dir / "model.safetensors")
@@ -452,303 +446,20 @@ def main():
         flush=True,
     )
 
-    body_params, proj_params = [], []
-    for name, param in s_model.named_parameters():
-        if name.startswith(("tok_embeddings.", "output.")):
-            param.requires_grad_(False)
-        elif name.startswith("img_projector."):
-            if args.proj_lr_mult > 0.0:
-                proj_params.append(param)
-            else:
-                param.requires_grad_(False)
-        else:
-            body_params.append(param)
     student = v2.QATFalconV2(
         s_model, mod, w8_layers, kv_q8_layers, rot_mats, lsq=None, is_teacher=False, w8_matrices=w8_matrices
     ).train()
     student.bf16_output_weight = bf16_round_out
 
-    param_groups = [{"params": body_params, "lr": args.lr}]
-    if proj_params:
-        param_groups.append({"params": proj_params, "lr": args.lr * args.proj_lr_mult})
-    trainable = body_params + proj_params
-    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-    scheduler = tq.cosine_scheduler(optimizer, args, floor=0.05)
-
-    long_val_records: list[dict] = []
-    long_val_ids: set[str] = set()
-    if args.long_val_json is not None:
-        long_val_records = v51.load_long_val_records(args.long_val_json)
-        long_val_ids = {str(r["id"]) for r in long_val_records}
-
-    records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)
-    train_paired, val_records = v51.paired_split(records, args.val_pages, 20261135)
-    train_records = [
-        r for r in train_paired if (not r.get("crop_view", False)) and (str(r["id"]) not in long_val_ids)
-    ]
-    sample_weights, w_stats = v51.build_v51_sampling_weights(train_records, num_mask, config.vocab_size)
-    print(
-        f"[v5.2] train={len(train_records)} (>2048: {w_stats['cnt_gt_2048']} [{100*w_stats['share_gt_2048']:.1f}%], "
-        f">3072: {w_stats['cnt_gt_3072']} [{100*w_stats['share_gt_3072']:.1f}%]) "
-        f"| val_32={len(val_records)} | long_val={len(long_val_records)}",
-        flush=True,
+    v51.train_long_context(
+        args, student, teacher, tokenizer, num_mask, (eos_id, eoq_id), source_sha256,
+        dataset=AdaptiveMultiViewV52Dataset, bf16_student_head=True, dev_pages=None,
+        checkpoint_meta={
+            "kv_q8_layers": ",".join(map(str, sorted(student.kv_q8_layers))),
+            "mode": "v52-cpu-agnostic-kvq8-bf16head-scansafe-final-eos",
+        },
+        loss_options=dict(final_stop_boost=args.final_eos_boost, premature_stop_w=args.premature_stop_w),
     )
-
-    val_by_view = {}
-    for vn in VAL_VIEWS_V5:
-        vds = AdaptiveMultiViewV52Dataset(
-            val_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=vn, aug_prob=0.0
-        )
-        val_by_view[vn] = [x for i in range(len(vds)) if (x := vds[i]) is not None]
-
-    long_val_by_view: dict[str, list[dict]] = {}
-    if long_val_records:
-        lv_total = max(args.max_total_tokens, 16384)
-        lv_gen = max(args.max_gen_tokens, 8192)
-        for vn in LONG_VAL_VIEWS:
-            lvds = AdaptiveMultiViewV52Dataset(
-                long_val_records, mod, config, tokenizer, lv_total, lv_gen, fixed_view=vn, aug_prob=0.0
-            )
-            long_val_by_view[vn] = [x for i in range(len(lvds)) if (x := lvds[i]) is not None]
-
-    metrics_path = args.run / "metrics.jsonl"
-    meta = {
-        "w8_layers": ",".join(map(str, sorted(student.w8_layers))),
-        "w8_matrices": ",".join(sorted(student.w8_matrices)),
-        "kv_q8_layers": ",".join(map(str, sorted(student.kv_q8_layers))),
-        "mode": "v52-cpu-agnostic-kvq8-bf16head-scansafe-final-eos",
-    }
-
-    run_validation = partial(
-        v51.run_dual_eval, student, teacher, mod, val_by_view, long_val_by_view, num_mask, stop_ids,
-        config.image_cls_token_id, config.img_end_id, device, metrics_path, bf16_student_head=True,
-    )
-
-    best_score, _, _, _, lm0 = run_validation(0)
-    best_tail_3k_df = lm0["tail_3k_df"] if lm0 is not None else float("inf")
-    v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": "0"})
-    v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
-
-    train_ds = AdaptiveMultiViewV52Dataset(
-        train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=None, aug_prob=args.aug_prob
-    )
-
-    step = 0
-    micro = 0
-    acc_fkl = acc_feat = acc_ul = acc_prem = 0.0
-    acc_flips = acc_toks = acc_nflips = acc_ntoks = 0
-    acc_dagger_pages = acc_dagger_subs = acc_tail_pages = acc_tail_subs = acc_ckpt_pages = log_pages = 0
-    t_log = time.time()
-    optimizer.zero_grad(set_to_none=True)
-    epoch = 0
-
-    while step < args.max_steps:
-        epoch += 1
-        sampler = WeightedRandomSampler(sample_weights, num_samples=len(train_records), replacement=True)
-        loader = DataLoader(
-            train_ds,
-            batch_size=1,
-            sampler=sampler,
-            num_workers=args.workers,
-            collate_fn=tq.collate_single,
-            pin_memory=True,
-            prefetch_factor=4 if args.workers > 0 else None,
-            persistent_workers=args.workers > 0,
-        )
-        for item in loader:
-            if item is None:
-                continue
-            tv = item["t_view"]
-            t_tok = tv["tokens"].to(device, non_blocking=True)
-            t_pt = tv["pos_t"].to(device, non_blocking=True)
-            t_phw = tv["pos_hw"].to(device, non_blocking=True)
-            t_vp = tv["valid_patches"].to(device, non_blocking=True)
-            t_pl = tv["prompt_len"]
-            n_y = item["n_y"]
-
-            t_cos, t_sin = tq.precompute_rope_real(mod, t_model.freqs_cis, t_model.freqs_cis_golden, t_pt, t_phw)
-            t_fm = tq.make_full_mask(t_tok[0], config.image_cls_token_id, config.img_end_id, device)
-
-            same_view = item["same_view"] or item["s_view"] is None
-            if same_view:
-                s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
-            else:
-                sv = item["s_view"]
-                s_tok = sv["tokens"].to(device, non_blocking=True)
-                s_pt = sv["pos_t"].to(device, non_blocking=True)
-                s_phw = sv["pos_hw"].to(device, non_blocking=True)
-                s_vp = sv["valid_patches"].to(device, non_blocking=True)
-                s_pl = sv["prompt_len"]
-                s_cos, s_sin = tq.precompute_rope_real(mod, t_model.freqs_cis, t_model.freqs_cis_golden, s_pt, s_phw)
-                s_fm = tq.make_full_mask(s_tok[0], config.image_cls_token_id, config.img_end_id, device)
-
-            s_gl = s_tok.shape[1] - s_pl
-            s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], config.image_cls_token_id, config.img_end_id, device)
-            s_dm = tq.make_decode_mask(s_pl, s_gl, device)
-
-            if n_y >= 1536:
-                if args.tail_dagger_prob > 0.0 and random.random() < args.tail_dagger_prob:
-                    eff_rollout = min(args.tail_rollout_len, 4) if s_tok.shape[1] >= 9000 else args.tail_rollout_len
-                    t_tok, s_tok, n_sub = v51.apply_tail_process_dagger(
-                        student,
-                        bf16_round_out,
-                        t_tok,
-                        s_tok,
-                        same_view,
-                        t_pl,
-                        s_pl,
-                        n_y,
-                        s_cos,
-                        s_sin,
-                        s_vp,
-                        s_pm,
-                        s_dm,
-                        s_fm,
-                        eos_id,
-                        protected_ids,
-                        rollout_len=eff_rollout,
-                    )
-                    if n_sub > 0:
-                        acc_tail_pages += 1
-                        acc_tail_subs += n_sub
-            elif args.dagger_prob > 0.0 and n_y >= 16 and random.random() < args.dagger_prob:
-                t_tok, s_tok, n_sub = v5.apply_dagger_prefix(
-                    student,
-                    bf16_round_out,
-                    t_tok,
-                    s_tok,
-                    same_view,
-                    t_pl,
-                    s_pl,
-                    n_y,
-                    s_cos,
-                    s_sin,
-                    s_vp,
-                    s_pm,
-                    s_dm,
-                    s_fm,
-                    args.dagger_mix,
-                    eos_id,
-                    protected_ids,
-                )
-                if n_sub > 0:
-                    acc_dagger_pages += 1
-                    acc_dagger_subs += n_sub
-
-            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
-            with torch.no_grad():
-                t_h, t_feats = v2.forward_sparse_hidden_and_feats(
-                    teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap
-                )
-            if 0 < args.ckpt_seq_threshold <= s_tok.shape[1]:
-                acc_ckpt_pages += 1
-            s_h, s_feats = v2.forward_sparse_hidden_and_feats(
-                student,
-                s_tok,
-                s_cos,
-                s_sin,
-                s_vp,
-                s_pl,
-                s_pm,
-                s_dm,
-                s_fm,
-                cap,
-                ckpt_seq_threshold=args.ckpt_seq_threshold,
-            )
-
-            t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
-            s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            dec_prefix = s_tok[0, s_pl : s_pl + n_y - 1]
-            distill_loss, fkl_s, ul_v, prem_v, fl, n, nfl, nt = v3.mode_seeking_loss(
-                student,
-                teacher,
-                s_sel,
-                t_sel,
-                num_mask,
-                bf16_student_head=True,
-                stop_ids=(eos_id, eoq_id),
-                dec_prefix=dec_prefix,
-                digit_boost=args.digit_boost,
-                final_stop_boost=args.final_eos_boost,
-                premature_stop_w=args.premature_stop_w,
-                fkl_w=args.fkl_w,
-                rkl_w=args.rkl_w,
-                hard_ce_w=args.hard_ce_w,
-                unlikelihood_w=args.unlikelihood_w,
-                cycle_periods=CYCLE_PERIODS,
-            )
-            if args.feat_weight > 0.0:
-                if same_view:
-                    floss = v2.feature_mse_loss(s_feats, t_feats, 0, 0, t_pl - 1 + n_y)
-                else:
-                    floss = v2.feature_mse_loss(s_feats, t_feats, s_pl - 1, t_pl - 1, n_y)
-                loss = distill_loss + args.feat_weight * floss
-                acc_feat += float(floss.detach().item())
-            else:
-                loss = distill_loss
-            (loss / args.accum).backward()
-
-            acc_fkl += fkl_s
-            acc_ul += ul_v
-            acc_prem += prem_v
-            acc_flips += fl
-            acc_toks += n
-            acc_nflips += nfl
-            acc_ntoks += nt
-            log_pages += 1
-            micro += 1
-
-            if micro % args.accum == 0:
-                grad_norm = float(torch.nn.utils.clip_grad_norm_(trainable, 1.0))
-                optimizer.step()
-                scheduler.step()
-                optimizer.zero_grad(set_to_none=True)
-                step += 1
-
-                if step % args.log_every == 0 or step == 1:
-                    dt = time.time() - t_log
-                    pages_s = log_pages / max(dt, 1e-6)
-                    lr = scheduler.get_last_lr()[0]
-                    print(
-                        f"[step {step:4d}/{args.max_steps}] ep={epoch} lr={lr:.2e} fkl={acc_fkl/max(acc_toks,1):.5f} "
-                        f"ul={acc_ul/max(log_pages,1):.4f} prem={acc_prem/max(log_pages,1):.4f} "
-                        f"flip={100*acc_flips/max(acc_toks,1):.2f}% num_flip={100*acc_nflips/max(acc_ntoks,1):.2f}% "
-                        f"dag={acc_dagger_pages}/{log_pages}({acc_dagger_subs}) "
-                        f"tail_dag={acc_tail_pages}/{log_pages}({acc_tail_subs}) ckpt={acc_ckpt_pages}/{log_pages} "
-                        f"gnorm={grad_norm:.2f} {pages_s:.2f} pages/s",
-                        flush=True,
-                    )
-                    acc_fkl = acc_feat = acc_ul = acc_prem = 0.0
-                    acc_flips = acc_toks = acc_nflips = acc_ntoks = 0
-                    acc_dagger_pages = acc_dagger_subs = acc_tail_pages = acc_tail_subs = acc_ckpt_pages = log_pages = 0
-                    t_log = time.time()
-
-                if step % args.eval_every == 0 or step == args.max_steps:
-                    combined, score_std, mean_df, mean_nf, lm = run_validation(step)
-                    v2.save_mixed_overlay(student, args.run / f"step_{step:04d}_w4_mixed.safetensors", source_sha256)
-                    v2.save_student_fp32(student, args.run / "last_model.safetensors", {**meta, "step": str(step)})
-                    v2.save_mixed_overlay(student, args.run / "last_w4_mixed.safetensors", source_sha256)
-                    if combined < best_score:
-                        best_score = combined
-                        v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
-                        print(
-                            f"[step {step:4d}] -> saved new BEST (combined={best_score:.3f}, score_std={score_std:.3f}, "
-                            f"mean_df={mean_df:.2f}%, mean_nf={mean_nf:.2f}%)",
-                            flush=True,
-                        )
-                    if lm is not None and lm["tail_3k_df"] < best_tail_3k_df:
-                        best_tail_3k_df = lm["tail_3k_df"]
-                        v2.save_student_fp32(student, args.run / "best_tail_model.safetensors", {**meta, "step": str(step)})
-                        v2.save_mixed_overlay(student, args.run / "best_tail_w4_mixed.safetensors", source_sha256)
-                        print(
-                            f"[step {step:4d}] -> saved new BEST TAIL (tail_3k_df={best_tail_3k_df:.2f}%)",
-                            flush=True,
-                        )
-                    t_log = time.time()
-
-                if step >= args.max_steps:
-                    break
 
 
 if __name__ == "__main__":
