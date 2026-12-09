@@ -1051,7 +1051,7 @@ impl QuantLinear {
     /// Whether large-M products use `kernels::panel_gemm` here.
     #[cfg(test)]
     pub(crate) fn panel_gemm(&self, simd: crate::kernels::Simd) -> bool {
-        crate::kernels::panel_gemm::available(simd) && self.panel_shaped()
+        crate::kernels::panel_gemm::Isa::for_simd(simd).is_some() && self.panel_shaped()
     }
     /// Whether the output dimension fills whole panels (`kernels::panel_gemm::NR`).
     pub(crate) fn panel_shaped(&self) -> bool {

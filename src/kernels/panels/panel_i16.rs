@@ -51,17 +51,10 @@ pub(crate) enum Isa {
 impl Isa {
     /// Whether this CPU runs the kernel.
     pub(crate) fn available(self) -> bool {
-        /// Cached `(avx512vnni, avx2_and_fma)` host feature flags.
-        static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-        let (vnni, avx2) = *FEATURES.get_or_init(|| {
-            (
-                std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512vnni"),
-                std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
-            )
-        });
+        let isa = crate::kernels::kernel_isa();
         match self {
-            Self::Vnni => vnni && avx2,
-            Self::Avx2 => avx2,
+            Self::Vnni => isa.avx512vnni,
+            Self::Avx2 => isa.avx2,
             Self::Scalar => true,
         }
     }
@@ -134,7 +127,7 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
     out.scales.resize(n * groups64, 0.0);
     let row_bytes = k / 2;
     #[cfg(target_arch = "x86_64")]
-    let avx2_fma = Isa::Avx2.available();
+    let avx2_fma = crate::kernels::kernel_isa().avx2;
     out.codes
         .par_chunks_mut(NR * k)
         .zip(out.scales.par_chunks_mut(NR * groups64))
@@ -142,7 +135,7 @@ pub(crate) fn pack_u4g32<const NR: usize>(n: usize, k: usize, packed: &[u8], sz:
         .for_each(|(panel, (dst, sdst))| {
             #[cfg(target_arch = "x86_64")]
             if avx2_fma {
-                // SAFETY: `Isa::Avx2.available()` verified `avx2` and `fma`.
+                // SAFETY: `avx2_fma` verifies `avx2` and `fma`.
                 unsafe {
                     pack_u4g32_panel_avx2::<NR>(panel, groups32, groups64, row_bytes, packed, sz, dst, sdst);
                 }
@@ -256,8 +249,8 @@ pub(crate) fn pack_exceptions<const NR: usize>(n: usize, columns: &[i32], values
 }
 
 /// `C = A * W^T` for `a` (`m x k`) and 8-bit `panels` on kernel `isa`,
-/// with row `r` of `A` scaled by `row_scale[r]` through its steps. Requires
-/// `isa.available()`.
+/// with row `r` of `A` scaled by `row_scale[r]` through its steps.
+/// The host must support `isa`.
 pub(crate) fn gemm<const NR: usize>(
     isa: Isa,
     a: &[f32],

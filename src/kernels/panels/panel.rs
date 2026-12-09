@@ -48,16 +48,10 @@ impl Isa {
     pub(crate) fn available(self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-            let (avx512, avx2) = *FEATURES.get_or_init(|| {
-                (
-                    std::is_x86_feature_detected!("avx512f"),
-                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
-                )
-            });
+            let isa = crate::kernels::kernel_isa();
             match self {
-                Self::Avx512 => avx512 && avx2,
-                Self::Avx2 => avx2,
+                Self::Avx512 => isa.avx512f && isa.avx2,
+                Self::Avx2 => isa.avx2,
                 Self::Neon => false,
             }
         }
@@ -81,12 +75,6 @@ impl Isa {
             _ => None,
         }
     }
-}
-
-/// Whether [`gemm`] runs natively here for this backend (otherwise callers
-/// keep their existing path).
-pub(crate) fn available(simd: crate::kernels::Simd) -> bool {
-    Isa::for_simd(simd).is_some()
 }
 
 /// Dequantize an `n x k` matrix into panels: `row(r, dst)` writes output
@@ -405,7 +393,7 @@ mod tests {
     /// instantiation and, on x86, the original handwritten AVX2 intrinsics.
     #[test]
     fn generic_kernel_is_bitwise_the_portable_and_handwritten_kernels() {
-        if !available(Simd::Auto) {
+        if Isa::for_simd(Simd::Auto).is_none() {
             return;
         }
         for k in [7, 64, 768, 2304] {

@@ -41,6 +41,9 @@ struct KernelIsa {
     avx2: bool,
     /// AVX-512F available (x86_64).
     avx512f: bool,
+    /// AVX2, FMA, AVX-512F, and AVX-512VNNI available (x86_64).
+    #[cfg(target_arch = "x86_64")]
+    avx512vnni: bool,
     /// AVX2, FMA, AVX-512F, and AVX-512VL available (x86_64).
     avx512vl: bool,
     /// AVX-512F and AVX512-BF16 available (x86_64).
@@ -65,6 +68,7 @@ fn kernel_isa() -> KernelIsa {
             KernelIsa {
                 avx2,
                 avx512f,
+                avx512vnni: avx2 && avx512f && std::is_x86_feature_detected!("avx512vnni"),
                 avx512vl,
                 avx512bf16,
                 bf16_static,
@@ -261,7 +265,7 @@ pub fn prefill_plan(
 ) -> PrefillPlan {
     use crate::config::{PrefillBf16, PrefillProjections, PrefillSoftmax};
     let (prefill_bf16, softmax) = (tuning.prefill_bf16, tuning.prefill_softmax);
-    let panel = body_bits.is_some() && panel_gemm::available(simd);
+    let panel = body_bits.is_some() && panel_gemm::Isa::for_simd(simd).is_some();
     // The near-exact-softmax-gate-v1 budget qualified the static softmax
     // for 16-bit bodies (near-exact mode); fast mode's FP32 fallback was not
     // gated and keeps the online one, and exact mode's FP32 body keeps the
@@ -321,10 +325,10 @@ pub fn prefill_plan(
 fn i16_projection(simd: Simd) -> Option<PrefillProjection> {
     #[cfg(target_arch = "x86_64")]
     {
-        use panel_i16::Isa;
-        if simd == Simd::Auto && Isa::Vnni.available() {
+        let isa = kernel_isa();
+        if simd == Simd::Auto && isa.avx512vnni {
             Some(PrefillProjection::PanelI16Vnni)
-        } else if simd.resolved() == Simd::Avx2 && Isa::Avx2.available() {
+        } else if simd.resolved() == Simd::Avx2 && isa.avx2 {
             Some(PrefillProjection::PanelI16Avx2)
         } else {
             None

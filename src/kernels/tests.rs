@@ -686,7 +686,7 @@ fn fp32_static_softmax_is_near_exact_default_and_never_exact() {
                     let case = format!("{simd:?} {bits:?} misfit {misfit} {bf16:?}");
                     assert_eq!(online.attention.fp32_softmax(), PrefillSoftmax::Online, "{case}");
                     assert_eq!(fixed.projection, online.projection, "{case}");
-                    let quantized = bits.is_some() && panel_gemm::available(simd);
+                    let quantized = bits.is_some() && panel_gemm::Isa::for_simd(simd).is_some();
                     let expected = match online.attention {
                         PrefillAttention::Avx2 if quantized => PrefillAttention::Avx2Static,
                         PrefillAttention::Avx512Wide if quantized => PrefillAttention::Avx512WideStatic,
@@ -773,9 +773,9 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                     #[cfg(target_arch = "x86_64")]
                     if projections == PrefillProjections::I16
                         && matches!(bits, Some(4 | 8))
-                        && panel_gemm::available(simd)
+                        && panel_gemm::Isa::for_simd(simd).is_some()
                     {
-                        let vnni = simd == Simd::Auto && panel_i16::Isa::Vnni.available();
+                        let vnni = simd == Simd::Auto && kernel_isa().avx512vnni;
                         let expected = if vnni {
                             PrefillProjection::PanelI16Vnni
                         } else {
@@ -825,7 +825,7 @@ fn host_runs_every_avx512_kernel() {
             ("bf16_available", bf16_available()),
             ("prefill_bf16_rows_available", prefill_bf16_rows_available()),
             // `panels::panel_i16` (`isas`).
-            ("panel_i16::Isa::Vnni", panel_i16::Isa::Vnni.available()),
+            ("panel_i16::Isa::Vnni", kernel_isa().avx512vnni),
             // The `auto` arms here and of `quant::kv`'s verification rows.
             ("wide_attention(auto)", wide_attention(Simd::Auto)),
             ("wide_rows(auto)", wide_rows(Simd::Auto)),

@@ -285,7 +285,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
                 let v = got[r * n + c] as f64;
                 assert!((v - exact).abs() <= bound, "({r},{c}) {v} vs {exact}, bound {bound}");
                 worst = worst.max((v - exact).abs() / bound);
-                if panel_gemm::available(Simd::Auto) {
+                if panel_gemm::Isa::for_simd(Simd::Auto).is_some() {
                     let f = fp32[r * n + c] as f64;
                     let fp32_bound = k as f64 * f32::EPSILON as f64 * mag;
                     assert!((v - f).abs() <= bound + fp32_bound, "({r},{c}) {v} vs FP32 panels {f}");
@@ -535,7 +535,7 @@ fn pack_u4g32_rejects_nonfinite_bf16_scale_or_zero() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn pack_u4g32_avx2_matches_scalar_panel_bitwise() {
-    if !Isa::Avx2.available() {
+    if !crate::kernels::kernel_isa().avx2 {
         return;
     }
     let (n, k) = (64usize, 256usize);
@@ -727,7 +727,7 @@ fn i16_prefill_throughput_probe() {
             });
             report("f32 panels", t);
         }
-        for isa in [Isa::Vnni, Isa::Avx2].into_iter().filter(|isa| isa.available()) {
+        for isa in isas().filter(|&isa| isa != Isa::Scalar) {
             let mut panels = Panels::default();
             let t = timed(reps, || pack::<32>(n, k, &codes, &scales, &mut panels));
             println!("{name} i16 pack: {:.2} ms", t.0 * 1e3);
@@ -784,7 +784,7 @@ fn i16_prefill_throughput_probe() {
         });
         report("f32 panels", t);
     }
-    for isa in [Isa::Vnni, Isa::Avx2].into_iter().filter(|isa| isa.available()) {
+    for isa in isas().filter(|&isa| isa != Isa::Scalar) {
         let mut panels = Panels::default();
         pack::<32>(n, k, &codes, &scales, &mut panels);
         let t = timed(reps, || {
