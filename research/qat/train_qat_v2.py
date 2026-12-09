@@ -18,10 +18,8 @@ Upgrades over V1 (`train_qat.py`):
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import collections
 import hashlib
-import io
 import json
 import math
 import pathlib
@@ -33,7 +31,6 @@ import einops as E
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageEnhance
 from safetensors import safe_open
 from safetensors.torch import load, load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, flex_attention
@@ -45,7 +42,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
-from research.qat.crop_views import paired_split, student_image
+from research.qat.crop_views import paired_split
 from research.qat import paired_run
 
 FEAT_LAYERS = (2, 11, 19, 21)
@@ -273,10 +270,6 @@ class QATFalconV2(nn.Module):
         return F.linear(hidden, self.model.output.weight.to(hidden.dtype))
 
 
-# ---------------------------------------------------------------------------
-# Mild photoreal/camera augmentation (keeps text crisp while teaching shadows/JPEG/tilt)
-# ---------------------------------------------------------------------------
-
 def forward_sparse_hidden_and_feats(
     wrapper: QATFalconV2,
     tokens: torch.Tensor,
@@ -345,115 +338,6 @@ def forward_sparse_hidden_and_feats(
 
     h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
     return h_out, feats
-
-
-def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
-    if prob <= 0.0 or random.random() >= prob:
-        return img
-    # 1. Slight brightness/contrast shift (camera lighting)
-    if random.random() < 0.7:
-        img = ImageEnhance.Brightness(img).enhance(random.uniform(0.75, 1.15))
-    if random.random() < 0.5:
-        img = ImageEnhance.Contrast(img).enhance(random.uniform(0.85, 1.20))
-    # 2. Slight rotation (+/- 1.5 degrees) on white/warm background
-    if random.random() < 0.4:
-        angle = random.uniform(-1.5, 1.5)
-        img = img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=(245, 243, 238))
-    # 3. JPEG compression artifact (phone photo / web scan)
-    if random.random() < 0.6:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=random.randint(60, 88))
-        buf.seek(0)
-        img = Image.open(buf).convert("RGB")
-    return img
-
-
-@dataclass(eq=False, repr=False)
-class AugmentedPageDataset(tq.TranscriptDataset):
-    max_dimension: int = 1536
-    student_dims: tuple[int, ...] = (1536,)
-    student_dim_probs: tuple[float, ...] = (1.0,)
-    aug_prob: float = 0.0
-
-    def __getitem__(self, idx: int):
-        r = self.records[idx]
-        try:
-            with Image.open(r["path"]) as source:
-                image = source.copy() if "crop_view" in r else source.convert("RGB")
-            if self.aug_prob > 0.0:
-                image = maybe_augment_camera(image, self.aug_prob)
-            # Teacher ALWAYS sees full `self.max_dimension` (1536px)!
-            t_batch = self.mod.process_batch(
-                self.tokenizer,
-                self.config,
-                [(student_image(self.mod, image, self.max_dimension, False) if "crop_view" in r else image, tq.PROMPT)],
-                max_length=self.config.max_seq_len,
-                min_dimension=1 if "crop_view" in r else 64,
-                max_dimension=self.max_dimension,
-            )
-        except Exception as exc:
-            if "crop_view" in r:
-                raise ValueError(f"could not prepare teacher view for {r['id']} at {r['path']}") from exc
-            return None
-        t_prompt_tokens = t_batch["tokens"]
-        t_prompt_len = t_prompt_tokens.shape[1]
-        transcript = tq.prepare_transcript(r, t_prompt_len, self.max_total_tokens, self.max_gen_tokens)
-        if transcript is None:
-            return None
-        y, extra_ids = transcript
-        t_tokens_all, t_pos_t_all, t_pos_hw_all = tq.append_decode_history(
-            t_prompt_tokens, t_batch["pos_t"], t_batch["pos_hw"], extra_ids,
-        )
-        targets = torch.tensor(y, dtype=torch.long)
-
-        # Sample student resolution (cross-resolution distillation when s_dim < max_dimension)
-        if len(self.student_dims) == 1:
-            s_dim = self.student_dims[0]
-        else:
-            s_dim = random.choices(self.student_dims, weights=self.student_dim_probs, k=1)[0]
-
-        same_view = not r.get("crop_view") and (s_dim >= self.max_dimension or
-                                                (min(image.size) >= 64 and max(image.size) <= s_dim))
-        if same_view:
-            s_view = None
-        else:
-            try:
-                if "crop_view" in r:
-                    image = student_image(self.mod, image, s_dim, r["crop_view"])
-                s_batch = self.mod.process_batch(
-                    self.tokenizer, self.config, [(image, tq.PROMPT)],
-                    max_length=self.config.max_seq_len,
-                    min_dimension=1 if "crop_view" in r else 64, max_dimension=s_dim,
-                )
-                s_tokens, s_pos_t, s_pos_hw = tq.append_decode_history(
-                    s_batch["tokens"], s_batch["pos_t"], s_batch["pos_hw"], extra_ids,
-                )
-                s_view = {
-                    "pixel_values": s_batch["pixel_values"],
-                    "pixel_mask": s_batch["pixel_mask"],
-                    "tokens": s_tokens,
-                    "pos_t": s_pos_t,
-                    "pos_hw": s_pos_hw,
-                    "prompt_len": s_batch["tokens"].shape[1],
-                }
-            except Exception as exc:
-                if "crop_view" in r:
-                    raise ValueError(f"could not prepare student view for {r['id']} at {r['path']}") from exc
-                return None
-
-        return {
-            "id": r["id"],
-            "tokens": t_tokens_all,
-            "pos_t": t_pos_t_all,
-            "pos_hw": t_pos_hw_all,
-            "pixel_values": t_batch["pixel_values"],
-            "pixel_mask": t_batch["pixel_mask"],
-            "prompt_len": t_prompt_len,
-            "targets": targets,
-            "s_dim": s_dim,
-            "same_view": same_view,
-            "s_view": s_view,
-        }
 
 
 # ---------------------------------------------------------------------------
@@ -943,7 +827,7 @@ def main():
         for crop in ((False, True) if args.paired_views and d in student_dims else (False,)):
             val_rows = [dict(r, crop_view=crop) for r in val_records] if args.paired_views else val_records
             key = f"{d}-crop" if crop else d
-            vds = AugmentedPageDataset(val_rows, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
+            vds = tq.PageDataset(val_rows, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
                                        max_dimension=args.max_dimension, student_dims=(d,), student_dim_probs=(1.0,))
             val_items_by_dim[key] = [x for i in range(len(vds)) if (x := vds[i]) is not None]
             if args.paired_views and len(val_items_by_dim[key]) != len(val_rows):
@@ -990,7 +874,7 @@ def main():
         if args.paired_views:
             best_kl = float("inf")  # retain step zero separately from the trained exports
     sample_weights = None if args.paired_views else build_sampling_weights(train_records, english_focus=args.english_focus)
-    train_ds = AugmentedPageDataset(
+    train_ds = tq.PageDataset(
         train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
         max_dimension=args.max_dimension,
         student_dims=student_dims,

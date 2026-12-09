@@ -396,7 +396,7 @@ class SparseMultiViewDataset(tq.TranscriptDataset):
     force_rgb = True
     student_min_dimension = 64
     build_student_image = staticmethod(student_image)
-    augment_image = staticmethod(v2.maybe_augment_camera)
+    augment_image = staticmethod(tq.maybe_augment_camera)
 
     fixed_view: str | None = None
     aug_prob: float = 0.0

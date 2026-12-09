@@ -96,7 +96,7 @@ def maybe_augment_scan_and_camera(img: Image.Image, prob: float) -> Image.Image:
             buf.seek(0)
             img = Image.open(buf).convert("RGB")
         return img
-    return v2.maybe_augment_camera(img, 1.0)
+    return tq.maybe_augment_camera(img, 1.0)
 
 
 class AdaptiveMultiViewV52Dataset(v4.AdaptiveMultiViewDataset):

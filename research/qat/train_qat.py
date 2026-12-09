@@ -45,6 +45,7 @@ Example (Stage 2B: Full-1536px W4G32-Asym + Q4Rot polish):
 from __future__ import annotations
 
 import argparse
+import io
 from dataclasses import dataclass
 import importlib
 import json
@@ -59,7 +60,7 @@ import einops as E
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageEnhance
 from safetensors.torch import load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 from torch.utils.data import DataLoader, Dataset
@@ -67,6 +68,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.qat.crop_views import student_image  # noqa: E402
 from research.page_files import file_sha256, wsl_path  # noqa: E402
 PROMPT = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>"
 BODY_SUFFIXES = (
@@ -536,49 +538,119 @@ class TranscriptDataset(Dataset):
         return len(self.records)
 
 
+def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
+    if prob <= 0.0 or random.random() >= prob:
+        return img
+    # 1. Slight brightness/contrast shift (camera lighting)
+    if random.random() < 0.7:
+        img = ImageEnhance.Brightness(img).enhance(random.uniform(0.75, 1.15))
+    if random.random() < 0.5:
+        img = ImageEnhance.Contrast(img).enhance(random.uniform(0.85, 1.20))
+    # 2. Slight rotation (+/- 1.5 degrees) on white/warm background
+    if random.random() < 0.4:
+        angle = random.uniform(-1.5, 1.5)
+        img = img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=(245, 243, 238))
+    # 3. JPEG compression artifact (phone photo / web scan)
+    if random.random() < 0.6:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=random.randint(60, 88))
+        buf.seek(0)
+        img = Image.open(buf).convert("RGB")
+    return img
+
+
 @dataclass(eq=False, repr=False)
 class PageDataset(TranscriptDataset):
     max_dimension: int = 1536
+    student_dims: tuple[int, ...] = ()
+    student_dim_probs: tuple[float, ...] = (1.0,)
+    aug_prob: float = 0.0
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
         try:
             with Image.open(r["path"]) as source:
-                if "crop_view" in r:
-                    from research.qat.crop_views import student_image
-                    image = student_image(self.mod, source, self.max_dimension, r["crop_view"])
-                else:
-                    image = source.convert("RGB")
-            batch = self.mod.process_batch(
+                image = source.copy() if "crop_view" in r else source.convert("RGB")
+            if self.aug_prob > 0.0:
+                image = maybe_augment_camera(image, self.aug_prob)
+            if "crop_view" in r:
+                crop = not self.student_dims and r["crop_view"]
+                teacher_image = student_image(self.mod, image, self.max_dimension, crop)
+            else:
+                teacher_image = image
+            t_batch = self.mod.process_batch(
                 self.tokenizer,
                 self.config,
-                [(image, PROMPT)],
+                [(teacher_image, PROMPT)],
                 max_length=self.config.max_seq_len,
                 min_dimension=1 if "crop_view" in r else 64,
                 max_dimension=self.max_dimension,
             )
         except Exception as exc:
             if "crop_view" in r:
-                raise ValueError(f"could not prepare {r['id']} at {r['path']}") from exc
+                raise ValueError(f"could not prepare teacher view for {r['id']} at {r['path']}") from exc
             return None
-        prompt_tokens = batch["tokens"]
-        prompt_len = prompt_tokens.shape[1]
-        transcript = prepare_transcript(r, prompt_len, self.max_total_tokens, self.max_gen_tokens)
+        t_prompt_tokens = t_batch["tokens"]
+        t_prompt_len = t_prompt_tokens.shape[1]
+        transcript = prepare_transcript(r, t_prompt_len, self.max_total_tokens, self.max_gen_tokens)
         if transcript is None:
             return None
         y, extra_ids = transcript
-        tokens_all, pos_t_all, pos_hw_all = append_decode_history(prompt_tokens, batch["pos_t"], batch["pos_hw"], extra_ids)
+        t_tokens_all, t_pos_t_all, t_pos_hw_all = append_decode_history(
+            t_prompt_tokens, t_batch["pos_t"], t_batch["pos_hw"], extra_ids,
+        )
         targets = torch.tensor(y, dtype=torch.long)
-        return {
+
+        item = {
             "id": r["id"],
-            "tokens": tokens_all,
-            "pos_t": pos_t_all,
-            "pos_hw": pos_hw_all,
-            "pixel_values": batch["pixel_values"],
-            "pixel_mask": batch["pixel_mask"],
-            "prompt_len": prompt_len,
+            "tokens": t_tokens_all,
+            "pos_t": t_pos_t_all,
+            "pos_hw": t_pos_hw_all,
+            "pixel_values": t_batch["pixel_values"],
+            "pixel_mask": t_batch["pixel_mask"],
+            "prompt_len": t_prompt_len,
             "targets": targets,
         }
+        if not self.student_dims:
+            return item
+
+        # Sample student resolution (cross-resolution distillation when s_dim < max_dimension)
+        if len(self.student_dims) == 1:
+            s_dim = self.student_dims[0]
+        else:
+            s_dim = random.choices(self.student_dims, weights=self.student_dim_probs, k=1)[0]
+
+        same_view = not r.get("crop_view") and (s_dim >= self.max_dimension or
+                                                (min(image.size) >= 64 and max(image.size) <= s_dim))
+        if same_view:
+            s_view = None
+        else:
+            try:
+                if "crop_view" in r:
+                    image = student_image(self.mod, image, s_dim, r["crop_view"])
+                s_batch = self.mod.process_batch(
+                    self.tokenizer, self.config, [(image, PROMPT)],
+                    max_length=self.config.max_seq_len,
+                    min_dimension=1 if "crop_view" in r else 64, max_dimension=s_dim,
+                )
+                s_tokens, s_pos_t, s_pos_hw = append_decode_history(
+                    s_batch["tokens"], s_batch["pos_t"], s_batch["pos_hw"], extra_ids,
+                )
+                s_view = {
+                    "pixel_values": s_batch["pixel_values"],
+                    "pixel_mask": s_batch["pixel_mask"],
+                    "tokens": s_tokens,
+                    "pos_t": s_pos_t,
+                    "pos_hw": s_pos_hw,
+                    "prompt_len": s_batch["tokens"].shape[1],
+                }
+            except Exception as exc:
+                if "crop_view" in r:
+                    raise ValueError(f"could not prepare student view for {r['id']} at {r['path']}") from exc
+                return None
+
+        item.update(s_dim=s_dim, same_view=same_view, s_view=s_view)
+        return item
 
 
 def collate_single(batch):
