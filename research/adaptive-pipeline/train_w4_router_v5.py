@@ -95,7 +95,7 @@ def to_cli_arg(p: str | pathlib.Path, is_windows_exe: bool) -> str:
     return s
 
 
-def resolve_host_path(raw: str | pathlib.Path, repo_root: pathlib.Path = ROOT) -> pathlib.Path:
+def resolve_host_path(raw: str | pathlib.Path) -> pathlib.Path:
     """Resolve Windows, WSL (`/mnt/<drive>/...`), or repo-relative paths for the active OS."""
     s = str(raw).strip()
     if os.name == "nt":
@@ -108,7 +108,7 @@ def resolve_host_path(raw: str | pathlib.Path, repo_root: pathlib.Path = ROOT) -
             s = f"/mnt/{drive}/" + s[3:].replace("\\", "/")
     p = pathlib.Path(s)
     if not p.is_absolute():
-        p = repo_root / p
+        p = ROOT / p
     return p
 
 
@@ -119,14 +119,14 @@ def _stable_cache_key(pid: str, path: pathlib.Path) -> str:
     return f"{stem}_{digest}" if stem else digest
 
 
-def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = ROOT) -> list[dict[str, Any]]:
+def load_pages_list(list_paths: list[pathlib.Path]) -> list[dict[str, Any]]:
     """Load deduplicated page entries from `.txt`, `.json`, or `.jsonl`."""
     pages: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     used_ids: set[str] = set()
 
     def add_entry(raw_path: str, raw_id: str | None) -> None:
-        resolved = resolve_host_path(raw_path, repo_root)
+        resolved = resolve_host_path(raw_path)
         norm_key = str(resolved).lower() if os.name == "nt" else str(resolved)
         if norm_key in seen_paths:
             return
@@ -143,7 +143,7 @@ def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = RO
         pages.append({"id": pid, "path": resolved})
 
     for lp in list_paths:
-        lp_resolved = resolve_host_path(lp, repo_root)
+        lp_resolved = resolve_host_path(lp)
         text = lp_resolved.read_text(encoding="utf-8-sig").strip()
         if not text:
             continue
@@ -201,9 +201,9 @@ def canonical_page_id(raw_id: str) -> str:
     return base.replace(":", "/").lower()
 
 
-def default_protected_manifests(repo_root: pathlib.Path = ROOT) -> list[pathlib.Path]:
-    """Return existing `reference/english-gate-v1-*.json` manifests under `repo_root`."""
-    ref_dir = repo_root / "reference"
+def default_protected_manifests() -> list[pathlib.Path]:
+    """Return existing `reference/english-gate-v1-*.json` manifests under `ROOT`."""
+    ref_dir = ROOT / "reference"
     if not ref_dir.is_dir():
         return []
     return sorted(ref_dir.glob("english-gate-v1-*.json"))
@@ -211,14 +211,13 @@ def default_protected_manifests(repo_root: pathlib.Path = ROOT) -> list[pathlib.
 
 def load_protected_index(
     manifest_paths: list[pathlib.Path],
-    repo_root: pathlib.Path = ROOT,
 ) -> tuple[set[str], set[str]]:
     """Extract canonical page IDs and image SHA-256 digests from protected manifests."""
     protected_ids: set[str] = set()
     protected_shas: set[str] = set()
 
     def register_path(raw_path: str, hash_if_needed: bool) -> None:
-        resolved = resolve_host_path(raw_path, repo_root)
+        resolved = resolve_host_path(raw_path)
         if resolved.name.lower() in _GENERIC_IMAGE_NAMES and resolved.parent.name:
             protected_ids.add(canonical_page_id(resolved.parent.name))
         else:
@@ -242,7 +241,7 @@ def load_protected_index(
                 register_path(pval.strip(), hash_if_needed=not found_sha)
 
     for mp in manifest_paths:
-        mp_resolved = resolve_host_path(mp, repo_root)
+        mp_resolved = resolve_host_path(mp)
         if not mp_resolved.exists():
             raise FileNotFoundError(f"Protected manifest not found: {mp_resolved}")
         text = mp_resolved.read_text(encoding="utf-8-sig").strip()
@@ -285,15 +284,14 @@ def load_protected_index(
 def verify_decontamination(
     pages: list[dict[str, Any]],
     protected_manifests: list[pathlib.Path] | None = None,
-    repo_root: pathlib.Path = ROOT,
 ) -> dict[str, int]:
     """Verify no router training page overlaps protected manifests by canonical ID or image SHA-256."""
     manifests = (
-        default_protected_manifests(repo_root)
+        default_protected_manifests()
         if protected_manifests is None
         else list(protected_manifests)
     )
-    protected_ids, protected_shas = load_protected_index(manifests, repo_root)
+    protected_ids, protected_shas = load_protected_index(manifests)
 
     for page in pages:
         raw_id = str(page.get("id", ""))
@@ -309,7 +307,7 @@ def verify_decontamination(
             )
         raw_path = page.get("path")
         if raw_path is not None:
-            resolved = resolve_host_path(raw_path, repo_root)
+            resolved = resolve_host_path(raw_path)
             if resolved.name.lower() in _GENERIC_IMAGE_NAMES and resolved.parent.name:
                 dir_cid = canonical_page_id(resolved.parent.name)
                 if dir_cid in protected_ids:
@@ -329,17 +327,6 @@ def verify_decontamination(
         "protected_ids": len(protected_ids),
         "protected_shas": len(protected_shas),
     }
-
-
-def is_tabular_or_multicol_py(feats: list[float]) -> bool:
-    """Match Rust `router::is_tabular_or_multicol` exactly."""
-    est_p75 = feats[4] + 0.6745 * feats[5]
-    non_inverted_bg = feats[4] >= 120.0 and est_p75 >= 176.0 and feats[6] < 0.65
-    return (
-        (non_inverted_bg and feats[27] >= 0.030 and feats[28] >= 0.008)
-        or (feats[6] < 0.65 and feats[26] >= 3.0)
-        or (non_inverted_bg and feats[29] >= 8.5)
-    )
 
 
 def default_halo_prune_py(feats: list[float]) -> str | None:
