@@ -12,7 +12,6 @@ use crate::{
         margin_crop_adaptive, prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive,
     },
     router::{self, Route, RoutePolicy, RoutedAttempt},
-    tokenizer::OcrTokenizer,
     trace::{NoTrace, PrefixedTrace, Trace},
 };
 
@@ -77,42 +76,6 @@ pub(super) fn merge_gutter_tile_tokens(
         out.push(stop);
     }
     out
-}
-
-/// Locate the token sequence that decodes to `"\n\n"` in `tokenizer`.
-fn paragraph_break_tokens(tokenizer: &OcrTokenizer, vocab_size: usize, stops: &[u32]) -> Vec<u32> {
-    let fast_scan = vocab_size.min(4096) as u32;
-    let mut single_nl = None;
-    for id in 0..fast_scan {
-        if stops.contains(&id) {
-            continue;
-        }
-        if let Ok(piece) = tokenizer.decode(&[id]) {
-            if piece == "\n\n" {
-                return vec![id];
-            }
-            if single_nl.is_none() && piece == "\n" {
-                single_nl = Some(id);
-            }
-        }
-    }
-    if let Some(nl) = single_nl {
-        return vec![nl, nl];
-    }
-    for id in fast_scan..vocab_size as u32 {
-        if stops.contains(&id) {
-            continue;
-        }
-        if let Ok(piece) = tokenizer.decode(&[id]) {
-            if piece == "\n\n" {
-                return vec![id];
-            }
-            if single_nl.is_none() && piece == "\n" {
-                single_nl = Some(id);
-            }
-        }
-    }
-    single_nl.map_or_else(Vec::new, |nl| vec![nl, nl])
 }
 
 /// Margin sampling and early exits for the first adaptive attempt.
@@ -446,10 +409,10 @@ impl Runner {
             ..options.dense_cap()
         };
         let stops = self.tokenizer.stop_ids();
-        let sep_tokens = paragraph_break_tokens(&self.tokenizer, self.model.config.vocab_size, &stops);
+        let sep_tokens = self.tokenizer.paragraph_break()?;
 
         let mut remaining_budget = options.max_new_tokens;
-        let mut texts = Vec::with_capacity(n_zones);
+        let mut has_text = false;
         let mut tile_tokens = Vec::with_capacity(n_zones);
         let mut tile_reasons = Vec::with_capacity(n_zones);
         let mut input_tokens = 0_usize;
@@ -470,7 +433,7 @@ impl Runner {
         let mut has_pruned = false;
 
         for sub_img in sub_images {
-            let sep_reserve = if texts.is_empty() { 0 } else { sep_tokens.len() };
+            let sep_reserve = if has_text { sep_tokens.len() } else { 0 };
             let tile_budget = remaining_budget.saturating_sub(sep_reserve);
             if tile_budget == 0 {
                 any_length = true;
@@ -490,15 +453,9 @@ impl Runner {
             any_budget_clamped |= tile_res.budget_clamped;
             let trimmed = tile_res.text.trim();
             let non_empty = !trimmed.is_empty();
-            let sep_used = if non_empty && !texts.is_empty() {
-                sep_tokens.len()
-            } else {
-                0
-            };
+            let sep_used = if non_empty && has_text { sep_tokens.len() } else { 0 };
             remaining_budget = remaining_budget.saturating_sub(tile_res.output_tokens.saturating_add(sep_used));
-            if non_empty {
-                texts.push(trimmed.to_owned());
-            }
+            has_text |= non_empty;
             tile_reasons.push(tile_res.finish_reason);
             tile_tokens.push(GutterTileTokens {
                 non_empty,
@@ -543,11 +500,7 @@ impl Runner {
             rescue_reason == FinishReason::Eos,
             |tok| self.tokenizer.decode(&[tok]).is_ok_and(|piece| piece.trim().is_empty()),
         );
-        let joined = if sep_tokens.is_empty() || merged_tokens.is_empty() {
-            texts.join("\n\n")
-        } else {
-            self.tokenizer.decode(&merged_tokens)?
-        };
+        let joined = self.tokenizer.decode(&merged_tokens)?;
 
         let base_chars = count_non_ws_chars(&base.text);
         let joined_chars = count_non_ws_chars(&joined);

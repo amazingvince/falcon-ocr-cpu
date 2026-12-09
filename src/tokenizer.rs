@@ -109,6 +109,14 @@ impl OcrTokenizer {
         Ok(ids)
     }
 
+    /// Encode the separator between OCR tiles without trimming whitespace.
+    pub(crate) fn paragraph_break(&self) -> Result<Vec<u32>> {
+        self.tokenizer
+            .encode("\n\n", false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|e| anyhow!("encoding paragraph break: {e}"))
+    }
+
     /// Decode IDs, remove stop-token spellings and trim Python whitespace.
     /// Other special tokens and interior spacing are preserved.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
@@ -185,6 +193,10 @@ mod tests {
         assert_eq!(&ids[..10], &[244, 245, 246, 247, 248, 227, 227, 227, 227, 230]);
         assert_eq!(ids.last(), Some(&257));
         assert_eq!(tokenizer.stop_ids(), vec![11, 263]);
+        let separator = tokenizer.paragraph_break().unwrap();
+        assert_eq!(separator, [864]);
+        let tiles = [DIGIT_ZERO, separator[0], DIGIT_ZERO + 1, 11];
+        assert_eq!(tokenizer.decode(&tiles).unwrap(), "0\n\n1");
         let encoded = tokenizer
             .tokenizer
             .encode("  Hello , OCR !\n<td>A</td><|end_of_query|>", false)
