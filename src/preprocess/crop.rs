@@ -97,15 +97,11 @@ const BEZEL_MOAT_RUN: usize = 4;
 const BEZEL_MOAT_MAX_INK_PCT: u64 = 2;
 /// Maximum anti-aliased transition lines tolerated between a dark bezel and its light moat.
 const BEZEL_MAX_TRANSITION: usize = 2;
-/// Maximum luma drop below paper background still treated as bright reverse-video foreground ink.
-const REVERSE_VIDEO_BRIGHT_DROP: u8 = 25;
-/// Minimum bright foreground share per glyph-bearing row or column, in per-mille.
-const REVERSE_VIDEO_MIN_BRIGHT_MILLE: u64 = 15;
 /// Minimum adjacent pixel luma jump (`|luma[i] - luma[i - 1]|`) counted as a sharp glyph stroke edge.
 const REVERSE_VIDEO_EDGE_STEP: u8 = 70;
 /// Minimum sharp dark-bright transitions on a single row/column to count as a glyph-bearing line.
 const REVERSE_VIDEO_MIN_TRANSITIONS: usize = 6;
-/// Minimum rows or columns with `>= REVERSE_VIDEO_MIN_TRANSITIONS` transitions to reject bezel peeling.
+/// Minimum number of scan lines that must show strokes.
 const REVERSE_VIDEO_MIN_LINES: usize = 3;
 
 /// The content of a first-resized page (light background, dark ink) padded by
@@ -196,23 +192,23 @@ pub fn margin_crop_adaptive(first: &RgbImage, pad: u32) -> Option<Crop> {
     }
 
     let mut left_peel = detect_edge_bezel(w, max_bx, |step| col_line_class(&luma_buf, w, step, cy0, cy1, core_bg));
-    if left_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, left_peel, h, core_bg) {
+    if left_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, left_peel, h) {
         left_peel = 0;
     }
     let mut right_peel = detect_edge_bezel(w, max_bx, |step| {
         col_line_class(&luma_buf, w, w - 1 - step, cy0, cy1, core_bg)
     });
-    if right_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, w - right_peel, 0, w, h, core_bg) {
+    if right_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, w - right_peel, 0, w, h) {
         right_peel = 0;
     }
     let mut top_peel = detect_edge_bezel(h, max_by, |step| row_line_class(&luma_buf, w, step, cx0, cx1, core_bg));
-    if top_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, w, top_peel, core_bg) {
+    if top_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, w, top_peel) {
         top_peel = 0;
     }
     let mut bottom_peel = detect_edge_bezel(h, max_by, |step| {
         row_line_class(&luma_buf, w, h - 1 - step, cx0, cx1, core_bg)
     });
-    if bottom_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, h - bottom_peel, w, h, core_bg) {
+    if bottom_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, h - bottom_peel, w, h) {
         bottom_peel = 0;
     }
 
@@ -367,44 +363,40 @@ fn col_line_class(luma_buf: &[u8], width: usize, x: usize, y0: usize, y1: usize,
     classify_bezel_moat(sum, dark_count, ink_count, (y1 - y0) as u64, bg)
 }
 
-/// A short title may cover very little of a wide, dark scanner strip. Look
-/// for bright strokes on the same lines as the sharp transitions, along
-/// either axis. A single reflection has at most two transitions per line.
-fn strip_has_reverse_video_text(
-    luma_buf: &[u8],
-    width: usize,
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
-    core_bg: u8,
-) -> bool {
-    if x1 <= x0 || y1 <= y0 {
-        return false;
-    }
-    let bright_thresh = core_bg.saturating_sub(REVERSE_VIDEO_BRIGHT_DROP);
-    let has_strokes = |start: usize, step: usize, len: usize| {
-        let mut bright = 0;
-        let mut transitions = 0;
-        let mut prev = luma_buf[start];
-        for i in 0..len {
-            let v = luma_buf[start + i * step];
-            bright += u64::from(v >= bright_thresh);
-            transitions += usize::from(v.abs_diff(prev) >= REVERSE_VIDEO_EDGE_STEP);
-            prev = v;
-        }
-        transitions >= REVERSE_VIDEO_MIN_TRANSITIONS && bright * 1000 >= len as u64 * REVERSE_VIDEO_MIN_BRIGHT_MILLE
-    };
-    (y0..y1)
-        .filter(|&y| has_strokes(y * width + x0, 1, x1 - x0))
-        .take(REVERSE_VIDEO_MIN_LINES)
-        .count()
-        == REVERSE_VIDEO_MIN_LINES
-        || (x0..x1)
-            .filter(|&x| has_strokes(y0 * width + x, width, y1 - y0))
-            .take(REVERSE_VIDEO_MIN_LINES)
+/// Look for contrast within the strip, independently of the paper color.
+/// A run of letters can cross many edges on just one axis. A single glyph
+/// can have only one stroke, but unlike a straight scanner reflection it
+/// has edges across both rows and columns.
+fn strip_has_reverse_video_text(luma_buf: &[u8], width: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> bool {
+    let strokes = |start: usize, step: usize, len: usize| {
+        (1..len)
+            .filter(|&i| {
+                let pos = start + i * step;
+                luma_buf[pos].abs_diff(luma_buf[pos - step]) >= REVERSE_VIDEO_EDGE_STEP
+            })
+            .take(REVERSE_VIDEO_MIN_TRANSITIONS)
             .count()
-            == REVERSE_VIDEO_MIN_LINES
+    };
+    let evidence = |start: usize, stride: usize, lines: usize, step: usize, len: usize| {
+        let mut single = 0;
+        let mut repeated = 0;
+        for i in 0..lines {
+            let edges = strokes(start + i * stride, step, len);
+            single += usize::from(edges >= 2);
+            repeated += usize::from(edges >= REVERSE_VIDEO_MIN_TRANSITIONS);
+            if repeated >= REVERSE_VIDEO_MIN_LINES {
+                break;
+            }
+        }
+        (single >= REVERSE_VIDEO_MIN_LINES, repeated >= REVERSE_VIDEO_MIN_LINES)
+    };
+    let origin = y0 * width + x0;
+    let (rows, row_text) = evidence(origin, width, y1 - y0, 1, x1 - x0);
+    if row_text {
+        return true;
+    }
+    let (cols, col_text) = evidence(origin, 1, x1 - x0, width, y1 - y0);
+    col_text || (rows && cols)
 }
 
 /// Detect how many contiguous outer lines (up to `max_bezel`, followed by a
@@ -710,6 +702,24 @@ mod tests {
         for y in 14..42 {
             for x in 108..288 {
                 invoice.put_pixel(x, y, image::Rgb([18, 22, 32]));
+            }
+        }
+        assert_eq!(margin_crop_adaptive(&invoice, 24), Some(invoice_crop));
+
+        // Amber letters contrast with the banner even below paper white.
+        for pixel in invoice.pixels_mut() {
+            if pixel.0 == [248, 248, 248] {
+                *pixel = image::Rgb([249, 217, 117]);
+            }
+        }
+        assert_eq!(margin_crop_adaptive(&invoice, 24), Some(invoice_crop));
+
+        // A lone page number has too few strokes for a line of text.
+        for y in 14..42 {
+            for x in 48..108 {
+                let digit = (56..60).contains(&x) || y >= 39 && (50..66).contains(&x);
+                let color = if digit { [255; 3] } else { [18, 22, 32] };
+                invoice.put_pixel(x, y, image::Rgb(color));
             }
         }
         assert_eq!(margin_crop_adaptive(&invoice, 24), Some(invoice_crop));
