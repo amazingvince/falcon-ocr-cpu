@@ -281,69 +281,62 @@ def eval_long_val_views(
     img_cls_id: int,
     img_end_id: int,
     device: torch.device,
-    chunk: int = 128,
+    *,
+    bf16_student_head: bool = False,
 ) -> dict:
-    """Evaluate `long_val_36` on `("1536", "1280-safe")` views, returning
-    `long_df`, `tail_3k_df` (positions `t >= 3072`), `long_nf`, `eos_flip`, and per-view breakdown.
-    """
     student.eval()
-    w_out = getattr(teacher, "fp32_output_weight", None)
-    if w_out is None:
-        w_out = teacher.model.output.weight.float()
+    chunk = 128
+    t_w_out = getattr(teacher, "fp32_output_weight", None)
+    if t_w_out is None:
+        t_w_out = teacher.model.output.weight.float()
+    if bf16_student_head:
+        s_w_out = getattr(student, "bf16_output_weight", None)
+        if s_w_out is None:
+            s_w_out = t_w_out.bfloat16().float()
+        stop_tokens = torch.tensor(sorted(stop_ids), dtype=torch.long, device=device)
 
     per_view: dict[str, dict[str, float]] = {}
     tot_dec_flips = tot_dec_toks = 0
     tot_tail_flips = tot_tail_toks = 0
     tot_num_flips = tot_num_toks = 0
     tot_eos_flips = tot_eos_count = 0
+    stop_tokens = torch.tensor(sorted(stop_ids), dtype=torch.long, device=device)
+    tot_prem_stops = 0
+    tot_fkl = 0.0
+    tot_kl_toks = 0
 
     for vn in LONG_VAL_VIEWS:
         v_dec_flips = v_dec_toks = 0
         v_tail_flips = v_tail_toks = 0
         v_num_flips = v_num_toks = 0
         v_eos_flips = v_eos_count = 0
+        v_prem_stops = 0
+        v_fkl = 0.0
+        v_kl_toks = 0
 
         for item in long_val_by_view.get(vn, ()):
-            tv = item["t_view"]
-            t_tok = tv["tokens"].to(device)
-            t_pt = tv["pos_t"].to(device)
-            t_phw = tv["pos_hw"].to(device)
-            t_vp = tv["valid_patches"].to(device)
-            t_pl = tv["prompt_len"]
             n_y = item["n_y"]
+            s_sel, t_sel = v3.paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id, device)
 
-            t_cos, t_sin = tq.precompute_rope_real(
-                mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw
-            )
-            t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
-            t_h, _ = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
+            if bf16_student_head:
+                t_args = torch.empty(n_y, dtype=torch.long, device=device)
+                s_args = torch.empty(n_y, dtype=torch.long, device=device)
+                for s in range(0, n_y, chunk):
+                    e = min(s + chunk, n_y)
+                    t_lg = F.linear(t_sel[s:e].float(), t_w_out).float()
+                    t_logp = F.log_softmax(t_lg, dim=-1)
+                    t_p = t_logp.exp()
+                    t_args[s:e] = t_lg.argmax(dim=-1)
 
-            if item["same_view"] or item["s_view"] is None:
-                s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
+                    s_lg = F.linear(s_sel[s:e].float(), s_w_out).float()
+                    s_logp = F.log_softmax(s_lg, dim=-1)
+                    s_args[s:e] = s_lg.argmax(dim=-1)
+                    v_fkl += float((t_p * (t_logp - s_logp)).sum().item())
+                v_kl_toks += n_y
+
             else:
-                sv = item["s_view"]
-                s_tok = sv["tokens"].to(device)
-                s_pt = sv["pos_t"].to(device)
-                s_phw = sv["pos_hw"].to(device)
-                s_vp = sv["valid_patches"].to(device)
-                s_pl = sv["prompt_len"]
-                s_cos, s_sin = tq.precompute_rope_real(
-                    mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, s_pt, s_phw
-                )
-                s_fm = tq.make_full_mask(s_tok[0], img_cls_id, img_end_id, device)
-
-            s_gl = s_tok.shape[1] - s_pl
-            s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], img_cls_id, img_end_id, device)
-            s_dm = tq.make_decode_mask(s_pl, s_gl, device)
-            s_h, _ = v3.forward_sparse_hidden_and_feats(
-                student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ()
-            )
-
-            t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
-            s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-
-            t_args = v5.predict_greedy_tokens(t_sel, w_out, chunk=chunk)
-            s_args = v5.predict_greedy_tokens(s_sel, w_out, chunk=chunk)
+                t_args = v5.predict_greedy_tokens(t_sel, t_w_out, chunk=chunk)
+                s_args = v5.predict_greedy_tokens(s_sel, t_w_out, chunk=chunk)
 
             if n_y > 1:
                 diff = s_args[1:] != t_args[1:]
@@ -352,6 +345,10 @@ def eval_long_val_views(
                 v_dec_toks += n_y - 1
                 v_num_flips += int((diff & is_num).sum().item())
                 v_num_toks += int(is_num.sum().item())
+                if bf16_student_head:
+                    student_stops = torch.isin(s_args[:-1], stop_tokens)
+                    teacher_stops = torch.isin(t_args[:-1], stop_tokens)
+                    v_prem_stops += int((student_stops & ~teacher_stops).sum().item())
 
             if n_y > 3072:
                 tail_diff = s_args[3072:] != t_args[3072:]
@@ -370,7 +367,9 @@ def eval_long_val_views(
             "long_df": 100.0 * v_dec_flips / max(v_dec_toks, 1),
             "tail_3k_df": 100.0 * v_tail_flips / max(v_tail_toks, 1),
             "long_nf": 100.0 * v_num_flips / max(v_num_toks, 1),
+            **({"long_kl": v_fkl / max(v_kl_toks, 1)} if bf16_student_head else {}),
             "eos_flip": 100.0 * v_eos_flips / max(v_eos_count, 1),
+            **({"prem_stops": v_prem_stops} if bf16_student_head else {}),
         }
         tot_dec_flips += v_dec_flips
         tot_dec_toks += v_dec_toks
@@ -380,13 +379,18 @@ def eval_long_val_views(
         tot_num_toks += v_num_toks
         tot_eos_flips += v_eos_flips
         tot_eos_count += v_eos_count
+        tot_prem_stops += v_prem_stops
+        tot_fkl += v_fkl
+        tot_kl_toks += v_kl_toks
 
     student.train()
     return {
         "long_df": 100.0 * tot_dec_flips / max(tot_dec_toks, 1),
         "tail_3k_df": 100.0 * tot_tail_flips / max(tot_tail_toks, 1),
         "long_nf": 100.0 * tot_num_flips / max(tot_num_toks, 1),
+        **({"long_kl": tot_fkl / max(tot_kl_toks, 1)} if bf16_student_head else {}),
         "eos_flip": 100.0 * tot_eos_flips / max(tot_eos_count, 1),
+        **({"prem_stops": tot_prem_stops} if bf16_student_head else {}),
         "tail_3k_tokens": tot_tail_toks,
         "eos_checked": tot_eos_count,
         "views": per_view,
@@ -395,14 +399,15 @@ def eval_long_val_views(
 
 def run_dual_eval(
     student, teacher, mod, val_by_view, long_val_by_view, num_mask, stop_ids,
-    img_cls_id, img_end_id, device, metrics_path, eval_short, eval_long, cur_step: int,
+    img_cls_id, img_end_id, device, metrics_path, cur_step: int, *, bf16_student_head=False,
 ):
-    score_std, mean_df, mean_nf, mean_kl, vmap, vstr = eval_short(
-        student, teacher, mod, val_by_view, num_mask, img_cls_id, img_end_id, device
+    score_std, mean_df, mean_nf, mean_kl, vmap, vstr = v5.eval_v5_views(
+        student, teacher, mod, val_by_view, num_mask, img_cls_id, img_end_id, device,
+        bf16_student_head=bf16_student_head,
     )
     long_metrics = None
     if long_val_by_view:
-        long_metrics = eval_long(
+        long_metrics = eval_long_val_views(
             student,
             teacher,
             mod,
@@ -412,6 +417,7 @@ def run_dual_eval(
             img_cls_id,
             img_end_id,
             device,
+            bf16_student_head=bf16_student_head,
         )
         combined = 0.65 * score_std + 0.35 * (long_metrics["tail_3k_df"] + 0.5 * long_metrics["long_nf"])
         long_str = (
@@ -639,7 +645,7 @@ def main():
 
     run_validation = partial(
         run_dual_eval, student, teacher, mod, val_by_view, long_val_by_view, num_mask, stop_ids,
-        config.image_cls_token_id, config.img_end_id, device, metrics_path, v5.eval_v5_views, eval_long_val_views,
+        config.image_cls_token_id, config.img_end_id, device, metrics_path,
     )
 
     best_score, _, _, _, lm0 = run_validation(0)

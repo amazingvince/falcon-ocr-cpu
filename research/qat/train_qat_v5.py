@@ -156,7 +156,9 @@ def apply_dagger_prefix(
 
 
 @torch.no_grad()
-def eval_v5_views(student, teacher, mod, val_by_view, num_mask, img_cls_id, img_end_id, device):
+def eval_v5_views(
+    student, teacher, mod, val_by_view, num_mask, img_cls_id, img_end_id, device, *, bf16_student_head=False,
+):
     """Evaluate across all 7 adaptive views and return `(score, mean_df, mean_nf, mean_kl, out, summary)`."""
     student.eval()
     out = {}
@@ -169,45 +171,16 @@ def eval_v5_views(student, teacher, mod, val_by_view, num_mask, img_cls_id, img_
         num_flips = 0
         num_toks = 0
         for item in val_by_view[vn]:
-            tv = item["t_view"]
-            t_tok = tv["tokens"].to(device)
-            t_pt = tv["pos_t"].to(device)
-            t_phw = tv["pos_hw"].to(device)
-            t_vp = tv["valid_patches"].to(device)
-            t_pl = tv["prompt_len"]
             n_y = item["n_y"]
-
-            t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
-            t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
-            t_h, _ = v3.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
-
-            if item["same_view"] or item["s_view"] is None:
-                s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
-            else:
-                sv = item["s_view"]
-                s_tok = sv["tokens"].to(device)
-                s_pt = sv["pos_t"].to(device)
-                s_phw = sv["pos_hw"].to(device)
-                s_vp = sv["valid_patches"].to(device)
-                s_pl = sv["prompt_len"]
-                s_cos, s_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, s_pt, s_phw)
-                s_fm = tq.make_full_mask(s_tok[0], img_cls_id, img_end_id, device)
-
-            s_gl = s_tok.shape[1] - s_pl
-            s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], img_cls_id, img_end_id, device)
-            s_dm = tq.make_decode_mask(s_pl, s_gl, device)
-            s_h, _ = v3.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
-
-            t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
-            s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
+            s_sel, t_sel = v3.paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id, device)
             _, fkl_s, _, _, _, nt_all, _, _ = v3.mode_seeking_loss(
-                student, teacher, s_sel, t_sel, num_mask, dec_prefix=None, digit_boost=1.0, unlikelihood_w=0.0
+                student, teacher, s_sel, t_sel, num_mask, bf16_student_head=bf16_student_head,
             )
             fkl_tot += fkl_s
             all_toks += nt_all
             if n_y > 1:
                 _, _, _, _, dfl, dn, nfl, ntn = v3.mode_seeking_loss(
-                    student, teacher, s_sel[1:], t_sel[1:], num_mask, dec_prefix=None, digit_boost=1.0, unlikelihood_w=0.0
+                    student, teacher, s_sel[1:], t_sel[1:], num_mask, bf16_student_head=bf16_student_head,
                 )
                 dec_flips += dfl
                 dec_toks += dn
