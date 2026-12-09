@@ -571,6 +571,7 @@ def main():
     torch._inductor.config.triton.cudagraphs = False
 
     feature_layers = tuple(int(x) for x in args.layers.split(",") if x.strip())
+    need_img_feats = args.vis_mode != "none"
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir.resolve()), local_files_only=True, trust_remote_code=True)
     mod, config, student = ev5.load_frozen_student_overlay(args.model_dir, args.overlay, device, master_path=args.master)
     # Use BF16-rounded output weight matching packed `--head-dtype bf16`
@@ -689,12 +690,12 @@ def main():
                 output_weight,
                 device,
                 need_probs=False,
-                need_img_feats=False,
+                need_img_feats=need_img_feats,
             )
             if on_cpu:
-                cache.append((it["view"], tf.cpu(), None, y_orig.cpu(), s_arg.cpu()))
+                cache.append((it["view"], tf.cpu(), imf.cpu() if imf is not None else None, y_orig.cpu(), s_arg.cpu()))
             else:
-                cache.append((it["view"], tf, None, y_orig, s_arg))
+                cache.append((it["view"], tf, imf, y_orig, s_arg))
         return cache
 
     val_views = [dict(r, view=v) for r in val_base for v in ev5.VAL_VIEWS]
@@ -836,7 +837,7 @@ def main():
                 output_weight,
                 device,
                 need_probs=(args.kl_weight > 0.0),
-                need_img_feats=False,
+                need_img_feats=need_img_feats,
             )
             n = y_orig.shape[0]
             if n < 8:
