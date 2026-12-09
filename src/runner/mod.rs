@@ -28,8 +28,7 @@ use generate::{DecodeLoop, Generation, Page};
 pub use pipeline::{AdaptivePipeline, Pipeline};
 pub(crate) use routed::count_non_ws_chars;
 use routed::{
-    RoutedStop, has_broken_structure, has_premature_eos, needs_safety_net_rerun, prepare_first_for_options,
-    safety_net_rerun_options,
+    RoutedStop, has_broken_structure, needs_safety_net_rerun, prepare_first_for_options, safety_net_rerun_options,
 };
 pub use std::ops::ControlFlow;
 

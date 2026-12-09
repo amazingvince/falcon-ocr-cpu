@@ -345,15 +345,15 @@ fn merge_gutter_tile_tokens_strips_interior_stops_splices_separators_and_keeps_o
     let tiles = [
         GutterTileTokens {
             non_empty: true,
-            token_ids: vec![198, 400, 401, 198, 11],
+            token_ids: &[198, 400, 401, 198, 11],
         },
         GutterTileTokens {
             non_empty: false,
-            token_ids: vec![11],
+            token_ids: &[11],
         },
         GutterTileTokens {
             non_empty: true,
-            token_ids: vec![500, 501, 263],
+            token_ids: &[500, 501, 263],
         },
     ];
     let merged_eos = merge_gutter_tile_tokens(&tiles, &stops, &sep, true, |t| t == 198);

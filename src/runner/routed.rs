@@ -12,23 +12,24 @@ use crate::{
         margin_crop_adaptive, prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive,
     },
     router::{self, Route, RoutePolicy, RoutedAttempt},
+    tokenizer::OcrTokenizer,
     trace::{NoTrace, PrefixedTrace, Trace},
 };
 
 /// Per-tile token summary collected before splicing multi-column gutter zones.
 #[derive(Clone, Debug)]
-pub(super) struct GutterTileTokens {
+pub(super) struct GutterTileTokens<'a> {
     /// Whether this tile's trimmed decoded text was non-empty.
     pub(super) non_empty: bool,
     /// Raw generated token IDs of the tile (including any trailing stop token).
-    pub(super) token_ids: Vec<u32>,
+    pub(super) token_ids: &'a [u32],
 }
 
 /// Strip stop tokens from every tile, trim leading/trailing whitespace-only
 /// tokens via `is_ws_token`, splice `sep_tokens` (`"\n\n"`) between non-empty
 /// tiles, and append a single final stop token iff `keep_final_stop` is true.
 pub(super) fn merge_gutter_tile_tokens(
-    tiles: &[GutterTileTokens],
+    tiles: &[GutterTileTokens<'_>],
     stops: &[u32],
     sep_tokens: &[u32],
     keep_final_stop: bool,
@@ -140,7 +141,7 @@ pub(crate) fn count_non_ws_chars(text: &str) -> usize {
 
 /// Whether `text` ended at `Eos` strictly below the optical lower bound
 /// [`Route::expected_min_chars`] for a dense multi-line page.
-pub(super) fn has_premature_eos(route: &Route, text: &str) -> bool {
+fn has_premature_eos(route: &Route, text: &str) -> bool {
     route
         .expected_min_chars
         .is_some_and(|min_c| count_non_ws_chars(text) < min_c)
@@ -370,7 +371,7 @@ impl Runner {
     /// [`crate::preprocess::plan_gutter_zones`] and recognize the sub-page tiles
     /// in reading order while enforcing strict token-budget, EOS, and timing
     /// invariants.
-    pub(super) fn try_multicol_gutter_rescue(
+    fn try_multicol_gutter_rescue(
         &self,
         capped: &RgbImage,
         mut base: OcrResult,
@@ -378,13 +379,31 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
-        if options.route_policy != RoutePolicy::Adaptive
-            || trace.enabled()
-            || !route.multicol_tile
-            || !(base.finish_reason == FinishReason::Repetition
-                || (base.finish_reason == FinishReason::Eos && has_premature_eos(route, &base.text)))
-        {
+        if trace.enabled() {
             return Ok(base);
+        }
+        let Some(mut pass) = self.gutter_pass(capped, &base, route, options)? else {
+            return Ok(base);
+        };
+        while let Some((image, tile_options)) = pass.next_tile() {
+            let mut scoped = PrefixedTrace::new(trace, "tile");
+            pass.push(self.recognize_first(image, 0.0, &tile_options, &mut scoped, Instant::now())?);
+        }
+        route.gutter_rescued = pass.merge(&mut base, &self.tokenizer)?;
+        Ok(base)
+    }
+
+    /// Plan only after the full-page attempt has finished. Both schedulers
+    /// consume tiles in reading order from the same remaining token budget.
+    pub(super) fn gutter_pass(
+        &self,
+        capped: &RgbImage,
+        base: &OcrResult,
+        route: &Route,
+        options: &GenerationOptions,
+    ) -> Result<Option<GutterPass>> {
+        if options.route_policy != RoutePolicy::Adaptive || !needs_gutter_rescue(route, base) {
+            return Ok(None);
         }
         let split_cfg = crate::preprocess::GutterSplitConfig {
             max_line_height_px: 12.5,
@@ -393,7 +412,7 @@ impl Runner {
         };
         let zones = crate::preprocess::plan_gutter_zones(capped, route.line_height_px, &split_cfg);
         if zones.len() < 2 {
-            return Ok(base);
+            return Ok(None);
         }
         let crops: Vec<Crop> = zones.iter().map(|z| z.crop).collect();
         let sub_images = crate::preprocess::crop_tiles(capped, &crops);
@@ -408,128 +427,13 @@ impl Runner {
             prune_patches: tile_prune,
             ..options.dense_cap()
         };
-        let stops = self.tokenizer.stop_ids();
-        let sep_tokens = self.tokenizer.paragraph_break()?;
-
-        let mut remaining_budget = options.max_new_tokens;
-        let mut has_text = false;
-        let mut tile_tokens = Vec::with_capacity(n_zones);
-        let mut tile_reasons = Vec::with_capacity(n_zones);
-        let mut input_tokens = 0_usize;
-        let mut preprocessing_ms = 0.0_f64;
-        let mut image_projection_ms = 0.0_f64;
-        let mut transformer_prefill_ms = 0.0_f64;
-        let mut prefill_ms = 0.0_f64;
-        let mut decode_ms = 0.0_f64;
-        let mut tiles_total_ms = 0.0_f64;
-        let mut first_ttft_ms = None;
-        let mut any_loop = false;
-        let mut any_length = false;
-        let mut any_low_conf = false;
-        let mut any_budget_clamped = false;
-        let mut low_digits_sum = 0_u32;
-        let mut has_low_digits = false;
-        let mut pruned_sum = 0_usize;
-        let mut has_pruned = false;
-
-        for sub_img in sub_images {
-            let sep_reserve = if has_text { sep_tokens.len() } else { 0 };
-            let tile_budget = remaining_budget.saturating_sub(sep_reserve);
-            if tile_budget == 0 {
-                any_length = true;
-                break;
-            }
-            let tile_opts = GenerationOptions {
-                max_new_tokens: tile_budget,
-                ..base_tile_opts.clone()
-            };
-            let tile_res = self.recognize_first(sub_img, 0.0, &tile_opts, &mut NoTrace, Instant::now())?;
-            match tile_res.finish_reason {
-                FinishReason::Eos => {}
-                FinishReason::Repetition => any_loop = true,
-                FinishReason::Length => any_length = true,
-                FinishReason::LowConfidence => any_low_conf = true,
-            }
-            any_budget_clamped |= tile_res.budget_clamped;
-            let trimmed = tile_res.text.trim();
-            let non_empty = !trimmed.is_empty();
-            let sep_used = if non_empty && has_text { sep_tokens.len() } else { 0 };
-            remaining_budget = remaining_budget.saturating_sub(tile_res.output_tokens.saturating_add(sep_used));
-            has_text |= non_empty;
-            tile_reasons.push(tile_res.finish_reason);
-            tile_tokens.push(GutterTileTokens {
-                non_empty,
-                token_ids: tile_res.token_ids,
-            });
-            input_tokens += tile_res.input_tokens;
-            preprocessing_ms += tile_res.timings.preprocessing_ms;
-            image_projection_ms += tile_res.timings.image_projection_ms.unwrap_or(0.0);
-            transformer_prefill_ms += tile_res.timings.transformer_prefill_ms.unwrap_or(0.0);
-            prefill_ms += tile_res.timings.prefill_ms;
-            decode_ms += tile_res.timings.decode_ms;
-            tiles_total_ms += tile_res.timings.total_ms;
-            first_ttft_ms.get_or_insert(tile_res.timings.preprocessing_ms + tile_res.timings.prefill_ms);
-            if let Some(d) = tile_res.low_margin_digits {
-                has_low_digits = true;
-                low_digits_sum = low_digits_sum.saturating_add(d);
-            }
-            if let Some(p) = tile_res.pruned_patches {
-                has_pruned = true;
-                pruned_sum += p;
-            }
-        }
-        base.timings.total_ms += tiles_total_ms;
-
-        let ran_all_zones = tile_reasons.len() == n_zones;
-        let tiles_all_eos = ran_all_zones && tile_reasons.iter().all(|&r| r == FinishReason::Eos);
-        let rescue_reason = if tiles_all_eos {
-            FinishReason::Eos
-        } else if any_loop {
-            FinishReason::Repetition
-        } else if !ran_all_zones || any_length {
-            FinishReason::Length
-        } else {
-            debug_assert!(any_low_conf);
-            FinishReason::LowConfidence
-        };
-
-        let merged_tokens = merge_gutter_tile_tokens(
-            &tile_tokens,
-            &stops,
-            &sep_tokens,
-            rescue_reason == FinishReason::Eos,
-            |tok| self.tokenizer.decode(&[tok]).is_ok_and(|piece| piece.trim().is_empty()),
-        );
-        let joined = self.tokenizer.decode(&merged_tokens)?;
-
-        let base_chars = count_non_ws_chars(&base.text);
-        let joined_chars = count_non_ws_chars(&joined);
-        let rescues_loop = base.finish_reason == FinishReason::Repetition && tiles_all_eos && joined_chars > 0;
-        let rescues_truncation = joined_chars * 100 > base_chars * 115 && !any_loop && !any_low_conf;
-        if !(rescues_loop || rescues_truncation) {
-            return Ok(base);
-        }
-
-        route.gutter_rescued = true;
-        if let Some(existing_route) = base.route.as_mut() {
-            existing_route.gutter_rescued = true;
-        }
-        base.text = joined;
-        base.output_tokens = merged_tokens.len();
-        base.token_ids = merged_tokens;
-        base.input_tokens = input_tokens;
-        base.finish_reason = rescue_reason;
-        base.crop = None;
-        base.pruned_patches = has_pruned.then_some(pruned_sum);
-        base.budget_clamped |= any_budget_clamped;
-        base.low_margin_digits = has_low_digits.then_some(low_digits_sum);
-        base.timings.preprocessing_ms = preprocessing_ms;
-        base.timings.image_projection_ms = Some(image_projection_ms);
-        base.timings.transformer_prefill_ms = Some(transformer_prefill_ms);
-        base.timings.prefill_ms = prefill_ms;
-        base.timings.decode_ms = decode_ms;
-        base.timings.time_to_first_token_ms = base.timings.image_decode_ms + first_ttft_ms.unwrap_or(0.0);
-        Ok(base)
+        Ok(Some(GutterPass {
+            images: sub_images.into_iter(),
+            options: base_tile_opts,
+            separator: self.tokenizer.paragraph_break()?,
+            results: Vec::with_capacity(n_zones),
+            has_text: false,
+        }))
     }
 
     /// Optionally rescue a completed escalation rung, preserving its result on a tile or I/O error.
@@ -579,5 +483,113 @@ impl Runner {
             rescued.route = Some(rescue_route);
         }
         Ok(rescued)
+    }
+}
+
+/// The remaining tiles and completed attempts of one optional page rescue.
+pub(super) struct GutterPass {
+    /// Unread tiles in page order.
+    images: std::vec::IntoIter<RgbImage>,
+    /// Dense options with the remaining shared token budget.
+    options: GenerationOptions,
+    /// Encoded paragraph break between nonempty tiles.
+    separator: Vec<u32>,
+    /// Completed tiles in reading order.
+    results: Vec<OcrResult>,
+    /// Whether a following tile needs room for a separator.
+    has_text: bool,
+}
+
+impl GutterPass {
+    /// Reserve space for a paragraph separator before starting another tile.
+    pub(super) fn next_tile(&mut self) -> Option<(RgbImage, GenerationOptions)> {
+        let reserve = if self.has_text { self.separator.len() } else { 0 };
+        let budget = self.options.max_new_tokens.saturating_sub(reserve);
+        if budget == 0 {
+            return None;
+        }
+        Some((
+            self.images.next()?,
+            GenerationOptions {
+                max_new_tokens: budget,
+                ..self.options.clone()
+            },
+        ))
+    }
+
+    /// Charge a separator only if this tile contributes text.
+    pub(super) fn push(&mut self, result: OcrResult) {
+        let non_empty = !result.text.trim().is_empty();
+        let sep = if self.has_text && non_empty {
+            self.separator.len()
+        } else {
+            0
+        };
+        self.options.max_new_tokens = self.options.max_new_tokens.saturating_sub(result.output_tokens + sep);
+        self.has_text |= non_empty;
+        self.results.push(result);
+    }
+
+    /// Keep the full-page result unless the tiles end a loop or recover
+    /// substantially more text. Charge the time of rejected passes too.
+    pub(super) fn merge(self, base: &mut OcrResult, tokenizer: &OcrTokenizer) -> Result<bool> {
+        let tiles = &self.results;
+        base.timings.total_ms += tiles.iter().map(|t| t.timings.total_ms).sum::<f64>();
+        let any = |reason| tiles.iter().any(|t| t.finish_reason == reason);
+        let reason = if any(FinishReason::Repetition) {
+            FinishReason::Repetition
+        } else if !self.images.as_slice().is_empty() || any(FinishReason::Length) {
+            FinishReason::Length
+        } else if any(FinishReason::LowConfidence) {
+            FinishReason::LowConfidence
+        } else {
+            FinishReason::Eos
+        };
+        let tile_tokens = tiles
+            .iter()
+            .map(|tile| GutterTileTokens {
+                non_empty: !tile.text.trim().is_empty(),
+                token_ids: &tile.token_ids,
+            })
+            .collect::<Vec<_>>();
+        let merged = merge_gutter_tile_tokens(
+            &tile_tokens,
+            &tokenizer.stop_ids(),
+            &self.separator,
+            reason == FinishReason::Eos,
+            |tok| tokenizer.decode(&[tok]).is_ok_and(|s| s.trim().is_empty()),
+        );
+        let text = tokenizer.decode(&merged)?;
+        let chars = count_non_ws_chars(&text);
+        let ended_loop = base.finish_reason == FinishReason::Repetition && reason == FinishReason::Eos && chars > 0;
+        let recovered = chars * 100 > count_non_ws_chars(&base.text) * 115
+            && !any(FinishReason::Repetition)
+            && !any(FinishReason::LowConfidence);
+        if !ended_loop && !recovered {
+            return Ok(false);
+        }
+        if let Some(route) = base.route.as_mut() {
+            route.gutter_rescued = true;
+        }
+        base.text = text;
+        base.output_tokens = merged.len();
+        base.token_ids = merged;
+        base.input_tokens = tiles.iter().map(|t| t.input_tokens).sum();
+        base.finish_reason = reason;
+        base.crop = None;
+        base.pruned_patches = tiles.iter().filter_map(|t| t.pruned_patches).reduce(|a, b| a + b);
+        base.budget_clamped |= tiles.iter().any(|t| t.budget_clamped);
+        base.low_margin_digits = tiles
+            .iter()
+            .filter_map(|t| t.low_margin_digits)
+            .reduce(u32::saturating_add);
+        let timings = &mut base.timings;
+        timings.preprocessing_ms = tiles.iter().map(|t| t.timings.preprocessing_ms).sum();
+        timings.image_projection_ms = Some(tiles.iter().filter_map(|t| t.timings.image_projection_ms).sum());
+        timings.transformer_prefill_ms = Some(tiles.iter().filter_map(|t| t.timings.transformer_prefill_ms).sum());
+        timings.prefill_ms = tiles.iter().map(|t| t.timings.prefill_ms).sum();
+        timings.decode_ms = tiles.iter().map(|t| t.timings.decode_ms).sum();
+        timings.time_to_first_token_ms = timings.image_decode_ms + tiles[0].timings.time_to_first_token_ms;
+        Ok(true)
     }
 }
