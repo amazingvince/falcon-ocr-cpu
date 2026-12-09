@@ -581,6 +581,20 @@ class V51LongCtxTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one feature layer"):
                 pack_draft_head.pack(empty_src, tmp_p / "empty-w4.safetensors")
 
+    def test_manifest_only_corpus_hash_matches_rotated_candidate(self):
+        from PIL import Image
+
+        # Corpus hashes put the top-left comparison in the high bit.
+        # The only descending edge is in the second row, third column.
+        image = Image.new("L", (9, 8))
+        image.putpixel((2, 1), 255)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = pathlib.Path(tmp) / "protected.json"
+            manifest.write_text(json.dumps([{"difference_hash_64": "0020000000000000"}]))
+            protected = blti.DecontamBlocklist.build(protected_manifests=[manifest])
+            hashes = blti.compute_4rot_dhashes(image.transpose(Image.Transpose.ROTATE_90))
+            self.assertEqual(protected.match_fingerprints_batch([("other", hashes)]), ["dhash_exact"])
+
     def test_finished_teacher_loop_between_periodic_probes(self):
         # At token 128 the last repeat is incomplete. EOS follows it before
         # the next probe, so the final scan must check the odd start offset.

@@ -219,7 +219,11 @@ class DecontamBlocklist:
             dh = item.get("difference_hash_64")
             if isinstance(dh, str) and dh.strip():
                 try:
-                    dhash_set.add(int(dh.strip(), 16))
+                    # Corpus locks encode left > right. Reversing the 8x8
+                    # bit grid gives our right > left hash at 180 degrees,
+                    # one of the four rotations we check. Ties stay zero.
+                    bits = format(int(dh.strip(), 16), "064b")
+                    dhash_set.add(int(bits[::-1], 2))
                 except ValueError:
                     pass
             for path_key in ("path", "source_path", "canonical_path", "reviewed_source_path"):
