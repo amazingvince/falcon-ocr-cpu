@@ -565,6 +565,7 @@ def eval_long_val_v52(
     tot_tail_flips = tot_tail_toks = 0
     tot_num_flips = tot_num_toks = 0
     tot_eos_flips = tot_eos_count = 0
+    stop_tokens = torch.tensor(sorted(stop_ids), dtype=torch.long, device=device)
     tot_prem_stops = 0
     tot_fkl = 0.0
     tot_kl_toks = 0
@@ -639,9 +640,9 @@ def eval_long_val_v52(
                 v_dec_toks += n_y - 1
                 v_num_flips += int((diff & is_num).sum().item())
                 v_num_toks += int(is_num.sum().item())
-                if stop_ids:
-                    for sid in stop_ids:
-                        v_prem_stops += int(((s_args[:-1] == sid) & (t_args[:-1] != sid)).sum().item())
+                student_stops = torch.isin(s_args[:-1], stop_tokens)
+                teacher_stops = torch.isin(t_args[:-1], stop_tokens)
+                v_prem_stops += int((student_stops & ~teacher_stops).sum().item())
 
             if n_y > 3072:
                 tail_diff = s_args[3072:] != t_args[3072:]
@@ -962,10 +963,11 @@ def main():
 
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir.resolve()), local_files_only=True, trust_remote_code=True)
     rot_mats = tq.build_kv_rotation_matrices(device)
-    num_mask = v4.build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
     eos_id = int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else -1
     eoq_id = int(tokenizer.get_vocab().get("<|end_of_query|>", -1))
     stop_ids = {tid for tid in (eos_id, eoq_id) if tid >= 0}
+    num_mask = v4.build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
+    num_mask[list(stop_ids)] = False
     protected_ids = tuple(tid for tid in (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id) if tid >= 0)
 
     # Frozen BF16 teacher with exact FP32 LM head
