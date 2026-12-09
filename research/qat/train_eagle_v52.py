@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "research" / "draft-head" / "train"))
 sys.path.insert(0, str(ROOT))
 
 import research.qat.train_eagle_v5 as ev5  # noqa: E402
+from research.qat.eagle_head import EagleLabHead, load_backbone_weights  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
@@ -41,7 +42,7 @@ import research.qat.train_qat_v51_longctx as v51  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
 
 
-class EagleV52Head(ev5.EagleLabHead):
+class EagleV52Head(EagleLabHead):
     """EAGLE-3 draft head adding `draft_sink_tokens` metadata for sink-pinned sliding window."""
 
     def __init__(
@@ -144,33 +145,7 @@ def warm_start_refreshed_head(
     `init_state`, initializing newly swapped-in token rows from
     `0.05 * unit_norm(tok_embeddings)` (matching the 16,383-token shortlist).
     """
-    ev5.copy_feature_weights(draft, init_state["fc.weight"], source_layers)
-    b0 = draft.blocks[0]
-    ev5.copy_first_block_weights(b0, init_state)
-    if draft.vis_kv is not None and "vis_kv.weight" in init_state:
-        draft.vis_kv.weight.copy_(init_state["vis_kv.weight"].float())
-    if b0.vis_xattn and "blocks.0.q2.weight" in init_state and "blocks.0.o2.weight" in init_state:
-        b0.q2.weight.copy_(init_state["blocks.0.q2.weight"].float())
-        b0.o2.weight.copy_(init_state["blocks.0.o2.weight"].float())
-    draft.norm.weight.copy_(init_state["norm.weight"].float())
-
-    for idx in range(1, draft.num_layers):
-        blk = draft.blocks[idx]
-        prefix = f"blocks.{idx}"
-        if f"{prefix}.qkv.weight" in init_state:
-            blk.qkv.weight.copy_(init_state[f"{prefix}.qkv.weight"].float())
-            blk.o.weight.copy_(init_state[f"{prefix}.o.weight"].float())
-            blk.w13.weight.copy_(init_state[f"{prefix}.w13.weight"].float())
-            blk.w2.weight.copy_(init_state[f"{prefix}.w2.weight"].float())
-        elif target_layers is not None:
-            tl = target_layers[str(min(20, 19 + idx))]
-            blk.qkv.weight.copy_(tl.attention.wqkv.weight.float())
-            blk.o.weight.copy_(tl.attention.wo.weight.float() * 0.05)
-            blk.w13.weight.copy_(tl.feed_forward.w13.weight.float())
-            blk.w2.weight.copy_(tl.feed_forward.w2.weight.float() * 0.05)
-        else:
-            blk.o.weight.mul_(0.05)
-            blk.w2.weight.mul_(0.05)
+    load_backbone_weights(draft, init_state, target_layers, source_layers)
 
     if "head.weight" in init_state:
         old_hw = init_state["head.weight"].float()

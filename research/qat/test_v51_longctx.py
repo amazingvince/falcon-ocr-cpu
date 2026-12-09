@@ -19,6 +19,7 @@ from research.qat import build_longctx_teacher_index as blti
 from research.qat import pack_draft_head
 from research.qat import pack_w4_v51
 from research.qat import train_draft_qat as draft
+from research.qat import eagle_head
 from research.qat import train_eagle_v5 as ev5
 from research.qat import train_eagle_v52 as ev52
 from research.qat import train_qat_v2 as v2
@@ -450,9 +451,9 @@ class V51LongCtxTests(unittest.TestCase):
                 pack_draft_head.check_draft_window(meta)
 
     def test_eagle_v52_exports_the_effective_window_and_sink_count(self):
-        embed = torch.randn(4, ev5.DIM)
+        embed = torch.randn(4, eagle_head.DIM)
         ids = torch.tensor([0, 2])
-        norm = torch.ones(ev5.DIM)
+        norm = torch.ones(eagle_head.DIM)
         with self.assertRaisesRegex(ValueError, "draft_window must be 0 or at least 2"):
             ev52.EagleV52Head(ids, embed, embed, norm, draft_window=1)
         with tempfile.TemporaryDirectory() as tmp:
@@ -481,7 +482,7 @@ class V51LongCtxTests(unittest.TestCase):
             for i, name in enumerate(names):
                 state[f"{prefix}{name}.weight"] = torch.full((2, 2), float(i + version))
             for load in (
-                lambda: ev5.EagleLabHead.warm_start_from_v1(head, state),
+                lambda: eagle_head.EagleLabHead.warm_start_from_v1(head, state),
                 lambda: ev52.warm_start_refreshed_head(head, state, vocab_ids, vocab_ids, torch.eye(2)),
             ):
                 with self.subTest(version=version):
@@ -495,8 +496,8 @@ class V51LongCtxTests(unittest.TestCase):
     def test_eagle_v5_v2_metadata_and_pack_draft_head_3layer_v2_and_duplicate_layers(self):
         from safetensors.torch import load_file, save_file
 
-        embed = torch.randn(8, ev5.DIM)
-        norm = torch.ones(ev5.DIM)
+        embed = torch.randn(8, eagle_head.DIM)
+        norm = torch.ones(eagle_head.DIM)
         ids = torch.tensor([0, 2, 5])
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -536,7 +537,7 @@ class V51LongCtxTests(unittest.TestCase):
                 self.assertIn("qkv.qweight", f.keys())
 
             # 2. 4-layer v2 head with `draft_sink_tokens=0` stamps `n_feat_layers="4"` and omits `draft_sink_tokens`.
-            head_v2_4l = ev5.EagleLabHead(
+            head_v2_4l = eagle_head.EagleLabHead(
                 ids,
                 embed,
                 embed,
