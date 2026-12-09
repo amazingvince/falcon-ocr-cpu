@@ -503,7 +503,52 @@ def load_stage3_records(
     return records
 
 
-class PageDataset(Dataset):
+def prepare_transcript(record, prompt_len, max_total_tokens, max_gen_tokens):
+    max_gen = min(max_gen_tokens, max_total_tokens - prompt_len)
+    if max_gen < 8:
+        return None
+    targets = record["token_ids"][:max_gen]
+    extra_ids = list(targets[:-1])
+    # Keep flex_attention's decode Q block count >1. The loss only indexes targets.
+    if len(extra_ids) < 256:
+        extra_ids.extend([0] * (256 - len(extra_ids)))
+    return targets, extra_ids
+
+
+def append_decode_history(prompt_tokens, pos_t, pos_hw, extra_ids):
+    extra_len = len(extra_ids)
+    extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
+    tokens = torch.cat([prompt_tokens, extra], dim=1)
+    last_t = int(pos_t[0, -1])
+    time_coords = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
+    spatial_coords = torch.cat(
+        [pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1
+    )
+    return tokens, time_coords, spatial_coords
+
+
+class TranscriptDataset(Dataset):
+    def __init__(
+        self,
+        records: list[dict],
+        mod,
+        config,
+        tokenizer,
+        max_total_tokens: int,
+        max_gen_tokens: int,
+    ):
+        self.records = records
+        self.mod = mod
+        self.config = config
+        self.tokenizer = tokenizer
+        self.max_total_tokens = max_total_tokens
+        self.max_gen_tokens = max_gen_tokens
+
+    def __len__(self):
+        return len(self.records)
+
+
+class PageDataset(TranscriptDataset):
     def __init__(
         self,
         records: list[dict],
@@ -514,16 +559,8 @@ class PageDataset(Dataset):
         max_gen_tokens: int,
         max_dimension: int = 1536,
     ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
+        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
         self.max_dimension = max_dimension
-
-    def __len__(self):
-        return len(self.records)
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
@@ -546,28 +583,13 @@ class PageDataset(Dataset):
             if "crop_view" in r:
                 raise ValueError(f"could not prepare {r['id']} at {r['path']}") from exc
             return None
-        prompt_tokens = batch["tokens"]  # (1, P)
+        prompt_tokens = batch["tokens"]
         prompt_len = prompt_tokens.shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - prompt_len)
-        if max_gen < 8:
+        transcript = prepare_transcript(r, prompt_len, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        y = r["token_ids"][:max_gen]
-        n = len(y)
-        extra_ids = list(y[:-1])
-        # Pad decode sequence to >= 256 tokens so flex_attention's Q block count
-        # never collapses to 1 (avoids PyTorch 2.11 dynamic=True stride bug for G < 128).
-        # Loss only indexes `targets` (unpadded length `n`), so pad tokens never affect loss.
-        min_decode = 256
-        if len(extra_ids) < min_decode:
-            extra_ids.extend([0] * (min_decode - len(extra_ids)))
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-        tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-        pos_t = batch["pos_t"]
-        pos_hw = batch["pos_hw"]
-        last_t = int(pos_t[0, -1])
-        pos_t_all = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
-        pos_hw_all = torch.cat([pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1)
+        y, extra_ids = transcript
+        tokens_all, pos_t_all, pos_hw_all = append_decode_history(prompt_tokens, batch["pos_t"], batch["pos_hw"], extra_ids)
         targets = torch.tensor(y, dtype=torch.long)
         return {
             "id": r["id"],

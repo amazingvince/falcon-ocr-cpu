@@ -33,7 +33,7 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
 from torch.utils.checkpoint import checkpoint
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -233,12 +233,7 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
             pos_hw = pos_hw[:, keep_tok].contiguous()
 
     prompt_len = prompt_tokens.shape[1]
-    extra_len = len(extra_ids)
-    extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-    tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-    last_t = int(pos_t[0, -1])
-    pos_t_all = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
-    pos_hw_all = torch.cat([pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1)
+    tokens_all, pos_t_all, pos_hw_all = tq.append_decode_history(prompt_tokens, pos_t, pos_hw, extra_ids)
     return {
         "tokens": tokens_all,
         "pos_t": pos_t_all,
@@ -444,7 +439,7 @@ def mode_seeking_loss(
     return distill_loss, fkl_sum, ul_val, prem_val, flips, n, num_flips, num_toks
 
 
-class SparseMultiViewDataset(Dataset):
+class SparseMultiViewDataset(tq.TranscriptDataset):
     views = VIEWS
     view_probs = VIEW_PROBS
     view_specs = {
@@ -468,17 +463,9 @@ class SparseMultiViewDataset(Dataset):
         fixed_view: str | None = None,
         aug_prob: float = 0.0,
     ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
+        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
         self.fixed_view = fixed_view
         self.aug_prob = aug_prob
-
-    def __len__(self):
-        return len(self.records)
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
@@ -498,13 +485,10 @@ class SparseMultiViewDataset(Dataset):
             return None
 
         t_pl = t_batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_pl)
-        if max_gen < 8:
+        transcript = tq.prepare_transcript(r, t_pl, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
+        y, extra_ids = transcript
 
         t_view = pack_sparse_view(self.config, t_batch, extra_ids, prune_mode=None)
         view_name = self.fixed_view if self.fixed_view is not None else random.choices(self.views, weights=self.view_probs, k=1)[0]

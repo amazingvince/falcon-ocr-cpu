@@ -32,7 +32,6 @@ import time
 
 import torch
 import torch.nn.functional as F
-from PIL import Image
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -53,23 +52,14 @@ class MultiViewDraftDataset(ev5.DraftDataset):
 
     VIEWS = ("1280-crop", "1280-crop-safe", "1280-crop-aggr")
     PROBS = (0.34, 0.33, 0.33)
+    FALLBACK_VIEW = (1280, True, None)
+    VIEW_SPECS = {
+        "1280-crop-safe": (1280, True, "safe"),
+        "1280-crop-aggr": (1280, True, "aggr"),
+    }
 
-    def process_view(self, r, view):
-        try:
-            img = Image.open(r["path"]).convert("RGB")
-            img_v = student_image(self.mod, img, 1280, True)
-            batch = self.mod.process_batch(
-                self.tokenizer,
-                self.config,
-                [(img_v, tq.PROMPT)],
-                max_length=self.config.max_seq_len,
-                min_dimension=64,
-                max_dimension=1280,
-            )
-        except Exception:
-            return None
-        prune_mode = "safe" if view == "1280-crop-safe" else ("aggr" if view == "1280-crop-aggr" else None)
-        return batch, prune_mode
+    def prepare_image(self, source, view, dim, crop_first):
+        return student_image(self.mod, source.convert("RGB"), dim, crop_first), 64, dim
 
 
 def main():

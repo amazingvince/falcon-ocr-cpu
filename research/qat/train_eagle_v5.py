@@ -35,7 +35,7 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -286,45 +286,34 @@ class EagleDraftQAT(tdq.DraftQAT):
             causal_upper_prefix=chain_tokens is None,
         )
 
-class DraftDataset(Dataset):
+
+class DraftDataset(tq.TranscriptDataset):
+    FALLBACK_VIEW = None
     SKIP_PACK_ERRORS = False
-
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-
-    def __len__(self) -> int:
-        return len(self.records)
 
     def __getitem__(self, idx: int) -> dict | None:
         r = self.records[idx]
         view = r.get("view") or random.choices(self.VIEWS, weights=self.PROBS, k=1)[0]
-        processed = self.process_view(r, view)
-        if processed is None:
+        spec = self.VIEW_SPECS.get(view, self.FALLBACK_VIEW)
+        if spec is None:
+            raise KeyError(view)
+        dim, crop_first, prune_mode = spec
+        try:
+            with Image.open(r["path"]) as source:
+                image, min_dim, max_dim = self.prepare_image(source, view, dim, crop_first)
+                batch = self.mod.process_batch(
+                    self.tokenizer, self.config, [(image, tq.PROMPT)],
+                    max_length=self.config.max_seq_len, min_dimension=min_dim, max_dimension=max_dim,
+                )
+        except Exception:
             return None
-        batch, prune_mode = processed
         pl = batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - pl)
-        if max_gen < 8:
+        transcript = tq.prepare_transcript(r, pl, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        gen_ids = list(r["token_ids"][:max_gen])
+        gen_ids, extra_ids = transcript
         if len(gen_ids) < 8:
             return None
-        extra_ids = list(gen_ids[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
         try:
             packed = sp.pack_sparse_view(self.config, batch, extra_ids, prune_mode)
         except Exception:
@@ -342,35 +331,15 @@ class AdaptiveDraftDataset(DraftDataset):
 
     VIEWS = V5_DRAFT_VIEWS
     PROBS = V5_DRAFT_PROBS
+    VIEW_SPECS = v4.V4_BY_NAME
     SKIP_PACK_ERRORS = True
 
-    def process_view(self, r, view):
-        dim, crop_first, prune_mode = v4.V4_BY_NAME[view]
-        try:
-            raw_image = Image.open(r["path"])
-            raw_image.load()
-            if view == "1536":
-                batch = self.mod.process_batch(
-                    self.tokenizer,
-                    self.config,
-                    [(raw_image, tq.PROMPT)],
-                    max_length=self.config.max_seq_len,
-                    min_dimension=64,
-                    max_dimension=1536,
-                )
-            else:
-                img_v = v4.crop_first_student_image(self.mod, raw_image, dim, crop_first)
-                batch = self.mod.process_batch(
-                    self.tokenizer,
-                    self.config,
-                    [(img_v, tq.PROMPT)],
-                    max_length=self.config.max_seq_len,
-                    min_dimension=16,
-                    max_dimension=max(dim, max(img_v.size)),
-                )
-        except Exception:
-            return None
-        return batch, prune_mode
+    def prepare_image(self, source, view, dim, crop_first):
+        source.load()
+        if view == "1536":
+            return source, 64, dim
+        image = v4.crop_first_student_image(self.mod, source, dim, crop_first)
+        return image, 16, max(dim, *image.size)
 
 
 def load_frozen_student_overlay(

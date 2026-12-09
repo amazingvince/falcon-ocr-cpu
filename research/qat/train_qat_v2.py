@@ -36,7 +36,7 @@ from PIL import Image, ImageEnhance
 from safetensors import safe_open
 from safetensors.torch import load, load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, flex_attention
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -331,7 +331,7 @@ def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
     return img
 
 
-class AugmentedPageDataset(Dataset):
+class AugmentedPageDataset(tq.TranscriptDataset):
     def __init__(
         self,
         records: list[dict],
@@ -345,51 +345,12 @@ class AugmentedPageDataset(Dataset):
         student_dim_probs: tuple[float, ...] = (1.0,),
         aug_prob: float = 0.0,
     ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
+        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
         self.max_dimension = max_dimension
         self.student_dims = student_dims
         self.student_dim_probs = student_dim_probs
         self.aug_prob = aug_prob
 
-    def __len__(self):
-        return len(self.records)
-
-    def _pack_view(self, image: Image.Image, dim: int, y: list[int], extra_ids: list[int], *, prepared=False):
-        batch = self.mod.process_batch(
-            self.tokenizer,
-            self.config,
-            [(image, tq.PROMPT)],
-            max_length=self.config.max_seq_len,
-            min_dimension=1 if prepared else 64,
-            max_dimension=dim,
-        )
-        prompt_tokens = batch["tokens"]
-        prompt_len = prompt_tokens.shape[1]
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-        tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-        pos_t = batch["pos_t"]
-        pos_hw = batch["pos_hw"]
-        last_t = int(pos_t[0, -1])
-        pos_t_all = torch.cat(
-            [pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1
-        )
-        pos_hw_all = torch.cat(
-            [pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1
-        )
-        return {
-            "tokens": tokens_all,
-            "pos_t": pos_t_all,
-            "pos_hw": pos_hw_all,
-            "pixel_values": batch["pixel_values"],
-            "pixel_mask": batch["pixel_mask"],
-            "prompt_len": prompt_len,
-        }
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
@@ -413,25 +374,12 @@ class AugmentedPageDataset(Dataset):
             return None
         t_prompt_tokens = t_batch["tokens"]
         t_prompt_len = t_prompt_tokens.shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_prompt_len)
-        if max_gen < 8:
+        transcript = tq.prepare_transcript(r, t_prompt_len, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        min_decode = 256
-        if len(extra_ids) < min_decode:
-            extra_ids.extend([0] * (min_decode - len(extra_ids)))
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=t_prompt_tokens.dtype)
-        t_tokens_all = torch.cat([t_prompt_tokens, extra], dim=1)
-        t_pos_t = t_batch["pos_t"]
-        t_pos_hw = t_batch["pos_hw"]
-        last_t = int(t_pos_t[0, -1])
-        t_pos_t_all = torch.cat(
-            [t_pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=t_pos_t.dtype)[None]], dim=1
-        )
-        t_pos_hw_all = torch.cat(
-            [t_pos_hw, torch.full((1, extra_len, t_pos_hw.shape[2]), float("nan"), dtype=t_pos_hw.dtype)], dim=1
+        y, extra_ids = transcript
+        t_tokens_all, t_pos_t_all, t_pos_hw_all = tq.append_decode_history(
+            t_prompt_tokens, t_batch["pos_t"], t_batch["pos_hw"], extra_ids,
         )
         targets = torch.tensor(y, dtype=torch.long)
 
@@ -449,7 +397,22 @@ class AugmentedPageDataset(Dataset):
             try:
                 if "crop_view" in r:
                     image = student_image(self.mod, image, s_dim, r["crop_view"])
-                s_view = self._pack_view(image, s_dim, y, extra_ids, prepared="crop_view" in r)
+                s_batch = self.mod.process_batch(
+                    self.tokenizer, self.config, [(image, tq.PROMPT)],
+                    max_length=self.config.max_seq_len,
+                    min_dimension=1 if "crop_view" in r else 64, max_dimension=s_dim,
+                )
+                s_tokens, s_pos_t, s_pos_hw = tq.append_decode_history(
+                    s_batch["tokens"], s_batch["pos_t"], s_batch["pos_hw"], extra_ids,
+                )
+                s_view = {
+                    "pixel_values": s_batch["pixel_values"],
+                    "pixel_mask": s_batch["pixel_mask"],
+                    "tokens": s_tokens,
+                    "pos_t": s_pos_t,
+                    "pos_hw": s_pos_hw,
+                    "prompt_len": s_batch["tokens"].shape[1],
+                }
             except Exception as exc:
                 if "crop_view" in r:
                     raise ValueError(f"could not prepare student view for {r['id']} at {r['path']}") from exc
