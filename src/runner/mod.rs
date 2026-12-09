@@ -248,25 +248,13 @@ struct DecodeTeam<'a> {
     entered: Option<crate::team::Entered<'a>>,
 }
 impl<'a> DecodeTeam<'a> {
-    /// Enter the active fixed or tuner-selected decode spin team.
-    fn new(runner: &'a Runner) -> Self {
+    /// Enter the fixed or tuner-selected spin team, or enter an explicit `override_size`.
+    fn new(runner: &'a Runner, override_size: Option<usize>) -> Self {
         let mut team = Self {
             runner,
             index: usize::MAX,
             size: 0,
-            override_size: None,
-            entered: None,
-        };
-        team.select();
-        team
-    }
-    /// Enter a specific team `size` (such as [`crate::tune::Tuner::unconstrained_best`]).
-    fn with_size(runner: &'a Runner, size: usize) -> Self {
-        let mut team = Self {
-            runner,
-            index: usize::MAX,
-            size: 0,
-            override_size: Some(size),
+            override_size,
             entered: None,
         };
         team.select();
@@ -479,14 +467,6 @@ impl Runner {
         match &self.decode {
             Decode::Fixed(team) => Some(team.size()),
             Decode::Auto(_) => self.decode_threads_chosen(),
-        }
-    }
-    /// Fastest measured decode team size without any pipeline ceiling, once
-    /// tuning has finished.
-    fn unconstrained_decode_best(&self) -> Option<usize> {
-        match &self.decode {
-            Decode::Auto(auto) => auto.tuner.lock().unwrap().unconstrained_best(),
-            Decode::Fixed(_) => None,
         }
     }
     /// `fp32` for the exact profiles, else the profile label
@@ -859,7 +839,7 @@ impl Runner {
         generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);
-        let mut team = DecodeTeam::new(self);
+        let mut team = DecodeTeam::new(self, None);
         trace.decode_start();
         let speculate = self
             .speculation

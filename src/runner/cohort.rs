@@ -482,7 +482,7 @@ impl Runner {
         }
         let decode_started = Instant::now();
         let mut step = 0;
-        let mut team = DecodeTeam::new(self);
+        let mut team = DecodeTeam::new(self, None);
         trace.decode_start();
         while !active.is_empty() {
             tokens.clear();

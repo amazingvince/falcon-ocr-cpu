@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 
 use super::{
     super::{
-        DecodeTeam, Decoder, FinishReason, OcrResult, Prefilled, Runner, Timings,
+        Decode, DecodeTeam, Decoder, FinishReason, OcrResult, Prefilled, Runner, Timings,
         cohort::{BatchInput, Planned, PreparedPage},
         generate::{Generation, Page},
         routed::GutterPass,
@@ -291,7 +291,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
                 )
             } else {
                 runner.pool.install(|| {
-                    let _team = DecodeTeam::new(runner);
+                    let _team = DecodeTeam::new(runner, None);
                     h.push_rows_batch(
                         states,
                         slices,
@@ -593,7 +593,10 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
         let can_use_persistent_team = pages.len() <= crate::head_screen::MAX_ROWS && all_split;
         if can_use_persistent_team {
             let tail_best = (!self.feed.has_pending_prefill())
-                .then(|| runner.unconstrained_decode_best())
+                .then(|| match &runner.decode {
+                    Decode::Auto(auto) => auto.tuner.lock().unwrap().unconstrained_best(),
+                    Decode::Fixed(_) => None,
+                })
                 .flatten()
                 .filter(|&best| best > runner.decode_threads_used().unwrap_or(0));
             if let Some(best) = tail_best
@@ -602,10 +605,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             {
                 self.team = None;
             }
-            let team = self.team.get_or_insert_with(|| match tail_best {
-                Some(best) => DecodeTeam::with_size(runner, best),
-                None => DecodeTeam::new(runner),
-            });
+            let team = self.team.get_or_insert_with(|| DecodeTeam::new(runner, tail_best));
             team.select();
             if !team.is_entered() {
                 self.team = None;
@@ -897,7 +897,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             (next, ms)
         } else {
             runner.pool.install(|| {
-                let team = DecodeTeam::new(runner);
+                let team = DecodeTeam::new(runner, None);
                 let started = Instant::now();
                 let next = runner.model.decode_batch_next(
                     &self.tokens,
