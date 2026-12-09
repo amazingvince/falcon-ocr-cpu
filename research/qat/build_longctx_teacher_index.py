@@ -1264,6 +1264,10 @@ def main() -> None:
     replaced_count = 0
     for r in clean_v25:
         rid = r["id"]
+        # Falling back to the truncated prefix would put a rejected page
+        # back into the pool for both training and long-context validation.
+        if rid in retrans_looped_ids:
+            continue
         seen_merged_ids.add(rid)
         if rid in retrans_clean_by_id:
             merged.append(retrans_clean_by_id[rid])
