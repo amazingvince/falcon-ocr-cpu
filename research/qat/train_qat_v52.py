@@ -47,6 +47,7 @@ import research.qat.train_qat_v3_sparse as v3  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 import research.qat.train_qat_v5 as v5  # noqa: E402
 import research.qat.train_qat_v51_longctx as v51  # noqa: E402
+from research.qat.crop_views import margin_box_adaptive  # noqa: E402
 
 CYCLE_PERIODS = v51.CYCLE_PERIODS
 LONG_VAL_VIEWS = v51.LONG_VAL_VIEWS
@@ -290,7 +291,9 @@ class AdaptiveMultiViewV52Dataset(Dataset):
             same_view = False
             dim, crop_first, prune_mode = V52_BY_NAME[view_name]
             try:
-                img_s = v4.crop_first_student_image(self.mod, image, dim, crop_first)
+                img_s = v4.crop_first_student_image(
+                    self.mod, image, dim, crop_first, crop_detector=margin_box_adaptive,
+                )
                 s_batch = self.mod.process_batch(
                     self.tokenizer,
                     self.config,
@@ -1085,7 +1088,7 @@ def main():
 
     val_by_view = {}
     for vn in VAL_VIEWS_V5:
-        vds = v4.AdaptiveMultiViewDataset(
+        vds = AdaptiveMultiViewV52Dataset(
             val_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=vn, aug_prob=0.0
         )
         val_by_view[vn] = [x for i in range(len(vds)) if (x := vds[i]) is not None]
@@ -1095,7 +1098,7 @@ def main():
         lv_total = max(args.max_total_tokens, 16384)
         lv_gen = max(args.max_gen_tokens, 8192)
         for vn in LONG_VAL_VIEWS:
-            lvds = v4.AdaptiveMultiViewDataset(
+            lvds = AdaptiveMultiViewV52Dataset(
                 long_val_records, mod, config, tokenizer, lv_total, lv_gen, fixed_view=vn, aug_prob=0.0
             )
             long_val_by_view[vn] = [x for i in range(len(lvds)) if (x := lvds[i]) is not None]

@@ -146,6 +146,33 @@ class TestV52CpuAgnostic(unittest.TestCase):
         x0, y0, x1, y1 = box
         self.assertEqual((x0, y0, x1, y1), (180 - 24, 220 - 24, 620 + 24, 760 + 24))
 
+        from types import SimpleNamespace
+        import torch
+        from research.qat import train_qat_v52 as v52
+
+        images = []
+
+        def process_batch(tokenizer, config, pairs, **kwargs):
+            images.append(np.asarray(pairs[0][0]))
+            return {"tokens": torch.zeros((1, 3), dtype=torch.long)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = pathlib.Path(tmp) / "bezel.png"
+            pil.save(source)
+            records = [{"id": "bezel", "path": source, "token_ids": [1] * 8}]
+            view = v52.AdaptiveMultiViewV52Dataset(
+                records, SimpleNamespace(process_batch=process_batch), SimpleNamespace(max_seq_len=32),
+                None, 32, 8, fixed_view="1280-scansafe",
+            )
+            with (
+                patch(f"{__name__}.resize_image_if_necessary", side_effect=lambda image, *_: image, create=True),
+                patch.object(v52.v3, "pack_sparse_view"),
+                patch.object(v52, "pack_sparse_view_v52"),
+            ):
+                self.assertIsNotNone(view[0])
+        np.testing.assert_array_equal(images[0], arr)
+        np.testing.assert_array_equal(images[1], arr[y0:y1, x0:x1])
+
     def test_margin_box_adaptive_preserves_clean_and_rejects_inverted(self) -> None:
         """Clean paper matches `margin_box` identically; inverted dark pages return `None`."""
         w, h = 800, 1000

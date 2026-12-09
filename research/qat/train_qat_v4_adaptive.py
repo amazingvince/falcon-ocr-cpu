@@ -90,15 +90,16 @@ def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int
     return 1536
 
 
-def crop_first_student_image(mod, image: Image.Image, target_dim: int, crop_first: bool) -> Image.Image:
-    """Exact match to Rust `RoutePolicy::Adaptive` crop-first preparation:
-    resize in source mode to 1536, detect 24px margin crop, promote `target_dim`
+def crop_first_student_image(
+    mod, image: Image.Image, target_dim: int, crop_first: bool, *, crop_detector=margin_box,
+) -> Image.Image:
+    """Resize in source mode to 1536, detect a 24px margin crop, promote `target_dim`
     if downscaling would drop the short side below 16px, and cap at `target_dim`
     without re-inflating narrow post-crop strips (`min_dimension=16`)."""
     resize = sys.modules[mod.process_batch.__module__].resize_image_if_necessary
     first = resize(image, 64, 1536).convert("RGB")
     if crop_first:
-        box = margin_box(first, pad=24)
+        box = crop_detector(first, pad=24)
         if box is not None:
             first = first.crop(box)
     target_dim = promote_tier_for_min_patch_side(target_dim, first.width, first.height)
