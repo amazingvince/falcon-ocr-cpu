@@ -201,24 +201,18 @@ fn a_device_output_is_written_without_being_read() {
     sink.page(Path::new("a.png"), 0, &result("a")).unwrap();
 }
 
-/// `record` as a line of an output, with the `options` its run asked for.
-fn line(record: &str, options: &GenerationOptions) -> String {
-    let mut record: Map<String, Value> = serde_json::from_str(record).unwrap();
-    record.insert("options".to_owned(), serde_json::to_value(options).unwrap());
-    format!("{}\n", Value::Object(record))
-}
-
 #[test]
 fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
     let fixed = GenerationOptions {
         fit_budget: true,
         ..GenerationOptions::default()
     };
-    let existing = scan_output(&line(
-        concat!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(concat!(
             r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","#,
             r#""escalated_from":{"mode":"fast","precision":"w8-body-kv-q8","overlay_sha256":"0123456789abcdef"}}"#
-        ),
+        ))
+        .unwrap(),
         &fixed,
     ));
     // The fast run that wrote it reaches this page the same way again.
@@ -244,8 +238,8 @@ fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
     }
     // A record from before the weights were recorded has none to compare,
     // and still matches any run that reaches it.
-    let legacy = scan_output(&line(
-        r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#,
+    let legacy = scan_output(&line_with_options(
+        &serde_json::from_str(r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#).unwrap(),
         &fixed,
     ));
     assert_eq!(resume_warning(&legacy, &same), None);
@@ -271,7 +265,7 @@ fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
         r#"{"path":"failed.png","text":"t","mode":"fast","finish_reason":"repetition","escalation_error":"no model"}"#,
         r#"{"path":"error.png","error":"unreadable"}"#,
     ]
-    .map(|record| line(record, &fixed))
+    .map(|record| line_with_options(&serde_json::from_str(record).unwrap(), &fixed))
     .concat();
     let ordinary = scan_output(&ordinary);
     assert_eq!(resume_warning(&ordinary, &same), None);
@@ -306,7 +300,7 @@ fn a_resume_from_another_mode_warns() {
         r#"{"path":"a.png","text":"t","mode":"fast","precision":"w8-body-kv-q8"}"#,
         r#"{"path":"b.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#,
     ]
-    .map(|record| line(record, &fixed))
+    .map(|record| line_with_options(&serde_json::from_str(record).unwrap(), &fixed))
     .concat();
     let existing = scan_output(&text);
     let fast_rtn = this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, None, true);
@@ -340,11 +334,12 @@ fn a_resume_from_another_mode_warns() {
     let warning = resume_warning(&existing, &routed).unwrap();
     assert!(warning.contains(": 1 escalated from fast, 1 in fast ("), "{warning}");
     // Records name their overlay in `plan` and their route in `route`.
-    let existing = scan_output(&line(
-        concat!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(concat!(
             r#"{"path":"c.png","text":"t","mode":"fast","precision":"w8-body-kv-q8","#,
             r#""plan":{"overlay_sha256":"0123456789abcdef"},"route":{"max_dimension":768}}"#
-        ),
+        ))
+        .unwrap(),
         &auto,
     ));
     let gptq_routed = this_run(
@@ -360,11 +355,11 @@ fn a_resume_from_another_mode_warns() {
     assert!(warning.ends_with("1 in fast (w8-body-kv-q8, overlay 0123456789ab, --max-dimension auto); --resume skips their pages, it does not reread them"), "{warning}");
     // An edited record's digest that is not hex is shortened by
     // characters, not bytes.
-    let existing = scan_output(&line(
-        &format!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(&format!(
             r#"{{"path":"d.png","text":"t","mode":"fast","precision":"w8-body-kv-q8","plan":{{"overlay_sha256":"a{}"}}}}"#,
             "é".repeat(12)
-        ),
+        )).unwrap(),
         &fixed,
     ));
     let warning = resume_warning(&existing, &gptq).unwrap();
@@ -519,7 +514,7 @@ fn a_resume_with_other_options_warns() {
         }
     });
     let w4_existing =
-        scan_output(&(line(&w4_escalated_rec.to_string(), &fixed) + &line(&w4_loop_rec.to_string(), &fixed)));
+        scan_output(&(line_with_options(&w4_escalated_rec, &fixed) + &line_with_options(&w4_loop_rec, &fixed)));
     let w4_this = this_run(
         Some(Mode::W4),
         "w4-body-kv-q4r",
@@ -565,7 +560,7 @@ fn a_resume_compares_the_fp32_softmax() {
         ..GenerationOptions::default()
     };
     let warning = |record: &Value, attention: &str, fp32: Option<&str>| {
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(record, &fixed));
         let kernels = Kernels::from_plan(&plan(attention, fp32));
         resume_warning(
             &existing,
@@ -671,7 +666,7 @@ fn a_resume_tells_a_stop_without_counting_loops_apart() {
         });
         let kernels = Kernels::from_plan(&current);
         resume_warning(
-            &scan_output(&line(&record.to_string(), &fixed)),
+            &scan_output(&line_with_options(&record, &fixed)),
             &this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, kernels, true),
         )
     };
@@ -709,7 +704,7 @@ fn a_resume_with_other_runner_choices_warns() {
         "path": "a.png", "text": "t", "mode": "fast", "precision": "w8-body-kv-q8",
         "plan": plan(true, "fast", "avx512-wide", "panel-avx2")
     });
-    let existing = scan_output(&line(&record.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&record, &fixed));
     let run = |plan: Value| {
         let this = this_run(
             Some(Mode::Fast),
@@ -756,7 +751,7 @@ fn a_resume_with_other_runner_choices_warns() {
     ] {
         let mut kind = record.clone();
         kind["plan"] = plan(true, "fast", "avx2", saved);
-        let existing = scan_output(&line(&kind.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&kind, &fixed));
         let this = this_run(
             Some(Mode::Fast),
             "w8-body-kv-q8",
@@ -777,7 +772,7 @@ fn a_resume_with_other_runner_choices_warns() {
     escalated["mode"] = "near-exact".into();
     escalated["precision"] = "w16-body-kv-q16".into();
     escalated["escalated_from"] = serde_json::json!({"mode": "fast"});
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     assert_eq!(
         existing.runs.keys().next().unwrap().kernels,
         Kernels::from_plan(&escalated["plan"])
@@ -806,7 +801,7 @@ fn a_resume_with_other_runner_choices_warns() {
     let mut named = escalated.clone();
     named["escalated_from"]["prefill"] =
         serde_json::json!({"projection": "panel-i16-vnni", "attention": "bf16-static"});
-    let existing_named = scan_output(&line(&named.to_string(), &fixed));
+    let existing_named = scan_output(&line_with_options(&named, &fixed));
     for (attention, projection, matches) in [
         ("bf16-static", "panel-i16-vnni", true),
         ("bf16-static", "panel-i16-avx2", true),
@@ -833,7 +828,7 @@ fn a_resume_with_other_runner_choices_warns() {
         assert!(resume_warning(&existing, &resumed(other)).is_some());
     }
     escalated["plan"]["exp"] = "exact".into();
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     assert_eq!(
         resume_warning(&existing, &resumed(plan(true, "exact", "bf16", "panel-avx2"))),
         None
@@ -857,7 +852,7 @@ fn a_resume_with_other_runner_choices_warns() {
         saved["plan"]["image_decoder"] = "libjpeg-turbo (Pillow-exact)".into();
         let compare = |saved: &Value, current: &Value| {
             resume_warning(
-                &scan_output(&line(&saved.to_string(), &fixed)),
+                &scan_output(&line_with_options(saved, &fixed)),
                 &resumed(current.clone()),
             )
         };
@@ -891,7 +886,7 @@ fn a_resume_with_other_runner_choices_warns() {
     escalated["plan"]["exp"] = "fast".into();
     escalated["plan"]["kv_cache"] = "q16".into();
     escalated["plan"]["image_decoder"] = "libjpeg-turbo (Pillow-exact)".into();
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     let mut current = escalated["plan"].clone();
     current["kv_cache"] = "q8".into();
     current["prefill"]["attention"] = "bf16".into();
@@ -996,7 +991,7 @@ fn a_resume_with_other_runner_choices_warns() {
             "precision": "w16-body-kv-q16", "plan": near,
             "escalated_from": {"mode": "fast", "prefill": fast.prefill}
         });
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&record, &fixed));
         let current = |plan| this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, Kernels::of(plan), true);
         assert_eq!(resume_warning(&existing, &current(&fast)), None, "{body_bits:?}");
     }
@@ -1021,7 +1016,7 @@ fn a_resume_with_other_runner_choices_warns() {
             "path": "mixed-kv.png", "text": "t", "mode": "near-exact",
             "precision": "w16-body-kv-q16", "plan": near
         });
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&record, &fixed));
         let current = |plan| {
             this_run(
                 Some(Mode::NearExact),
@@ -1053,7 +1048,7 @@ fn a_resume_with_other_runner_choices_warns() {
         "path": "pinned.png", "text": "t", "mode": "near-exact",
         "precision": "w16-body-kv-q16", "plan": pinned_plan
     });
-    let existing = scan_output(&line(&pinned_record.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&pinned_record, &fixed));
     let same_weights = this_run(
         Some(Mode::NearExact),
         "w16-body-kv-q16",
@@ -1083,8 +1078,8 @@ fn a_resume_with_other_runner_choices_warns() {
         "precision": "w16-body-kv-q16", "plan": other_plan
     });
     let (pinned_line, other_line) = (
-        line(&pinned_record.to_string(), &fixed),
-        line(&other_record.to_string(), &fixed),
+        line_with_options(&pinned_record, &fixed),
+        line_with_options(&other_record, &fixed),
     );
     for text in [
         format!("{pinned_line}{other_line}{other_line}"),
