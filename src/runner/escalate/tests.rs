@@ -124,8 +124,12 @@ fn the_rerun_records_the_fast_attempt_and_keeps_the_route() {
             total_ms: 100.0,
             precision: Some("w8-body-kv-q8".to_owned()),
             weights_sha256: None,
+            packed_tensors_sha256: None,
             overlay_sha256: None,
             prefill: None,
+            routed_margin_floor: None,
+            strict_digits: None,
+            fast_available: None,
         })
     );
     assert_eq!(
@@ -192,6 +196,7 @@ fn w4_loop_result(total_ms: f64) -> OcrResult {
         body_bits: Some(4),
         qat_overlay: None,
         weights_sha256: Some(crate::config::WEIGHTS_SHA256.to_owned()),
+        packed_tensors_sha256: None,
         overlay_sha256: Some("w4overlay123".to_owned()),
         unverified_weights: false,
         exception_bytes: 0,

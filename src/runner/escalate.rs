@@ -34,8 +34,7 @@ use crate::{
     config::GenerationOptions,
 };
 
-/// The fast-mode attempt that an escalated page's near-exact rerun replaced
-/// (`OcrResult::escalated_from`).
+/// The primary attempt replaced by a reread (`OcrResult::escalated_from`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EscalatedAttempt {
     /// Mode that produced the replaced primary attempt.
@@ -55,6 +54,9 @@ pub struct EscalatedAttempt {
     /// Source checkpoint SHA-256 of the replaced attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights_sha256: Option<String>,
+    /// Digest of the replaced attempt's packed tensor payload, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_tensors_sha256: Option<String>,
     /// Quantization overlay SHA-256 of the replaced attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overlay_sha256: Option<String>,
@@ -64,6 +66,15 @@ pub struct EscalatedAttempt {
     /// without a plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefill: Option<crate::kernels::PrefillPlan>,
+    /// Early confidence floor that applied to the primary attempt.
+    #[serde(default)]
+    pub routed_margin_floor: Option<f32>,
+    /// Strict-digit reread threshold of the primary W4 attempt.
+    #[serde(default)]
+    pub strict_digits: Option<u32>,
+    /// Whether Fast weights were available before a W4-to-NearExact reread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast_available: Option<bool>,
 }
 
 /// Count non-whitespace characters across deduplicated lines and HTML table rows of `text`.
@@ -308,8 +319,16 @@ pub fn escalated(fast: OcrResult, mut rerun: OcrResult) -> OcrResult {
         total_ms: fast.timings.total_ms,
         precision: Some(fast.precision.clone()),
         weights_sha256: fast.plan.as_ref().and_then(|plan| plan.weights_sha256.clone()),
+        packed_tensors_sha256: fast.plan.as_ref().and_then(|plan| plan.packed_tensors_sha256.clone()),
         overlay_sha256: fast.plan.as_ref().and_then(|plan| plan.overlay_sha256.clone()),
         prefill: fast.plan.as_ref().map(|plan| plan.prefill),
+        routed_margin_floor: fast.plan.as_ref().and_then(|plan| plan.tuning.routed_margin_floor),
+        strict_digits: fast
+            .plan
+            .as_ref()
+            .filter(|plan| plan.mode == Some(Mode::W4))
+            .and_then(|plan| plan.tuning.strict_digits),
+        fast_available: None,
     });
     rerun.timings.total_ms += fast.timings.total_ms;
     rerun.route = fast.route.map(|mut r| {

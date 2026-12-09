@@ -145,18 +145,10 @@ impl Kernels {
             // Compact caches do not seal a prefix or use this knob.
             _ => None,
         };
-        let routed_margin_floor = knob("routed_margin_floor")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32)
-            .filter(|&v| v.is_finite() && v > 0.0)
-            .map(f32::to_bits);
+        let routed_margin_floor = margin_floor_bits(knob("routed_margin_floor"));
         let is_w4 = plan.get("mode").and_then(Value::as_str) == Some("w4")
             || plan.get("kv_cache").and_then(Value::as_str) == Some("q4r");
-        let strict_digits = is_w4
-            .then(|| knob("strict_digits").and_then(Value::as_u64))
-            .flatten()
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n > 0);
+        let strict_digits = is_w4.then(|| strict_digit_threshold(knob("strict_digits"))).flatten();
         Some(Self {
             repetition_stop: plan.get("repetition_stop")?.as_bool()?,
             repetition_counting: plan
@@ -253,8 +245,23 @@ fn projection_flag(projection: &str) -> Option<String> {
     }
 }
 
+fn margin_floor_bits(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(f32::to_bits)
+}
+
+fn strict_digit_threshold(value: Option<&Value>) -> Option<u32> {
+    value
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+}
+
 /// How a page ran, as far as `--resume` compares records with a run.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Run {
     /// Mode label the page started in (`"exact"`, `"near-exact"`, `"fast"`, or `"w4"`).
     pub mode: Option<String>,
@@ -266,6 +273,8 @@ pub struct Run {
     pub precision: Option<String>,
     /// The SHA-256 of the source checkpoint (`plan.weights_sha256`).
     pub weights_sha256: Option<String>,
+    /// Packed tensor payload digest. W4 packs of one overlay can differ.
+    pub packed_tensors_sha256: Option<String>,
     /// The digest of the GPTQ or QAT overlay the weights came from
     /// (`plan.overlay_sha256`): `None` for round-to-nearest 8-bit weights
     /// and for the 16-bit and FP32 profiles.
@@ -294,49 +303,35 @@ pub struct Run {
     /// which matches any run's.
     pub attempt_prefill: Option<(String, String)>,
     /// Final mode that completed an escalated record (outer `record["mode"]`,
-    /// e.g. `"fast"` or `"near-exact"`), set only when `escalated` is true;
-    /// ignored in [`std::fmt::Display`] and excluded from `Eq`/`Ord` grouping.
+    /// e.g. `"fast"` or `"near-exact"`), set only when `escalated` is true.
     pub final_mode: Option<String>,
+    /// The primary attempt's confidence floor (bits) and strict-digit count.
+    /// Absent for records written before both thresholds were recorded.
+    pub attempt_thresholds: Option<(Option<u32>, Option<u32>)>,
+    /// Fast availability when the record started in W4 and took a reread.
+    pub attempt_fast_available: Option<bool>,
+    /// Fast availability and NearExact KV mask for the requested W4 reread.
+    pub w4_rereads: Option<(bool, u32)>,
 }
 
-/// Comparison key tuple for [`Run`], excluding `final_mode`.
-type RunKey<'a> = (
-    &'a Option<String>,
-    &'a Option<String>,
-    &'a Option<String>,
-    &'a Option<String>,
-    bool,
-    &'a Option<Settings>,
-    &'a Option<Kernels>,
-    bool,
-    bool,
-    &'a Option<(String, String)>,
-);
-
 impl Run {
-    /// Comparison key for [`PartialEq`] and [`Ord`], excluding `final_mode`
-    /// so same-rung records and default-constructed test keys group cleanly.
-    /// Every other field [`Run::matches`] reads is part of it, the source
-    /// checkpoint's digest included: [`Existing::runs`] keeps one `Run` for
-    /// each key, so records that ran on other weights must not share one.
-    fn key(&self) -> RunKey<'_> {
-        (
-            &self.mode,
-            &self.precision,
-            &self.weights_sha256,
-            &self.overlay,
-            self.routed,
-            &self.settings,
-            &self.kernels,
-            self.escalated,
-            self.escalate,
-            &self.attempt_prefill,
-        )
-    }
-
     /// Attach the source checkpoint digest (`Resolved::weights_sha256`).
     pub fn with_weights_sha256(mut self, weights_sha256: Option<&str>) -> Self {
         self.weights_sha256 = weights_sha256.map(str::to_owned);
+        self
+    }
+
+    /// Attach the digest of the packed tensor payload.
+    pub fn with_packed_tensors_sha256(mut self, digest: Option<&str>) -> Self {
+        if self.mode.as_deref() == Some("w4") {
+            self.packed_tensors_sha256 = digest.map(str::to_owned);
+        }
+        self
+    }
+
+    /// Attach the available W4 rereads and the NearExact reread's Q8 layer mask.
+    pub fn with_w4_rereads(mut self, fast_available: bool, near_kv_q8_layers: u32) -> Self {
+        self.w4_rereads = Some((fast_available, near_kv_q8_layers));
         self
     }
 
@@ -349,8 +344,13 @@ impl Run {
         };
         self.mode == run.mode
             && (!self.escalated || run.escalate)
+            && self.attempt_fast_available.is_none_or(|was_available| {
+                run.w4_rereads
+                    .is_some_and(|(is_available, _)| was_available == is_available)
+            })
             && self.routed == run.routed
             && weights_match
+            && (self.mode.as_deref() != Some("w4") || self.packed_tensors_sha256 == run.packed_tensors_sha256)
             && self
                 .precision
                 .as_ref()
@@ -361,6 +361,11 @@ impl Run {
                 run.kernels
                     .as_ref()
                     .is_some_and(|kernels| (&kernels.attention, &kernels.projection) == (attention, projection))
+            })
+            && self.attempt_thresholds.is_none_or(|thresholds| {
+                run.kernels
+                    .as_ref()
+                    .is_some_and(|kernels| (kernels.routed_margin_floor, kernels.strict_digits) == thresholds)
             })
             && self.kernels.as_ref().is_none_or(|kernels| {
                 let mut expected = run.kernels.clone();
@@ -380,46 +385,23 @@ impl Run {
                             // Rung 1 (Fast) of the W4 ladder shares W4's BF16
                             // attention and INT16 projections, while W4 QAT's
                             // `kv_q8_layers` does not apply to Fast's Q8 cache.
-                            expected.kv_q8_layers = kernels.kv_q8_layers;
+                            expected.kv_q8_layers = 0;
                         } else {
                             // Escalation shares the run's configuration, but its
                             // 16-bit body cannot use fast/w4 mode's BF16 attention
-                            // (online or static softmax) or INT16 projections, nor
-                            // does a W4 QAT overlay's `kv_q8_layers` apply to the
-                            // near-exact W16 cache: it runs the FP32 tiles with a
-                            // 16-bit body's FP32 softmax.
+                            // (online or static softmax) or INT16 projections.
                             if let Some(rerun) = rerun {
                                 expected.attention = rerun;
                             }
                             expected.projection = "fp32".to_owned();
                             if run.mode.as_deref() == Some("w4") {
-                                expected.kv_q8_layers = kernels.kv_q8_layers;
+                                expected.kv_q8_layers = run.w4_rereads.map_or(0, |(_, mask)| u64::from(mask));
                             }
                         }
                     }
                 }
                 Some(kernels) == expected.as_ref()
             })
-    }
-}
-
-impl PartialEq for Run {
-    fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
-    }
-}
-
-impl Eq for Run {}
-
-impl PartialOrd for Run {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Run {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key().cmp(&other.key())
     }
 }
 
@@ -449,6 +431,12 @@ impl std::fmt::Display for Run {
         {
             details.push("round-to-nearest".to_owned());
         }
+        if self.mode.as_deref() == Some("w4")
+            && let Some(digest) = &self.packed_tensors_sha256
+        {
+            let short: String = digest.chars().take(12).collect();
+            details.push(format!("packed tensors {short}"));
+        }
         match &self.settings {
             Some(settings) => details.extend(settings.flags()),
             None => {
@@ -469,6 +457,25 @@ impl std::fmt::Display for Run {
             } else {
                 format!("fast attempt: {}", kernels.join(" and "))
             });
+        }
+        if self.mode.as_deref() == Some("w4")
+            && let Some(mode) = &self.final_mode
+        {
+            details.push(format!("reread in {mode}"));
+        }
+        if let Some(available) = self
+            .w4_rereads
+            .map(|(available, _)| available)
+            .or(self.attempt_fast_available)
+        {
+            details.push(
+                if available {
+                    "Fast available"
+                } else {
+                    "Fast unavailable"
+                }
+                .to_owned(),
+            );
         }
         if self.escalated {
             write!(f, "escalated from ")?;
@@ -593,16 +600,38 @@ impl Existing {
             || plan.and_then(|plan| plan.get("weights_sha256")),
             |attempt| attempt.get("weights_sha256"),
         );
+        let packed_tensors_sha256 = attempt.map_or_else(
+            || plan.and_then(|plan| plan.get("packed_tensors_sha256")),
+            |attempt| attempt.get("packed_tensors_sha256"),
+        );
         let overlay = attempt.map_or_else(
             || plan.and_then(|plan| plan.get("overlay_sha256")),
             |attempt| attempt.get("overlay_sha256"),
         );
         let escalated = attempt.is_some();
         let final_mode = escalated.then(|| text(record.get("mode"))).flatten();
+        let attempt_fast_available = (mode == Some("w4"))
+            .then(|| {
+                if final_mode.as_deref() == Some("fast") {
+                    Some(true)
+                } else {
+                    attempt.and_then(|a| a.get("fast_available")).and_then(Value::as_bool)
+                }
+            })
+            .flatten();
+        let attempt_thresholds = attempt
+            .filter(|a| a.get("strict_digits").is_some() && a.get("routed_margin_floor").is_some())
+            .map(|a| {
+                (
+                    margin_floor_bits(a.get("routed_margin_floor")),
+                    strict_digit_threshold(a.get("strict_digits")),
+                )
+            });
         let run = Run {
             mode: mode.map(str::to_owned),
             precision: text(original("precision")),
             weights_sha256: text(weights_sha256),
+            packed_tensors_sha256: (mode == Some("w4")).then(|| text(packed_tensors_sha256)).flatten(),
             overlay: text(overlay),
             routed: record.get("route").is_some_and(|route| !route.is_null()),
             settings,
@@ -613,6 +642,9 @@ impl Existing {
                 .and_then(|attempt| attempt.get("prefill"))
                 .and_then(prefill_kinds),
             final_mode,
+            attempt_thresholds,
+            attempt_fast_available,
+            w4_rereads: None,
         };
         *self.runs.entry(run).or_default() += 1;
         true
@@ -799,6 +831,7 @@ pub fn this_run(
         mode: mode.map(|mode| mode.label().to_owned()),
         precision: Some(precision.to_owned()),
         weights_sha256: None,
+        packed_tensors_sha256: None,
         overlay: overlay.map(str::to_owned),
         routed: options.route,
         settings: Some(Settings::from(options)),
@@ -808,6 +841,9 @@ pub fn this_run(
         escalate,
         attempt_prefill: None,
         final_mode: None,
+        attempt_thresholds: None,
+        attempt_fast_available: None,
+        w4_rereads: None,
     }
 }
 

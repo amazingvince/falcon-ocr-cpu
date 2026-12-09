@@ -249,6 +249,12 @@ run without `--escalate` warns when the output contains escalated records:
 completed pages stay skipped, while later looping pages keep their fast
 result unless escalation is enabled.
 
+For W4, resume also compares the packed tensor digest. Two files produced
+from the same checkpoint and overlay can have different packed tensors.
+Escalated records include the primary confidence floor and strict-digit
+threshold. Resume compares Fast availability for W4 rereads and checks a
+W4-to-NearExact record against that rung's KV layer mask.
+
 **Held pages.** Records are written in input order, and a page queued for
 escalation has no final record until the escalation pass, which runs after
 the last page. Every page that finishes behind it waits in memory until
@@ -281,8 +287,9 @@ chooses a batch size for its model and page count.
 Escalation reruns keep outer `crop_margins` (when not already uncropped by a
 safety-net fallback) with `prune_patches: None` so stock `fast` and
 `near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the
-run's backend and tuning (clearing `w4`-specific `kv_q8_layers` and selecting
-the stock draft head) and plans the target mode's kernels: INT16/BF16 or FP32
+run's backend and tuning and selects the stock draft head. It clears the W4
+overlay's Q8 layer mask, and a NearExact reread honors explicit
+`--tune kv-layers`. The rerun plans the target mode's kernels: INT16/BF16 or FP32
 panels for `fast`, and FP32 projection panels plus FP32 tiles with the static
 softmax for `near-exact`, unless `--tune prefill-softmax-fp32=online` asks for
 the online one.

@@ -430,7 +430,7 @@ impl RunJob {
     /// Fails at the end when a page failed.
     pub(crate) fn run(self, runner: Runner, escalation: Option<DeferredEscalation>, auto_batch: bool) -> Result<()> {
         let resolved = runner.resolved();
-        let this = book::this_run(
+        let mut this = book::this_run(
             resolved.mode,
             &runner.precision(),
             resolved.overlay_sha256.as_deref(),
@@ -438,7 +438,12 @@ impl RunJob {
             book::Kernels::of(resolved),
             self.escalate,
         )
-        .with_weights_sha256(resolved.weights_sha256.as_deref());
+        .with_weights_sha256(resolved.weights_sha256.as_deref())
+        .with_packed_tensors_sha256(resolved.packed_tensors_sha256.as_deref());
+        if let Some(esc) = escalation.as_ref().filter(|_| resolved.mode == Some(Mode::W4)) {
+            let near_mask = esc.rung_config(&esc.near_exact, 1).tuning.kv_q8_layers;
+            this = this.with_w4_rereads(esc.fast.is_some(), near_mask);
+        }
         let mut taken = book::Taken::default();
         let needs_escalation = |result: &OcrResult| escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result));
         let output = self.open_output(|existing| {

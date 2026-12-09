@@ -30,6 +30,9 @@ pub struct ModelFacts {
     /// SHA-256 of the source FP32 checkpoint when verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights_sha256: Option<String>,
+    /// Digest recorded for the packed tensor payload, if packed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_tensors_sha256: Option<String>,
     /// Whether checkpoint SHA-256 verification was skipped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified_weights: bool,
@@ -64,11 +67,13 @@ impl ModelFacts {
     pub(super) fn from_plan_with_overlay_error(plan: &WeightsPlan) -> Result<(Self, Option<anyhow::Error>)> {
         let mut qat_overlay = None;
         let mut output_bf16 = false;
+        let mut packed_tensors_sha256 = None;
         let (config, weights_sha256, overlay_sha256, overlay_facts) = match &plan.source {
             WeightsSource::Packed { path } => {
                 let packed = crate::model::packed_facts(path)?;
                 qat_overlay = packed.qat_overlay;
                 output_bf16 = packed.output_bf16;
+                packed_tensors_sha256 = packed.tensors_sha256;
                 (
                     packed.config,
                     packed.weights_sha256,
@@ -125,6 +130,7 @@ impl ModelFacts {
             body_bits,
             qat_overlay,
             weights_sha256,
+            packed_tensors_sha256,
             unverified_weights: plan.allow_unverified_weights,
             overlay_sha256,
             exception_bytes,
@@ -145,6 +151,7 @@ impl Model {
             body_bits: self.body_bits(),
             qat_overlay: self.qat_overlay,
             weights_sha256: Some(self.weights_sha256.clone()),
+            packed_tensors_sha256: self.packed_tensors_sha256(),
             unverified_weights: self.unverified_weights,
             overlay_sha256: self.overlay_sha256().map(str::to_owned),
             exception_bytes: self.exception_bytes(),
@@ -213,6 +220,9 @@ pub struct Resolved {
     /// SHA-256 of the source FP32 checkpoint when verified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights_sha256: Option<String>,
+    /// Digest recorded for the packed tensor payload, if packed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_tensors_sha256: Option<String>,
     /// True when checkpoint SHA-256 verification was skipped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified_weights: bool,
@@ -301,6 +311,7 @@ impl Resolved {
             profile,
             weights: facts.source.clone(),
             weights_sha256: facts.weights_sha256.clone(),
+            packed_tensors_sha256: facts.packed_tensors_sha256.clone(),
             unverified_weights: facts.unverified_weights,
             overlay_sha256: facts.overlay_sha256.clone(),
             tokenizer_dir: tokenizer_dir.to_path_buf(),

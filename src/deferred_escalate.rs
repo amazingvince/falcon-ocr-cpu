@@ -360,11 +360,14 @@ impl DeferredEscalation {
                                 .clone()
                                 .unwrap_or_else(|| "reread the page in near-exact mode failed".to_owned())),
                         };
-                        slots[slot_idx] = Some(PageSlot::Ready(escalate::resolve_rung2(
-                            primary,
-                            fast_fallback,
-                            near_outcome,
-                        )));
+                        let mut result = escalate::resolve_rung2(primary, fast_fallback, near_outcome);
+                        if result.mode == Some(Mode::NearExact)
+                            && let Some(attempt) = &mut result.escalated_from
+                            && attempt.mode == Some(Mode::W4)
+                        {
+                            attempt.fast_available = Some(self.fast.is_some());
+                        }
+                        slots[slot_idx] = Some(PageSlot::Ready(result));
                     }
                 }
             }

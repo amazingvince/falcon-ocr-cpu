@@ -30,6 +30,7 @@ fn resume_finds_successful_records_and_drops_a_record_cut_by_a_crash() {
     let escalated = Run {
         mode: Some("fast".to_owned()),
         escalated: true,
+        final_mode: Some("near-exact".to_owned()),
         ..Run::default()
     };
     assert_eq!(existing.runs[&escalated], 1);
@@ -913,6 +914,7 @@ fn a_resume_with_other_runner_choices_warns() {
         body_bits: Some(8),
         qat_overlay: None,
         weights_sha256: None,
+        packed_tensors_sha256: None,
         unverified_weights: false,
         overlay_sha256: None,
         exception_bytes: 0,
@@ -1108,6 +1110,28 @@ fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
 }
 
 #[test]
+fn w4_recovery_distinguishes_packed_tensors_from_the_same_overlay() {
+    let options = GenerationOptions::default();
+    let record = serde_json::json!({
+        "path": "p1.png", "text": "w4 text", "mode": "w4",
+        "precision": "w4-body-kv-q4r",
+        "plan": {"packed_tensors_sha256": "old-tensors", "overlay_sha256": "same-overlay"}
+    });
+    let existing = scan_output(&line_with_options(&record, &options));
+    let saved = existing.runs.keys().next().unwrap();
+    let current = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("same-overlay"),
+        &options,
+        None,
+        false,
+    );
+    assert!(saved.matches(&current.clone().with_packed_tensors_sha256(Some("old-tensors"))));
+    assert!(!saved.matches(&current.with_packed_tensors_sha256(Some("new-tensors"))));
+}
+
+#[test]
 fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
     let adaptive = GenerationOptions {
         fit_budget: true,
@@ -1156,7 +1180,8 @@ fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
         "escalated_from": {
             "mode": "w4", "finish_reason": "repetition", "output_tokens": 120, "total_ms": 50.0,
             "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
-            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "routed_margin_floor": 3.0, "strict_digits": 10
         }
     });
     let rec_w4_to_near = serde_json::json!({
@@ -1167,7 +1192,8 @@ fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
         "escalated_from": {
             "mode": "w4", "finish_reason": "repetition", "output_tokens": 140, "total_ms": 60.0,
             "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
-            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "routed_margin_floor": 3.0, "strict_digits": 10
         }
     });
 
@@ -1189,10 +1215,39 @@ fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
         &adaptive,
         Kernels::from_plan(&w4_plan),
         true,
-    );
+    )
+    .with_w4_rereads(true, 0);
     assert_eq!(resume_warning(&existing, &w4_this), None);
 
-    // Changing `strict_digits` or `routed_margin_floor` warns on the W4 record with `--tune` flags.
+    let unavailable = w4_this.clone().with_w4_rereads(false, 0);
+    let warning = resume_warning(&existing, &unavailable).unwrap();
+    assert!(
+        warning.contains("1 escalated from w4") && warning.contains("reread in fast"),
+        "{warning}"
+    );
+    assert!(!warning.contains("reread in near-exact"), "{warning}");
+
+    let mut direct_to_near = rec_w4_to_near.clone();
+    direct_to_near["escalated_from"]["fast_available"] = false.into();
+    let direct = scan_output(&line_with_options(&direct_to_near, &adaptive));
+    assert_eq!(resume_warning(&direct, &unavailable), None);
+    let warning = resume_warning(&direct, &w4_this).unwrap();
+    assert!(
+        warning.contains("reread in near-exact") && warning.contains("Fast unavailable"),
+        "{warning}"
+    );
+
+    // The primary already uses this mask from QAT. Only the NearExact
+    // reread changes when the caller explicitly requests it.
+    let explicit_mask = w4_this.clone().with_w4_rereads(true, 3);
+    let warning = resume_warning(&existing, &explicit_mask).unwrap();
+    assert!(
+        warning.contains("1 escalated from w4") && warning.contains("reread in near-exact"),
+        "{warning}"
+    );
+    assert!(!warning.contains("reread in fast"), "{warning}");
+
+    // Changes to primary thresholds also apply to records with a reread.
     let mut changed_plan = w4_plan.clone();
     changed_plan["tuning"]["strict_digits"] = 6.into();
     changed_plan["tuning"]["routed_margin_floor"] = 1.5.into();
@@ -1203,10 +1258,12 @@ fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
         &adaptive,
         Kernels::from_plan(&changed_plan),
         true,
-    );
+    )
+    .with_w4_rereads(true, 0);
     let tune_warn = resume_warning(&existing, &changed_this).expect("changed strict_digits/floor must warn");
     assert!(tune_warn.contains("--tune routed-margin-floor=1.5"), "{tune_warn}");
     assert!(tune_warn.contains("--tune strict-digits=6"), "{tune_warn}");
+    assert_eq!(tune_warn.matches("1 escalated from w4").count(), 2, "{tune_warn}");
 
     // Display ignores `final_mode`, and disabling `--escalate` warns only on escalated pages.
     let no_escalate = Run {

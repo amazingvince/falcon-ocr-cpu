@@ -850,6 +850,17 @@ fn map_matrix(
         .with_context(|| format!("packed exception columns of {prefix}"))
 }
 
+impl Model {
+    /// The tensor payload digest recorded by the loaded packed model.
+    pub(crate) fn packed_tensors_sha256(&self) -> Option<String> {
+        let (super::WeightsSource::Packed { .. }, Store::Mapped(map)) = (&self.source, &self.map) else {
+            return None;
+        };
+        let (_, header) = SafeTensors::read_metadata(map).ok()?;
+        header.metadata().as_ref()?.get("tensors_sha256").cloned()
+    }
+}
+
 /// Header metadata extracted from a kernel-ready SafeTensors file without
 /// mapping or reading its tensor payload.
 pub(crate) struct PackedHeaderFacts {
@@ -857,6 +868,8 @@ pub(crate) struct PackedHeaderFacts {
     pub config: ModelConfig,
     /// Optional SHA-256 digest of the source checkpoint.
     pub weights_sha256: Option<String>,
+    /// SHA-256 digest recorded for the packed tensor payload.
+    pub tensors_sha256: Option<String>,
     /// Optional SHA-256 digest of the source W4 or W8 overlay.
     pub overlay_sha256: Option<String>,
     /// Total byte size of FP32 exception-column tensors, if any.
@@ -953,6 +966,7 @@ pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     Ok(PackedHeaderFacts {
         config,
         weights_sha256: meta.get("source_sha256").cloned(),
+        tensors_sha256: meta.get("tensors_sha256").cloned(),
         overlay_sha256: overlay_digest(&meta, format),
         exception_bytes,
         groups_of_32,
