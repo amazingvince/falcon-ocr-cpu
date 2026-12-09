@@ -47,16 +47,39 @@ class V51LongCtxTests(unittest.TestCase):
             cache = root / "retranscribed_8k.jsonl"
             src = str(root / "current.png")
             candidates = [{"id": pid, "path": src} for pid in ("legacy", "rebound", "changed", "good")]
+            teacher = {"model.safetensors": "current"}
             rows = [
-                {"id": "protected", "path": src},
-                {"id": "rebound", "path": str(root / "old.png")},
-                {"id": "changed", "path": src, "image_sha256": "old"},
-                {"id": "legacy", "path": src},
-                {"id": "good", "path": src, "image_sha256": "current"},
+                {"id": "protected", "path": src, "image_sha256": "current", "teacher": teacher},
+                {"id": "rebound", "path": str(root / "old.png"), "image_sha256": "current", "teacher": teacher},
+                {"id": "changed", "path": src, "image_sha256": "old", "teacher": teacher},
+                {"id": "legacy", "path": src, "image_sha256": "current"},
+                {"id": "good", "path": src, "image_sha256": "current", "teacher": teacher},
             ]
             cache.write_text("".join(json.dumps(row) + "\n" for row in rows))
-            eligible = blti.eligible_transcriptions(cache, candidates, {src: ("current", ())})
+            eligible = blti.eligible_transcriptions(cache, candidates, {src: ("current", ())}, teacher)
             self.assertEqual(set(eligible), {"good"})
+
+    def test_teacher_changes_invalidate_cached_transcripts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            files = ("model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json")
+            for name in files:
+                (root / name).write_bytes(b"original")
+            src = str(root / "page.png")
+            candidates = [{"id": "page", "path": src}]
+            fingerprints = {src: ("bytes", ())}
+            identity = blti.teacher_identity(root)
+            cache = root / "retranscribed_8k.jsonl"
+            row = {**candidates[0], "image_sha256": "bytes", "teacher": identity}
+            cache.write_text(json.dumps(row) + "\n")
+            self.assertEqual(blti.eligible_transcriptions(cache, candidates, fingerprints, identity), {"page": row})
+            for name in files:
+                (root / name).write_bytes(b"changed")
+                self.assertEqual(
+                    blti.eligible_transcriptions(cache, candidates, fingerprints, blti.teacher_identity(root)), {},
+                    name,
+                )
+                (root / name).write_bytes(b"original")
 
     def test_protected_manifest_changes_invalidate_the_blocklist_cache(self):
         with tempfile.TemporaryDirectory() as tmp:

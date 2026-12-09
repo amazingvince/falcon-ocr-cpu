@@ -960,8 +960,23 @@ def load_jsonl(path: pathlib.Path) -> list[dict]:
     return records
 
 
-def eligible_transcriptions(cache_path: pathlib.Path, candidates: list[dict], fingerprints: dict) -> dict[str, dict]:
-    """Reuse the latest transcription matching a currently eligible page and source image."""
+def teacher_identity(model_dir: pathlib.Path) -> dict[str, str]:
+    """Identify the checkpoint, config, and tokenizer files used for transcription."""
+    identity = {
+        name: tq.file_sha256(model_dir / name)
+        for name in ("model.safetensors", "config.json", "tokenizer.json")
+    }
+    for name in ("tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"):
+        path = model_dir / name
+        if path.is_file():
+            identity[name] = tq.file_sha256(path)
+    return identity
+
+
+def eligible_transcriptions(
+    cache_path: pathlib.Path, candidates: list[dict], fingerprints: dict, teacher: dict[str, str],
+) -> dict[str, dict]:
+    """Reuse the latest transcription matching the current page, image, and teacher."""
     sources = {r["id"]: str(to_wsl_path(r["path"])) for r in candidates}
     result = {}
     for row in load_jsonl(cache_path) if cache_path.exists() else ():
@@ -969,8 +984,7 @@ def eligible_transcriptions(cache_path: pathlib.Path, candidates: list[dict], fi
         if source is None or str(to_wsl_path(row["path"])) != source:
             continue
         digest = fingerprints[source][0]
-        # A legacy transcription has no trusted link to the current image bytes.
-        if row.get("image_sha256") == digest:
+        if row.get("image_sha256") == digest and row.get("teacher") == teacher:
             result[row["id"]] = row
     return result
 
@@ -1076,6 +1090,7 @@ def main() -> None:
         print("[dry-run] exiting after decontamination & candidate selection.", flush=True)
         return
 
+    teacher = teacher_identity(args.model_dir)
     retrans_wall_s = 0.0
     if not args.finalize_only:
         dev_name = ensure_cuda_device(args.require_gpu_substr)
@@ -1093,7 +1108,7 @@ def main() -> None:
             return
 
         # Resume support
-        done_by_id = eligible_transcriptions(retrans_path, candidates, fp_cache)
+        done_by_id = eligible_transcriptions(retrans_path, candidates, fp_cache, teacher)
         print(f"[resume] loaded {len(done_by_id)} eligible 8k transcripts from {retrans_path}", flush=True)
 
         todo = [c for c in candidates if c["id"] not in done_by_id]
@@ -1179,6 +1194,7 @@ def main() -> None:
                         "id": rec["id"],
                         "path": str(to_wsl_path(rec["path"])),
                         "image_sha256": fp_cache[str(to_wsl_path(rec["path"]))][0],
+                        "teacher": teacher,
                         "token_ids": res["token_ids"],
                         "has_math": bool(rec.get("has_math", False)),
                         "has_table": bool(rec.get("has_table", False)),
@@ -1217,7 +1233,7 @@ def main() -> None:
         retrans_wall_s = time.time() - t_gen0
 
     # Merge clean 8k records with clean v25 records
-    retrans_rows = eligible_transcriptions(retrans_path, candidates, fp_cache).values()
+    retrans_rows = eligible_transcriptions(retrans_path, candidates, fp_cache, teacher).values()
     retrans_clean_by_id: dict[str, dict] = {}
     retrans_looped_ids: set[str] = set()
     for row in retrans_rows:
