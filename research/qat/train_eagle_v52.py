@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import collections
-import json
 import math
 import pathlib
 import random
@@ -383,57 +382,14 @@ def main():
     if args.master is not None:
         meta_base["target_master"] = args.master.name
 
-    def _selection_score(m: dict) -> float:
-        if "tail_2k_ver_045" in m:
-            return 0.5 * m["verified_045"] + 0.5 * m["tail_2k_ver_045"]
-        return m["verified_045"]
 
-    def _evaluate_all(cur_step: int, best_so_far: float | None = None) -> dict:
-        m = ev5.evaluate_eagle(draft, val_cache, args.steps, device)
-        long_str = ""
-        if long_val_cache:
-            lm = ev5.evaluate_eagle(draft, long_val_cache, args.steps, device, tail_start=2048)
-            m["long_ver_045"] = lm["verified_045"]
-            m["long_mean_accept"] = lm["mean_accept"]
-            m["tail_2k_ver_045"] = lm["tail_2k_ver_045"]
-            m["tail_2k_mean_accept"] = lm["tail_2k_mean_accept"]
-            m["tail_2k_tokens"] = lm["tail_2k_tokens"]
-            m["long_val"] = lm
-            m["long_vocab_coverage"] = lm["vocab_coverage"]
-            long_str = (
-                f" || LONG long_ver@0.45={m['long_ver_045']:.4f} "
-                f"tail_2k_ver@0.45={m['tail_2k_ver_045']:.4f} "
-                f"long_mean={m['long_mean_accept']:.4f} tail_2k_mean={m['tail_2k_mean_accept']:.4f} "
-                f"long_cov={lm['vocab_coverage']:.5f}"
-            )
-        m["selection_score"] = round(_selection_score(m), 5)
-        best_tag = f" (best_sel={best_so_far:.4f})" if best_so_far is not None else ""
-        print(
-            f"[step {cur_step:4d}] VAL ver@0.45={m['verified_045']:.4f} sel={m['selection_score']:.4f}{best_tag} "
-            f"mean_acc={m['mean_accept']:.4f} cov={m['vocab_coverage']:.5f} acc={m['acc']}{long_str}",
-            flush=True,
-        )
-        with (args.run / "metrics.jsonl").open("a", encoding="utf8") as f:
-            f.write(json.dumps({"step": cur_step, **m}) + "\n")
-        return m
 
-    def _step_meta(cur_step: int, m: dict) -> dict[str, str]:
-        out_meta = {
-            **meta_base,
-            "step": str(cur_step),
-            "verified_045": f"{m['verified_045']:.4f}",
-            "mean_accept": f"{m['mean_accept']:.4f}",
-            "selection_score": f"{m['selection_score']:.5f}",
-        }
-        if "long_ver_045" in m:
-            out_meta["long_ver_045"] = f"{m['long_ver_045']:.4f}"
-            out_meta["tail_2k_ver_045"] = f"{m['tail_2k_ver_045']:.4f}"
-        return out_meta
 
-    m0 = _evaluate_all(0)
-    best_sel = _selection_score(m0)
-    ev5.export_v5_safetensors(draft, args.run / "best-draft-head.safetensors", _step_meta(0, m0))
-    ev5.export_v5_safetensors(draft, args.run / "last-draft-head.safetensors", _step_meta(0, m0))
+    m0, best_sel = ev5.evaluate_training_step(
+        draft, val_cache, long_val_cache, args.steps, device, args.run, 0, blend_tail=True,
+    )
+    ev5.export_v5_safetensors(draft, args.run / "best-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0))
+    ev5.export_v5_safetensors(draft, args.run / "last-draft-head.safetensors", ev5.step_metadata(meta_base, 0, m0))
 
     qat = ev5.EagleDraftQAT(draft)
     trainable = [p for p in draft.parameters() if p.requires_grad]
@@ -455,16 +411,6 @@ def main():
     t0 = time.time()
     opt.zero_grad(set_to_none=True)
 
-    def _run_eval_and_save(cur_step: int):
-        nonlocal best_sel
-        m = _evaluate_all(cur_step, best_so_far=best_sel)
-        sel = _selection_score(m)
-        step_meta = _step_meta(cur_step, m)
-        ev5.export_v5_safetensors(draft, args.run / "last-draft-head.safetensors", step_meta)
-        if sel > best_sel:
-            best_sel = sel
-            ev5.export_v5_safetensors(draft, args.run / "best-draft-head.safetensors", step_meta)
-            print(f"[step {cur_step:4d}] -> saved NEW BEST (sel={best_sel:.4f})", flush=True)
 
     while step < args.max_steps:
         sampler = WeightedRandomSampler(sample_weights, num_samples=n_epoch_pages, replacement=True)
@@ -554,7 +500,10 @@ def main():
                     self_feed_win = 0
                     total_win = 0
                 if step % args.eval_every == 0 or step == args.max_steps:
-                    _run_eval_and_save(step)
+                    best_sel = ev5.evaluate_and_save(
+                        draft, val_cache, long_val_cache, args.steps, device, args.run,
+                        step, meta_base, best_sel, blend_tail=True,
+                    )
                 if step >= args.max_steps:
                     break
 
