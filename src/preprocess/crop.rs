@@ -99,7 +99,7 @@ const BEZEL_MOAT_MAX_INK_PCT: u64 = 2;
 const BEZEL_MAX_TRANSITION: usize = 2;
 /// Maximum luma drop below paper background still treated as bright reverse-video foreground ink.
 const REVERSE_VIDEO_BRIGHT_DROP: u8 = 25;
-/// Minimum per-mille (`1.5%`) of bright foreground pixels in a dark strip to suspect reverse-video text.
+/// Minimum bright foreground share per glyph-bearing row or column, in per-mille.
 const REVERSE_VIDEO_MIN_BRIGHT_MILLE: u64 = 15;
 /// Minimum adjacent pixel luma jump (`|luma[i] - luma[i - 1]|`) counted as a sharp glyph stroke edge.
 const REVERSE_VIDEO_EDGE_STEP: u8 = 70;
@@ -367,12 +367,9 @@ fn col_line_class(luma_buf: &[u8], width: usize, x: usize, y0: usize, y1: usize,
     classify_bezel_moat(sum, dark_count, ink_count, (y1 - y0) as u64, bg)
 }
 
-/// Return `true` when candidate dark strip `[x0..x1) x [y0..y1)` contains
-/// reverse-video bright foreground glyph strokes (`>= 1.5%` pixels with
-/// `luma >= core_bg - 25` and `>= 3` rows or columns exhibiting `>= 6` sharp
-/// `|luma[i] - luma[i - 1]| >= 70` transitions), protecting dark title banners
-/// such as `"INVOICE #94821"` while still peeling uniform/noisy dark scanner
-/// bezels and bezels with a single straight reflection streak (`<= 2` transitions).
+/// A short title may cover very little of a wide, dark scanner strip. Look
+/// for bright strokes on the same lines as the sharp transitions, along
+/// either axis. A single reflection has at most two transitions per line.
 fn strip_has_reverse_video_text(
     luma_buf: &[u8],
     width: usize,
@@ -385,52 +382,29 @@ fn strip_has_reverse_video_text(
     if x1 <= x0 || y1 <= y0 {
         return false;
     }
-    let area = ((x1 - x0) as u64) * ((y1 - y0) as u64);
     let bright_thresh = core_bg.saturating_sub(REVERSE_VIDEO_BRIGHT_DROP);
-    let mut bright_pixels = 0u64;
-    let mut active_rows = 0usize;
-
-    for y in y0..y1 {
-        let row = &luma_buf[y * width + x0..y * width + x1];
-        let mut row_transitions = 0usize;
-        for (i, &v) in row.iter().enumerate() {
-            if v >= bright_thresh {
-                bright_pixels += 1;
-            }
-            if i > 0 && v.abs_diff(row[i - 1]) >= REVERSE_VIDEO_EDGE_STEP {
-                row_transitions += 1;
-            }
+    let has_strokes = |start: usize, step: usize, len: usize| {
+        let mut bright = 0;
+        let mut transitions = 0;
+        let mut prev = luma_buf[start];
+        for i in 0..len {
+            let v = luma_buf[start + i * step];
+            bright += u64::from(v >= bright_thresh);
+            transitions += usize::from(v.abs_diff(prev) >= REVERSE_VIDEO_EDGE_STEP);
+            prev = v;
         }
-        if row_transitions >= REVERSE_VIDEO_MIN_TRANSITIONS {
-            active_rows += 1;
-        }
-    }
-    if bright_pixels * 1000 < area * REVERSE_VIDEO_MIN_BRIGHT_MILLE {
-        return false;
-    }
-    if active_rows >= REVERSE_VIDEO_MIN_LINES {
-        return true;
-    }
-
-    let mut active_cols = 0usize;
-    for x in x0..x1 {
-        let mut col_transitions = 0usize;
-        let mut prev = luma_buf[y0 * width + x];
-        for y in (y0 + 1)..y1 {
-            let cur = luma_buf[y * width + x];
-            if cur.abs_diff(prev) >= REVERSE_VIDEO_EDGE_STEP {
-                col_transitions += 1;
-            }
-            prev = cur;
-        }
-        if col_transitions >= REVERSE_VIDEO_MIN_TRANSITIONS {
-            active_cols += 1;
-            if active_cols >= REVERSE_VIDEO_MIN_LINES {
-                return true;
-            }
-        }
-    }
-    false
+        transitions >= REVERSE_VIDEO_MIN_TRANSITIONS && bright * 1000 >= len as u64 * REVERSE_VIDEO_MIN_BRIGHT_MILLE
+    };
+    (y0..y1)
+        .filter(|&y| has_strokes(y * width + x0, 1, x1 - x0))
+        .take(REVERSE_VIDEO_MIN_LINES)
+        .count()
+        == REVERSE_VIDEO_MIN_LINES
+        || (x0..x1)
+            .filter(|&x| has_strokes(y0 * width + x, width, y1 - y0))
+            .take(REVERSE_VIDEO_MIN_LINES)
+            .count()
+            == REVERSE_VIDEO_MIN_LINES
 }
 
 /// Detect how many contiguous outer lines (up to `max_bezel`, followed by a
@@ -731,6 +705,14 @@ mod tests {
             "reverse-video top header banner must NOT be guillotined: {invoice_crop:?}"
         );
         assert_eq!(Some(invoice_crop), crop(0, 0, 800, 724, 800, 1000));
+
+        // Three glyphs occupy less than 1.5% of the banner.
+        for y in 14..42 {
+            for x in 108..288 {
+                invoice.put_pixel(x, y, image::Rgb([18, 22, 32]));
+            }
+        }
+        assert_eq!(margin_crop_adaptive(&invoice, 24), Some(invoice_crop));
 
         // 3. Medium-gray header box (luma = 130 >= 115) above white gap + body text MUST NOT be peeled.
         let mut gray_header = page(800, 1000, (80, 140, 720, 700));
