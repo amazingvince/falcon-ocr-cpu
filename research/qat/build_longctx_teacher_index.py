@@ -44,7 +44,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from research.page_files import file_sha256  # noqa: E402
+from research.page_files import file_sha256, wsl_path  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
@@ -79,7 +79,7 @@ def to_wsl_path(raw: str) -> pathlib.Path:
     """Convert Windows or relative path string to normalized WSL pathlib.Path."""
     s = raw.strip().replace("\\", "/")
     if len(s) > 2 and s[1] == ":" and s[2] == "/":
-        s = f"/mnt/{s[0].lower()}{s[2:]}"
+        s = wsl_path(s)
     p = pathlib.Path(s)
     if not p.is_absolute():
         p = ROOT / p

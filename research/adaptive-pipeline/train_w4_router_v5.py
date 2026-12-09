@@ -52,7 +52,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
 
-from research.page_files import file_sha256  # noqa: E402
+from research.page_files import file_sha256, wsl_path  # noqa: E402
 from research.qat.crop_views import promote_tier_for_min_patch_side  # noqa: E402
 
 CAP = 1536
@@ -103,10 +103,8 @@ def resolve_host_path(raw: str | pathlib.Path) -> pathlib.Path:
         if len(s) > 7 and s.startswith("/mnt/") and s[5].isalpha() and s[6] == "/":
             drive = s[5].upper()
             s = f"{drive}:\\" + s[7:].replace("/", "\\")
-    else:
-        if len(s) >= 3 and s[1] == ":" and s[2] in ("/", "\\"):
-            drive = s[0].lower()
-            s = f"/mnt/{drive}/" + s[3:].replace("\\", "/")
+    elif s[2:3] in ("/", "\\"):
+        s = wsl_path(s)
     p = pathlib.Path(s)
     if not p.is_absolute():
         p = ROOT / p
@@ -149,24 +147,20 @@ def load_pages_list(list_paths: list[pathlib.Path]) -> list[dict[str, Any]]:
         if not text:
             continue
         suffix = lp_resolved.suffix.lower()
-        if suffix == ".json":
-            payload = json.loads(text)
-            rows = payload["pages"] if isinstance(payload, dict) and "pages" in payload else payload
+        if suffix in (".json", ".jsonl"):
+            if suffix == ".json":
+                payload = json.loads(text)
+                rows = payload.get("pages", payload) if isinstance(payload, dict) else payload
+            else:
+                rows = (json.loads(line) for line in text.splitlines() if line.strip())
             for row in rows:
-                if isinstance(row, dict):
-                    p_val = row.get("path") or row.get("canonical_path") or row.get("source_path")
-                    if p_val:
-                        add_entry(str(p_val), row.get("id"))
-                elif isinstance(row, str) and row.strip():
-                    add_entry(row.strip(), None)
-        elif suffix == ".jsonl":
-            for line in text.splitlines():
-                if not line.strip():
-                    continue
-                row = json.loads(line)
-                p_val = row.get("path") or row.get("canonical_path") or row.get("source_path")
-                if p_val:
-                    add_entry(str(p_val), row.get("id"))
+                if isinstance(row, str) and suffix == ".json":
+                    if row.strip():
+                        add_entry(row.strip(), None)
+                elif isinstance(row, dict) or suffix == ".jsonl":
+                    raw = row.get("path") or row.get("canonical_path") or row.get("source_path")
+                    if raw:
+                        add_entry(str(raw), row.get("id"))
         else:
             for line in text.splitlines():
                 raw = line.strip()

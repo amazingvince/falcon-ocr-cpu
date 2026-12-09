@@ -37,6 +37,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
 
+from research.page_files import wsl_path  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
@@ -54,14 +55,6 @@ TIERS = (
     ("1536_safe", 1536, True, "safe"),
 )
 TIER_NAMES = [t[0] for t in TIERS]
-
-
-def resolve_wsl_path(raw: str) -> pathlib.Path:
-    if raw.startswith(("D:/", "D:\\", "d:/", "d:\\")):
-        return pathlib.Path("/mnt/d/" + raw[3:].replace("\\", "/"))
-    if raw.startswith(("E:/", "E:\\", "e:/", "e:\\")):
-        return pathlib.Path("/mnt/e/" + raw[3:].replace("\\", "/"))
-    return pathlib.Path(raw)
 
 
 @torch.no_grad()
@@ -291,7 +284,10 @@ def main():
                     continue
                 rec = json.loads(out_file.read_text(encoding="utf-8"))
                 tids = rec.get("token_ids") or tokenizer.encode(rec.get("text", ""), add_special_tokens=False)
-                img_path = resolve_wsl_path(sample[pid]["path"])
+                raw = sample[pid]["path"]
+                if raw[:2].lower() in ("d:", "e:") and raw[2:3] in ("/", "\\"):
+                    raw = wsl_path(raw)
+                img_path = pathlib.Path(raw)
                 if not img_path.exists():
                     continue
                 m = eval_page_tiers(

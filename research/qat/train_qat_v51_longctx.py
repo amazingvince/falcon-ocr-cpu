@@ -46,7 +46,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from research.page_files import file_sha256  # noqa: E402
+from research.page_files import file_sha256, wsl_path  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
@@ -263,7 +263,7 @@ def load_long_val_records(path: pathlib.Path) -> list[dict]:
         rec = dict(item)
         p = str(rec["path"])
         if not pathlib.Path(p).exists():
-            alt = tq.wsl_path(p)
+            alt = wsl_path(p)
             if pathlib.Path(alt).exists():
                 p = alt
         rec["path"] = p

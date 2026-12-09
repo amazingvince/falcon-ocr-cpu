@@ -67,7 +67,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from research.page_files import file_sha256  # noqa: E402
+from research.page_files import file_sha256, wsl_path  # noqa: E402
 PROMPT = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>"
 BODY_SUFFIXES = (
     ".attention.wqkv.weight",
@@ -459,12 +459,6 @@ class QATFalconWrapper(nn.Module):
 # ---------------------------------------------------------------------------
 # Dataset (reads fast Stage-3 JSONL index)
 # ---------------------------------------------------------------------------
-
-def wsl_path(p: str) -> str:
-    if len(p) > 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-    return p
-
 
 def is_looping(y: list[int]) -> bool:
     tail = y[-192:]

@@ -10,3 +10,9 @@ def file_sha256(path: pathlib.Path) -> str:
         for block in iter(lambda: stream.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def wsl_path(p: str) -> str:
+    if len(p) > 2 and p[1] == ":":
+        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
+    return p
