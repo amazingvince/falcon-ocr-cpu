@@ -109,8 +109,8 @@ pub struct OcrResult {
     /// The mode the page ran in (`null` for a research profile).
     #[serde(default)]
     pub mode: Option<crate::auto::Mode>,
-    /// The decode team this page used: the fixed size, or the size the tuner
-    /// chose (`null` while it was still measuring).
+    /// Fixed or tuned decode team size (`null` while tuning), including a
+    /// larger team if this page used one after the prefill queue drained.
     #[serde(default)]
     pub decode_threads: Option<usize>,
     /// Everything `auto` decided for the runner (`Runner::resolved`).

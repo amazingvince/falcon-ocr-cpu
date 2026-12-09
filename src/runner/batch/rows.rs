@@ -93,6 +93,8 @@ pub(super) struct Row {
     decoding: Option<Instant>,
     /// Original page and remaining work while this row decodes a rescue tile.
     gutter: Option<Box<(OcrResult, GutterPass)>>,
+    /// Larger decode team used once the pipeline runs out of prefills.
+    tail_decode_threads: Option<usize>,
     /// Per-page speculative state when continuous batching speculates on a
     /// split cache.
     spec: Option<RowSpec>,
@@ -373,6 +375,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             timings: started.timings,
             decoding: None,
             gutter: None,
+            tail_decode_threads: None,
             spec,
         });
         still_decoding
@@ -433,6 +436,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             low_margin_digits,
             timings,
         })?;
+        result.decode_threads = row.tail_decode_threads.or(result.decode_threads);
         if let Some((route, _)) = row.route {
             if let Some(attempt) = &route.safety_net {
                 result.timings.total_ms += attempt.total_ms;
@@ -537,6 +541,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
             let pending = row.gutter.take();
             let result = self.finalize_row(row)?;
             let mut work = if let Some(mut work) = pending {
+                // The prefill queue can drain between tiles of the same page.
+                work.0.decode_threads = work.0.decode_threads.max(result.decode_threads);
                 work.1.push(result);
                 work
             } else if let Some(image) = capped
@@ -606,6 +612,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             }
         } else {
             self.team = None;
+        }
+        if let Some(threads) = self.team.as_ref().and_then(|team| team.override_size) {
+            for &page in pages {
+                self.rows[page].as_mut().expect("decoding row").tail_decode_threads = Some(threads);
+            }
         }
         let draft_start = self
             .draft_profile

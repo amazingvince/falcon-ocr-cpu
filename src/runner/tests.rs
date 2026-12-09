@@ -11,6 +11,52 @@ fn argmax_handles_ties_and_rejects_nan() {
 }
 
 #[test]
+#[ignore = "requires packed W4 weights and smoke input PNG"]
+fn results_report_the_decode_team_reclaimed_after_prefill() {
+    let packed = std::path::Path::new("artifacts/packed");
+    let model = Arc::new(Model::load_packed(packed.join("falcon-ocr-v1.5-int4-qat-g32.safetensors"), false).unwrap());
+    let mut runner = Runner::new(
+        model,
+        packed,
+        RunnerConfig {
+            threads: 2,
+            batch_size: 2,
+            speculation: None,
+            ..RunnerConfig::default()
+        },
+    )
+    .unwrap();
+    let mut tuner = crate::tune::Tuner::new(vec![1, 2], 0);
+    tuner.limit(1);
+    while tuner.chosen().is_none() {
+        let index = tuner.current();
+        tuner.record(index, if index == 0 { 10.0 } else { 5.0 }, 2);
+    }
+    assert_eq!((tuner.chosen(), tuner.unconstrained_best()), (Some(1), Some(2)));
+    runner.decode = Decode::Auto(Box::new(AutoThreads {
+        team: crate::team::Team::new(2).unwrap(),
+        tuner: std::sync::Mutex::new(tuner),
+    }));
+    let image = "artifacts/reference/smoke-fp32/canonical-rgb.png";
+    let options = GenerationOptions {
+        max_dimension: 256,
+        max_new_tokens: 4,
+        ..GenerationOptions::default()
+    };
+    let mut results = 0;
+    runner
+        .recognize_files_streaming(&[image; 2], &options, |_, result| {
+            let result = result.unwrap();
+            assert_eq!(result.output_tokens, 4);
+            assert_eq!(result.decode_threads, Some(2));
+            results += 1;
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(results, 2);
+}
+
+#[test]
 fn minimum_area_alignment_cannot_exceed_runtime_image_bound() {
     let options = GenerationOptions {
         min_dimension: 16,
