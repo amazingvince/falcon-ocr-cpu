@@ -728,6 +728,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                             &mut self.draft_batch,
                             &root_max_nodes[..root_count],
                             &root_max_depth[..root_count],
+                            crate::head_screen::MAX_ROWS - remaining_extra,
                             remaining_extra,
                             model,
                             &mut taken_trees[..root_count],

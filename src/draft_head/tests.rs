@@ -509,6 +509,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
         &mut work,
         &[3, 3],
         &[3, 3],
+        2,
         6,
         &copy_both,
         &mut b_trees,
@@ -582,6 +583,7 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
         &mut work,
         &[3, 3],
         &[3, 3],
+        2,
         6,
         &copy_emb,
         &mut b_trees,
@@ -1139,6 +1141,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         &mut work,
         &[3, 3],
         &[3, 3],
+        2,
         1,
         &copy_emb,
         &mut trees,
@@ -1158,6 +1161,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
         &mut work,
         &[3, 3],
         &[3, 3],
+        2,
         4,
         &copy_emb,
         &mut trees,
@@ -1212,6 +1216,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
             &mut work,
             &[4, 4],
             &[4, 4],
+            2,
             4,
             &emb_fn,
             &mut trees,
@@ -1228,6 +1233,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
             &mut work,
             &[4, 4],
             &[4, 4],
+            2,
             2,
             &emb_fn,
             &mut trees,
@@ -1257,6 +1263,7 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
             &mut work,
             &[2, 2],
             &[2, 2],
+            2,
             2,
             &|_, dst: &mut [f32; DIM]| dst.copy_from_slice(&emb),
             &mut trees,
@@ -1315,6 +1322,7 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
             &mut work,
             &[7; 4],
             &[7; 4],
+            4,
             8,
             &copy_emb,
             &mut trees,
@@ -1323,6 +1331,43 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
         .unwrap();
     let total_drafted_low: usize = trees.iter().map(DraftTree::drafted).sum();
     assert_eq!(total_drafted_low, 4);
+
+    // Six pages with roughly 0.6 root confidence must use only the two
+    // remaining rows in the first chunk. With two more occupied rows (for
+    // plain roots or n-grams), none of those drafts should be admitted.
+    opt.confidence = 0.45;
+    let mut root_states: Vec<_> = (0..6).map(|_| DraftState::new(opt)).collect();
+    head_low
+        .push_rows_batch(
+            &mut root_states,
+            &[&[100_u32][..]; 6],
+            |_, _| &f_zero,
+            &copy_emb,
+            &mut work,
+            Simd::Auto,
+        )
+        .unwrap();
+    let mut root_trees: [DraftTree; 6] = Default::default();
+    for (occupied, expected) in [(6, 2), (8, 0)] {
+        head_low.draft_roots_batch(&root_states, &mut work, Simd::Auto).unwrap();
+        for logits in work.buf.logits.chunks_exact_mut(16) {
+            logits[0] = 22.5_f32.ln();
+        }
+        head_low
+            .draft_trees_global_batch(
+                &mut root_states,
+                &mut work,
+                &[2; 6],
+                &[2; 6],
+                occupied,
+                crate::head_screen::MAX_ROWS - occupied,
+                &copy_emb,
+                &mut root_trees,
+                Simd::Auto,
+            )
+            .unwrap();
+        assert_eq!(root_trees.iter().map(DraftTree::drafted).sum::<usize>(), expected);
+    }
 
     // Now build a peaked head (token 0 logit >> others -> prob > 0.99 >= 0.72):
     // 4 pages with global_budget = 8 expand past 8 rows to fill all 12 rows.
@@ -1350,6 +1395,7 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
             &mut work,
             &[7; 4],
             &[7; 4],
+            4,
             8,
             &copy_emb,
             &mut trees,
@@ -1359,6 +1405,31 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
     let total_drafted_hi: usize = trees.iter().map(DraftTree::drafted).sum();
     assert_eq!(total_drafted_hi, 8);
     assert!(trees.iter().all(|t| t.len <= super::MAX_TREE));
+
+    // Two head-drafting pages fill the available rows through row eight.
+    // Their high-confidence children still inherit the sub-0.72 root
+    // probability, so neither tree should expand further.
+    head_high
+        .draft_roots_batch(&states_hi[..2], &mut work, Simd::Auto)
+        .unwrap();
+    for logits in work.buf.logits.chunks_exact_mut(16) {
+        logits.fill(0.0);
+        logits[0] = 22.5_f32.ln();
+    }
+    head_high
+        .draft_trees_global_batch(
+            &mut states_hi[..2],
+            &mut work,
+            &[7; 2],
+            &[7; 2],
+            6,
+            6,
+            &copy_emb,
+            &mut trees[..2],
+            Simd::Auto,
+        )
+        .unwrap();
+    assert!(trees[..2].iter().all(|t| t.drafted() == 1));
 }
 
 #[test]
@@ -1625,6 +1696,7 @@ fn sink_pinned_window_attends_over_sinks_and_tail_on_single_and_tree_steps() {
             &mut work,
             &[3, 3],
             &[3, 3],
+            2,
             6,
             &copy_emb,
             &mut bat_trees,
@@ -1902,8 +1974,18 @@ fn q8_window_1024_sink_4_bitwise_parity_across_scalar_avx2_and_auto() {
             "evicted [4..17) must not change root logits ({simd:?})"
         );
         let mut trees = [DraftTree::default(), DraftTree::default()];
-        head.draft_trees_global_batch(&mut states, &mut work, &[4, 4], &[4, 4], 8, &copy_emb, &mut trees, simd)
-            .unwrap();
+        head.draft_trees_global_batch(
+            &mut states,
+            &mut work,
+            &[4, 4],
+            &[4, 4],
+            2,
+            8,
+            &copy_emb,
+            &mut trees,
+            simd,
+        )
+        .unwrap();
         assert_eq!(trees[0].len, 5);
         assert_eq!(trees[0].tokens[1..5], trees[1].tokens[1..5]);
         assert_eq!(trees[0].mask[..5], trees[1].mask[..5]);

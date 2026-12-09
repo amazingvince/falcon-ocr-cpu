@@ -282,6 +282,7 @@ impl DraftHead {
     /// Global cross-page best-first EAGLE-2 tree expansion across `states`
     /// (`1..=crate::head_screen::MAX_ROWS` pages), allocating up to `global_budget`
     /// total draft nodes across all pages from a prior [`DraftHead::draft_roots_batch`] call.
+    /// `occupied_rows` includes all base rows and any n-gram drafts.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft_trees_global_batch<E>(
         &self,
@@ -289,6 +290,7 @@ impl DraftHead {
         work: &mut BatchDraftScratch,
         max_nodes: &[usize],
         max_depth: &[usize],
+        occupied_rows: usize,
         global_budget: usize,
         embed: &E,
         trees: &mut [DraftTree],
@@ -383,6 +385,10 @@ impl DraftHead {
             }
         }
 
+        let admit = |drafted, prob, page: usize| {
+            occupied_rows + drafted < 8 || prob >= confidences[page].max(EXTRA_CHUNK_CONFIDENCE)
+        };
+
         // Phase A: place depth-1 top-1 roots across pages in descending probability order.
         let k_off = HEADS * HEAD_DIM;
         let mut total_drafted = 0_usize;
@@ -395,7 +401,7 @@ impl DraftHead {
             if trees[p].len >= page_max_len[p] || page_max_depth[p] < 1 {
                 continue;
             }
-            if total_drafted >= global_budget {
+            if total_drafted >= global_budget || !admit(total_drafted, prob, p) {
                 budget_starved[p] = true;
                 continue;
             }
@@ -456,8 +462,9 @@ impl DraftHead {
             if trees[p].len >= page_max_len[p] || (depth as usize) > page_max_depth[p] {
                 continue;
             }
-            if pages + total_drafted >= 8 && path_prob < confidences[p].max(EXTRA_CHUNK_CONFIDENCE) {
-                break;
+            if !admit(total_drafted, path_prob, p) {
+                budget_starved[p] = true;
+                continue;
             }
             let u = append_tree_node(&mut trees[p], parent, token, depth);
             total_drafted += 1;
