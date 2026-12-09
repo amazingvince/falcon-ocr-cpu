@@ -961,12 +961,16 @@ def load_jsonl(path: pathlib.Path) -> list[dict]:
 
 
 def teacher_identity(model_dir: pathlib.Path) -> dict[str, str]:
-    """Identify the checkpoint, config, and tokenizer files used for transcription."""
+    """Identify the checkpoint, local Falcon implementation, config, and tokenizer."""
     identity = {
         name: tq.file_sha256(model_dir / name)
         for name in ("model.safetensors", "config.json", "tokenizer.json")
     }
-    for name in ("tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"):
+    for name in (
+        "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json",
+        "modeling_falcon_ocr.py", "configuration_falcon_ocr.py", "processing_falcon_ocr.py",
+        "attention.py", "rope.py",
+    ):
         path = model_dir / name
         if path.is_file():
             identity[name] = tq.file_sha256(path)

@@ -62,7 +62,10 @@ class V51LongCtxTests(unittest.TestCase):
     def test_teacher_changes_invalidate_cached_transcripts(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
-            files = ("model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json")
+            files = (
+                "model.safetensors", "config.json", "tokenizer.json", "tokenizer_config.json",
+                "modeling_falcon_ocr.py", "processing_falcon_ocr.py", "attention.py", "rope.py",
+            )
             for name in files:
                 (root / name).write_bytes(b"original")
             src = str(root / "page.png")
