@@ -2,14 +2,15 @@
 """Train the W4-native 6-head 30-feature adaptive router (`src/router/trees_w4.json`)
 using free-running Rust `falcon-ocr --mode w4` sweeps.
 
-Reproduces `RoutePolicy::Adaptive` (`src/runner/mod.rs` + `src/router/mod.rs`)
+Reproduces `RoutePolicy::Adaptive` (`src/runner/routed.rs` + `src/router/mod.rs`)
 100% identically:
   - Step A (Resumable feature cache): resizes each page in source mode at
     `CAP = 1536` (`min_dimension=64, max_dimension=1536`), converts to RGB, and
     extracts the exact 30 `LAYOUT_FEATURES` via `router_features.extract_layout`
     on the uncropped capped page (matching `route_adaptive_with_crop` calling
-    `layout_statistics(page)` on `&capped`). Also precomputes `margin_box(pad=24)`
-    on `&capped` and caches cropped PNGs for crop-first tiers.
+    `layout_statistics(page)` on `&capped`). Also saves the
+    `margin_box_adaptive(pad=24)` crop of `&capped` when it exists. Otherwise,
+    it computes fallback crops after the first resize at each lower tier.
   - Step B (Resumable free-running Rust tier sweep): executes `falcon-ocr`
     (`--mode w4 --batch-size auto run --pipeline`) across all 7 adaptive views:
       * `1536_dense`: uncropped, `--max-dimension 1536`
@@ -366,7 +367,7 @@ def _extract_one_page(task: tuple[str, str, str, str]) -> dict[str, Any]:
     pid, img_path_str, cache_key, crop_dir_str = task
     from PIL import Image
     from research.qat.crop_views import margin_box, margin_box_adaptive
-    from router_features import capped_page, extract_layout
+    from router_features import capped_page, extract_layout, resize_image_if_necessary
 
     capped_rgb = capped_page(img_path_str)
     feats = [float(v) for v in extract_layout(capped_rgb)]
@@ -374,27 +375,36 @@ def _extract_one_page(task: tuple[str, str, str, str]) -> dict[str, Any]:
     pil_capped = Image.fromarray(capped_rgb, mode="RGB")
     legacy_box = margin_box(pil_capped, pad=24)
     box = margin_box_adaptive(pil_capped, pad=24)
-    crop_path_str: str | None = None
-    crop_dims: list[int] | None = None
-    if box is not None:
-        crop_path = pathlib.Path(crop_dir_str) / f"{cache_key}.png"
-        crop_img = pil_capped.crop(box)
+
+    def save_crop(image: Image.Image, box: tuple[int, int, int, int], key: str) -> dict[str, Any]:
+        crop_path = pathlib.Path(crop_dir_str) / f"{key}.png"
+        crop_img = image.crop(box)
         if not crop_path.exists():
             tmp_path = crop_path.with_suffix(".tmp.png")
             crop_img.save(tmp_path, format="PNG")
             tmp_path.replace(crop_path)
-        crop_path_str = str(crop_path)
-        crop_dims = [crop_img.width, crop_img.height]
+        return {"crop_box": list(box), "crop_dims": list(crop_img.size), "crop_path": str(crop_path)}
+
+    cap_crop = {"crop_box": None, "crop_dims": None, "crop_path": None}
+    fallback_crops = {}
+    if box is not None:
+        cap_crop = save_crop(pil_capped, box, cache_key)
+    else:
+        tiers = {promote_tier_for_min_patch_side(dim, w, h) for _, dim, _, _ in TIERS}
+        with Image.open(img_path_str) as source:
+            for dim in sorted(tier for tier in tiers if tier < max(w, h)):
+                resized = resize_image_if_necessary(source, 64, dim).convert("RGB")
+                if fallback_box := margin_box_adaptive(resized, pad=24):
+                    fallback_crops[str(dim)] = save_crop(resized, fallback_box, f"{cache_key}-{dim}")
     return {
         "id": pid,
         "path": img_path_str,
         "cache_key": cache_key,
         "capped_dims": [int(w), int(h)],
-        "crop_box": list(box) if box is not None else None,
+        **cap_crop,
         "legacy_crop_box": list(legacy_box) if legacy_box is not None else None,
         "halo_prune": default_halo_prune_py(feats),
-        "crop_dims": crop_dims,
-        "crop_path": crop_path_str,
+        "fallback_crops": fallback_crops,
         "features": feats,
     }
 
@@ -427,7 +437,7 @@ def step_a_feature_cache(
             except json.JSONDecodeError:
                 continue
             pid = rec["id"]
-            if pid not in cache_keys or rec.get("cache_key") != cache_keys[pid]:
+            if pid not in cache_keys or rec.get("cache_key") != cache_keys[pid] or "fallback_crops" not in rec:
                 continue
             feats = rec.get("features")
             if isinstance(feats, list) and len(feats) == 30 and "halo_prune" in rec and np.isfinite(feats).all():
@@ -435,7 +445,9 @@ def step_a_feature_cache(
                     cp = rec.get("crop_path")
                     if not cp or not pathlib.Path(cp).exists():
                         continue
-                cached[rec["id"]] = rec
+                if any(not pathlib.Path(view["crop_path"]).is_file() for view in rec["fallback_crops"].values()):
+                    continue
+                cached[pid] = rec
 
     todo = [p for p in pages if p["id"] not in cached]
     print(f"[step-a] total={len(pages)} cached={len(cached)} todo={len(todo)}", flush=True)
@@ -566,9 +578,19 @@ def _resweep_transaction(journal: pathlib.Path, labels_out: pathlib.Path):
     _finish_resweep(journal, labels_out)
 
 
-def _view_signature(features: dict, crop_first: bool, prune_mode: str | None, model_sha256: str | None) -> dict:
+def _sweep_crop(features: dict, dim: int) -> tuple[int, dict]:
+    """Select the CAP crop or the adaptive crop found after resizing to a tier."""
+    dim = promote_tier_for_min_patch_side(dim, *features["capped_dims"])
+    if features.get("crop_path"):
+        return promote_tier_for_min_patch_side(dim, *features["crop_dims"]), features
+    return dim, features.get("fallback_crops", {}).get(str(dim), {})
+
+
+def _view_signature(
+    features: dict, dim: int, crop_first: bool, prune_mode: str | None, model_sha256: str | None,
+) -> dict:
     pruning = features.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
-    crop = features.get("crop_box") if crop_first else None
+    crop = _sweep_crop(features, dim)[1].get("crop_box") if crop_first else None
     signature = {"crop": crop, "prune": pruning}
     if "cache_key" in features:
         signature["source"] = features["cache_key"]
@@ -614,13 +636,15 @@ def _stamp_new_views(path: pathlib.Path, previous_lines: int, signatures: dict) 
 
 
 def _needs_resweep(
-    record: dict, features: dict, crop_first: bool, prune_mode: str | None, model_sha256: str | None,
+    record: dict, features: dict, dim: int, crop_first: bool, prune_mode: str | None, model_sha256: str | None,
     resweep_truncated: bool,
 ) -> bool:
     """Reject changed inputs or weights and optionally refresh truncated or changed views."""
-    signature = _view_signature(features, crop_first, prune_mode, model_sha256)
+    signature = _view_signature(features, dim, crop_first, prune_mode, model_sha256)
     recorded = record.get("router_view", {})
     if any(recorded.get(key) != signature.get(key) for key in ("source", "model_sha256")):
+        return True
+    if features.get("cache_key") is not None and recorded.get("crop") != signature.get("crop"):
         return True
     if not resweep_truncated:
         return False
@@ -726,8 +750,8 @@ def step_b_rust_sweep(
             continue
         kept_for_page = {
             vn: rec["views"][vn]
-            for vn, _, crop_first, prune_mode in ALL_VIEWS
-            if not _needs_resweep(rec["views"][vn], fc, crop_first, prune_mode, model_sha256, resweep_truncated)
+            for vn, dim, crop_first, prune_mode in ALL_VIEWS
+            if not _needs_resweep(rec["views"][vn], fc, dim, crop_first, prune_mode, model_sha256, resweep_truncated)
         }
         if len(kept_for_page) == len(ALL_VIEWS):
             preloaded_by_id[pid] = rec
@@ -748,21 +772,21 @@ def step_b_rust_sweep(
         pid = p["id"]
         orig_s = str(p["path"])
         input_path_to_pid[orig_s.lower() if os.name == "nt" else orig_s] = pid
-        fc = feat_cache.get(pid)
-        if fc and fc.get("crop_path"):
-            cp_s = str(fc["crop_path"])
-            input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
+        if fc := feat_cache.get(pid):
+            for crop in (fc, *fc.get("fallback_crops", {}).values()):
+                if cp_s := crop.get("crop_path"):
+                    input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
 
     if not relabel_all:
         with _resweep_transaction(journal, labels_out) as stage:
-            for vn, _, crop_first, prune_mode in ALL_VIEWS:
+            for vn, dim, crop_first, prune_mode in ALL_VIEWS:
                 # The label and every subgroup JSONL are independent resume sources.
                 # Also handle interrupted tier sweeps that never produced a label.
                 def discard(pid: str, record: dict) -> bool:
                     return pid in feat_cache and (
                         (pid in partial_seed and vn not in partial_seed[pid])
                         or _needs_resweep(
-                            record, feat_cache[pid], crop_first, prune_mode, model_sha256, resweep_truncated,
+                            record, feat_cache[pid], dim, crop_first, prune_mode, model_sha256, resweep_truncated,
                         )
                     )
                 _load_tier_records(tiers_dir, vn, input_path_to_pid, discard, stage)
@@ -837,40 +861,30 @@ def step_b_rust_sweep(
 
                 # Group todo pages by exact effective Rust flags so every page matches
                 # `RoutePolicy::Adaptive` (`plan_route` + `recognize_first_with_crop`) bit-for-bit.
-                groups: dict[tuple[int, int, bool, str | None], list[str]] = defaultdict(list)
+                groups: dict[tuple[int, int, str | None], list[str]] = defaultdict(list)
                 for p in todo_pages:
                     fc = feat_cache[p["id"]]
                     eff_prune = fc.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
-                    if not crop_first:
-                        groups[(dim, 64, False, eff_prune)].append(str(p["path"]))
-                        continue
-
-                    crop_path = fc.get("crop_path")
-                    if crop_path is not None:
-                        cw, ch = fc["crop_dims"]
-                        eff_dim = promote_tier_for_min_patch_side(dim, cw, ch)
-                        # `plan_route` skips `first_resize_rgb` when `max(cw, ch) <= eff_dim`;
-                        # passing `--min-dimension 16` prevents upscaling narrow cropped strips.
-                        min_dim = 16 if (max(cw, ch) <= eff_dim and min(cw, ch) < 64) else 64
-                        groups[(eff_dim, min_dim, False, eff_prune)].append(str(crop_path))
+                    eff_dim, crop = _sweep_crop(fc, dim) if crop_first else (dim, {})
+                    if crop_path := crop.get("crop_path"):
+                        cw, ch = crop["crop_dims"]
+                        # A prepared crop within the cap must not be upscaled.
+                        min_dim = 16 if max(cw, ch) <= eff_dim and min(cw, ch) < 64 else 64
+                        groups[(eff_dim, min_dim, eff_prune)].append(str(crop_path))
                     else:
-                        cap_w, cap_h = fc["capped_dims"]
-                        eff_dim = promote_tier_for_min_patch_side(dim, cap_w, cap_h)
-                        groups[(eff_dim, 64, True, eff_prune)].append(str(p["path"]))
+                        groups[(eff_dim, 64, eff_prune)].append(str(p["path"]))
 
-                # Primary subgroup writes directly to `<view_name>.jsonl`; auxiliary subgroups
-                # (uncropped fallback, ScanSafe, or promoted dimensions) write to `<view_name>.<tag>.jsonl`
-                # so `--resume` never sees mismatched flag warnings.
-                primary_key = (dim, 64, False, prune_mode)
-                for (eff_dim, min_dim, use_crop_flag, eff_prune), group_paths in sorted(
-                    groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2], kv[0][3] or "")
+                # Separate subgroups whose resolution, minimum or pruning differs.
+                primary_key = (dim, 64, prune_mode)
+                for (eff_dim, min_dim, eff_prune), group_paths in sorted(
+                    groups.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or "")
                 ):
-                    if (eff_dim, min_dim, use_crop_flag, eff_prune) == primary_key:
+                    if (eff_dim, min_dim, eff_prune) == primary_key:
                         out_jsonl = tiers_dir / f"{view_name}.jsonl"
                         list_file = lists_dir / f"{view_name}_todo.txt"
                     else:
                         ptag = eff_prune.replace("-", "") if eff_prune else "dense"
-                        tag = f"d{eff_dim}_m{min_dim}_{'crop24' if use_crop_flag else 'precrop'}_{ptag}"
+                        tag = f"d{eff_dim}_m{min_dim}_precrop_{ptag}"
                         out_jsonl = tiers_dir / f"{view_name}.{tag}.jsonl"
                         list_file = lists_dir / f"{view_name}_{tag}_todo.txt"
 
@@ -893,8 +907,6 @@ def step_b_rust_sweep(
                         "--keep-going",
                         "--progress",
                     ]
-                    if use_crop_flag:
-                        cmd.append("--crop-margins=24")
                     if eff_prune is not None:
                         cmd.extend(["--prune-patches", eff_prune])
 
@@ -903,7 +915,7 @@ def step_b_rust_sweep(
                     proc = subprocess.run(cmd, check=False)
                     group_ids = [input_path_to_pid[p.lower() if os.name == "nt" else p] for p in group_paths]
                     signatures = {
-                        raw: _view_signature(feat_cache[pid], crop_first, prune_mode, model_sha256)
+                        raw: _view_signature(feat_cache[pid], dim, crop_first, prune_mode, model_sha256)
                         for raw, pid in zip(cli_group_paths, group_ids)
                     }
                     _stamp_new_views(out_jsonl, previous_lines, signatures)
