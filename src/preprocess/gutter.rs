@@ -193,7 +193,9 @@ pub fn plan_gutter_zones(image: &RgbImage, line_height_px_at_cap: f64, config: &
 
     if (height as u64) * H_TALL_NUM > (width as u64) * H_TALL_DEN {
         let mut h_splits = find_horizontal_splits(raw, width, height, step_x, step_y, paper_thresh, max_splits);
-        filter_horizontal_splits_by_ink(raw, width, height, step_x, step_y, ink_thresh, &mut h_splits);
+        filter_splits_by_ink(&mut h_splits, height, |y0, y1| {
+            rect_has_min_ink(raw, width, 0, y0, width, y1, step_x, step_y, ink_thresh)
+        });
         if !h_splits.is_empty() {
             let tiles = build_horizontal_band_tiles(width, height, &h_splits, config.pad_px);
             if validate_planned_tiles(&tiles, config.max_tiles) {
@@ -319,77 +321,15 @@ fn rect_has_min_ink(
     total > 0 && ink * 1000 >= total * MIN_ZONE_INK_MILLE
 }
 
-/// Drop any vertical split whose adjacent left or right column within `[y0..y1)`
-/// lacks at least `0.5%` dark ink (`luma <= ink_thresh`).
-#[allow(clippy::too_many_arguments)]
-fn filter_vertical_splits_by_ink(
-    raw: &[u8],
-    width: u32,
-    y0: u32,
-    y1: u32,
-    step_x: u32,
-    step_y: u32,
-    ink_thresh: u8,
-    splits: &mut Vec<WhitespaceGap>,
-) {
-    loop {
-        let mut drop_idx = None;
-        for i in 0..splits.len() {
-            let prev_x = if i == 0 { 0 } else { splits[i - 1].center };
-            let cur_x = splits[i].center;
-            let next_x = if i + 1 == splits.len() {
-                width
-            } else {
-                splits[i + 1].center
-            };
-            if !rect_has_min_ink(raw, width, prev_x, y0, cur_x, y1, step_x, step_y, ink_thresh)
-                || !rect_has_min_ink(raw, width, cur_x, y0, next_x, y1, step_x, step_y, ink_thresh)
-            {
-                drop_idx = Some(i);
-                break;
-            }
-        }
-        if let Some(idx) = drop_idx {
-            splits.remove(idx);
-        } else {
-            break;
-        }
-    }
-}
-
-/// Drop any horizontal split whose adjacent upper or lower band lacks at least
-/// `0.5%` dark ink (`luma <= ink_thresh`).
-fn filter_horizontal_splits_by_ink(
-    raw: &[u8],
-    width: u32,
-    height: u32,
-    step_x: u32,
-    step_y: u32,
-    ink_thresh: u8,
-    splits: &mut Vec<WhitespaceGap>,
-) {
-    loop {
-        let mut drop_idx = None;
-        for i in 0..splits.len() {
-            let prev_y = if i == 0 { 0 } else { splits[i - 1].center };
-            let cur_y = splits[i].center;
-            let next_y = if i + 1 == splits.len() {
-                height
-            } else {
-                splits[i + 1].center
-            };
-            if !rect_has_min_ink(raw, width, 0, prev_y, width, cur_y, step_x, step_y, ink_thresh)
-                || !rect_has_min_ink(raw, width, 0, cur_y, width, next_y, step_x, step_y, ink_thresh)
-            {
-                drop_idx = Some(i);
-                break;
-            }
-        }
-        if let Some(idx) = drop_idx {
-            splits.remove(idx);
-        } else {
-            break;
-        }
+/// Drop the first split with an inkless neighbor, then check the remaining splits.
+fn filter_splits_by_ink(splits: &mut Vec<WhitespaceGap>, end: u32, has_ink: impl Fn(u32, u32) -> bool) {
+    while let Some(i) = (0..splits.len()).find(|&i| {
+        let prev = i.checked_sub(1).map_or(0, |j| splits[j].center);
+        let cur = splits[i].center;
+        let next = splits.get(i + 1).map_or(end, |split| split.center);
+        !has_ink(prev, cur) || !has_ink(cur, next)
+    }) {
+        splits.remove(i);
     }
 }
 
@@ -857,16 +797,9 @@ fn build_three_zone_column_tiles(
             paper_thresh,
         )
     });
-    filter_vertical_splits_by_ink(
-        raw,
-        width,
-        y_body_start,
-        y_body_end,
-        step_x,
-        step_y,
-        ink_thresh,
-        &mut splits,
-    );
+    filter_splits_by_ink(&mut splits, width, |x0, x1| {
+        rect_has_min_ink(raw, width, x0, y_body_start, x1, y_body_end, step_x, step_y, ink_thresh)
+    });
     if splits.is_empty() && !use_top && !use_bot {
         return Vec::new();
     }

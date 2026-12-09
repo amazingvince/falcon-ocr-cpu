@@ -191,22 +191,27 @@ pub fn margin_crop_adaptive(first: &RgbImage, pad: u32) -> Option<Crop> {
         return None;
     }
 
-    let mut left_peel = detect_edge_bezel(w, max_bx, |step| col_line_class(&luma_buf, w, step, cy0, cy1, core_bg));
+    let mut left_peel = detect_edge_bezel(w, max_bx, |step| {
+        line_class((cy0..cy1).map(|y| luma_buf[y * w + step]), core_bg)
+    });
     if left_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, left_peel, h) {
         left_peel = 0;
     }
     let mut right_peel = detect_edge_bezel(w, max_bx, |step| {
-        col_line_class(&luma_buf, w, w - 1 - step, cy0, cy1, core_bg)
+        line_class((cy0..cy1).map(|y| luma_buf[y * w + w - 1 - step]), core_bg)
     });
     if right_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, w - right_peel, 0, w, h) {
         right_peel = 0;
     }
-    let mut top_peel = detect_edge_bezel(h, max_by, |step| row_line_class(&luma_buf, w, step, cx0, cx1, core_bg));
+    let mut top_peel = detect_edge_bezel(h, max_by, |step| {
+        line_class(luma_buf[step * w + cx0..step * w + cx1].iter().copied(), core_bg)
+    });
     if top_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, 0, w, top_peel) {
         top_peel = 0;
     }
     let mut bottom_peel = detect_edge_bezel(h, max_by, |step| {
-        row_line_class(&luma_buf, w, h - 1 - step, cx0, cx1, core_bg)
+        let row = (h - 1 - step) * w;
+        line_class(luma_buf[row + cx0..row + cx1].iter().copied(), core_bg)
     });
     if bottom_peel > 0 && strip_has_reverse_video_text(&luma_buf, w, 0, h - bottom_peel, w, h) {
         bottom_peel = 0;
@@ -324,14 +329,15 @@ fn classify_bezel_moat(sum: u64, dark_count: u64, ink_count: u64, span_len: u64,
     (is_bezel, is_moat)
 }
 
-/// Classify row `y` across `[x0..x1)` as `(is_dark_bezel, is_light_moat)`.
-fn row_line_class(luma_buf: &[u8], width: usize, y: usize, x0: usize, x1: usize, bg: u8) -> (bool, bool) {
+/// Classify a line of luma values as `(is_dark_bezel, is_light_moat)`.
+fn line_class(values: impl ExactSizeIterator<Item = u8>, bg: u8) -> (bool, bool) {
     let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP).min(BEZEL_MAX_LUMA);
     let ink_64 = bg.saturating_sub(INK_CONTRAST);
+    let len = values.len() as u64;
     let mut sum = 0u64;
     let mut dark_count = 0u64;
     let mut ink_count = 0u64;
-    for &v in &luma_buf[y * width + x0..y * width + x1] {
+    for v in values {
         sum += v as u64;
         if v <= dark_48 {
             dark_count += 1;
@@ -340,27 +346,7 @@ fn row_line_class(luma_buf: &[u8], width: usize, y: usize, x0: usize, x1: usize,
             ink_count += 1;
         }
     }
-    classify_bezel_moat(sum, dark_count, ink_count, (x1 - x0) as u64, bg)
-}
-
-/// Classify column `x` across `[y0..y1)` as `(is_dark_bezel, is_light_moat)`.
-fn col_line_class(luma_buf: &[u8], width: usize, x: usize, y0: usize, y1: usize, bg: u8) -> (bool, bool) {
-    let dark_48 = bg.saturating_sub(BEZEL_DARK_DROP).min(BEZEL_MAX_LUMA);
-    let ink_64 = bg.saturating_sub(INK_CONTRAST);
-    let mut sum = 0u64;
-    let mut dark_count = 0u64;
-    let mut ink_count = 0u64;
-    for y in y0..y1 {
-        let v = luma_buf[y * width + x];
-        sum += v as u64;
-        if v <= dark_48 {
-            dark_count += 1;
-        }
-        if v <= ink_64 {
-            ink_count += 1;
-        }
-    }
-    classify_bezel_moat(sum, dark_count, ink_count, (y1 - y0) as u64, bg)
+    classify_bezel_moat(sum, dark_count, ink_count, len, bg)
 }
 
 /// Look for contrast within the strip, independently of the paper color.
