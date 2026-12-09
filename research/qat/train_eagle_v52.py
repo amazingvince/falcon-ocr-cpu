@@ -355,39 +355,11 @@ def main():
         sample_weights, _, _ = v5.build_v5_sampling_weights(train_records, num_mask, config.vocab_size)
         upsample_str = ""
 
-    def _build_val_cache(views_list: list[dict], max_total: int, max_gen: int, *, on_cpu: bool = False):
-        ds = ev5.AdaptiveDraftDataset(views_list, mod, config, tokenizer, max_total, max_gen)
-        cache = []
-        for i in range(len(ds)):
-            it = ds[i]
-            if it is None:
-                continue
-            tf, imf, y_orig, s_arg, _ = ev5.extract_student_features_sparse(
-                student,
-                mod,
-                it,
-                feature_layers,
-                vocab_ids_gpu,
-                output_weight,
-                device,
-                need_probs=False,
-                need_img_feats=need_img_feats,
-            )
-            if on_cpu:
-                cache.append((it["view"], tf.cpu(), imf.cpu() if imf is not None else None, y_orig.cpu(), s_arg.cpu()))
-            else:
-                cache.append((it["view"], tf, imf, y_orig, s_arg))
-        return cache
-
-    val_views = [dict(r, view=v) for r in val_base for v in ev5.VAL_VIEWS]
-    val_cache = _build_val_cache(val_views, args.max_total_tokens, args.max_gen_tokens, on_cpu=False)
-
-    long_val_cache = []
-    if long_val_records:
-        lv_max_gen = max(args.max_gen_tokens, 6144)
-        lv_max_total = max(args.max_total_tokens, 14336)
-        long_val_views = [dict(r, view=v) for r in long_val_records for v in ev5.LONG_VAL_VIEWS]
-        long_val_cache = _build_val_cache(long_val_views, lv_max_total, lv_max_gen, on_cpu=True)
+    val_cache, long_val_cache = ev5.build_validation_caches(
+        val_base, long_val_records, args.max_total_tokens, args.max_gen_tokens,
+        student, mod, config, tokenizer, feature_layers, vocab_ids_gpu,
+        output_weight, device, need_img_feats,
+    )
 
     torch.cuda.empty_cache()
     print(

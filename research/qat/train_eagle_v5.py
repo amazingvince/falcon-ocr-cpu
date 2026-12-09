@@ -951,6 +951,54 @@ def export_v5_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_met
         pack_draft_head.pack(out_path, w4_path)
 
 
+def build_validation_caches(
+    val_base,
+    long_val_records,
+    max_total,
+    max_gen,
+    student,
+    mod,
+    config,
+    tokenizer,
+    feature_layers,
+    vocab_ids_gpu,
+    output_weight,
+    device,
+    need_img_feats,
+):
+    caches = []
+    for records, views, total, gen, on_cpu in (
+        (val_base, VAL_VIEWS, max_total, max_gen, False),
+        (long_val_records, LONG_VAL_VIEWS, max(max_total, 14336), max(max_gen, 6144), True),
+    ):
+        expanded = [dict(r, view=view) for r in records for view in views]
+        ds = AdaptiveDraftDataset(expanded, mod, config, tokenizer, total, gen)
+        cache = []
+        for i in range(len(ds)):
+            it = ds[i]
+            if it is None:
+                continue
+            tf, imf, y_orig, s_arg, _ = extract_student_features_sparse(
+                student,
+                mod,
+                it,
+                feature_layers,
+                vocab_ids_gpu,
+                output_weight,
+                device,
+                need_probs=False,
+                need_img_feats=need_img_feats,
+            )
+            if on_cpu:
+                tf = tf.cpu()
+                imf = imf.cpu() if imf is not None else None
+                y_orig = y_orig.cpu()
+                s_arg = s_arg.cpu()
+            cache.append((it["view"], tf, imf, y_orig, s_arg))
+        caches.append(cache)
+    return caches[0], caches[1]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
@@ -1086,45 +1134,11 @@ def main():
         upsample_str = ""
     n_epoch_pages = args.max_pages if args.max_pages > 0 else len(train_records)
 
-    def _build_val_cache(views_list: list[dict], max_total: int, max_gen: int, *, on_cpu: bool = False):
-        ds = AdaptiveDraftDataset(views_list, mod, config, tokenizer, max_total, max_gen)
-        cache = []
-        for i in range(len(ds)):
-            it = ds[i]
-            if it is None:
-                continue
-            tf, imf, y_orig, s_arg, _ = extract_student_features_sparse(
-                student,
-                mod,
-                it,
-                feature_layers,
-                vocab_ids_gpu,
-                output_weight,
-                device,
-                need_probs=False,
-                need_img_feats=need_img_feats,
-            )
-            if on_cpu:
-                cache.append((
-                    it["view"],
-                    tf.cpu(),
-                    imf.cpu() if imf is not None else None,
-                    y_orig.cpu(),
-                    s_arg.cpu(),
-                ))
-            else:
-                cache.append((it["view"], tf, imf, y_orig, s_arg))
-        return cache
-
-    val_views = [dict(r, view=v) for r in val_base for v in VAL_VIEWS]
-    val_cache = _build_val_cache(val_views, args.max_total_tokens, args.max_gen_tokens, on_cpu=False)
-
-    long_val_cache = []
-    if long_val_records:
-        lv_max_gen = max(args.max_gen_tokens, 6144)
-        lv_max_total = max(args.max_total_tokens, 14336)
-        long_val_views = [dict(r, view=v) for r in long_val_records for v in LONG_VAL_VIEWS]
-        long_val_cache = _build_val_cache(long_val_views, lv_max_total, lv_max_gen, on_cpu=True)
+    val_cache, long_val_cache = build_validation_caches(
+        val_base, long_val_records, args.max_total_tokens, args.max_gen_tokens,
+        student, mod, config, tokenizer, feature_layers, vocab_ids_gpu,
+        output_weight, device, need_img_feats,
+    )
 
     torch.cuda.empty_cache()
     print(
