@@ -51,20 +51,25 @@ def margin_box(image, pad=24):
         return None
     x, y = max(0, xs[0] - pad), max(0, ys[0] - pad)
     right, bottom = min(w, xs[1] + pad), min(h, ys[1] + pad)
-    cw, ch = right - x, bottom - y
-    area = 256 * round(cw / 16) * round(ch / 16)
-    whole = 256 * round(w / 16) * round(h / 16)
-    min_area, max_area = 56**2, 28**2 * 1280 * 10
-    if whole < min_area:
-        scale = math.sqrt(min_area / (w*h))
-        whole = 256 * math.ceil(w*scale/16) * math.ceil(h*scale/16)
-    elif whole > max_area:
-        scale = math.sqrt(w*h / max_area)
-        whole = 256 * math.floor(w/scale/16) * math.floor(h/scale/16)
-    if ((w*h - cw*ch)*100 < 10*w*h or min(cw, ch) < 16 or max(cw, ch) > 200*min(cw, ch)
-            or not min_area <= area <= max_area or area >= whole):
-        return None
-    return x, y, right, bottom
+    return _finalize_box(x, y, right - x, bottom - y, w, h)
+
+
+def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
+    """Match Rust `router::promote_tier_for_min_patch_side`: step `chosen` up
+    through `(768, 1024, 1280, 1536)` if downscaling `(width, height)` would
+    shrink the shorter side below the 16-pixel patch size."""
+    long_side = max(width, height)
+    short_side = min(width, height)
+    if long_side <= chosen or short_side == 0:
+        return chosen
+    for tier in (768, 1024, 1280, 1536):
+        if tier < chosen:
+            continue
+        if long_side <= tier:
+            return tier
+        if int(short_side * (tier / max(long_side, 1))) >= 16:
+            return tier
+    return 1536
 
 
 def student_image(mod, image, dim, crop):

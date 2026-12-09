@@ -39,7 +39,7 @@ sys.path.insert(0, str(ROOT))
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
-from research.qat.crop_views import margin_box, paired_split  # noqa: E402
+from research.qat.crop_views import margin_box, paired_split, promote_tier_for_min_patch_side  # noqa: E402
 
 # (view_name, target_dim, crop_first, prune_mode, train_prob)
 V4_SPECS = [
@@ -69,24 +69,6 @@ def build_numeric_vocab_mask(tokenizer, vocab_size: int, device: torch.device) -
             if _NUM_TABLE_RE.search(clean) or clean.strip() in (".", ",", "-", "+", "/", ":"):
                 mask[tid] = True
     return mask.to(device)
-
-
-def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
-    """Match Rust `router::promote_tier_for_min_patch_side`: step `chosen` up
-    through `(768, 1024, 1280, 1536)` if downscaling `(width, height)` would
-    shrink the shorter side below the 16-pixel patch size."""
-    long_side = max(width, height)
-    short_side = min(width, height)
-    if long_side <= chosen or short_side == 0:
-        return chosen
-    for tier in (768, 1024, 1280, 1536):
-        if tier < chosen:
-            continue
-        if long_side <= tier:
-            return tier
-        if int(short_side * (tier / max(long_side, 1))) >= 16:
-            return tier
-    return 1536
 
 
 def crop_first_student_image(

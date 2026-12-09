@@ -52,6 +52,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
 
+from research.qat.crop_views import promote_tier_for_min_patch_side  # noqa: E402
+
 CAP = 1536
 LAYOUT_FEATURES_EXPECTED = [
     "width", "height", "aspect", "megapixels", "gray_mean", "gray_std", "ink", "dark", "saturation",
@@ -327,22 +329,6 @@ def verify_decontamination(
         "protected_ids": len(protected_ids),
         "protected_shas": len(protected_shas),
     }
-
-
-def promote_tier_for_min_patch_side(chosen: int, width: int, height: int) -> int:
-    """Match Rust `router::promote_tier_for_min_patch_side` and `bounded_dimensions` truncation."""
-    long = max(width, height)
-    short = min(width, height)
-    if long <= chosen or short == 0:
-        return chosen
-    for t in (768, 1024, 1280, CAP):
-        if t < chosen:
-            continue
-        if long <= t:
-            return t
-        if int(short * (t / max(long, 1))) >= 16:
-            return t
-    return CAP
 
 
 def is_tabular_or_multicol_py(feats: list[float]) -> bool:
