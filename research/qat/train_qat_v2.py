@@ -43,6 +43,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 from research.qat.crop_views import paired_split, student_image
 from research.qat import paired_run
@@ -857,7 +858,7 @@ def main():
 
     # Frozen BF16 teacher
     # Recorded in every exported overlay (see `tq.overlay_provenance`).
-    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     teacher = QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()

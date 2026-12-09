@@ -21,11 +21,15 @@ import json
 import math
 import pathlib
 import struct
+import sys
 from typing import Iterable
 
 import numpy as np
 import torch
 from safetensors import safe_open
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from research.page_files import file_sha256  # noqa: E402
 
 PACKED_FORMAT_W4 = "falcon-ocr-kernel-w4-v1"
 MODEL_REVISION = "fe757d59ecd79d4d68760162306a70a015761ad9"
@@ -37,14 +41,6 @@ BODY_MATRICES = (
     "feed_forward.w2",
 )
 SCREEN_GROUP = 64
-
-
-def sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def f32_to_hex(value: float) -> str:
@@ -292,13 +288,13 @@ def main() -> None:
     vocab_size = int(config_obj["vocab_size"])
     dim = int(config_obj["dim"])
 
-    source_sha256 = sha256_file(stock_path)
+    source_sha256 = file_sha256(stock_path)
     if not args.allow_unverified_weights and source_sha256 != WEIGHTS_SHA256:
         raise ValueError(
             f"stock model.safetensors SHA-256 mismatch: expected {WEIGHTS_SHA256}, got {source_sha256} "
             "(pass --allow-unverified-weights to override)"
         )
-    overlay_sha256 = sha256_file(args.overlay)
+    overlay_sha256 = file_sha256(args.overlay)
 
     with safe_open(str(stock_path), framework="pt") as stock_f, safe_open(str(args.overlay), framework="pt") as ov_f:
         ov_meta = ov_f.metadata() or {}
@@ -468,7 +464,7 @@ def main() -> None:
 
     write_safetensors(args.output, ordered_tensors, metadata)
     size_bytes = args.output.stat().st_size
-    out_sha256 = sha256_file(args.output)
+    out_sha256 = file_sha256(args.output)
     print(f"[packed] {args.output}: {size_bytes / 1e6:.2f} MB ({size_bytes / (1 << 20):.2f} MiB, {size_bytes} bytes)")
     print(f"[sha256] {out_sha256}")
 

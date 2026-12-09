@@ -38,6 +38,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
@@ -567,7 +568,7 @@ def main():
 
     # Full unquantized stock BF16 teacher, retaining exact FP32 LM head weights for distillation
     # Recorded in every exported overlay (see `tq.overlay_provenance`).
-    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_output_weight = source["output.weight"].to(device=device, dtype=torch.float32)
     t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)

@@ -23,6 +23,7 @@ from research.qat import eagle_head
 from research.qat import train_eagle_v5 as ev5
 from research.qat import train_eagle_v52 as ev52
 from research.qat import train_qat_v2 as v2
+from research.page_files import file_sha256
 from research.qat import train_qat_v3_sparse as v3
 from research.qat import train_qat_v51_longctx as v51
 
@@ -206,7 +207,7 @@ class V51LongCtxTests(unittest.TestCase):
             }
             stock_path = model_dir / "model.safetensors"
             save_file(stock_tensors, str(stock_path))
-            stock_sha = pack_w4_v51.sha256_file(stock_path)
+            stock_sha = file_sha256(stock_path)
 
             # Master overrides img_projector.weight and norm.weight.
             master_path = tmp_p / "master.safetensors"
@@ -341,7 +342,7 @@ class V51LongCtxTests(unittest.TestCase):
                 },
                 str(stock_path),
             )
-            stock_sha = pack_w4_v51.sha256_file(stock_path)
+            stock_sha = file_sha256(stock_path)
 
             base_ov = {}
             for suffix in pack_w4_v51.BODY_MATRICES:

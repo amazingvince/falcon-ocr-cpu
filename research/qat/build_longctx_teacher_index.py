@@ -44,6 +44,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
@@ -925,7 +926,7 @@ def load_jsonl(path: pathlib.Path) -> list[dict]:
 def teacher_identity(model_dir: pathlib.Path) -> dict[str, str]:
     """Identify the checkpoint, local Falcon implementation, config, and tokenizer."""
     identity = {
-        name: tq.file_sha256(model_dir / name)
+        name: file_sha256(model_dir / name)
         for name in ("model.safetensors", "config.json", "tokenizer.json")
     }
     for name in (
@@ -935,7 +936,7 @@ def teacher_identity(model_dir: pathlib.Path) -> dict[str, str]:
     ):
         path = model_dir / name
         if path.is_file():
-            identity[name] = tq.file_sha256(path)
+            identity[name] = file_sha256(path)
     return identity
 
 

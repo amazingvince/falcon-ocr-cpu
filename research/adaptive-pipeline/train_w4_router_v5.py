@@ -52,6 +52,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
 
+from research.page_files import file_sha256  # noqa: E402
 from research.qat.crop_views import promote_tier_for_min_patch_side  # noqa: E402
 
 CAP = 1536
@@ -114,7 +115,7 @@ def resolve_host_path(raw: str | pathlib.Path) -> pathlib.Path:
 
 def _stable_cache_key(pid: str, path: pathlib.Path) -> str:
     """Identify a page and its current image bytes in the feature and OCR caches."""
-    digest = hashlib.sha1(f"{pid}\0{path}\0{_sha256_file(path)}".encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha1(f"{pid}\0{path}\0{file_sha256(path)}".encode("utf-8")).hexdigest()[:16]
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", pid).strip("_")[:48]
     return f"{stem}_{digest}" if stem else digest
 
@@ -186,15 +187,6 @@ _SHA256_KEYS = (
 )
 
 
-def _sha256_file(path: pathlib.Path) -> str:
-    """Compute hex SHA-256 digest of `path`."""
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(1 << 20):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def canonical_page_id(raw_id: str) -> str:
     """Canonicalize a page identifier across manifest conventions (`:` vs `/`, `#` suffixes)."""
     base = raw_id.strip().split("#", 1)[0].strip().replace("\\", "/")
@@ -223,7 +215,7 @@ def load_protected_index(
         else:
             protected_ids.add(canonical_page_id(f"{resolved.parent.name}/{resolved.name}"))
         if hash_if_needed and resolved.is_file():
-            protected_shas.add(_sha256_file(resolved))
+            protected_shas.add(file_sha256(resolved))
 
     def register_dict(row: dict[str, Any]) -> None:
         raw_id = row.get("id")
@@ -315,7 +307,7 @@ def verify_decontamination(
                         f"Decontamination failure: page directory {resolved.parent.name!r} overlaps protected manifest"
                     )
             if protected_shas and resolved.is_file():
-                sha = _sha256_file(resolved)
+                sha = file_sha256(resolved)
                 if sha in protected_shas:
                     raise ValueError(
                         f"Decontamination failure: page {raw_id!r} ({resolved}) image SHA-256 {sha} overlaps protected manifest"
@@ -704,7 +696,7 @@ def step_b_rust_sweep(
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], bool]:
     """Step B: incremental, resume-safe `falcon-ocr --mode w4` sweep across all 7 adaptive views."""
     packed_w4 = model_dir / "falcon-ocr-v1.5-int4-qat-g32.safetensors"
-    model_sha256 = _sha256_file(packed_w4) if packed_w4.is_file() else None
+    model_sha256 = file_sha256(packed_w4) if packed_w4.is_file() else None
     tiers_dir = work_dir / "tiers"
     lists_dir = work_dir / "lists"
     tiers_dir.mkdir(parents=True, exist_ok=True)

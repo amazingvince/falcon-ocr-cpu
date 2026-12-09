@@ -1,7 +1,6 @@
 """Compare V2 and a paired-view target/drafter in serialized native Rust B4 runs."""
 import argparse
 from collections import Counter
-import hashlib
 import json
 from pathlib import Path
 import random
@@ -12,13 +11,8 @@ import sys
 from rapidfuzz.distance import Levenshtein
 from ocr_scores import normalized
 
-
-def digest(path):
-    sha = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            sha.update(chunk)
-    return sha.hexdigest()
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from research.page_files import file_sha256  # noqa: E402
 
 
 def draft_counts(log):
@@ -54,7 +48,7 @@ def run():
                        target_only=(args.target, args.v2_head), draft_only=(args.v2_overlay, args.draft))
     files = [args.binary, args.model / "model.safetensors", args.stress, args.english,
              args.v2_overlay, args.v2_head, args.target, args.draft]
-    provenance = {str(p.resolve()): digest(p) for p in files}
+    provenance = {str(p.resolve()): file_sha256(p) for p in files}
     fingerprint = args.out / "inputs.json"
     if fingerprint.exists() and json.loads(fingerprint.read_text()) != provenance:
         raise ValueError("benchmark inputs changed since the first trial")

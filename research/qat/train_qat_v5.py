@@ -33,6 +33,7 @@ from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as v3  # noqa: E402
@@ -263,7 +264,7 @@ def main():
     print(f"[v5-hillclimb] numeric/table vocab tokens: {int(num_mask.sum().item())} / {config.vocab_size}", flush=True)
 
     # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
-    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
     t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)

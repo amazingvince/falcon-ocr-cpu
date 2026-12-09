@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import hashlib
 import importlib
 import json
 import math
@@ -67,6 +66,8 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 PROMPT = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>"
 BODY_SUFFIXES = (
     ".attention.wqkv.weight",
@@ -736,15 +737,6 @@ def w4g32_asym_tensors(base, weight):
     return {base + ".qweight": (q[..., :16] | (q[..., 16:] << 4)).reshape(rows, cols//2).cpu().contiguous(),
             base + ".scales": scale.squeeze(-1).bfloat16().cpu().contiguous(),
             base + ".zeros": zero.squeeze(-1).bfloat16().cpu().contiguous()}
-
-
-def file_sha256(path: pathlib.Path) -> str:
-    """SHA-256 of a file, streamed (the FP32 checkpoint is over a gigabyte)."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def overlay_provenance(source_sha256: str | None) -> dict[str, str]:
