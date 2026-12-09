@@ -29,6 +29,7 @@ mod draft_head;
 mod head_screen;
 /// CPU projection, normalization and attention dispatch.
 pub mod kernels;
+mod median;
 /// Checkpoint loading, packed files and forward execution.
 pub mod model;
 /// Experimental AVX2 weight packing for joint decode projections.

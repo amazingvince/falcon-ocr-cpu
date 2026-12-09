@@ -187,7 +187,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         }
         .max(1);
         let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5)?;
-        let median_gb_per_s = crate::tune::median(&gb_per_s);
+        let median_gb_per_s = crate::median::median(&gb_per_s);
         Some(ProbeReport {
             bytes,
             threads,

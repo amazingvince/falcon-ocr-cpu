@@ -11,6 +11,10 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+#[path = "../src/median.rs"]
+mod median;
+use median::median;
+
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Execution {
     Sequential,
@@ -58,16 +62,6 @@ struct Args {
 
 fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-fn median(values: &[f64]) -> f64 {
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    if sorted.len().is_multiple_of(2) {
-        (sorted[sorted.len() / 2 - 1] + sorted[sorted.len() / 2]) / 2.
-    } else {
-        sorted[sorted.len() / 2]
-    }
 }
 
 fn memory() -> serde_json::Value {
