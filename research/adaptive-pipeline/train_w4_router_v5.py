@@ -53,6 +53,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "research" / "resolution-router"))
 
 from research.page_files import file_sha256, wsl_path  # noqa: E402
+from research.qat.ocr_scores import edit_distance  # noqa: E402
 from research.qat.crop_views import promote_tier_for_min_patch_side  # noqa: E402
 
 CAP = 1536
@@ -940,26 +941,6 @@ def step_b_rust_sweep(
     return all_records, needs_compaction
 
 
-def _levenshtein(a: str | list[str], b: str | list[str]) -> int:
-    """Compute exact Levenshtein edit distance (using `rapidfuzz` when available)."""
-    try:
-        from rapidfuzz.distance import Levenshtein
-        return int(Levenshtein.distance(a, b))
-    except ImportError:
-        if len(a) < len(b):
-            a, b = b, a
-        if not b:
-            return len(a)
-        prev = list(range(len(b) + 1))
-        for i, ca in enumerate(a, 1):
-            curr = [i]
-            for j, cb in enumerate(b, 1):
-                cost = 0 if ca == cb else 1
-                curr.append(min(curr[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
-            prev = curr
-        return prev[-1]
-
-
 def _norm_ws(text: str) -> str:
     """NFC-normalize and collapse whitespace runs so indentation/newline formatting noise does not corrupt labels."""
     import unicodedata
@@ -994,7 +975,7 @@ def evaluate_page_tiers(
         gt_raw = _norm_ws(gt_path.read_text(encoding="utf-8-sig"))
         if gt_raw:
             gt_text = gt_raw
-            ref_1536_dist = _levenshtein(dense_text, gt_text)
+            ref_1536_dist = edit_distance(dense_text, gt_text)
             dense_gt_cer = ref_1536_dist / max(1, len(gt_text))
 
     page_tiers: dict[str, dict[str, Any]] = {}
@@ -1026,12 +1007,12 @@ def evaluate_page_tiers(
         stop_ok = (not cand_loop) or (ref_loop and tier_finish == dense_finish)
 
         if gt_text is not None and dense_gt_cer is not None:
-            cand_dist = _levenshtein(tier_text, gt_text)
+            cand_dist = edit_distance(tier_text, gt_text)
             tier_gt_cer = cand_dist / max(1, len(gt_text))
             cer_metric = tier_gt_cer - dense_gt_cer
             cer_ok = tier_gt_cer <= dense_gt_cer + cer_tol
         else:
-            cand_dist = _levenshtein(tier_text, dense_text)
+            cand_dist = edit_distance(tier_text, dense_text)
             cer_vs_dense = cand_dist / max(1, len(dense_text))
             cer_metric = cer_vs_dense
             cer_ok = cer_vs_dense <= cer_tol
@@ -1040,7 +1021,7 @@ def evaluate_page_tiers(
 
         if len(dense_nums) >= 3:
             tier_nums = _numeric_tokens(tier_text)
-            num_err = _levenshtein(tier_nums, dense_nums) / len(dense_nums)
+            num_err = edit_distance(tier_nums, dense_nums) / len(dense_nums)
             num_ok = num_err <= num_tol
         else:
             num_err = 0.0

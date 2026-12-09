@@ -3,7 +3,23 @@ from pathlib import Path
 from collections import Counter
 from statistics import mean, median
 import unicodedata
-from rapidfuzz.distance import Levenshtein
+
+
+def edit_distance(a: str | list[str], b: str | list[str]) -> int:
+    try:
+        from rapidfuzz.distance import Levenshtein
+        return Levenshtein.distance(a, b)
+    except ImportError:
+        pass
+    if len(a) < len(b):
+        a, b = b, a
+    previous = list(range(len(b) + 1))
+    for i, x in enumerate(a, 1):
+        current = [i]
+        for j, y in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (x != y)))
+        previous = current
+    return previous[-1]
 
 
 def normalized(text):
@@ -17,7 +33,7 @@ def score(records, pages):
     page_cer = []
     for page, row in zip(pages, records):
         truth = normalized(page.with_name("ground-truth.txt").read_text(encoding="utf-8-sig"))
-        errors = Levenshtein.distance(truth, normalized(row["text"]))
+        errors = edit_distance(truth, normalized(row["text"]))
         edits += errors
         chars += len(truth)
         if truth:
