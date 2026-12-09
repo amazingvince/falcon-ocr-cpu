@@ -117,7 +117,7 @@ def resample_loss(g: np.ndarray, ink: np.ndarray, ink_count: int, size: int) -> 
     return total(diff) / ink_count, total(diff > LOSS_DIFF) / ink_count
 
 
-def _extract_features(rgb: np.ndarray, with_layout: bool) -> list[float]:
+def features(rgb: np.ndarray, *, with_layout: bool = False) -> list[float]:
     h, w = rgb.shape[:2]
     page = gray(rgb)
     scale = ANALYSIS / max(w, h)
@@ -236,14 +236,10 @@ def _extract_features(rgb: np.ndarray, with_layout: bool) -> list[float]:
     ]
 
 
-def features(rgb: np.ndarray) -> list[float]:
-    return _extract_features(rgb, with_layout=False)
-
-
 def extract_layout(page: Image.Image | np.ndarray) -> list[float]:
     """Extract the 30 LAYOUT_FEATURES matching Rust layout_statistics bit-for-bit."""
     if isinstance(page, Image.Image):
         rgb = np.asarray(page.convert("RGB") if page.mode != "RGB" else page, dtype=np.uint8)
     else:
         rgb = np.asarray(page, dtype=np.uint8)
-    return _extract_features(rgb, with_layout=True)
+    return features(rgb, with_layout=True)
