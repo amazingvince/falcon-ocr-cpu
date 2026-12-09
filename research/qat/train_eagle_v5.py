@@ -160,6 +160,22 @@ class EagleBlock(nn.Module):
         return h
 
 
+def copy_feature_weights(draft, src_fc, source_layers):
+    """Keep each warm-start projection block paired with its captured layer."""
+    weight = draft.fc.weight
+    if src_fc.shape[1] > weight.shape[1]:
+        raise ValueError(f"cannot warm-start fc {weight.shape} from {src_fc.shape}")
+    if src_fc.shape[1] < weight.shape[1]:
+        nn.init.normal_(weight, mean=0.0, std=0.01)
+    if not source_layers:
+        weight[:, :src_fc.shape[1]].copy_(src_fc)
+        return
+    blocks = dict(zip(source_layers, src_fc.split(DIM, dim=1), strict=True))
+    for layer, dst in zip(draft.feature_layers, weight.split(DIM, dim=1), strict=True):
+        if layer in blocks:
+            dst.copy_(blocks[layer])
+
+
 def copy_first_block_weights(block: EagleBlock, state: dict[str, torch.Tensor]):
     prefix = "blocks.0." if "blocks.0.qkv.weight" in state else ""
     for name in ("qkv", "o", "w13", "w2"):
@@ -230,17 +246,9 @@ class EagleLabHead(nn.Module):
         return k_vis, v_vis
 
     @torch.no_grad()
-    def warm_start_from_v1(self, init_state: dict[str, torch.Tensor], target_layers=None):
+    def warm_start_from_v1(self, init_state: dict[str, torch.Tensor], target_layers=None, source_layers=()):
         """Warm-start cleanly from a trained v1 or v2 draft safetensors dict."""
-        src_fc = init_state["fc.weight"].float()
-        if src_fc.shape == self.fc.weight.shape:
-            self.fc.weight.copy_(src_fc)
-        elif src_fc.shape[1] < self.fc.weight.shape[1]:
-            nn.init.normal_(self.fc.weight, mean=0.0, std=0.01)
-            self.fc.weight[:, : src_fc.shape[1]].copy_(src_fc)
-        else:
-            raise ValueError(f"cannot warm-start fc {self.fc.weight.shape} from {src_fc.shape}")
-
+        copy_feature_weights(self, init_state["fc.weight"], source_layers)
         b0 = self.blocks[0]
         copy_first_block_weights(b0, init_state)
         if self.vis_kv is not None and "vis_kv.weight" in init_state:
@@ -1017,6 +1025,7 @@ def main():
 
     with safe_open(str(args.init_safetensors), framework="pt") as f:
         init_state = {k: f.get_tensor(k) for k in f.keys()}
+        source_layers = tuple(int(x) for x in (f.metadata() or {}).get("layers", "").split(",") if x.strip())
     vocab_ids_gpu = init_state["vocab_ids"].long().to(device)
     t2d = torch.full((config.vocab_size,), -1, dtype=torch.long, device=device)
     t2d[vocab_ids_gpu] = torch.arange(len(vocab_ids_gpu), device=device)
@@ -1033,7 +1042,7 @@ def main():
         vis_tokens=args.vis_tokens,
         draft_window=args.draft_window,
     ).to(device)
-    draft.warm_start_from_v1(init_state, target_layers=student.model.layers)
+    draft.warm_start_from_v1(init_state, target_layers=student.model.layers, source_layers=source_layers)
     del init_state
 
     n_trainable = sum(p.numel() for p in draft.parameters() if p.requires_grad)

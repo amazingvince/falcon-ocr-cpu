@@ -144,20 +144,13 @@ def warm_start_refreshed_head(
     new_vocab_ids: torch.Tensor,
     tok_embeddings: torch.Tensor,
     target_layers=None,
+    source_layers=(),
 ):
     """Warm-start `fc`, `blocks`, `norm`, and every overlapping `head.weight` row from
     `init_state`, initializing newly swapped-in token rows from
     `0.05 * unit_norm(tok_embeddings)` (matching the 16,383-token shortlist).
     """
-    src_fc = init_state["fc.weight"].float()
-    if src_fc.shape == draft.fc.weight.shape:
-        draft.fc.weight.copy_(src_fc)
-    elif src_fc.shape[1] < draft.fc.weight.shape[1]:
-        nn.init.normal_(draft.fc.weight, mean=0.0, std=0.01)
-        draft.fc.weight[:, : src_fc.shape[1]].copy_(src_fc)
-    else:
-        raise ValueError(f"cannot warm-start fc {draft.fc.weight.shape} from {src_fc.shape}")
-
+    ev5.copy_feature_weights(draft, init_state["fc.weight"], source_layers)
     b0 = draft.blocks[0]
     ev5.copy_first_block_weights(b0, init_state)
     if draft.vis_kv is not None and "vis_kv.weight" in init_state:
@@ -583,6 +576,7 @@ def main():
 
     with safe_open(str(args.init_safetensors), framework="pt") as f:
         init_state = {k: f.get_tensor(k) for k in f.keys()}
+        source_layers = tuple(int(x) for x in (f.metadata() or {}).get("layers", "").split(",") if x.strip())
     old_vocab_ids = init_state["vocab_ids"].long()
 
     exclude_ids: set[str] = set()
@@ -638,6 +632,7 @@ def main():
         new_vocab_ids_cpu,
         draft_embedding,
         target_layers=student.model.layers,
+        source_layers=source_layers,
     )
     del init_state
 
