@@ -149,6 +149,9 @@ reported as `decode auto {6,8; 4 with --pipeline}`. Explicit
 reserve size goes unused. Prefill outputs are independent of the pool's
 thread count, so the pipeline keeps the sequential run's tokens.
 
+The `doctor` and per-page plans report the effective `batch_size`. Automatic
+sizing uses the resolved model and, for a run, the number of pages to read.
+
 ## Long runs
 
 `falcon-ocr run` drives the multi-page runner through `book/` and `main.rs`.
@@ -271,11 +274,10 @@ be read or written, the run warns once and goes on without it.
 rereads looping pages in `fast` mode with `near-exact`, and rereads looping,
 unclosed-table, low-coverage or low-digit-margin (`strict-digits`) pages in
 `w4` mode through a two-rung ladder (`fast` first, then `near-exact` only if
-`fast` also loops or truncates). Under `run --adaptive --escalate` in `w4`
-mode, escalation runs in two auto-batched phases after the primary `w4` pass
-drops its runner so peak RSS stays bounded to one model at a time; in `fast`
-mode (or sequential runs), `near-exact` loads lazily beside the primary model
-and rereads pages one at a time while other batch rows keep their caches.
+`fast` also loops or truncates). Escalation runs after the primary pass drops
+its runner and loads one model at a time. Each reread uses the primary pass's
+pipeline setting and fixed batch size. With `--batch-size auto`, each rung
+chooses a batch size for its model and page count.
 Escalation reruns keep outer `crop_margins` (when not already uncropped by a
 safety-net fallback) with `prune_patches: None` so stock `fast` and
 `near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the

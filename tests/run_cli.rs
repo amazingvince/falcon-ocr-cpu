@@ -245,6 +245,31 @@ fn fabricate_packed(path: &Path, profile: &str) {
 }
 
 #[test]
+fn doctor_reports_the_effective_batch_size_of_a_packed_model() {
+    let case = Case::new();
+    let fast = case.path("fast.safetensors");
+    fabricate_packed(&fast, "w8-body-kv-q8");
+    for (requested, expected) in [("3", 3), ("auto", 1)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr"))
+            .args([
+                "--model-file",
+                arg(&fast),
+                "--threads",
+                "1",
+                "--batch-size",
+                requested,
+                "doctor",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["plan"]["mode"], "fast");
+        assert_eq!(report["plan"]["batch_size"], expected);
+    }
+}
+
+#[test]
 fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     let case = Case::new();
     let valid = arg(&case.valid);

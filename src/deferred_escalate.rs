@@ -100,9 +100,22 @@ type Rung2Item = (usize, OcrResult, Option<OcrResult>);
 /// Batched Rung 2 groups keyed by [`RerunKey`].
 type Rung2Groups = BTreeMap<RerunKey, (GenerationOptions, Vec<Rung2Item>)>;
 
+fn recognize_rereads(
+    runner: &Runner,
+    paths: &[&PathBuf],
+    options: &GenerationOptions,
+    pipeline: Option<&Pipeline>,
+    on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+) -> Result<()> {
+    match pipeline {
+        Some(pipeline) => runner.recognize_files_pipelined(paths, options, pipeline, on_page),
+        None => runner.recognize_files_streaming(paths, options, on_page),
+    }
+}
+
 /// Two-phase deferred escalation plan (`--escalate`), which drops the primary
 /// runner after Pass 1 and runs Rung 1 (`Fast`) and Rung 2 (`NearExact`) as
-/// batched pipelined passes sequentially in RAM with isolated per-rung draft
+/// successive passes in RAM with isolated per-rung draft
 /// heads and KV layer masks.
 pub(crate) struct DeferredEscalation {
     /// Optional Rung 1 (`Mode::Fast`) weights plan when escalating from `Mode::W4`.
@@ -139,6 +152,20 @@ impl DeferredEscalation {
         escalate::needs_escalation_with_tuning(result, self.strict_digits)
     }
 
+    /// The requested fixed batch size, or an automatic size for this rung.
+    pub(crate) fn batch_size(&self, fixed: Option<usize>, mode: Mode, pages: usize) -> usize {
+        fixed.unwrap_or_else(|| {
+            recommend_batch_size(
+                HostInfo::detect(),
+                self.base_config.threads,
+                Some(mode),
+                self.base_config.speculation.is_some(),
+                falcon_ocr::cpu::available_memory_bytes(),
+                Some(pages),
+            )
+        })
+    }
+
     /// Build the isolated [`RunnerConfig`] for a specific escalation rung
     /// (`Mode::Fast` or `Mode::NearExact`), resolving that rung's own default
     /// draft head (`DRAFT_HEAD_FILE`), `draft_confidence`, and KV layer mask.
@@ -158,8 +185,7 @@ impl DeferredEscalation {
         cfg
     }
 
-    /// Load a single escalation rung (`Fast` or `NearExact`) with an
-    /// auto-sized continuous batch `batch_size` and optional stock `shared_head`.
+    /// Load an escalation rung with the selected batch size and draft head.
     fn load_runner(
         &self,
         weights: &WeightsPlan,
@@ -176,7 +202,7 @@ impl DeferredEscalation {
             shared_head,
         )?;
         note!(
-            "escalation: {} | loaded in {:.0} ms (batch_size={batch_size})",
+            "escalation: {} | loaded in {:.0} ms",
             runner.resolved(),
             started.elapsed().as_secs_f64() * 1000.
         );
@@ -189,7 +215,8 @@ impl DeferredEscalation {
         &self,
         todo: &[(usize, &PathBuf)],
         options: &GenerationOptions,
-        pipeline: &Pipeline,
+        pipeline: Option<&Pipeline>,
+        fixed_batch: Option<usize>,
         slots: &mut [Option<PageSlot>],
         pending: &[usize],
     ) {
@@ -211,14 +238,7 @@ impl DeferredEscalation {
         if !need_r1.is_empty()
             && let Some(fast_plan) = &self.fast
         {
-            let batch_size = recommend_batch_size(
-                HostInfo::detect(),
-                self.base_config.threads,
-                Some(Mode::Fast),
-                self.base_config.speculation.is_some(),
-                falcon_ocr::cpu::available_memory_bytes(),
-                Some(need_r1.len()),
-            );
+            let batch_size = self.batch_size(fixed_batch, Mode::Fast, need_r1.len());
             match self.load_runner(fast_plan, batch_size, shared_stock_head.clone()) {
                 Ok(fast_runner) => {
                     if shared_stock_head.is_none() {
@@ -242,14 +262,13 @@ impl DeferredEscalation {
                     for (_, (group_opts, items)) in groups {
                         let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _)| todo[idx].1).collect();
                         let mut r1_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
-                        let run_res =
-                            fast_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
-                                if let Ok(r) = &res {
-                                    print_tuning(r);
-                                }
-                                r1_results[i] = Some(res);
-                                ControlFlow::Continue(())
-                            });
+                        let run_res = recognize_rereads(&fast_runner, &group_paths, &group_opts, pipeline, |i, res| {
+                            if let Ok(r) = &res {
+                                print_tuning(r);
+                            }
+                            r1_results[i] = Some(res);
+                            ControlFlow::Continue(())
+                        });
                         if let Err(error) = run_res {
                             note!(
                                 "warning: escalation: the fast reread stopped ({error:#}); its unread pages go to near-exact"
@@ -296,14 +315,7 @@ impl DeferredEscalation {
         if pending_r2.is_empty() {
             return;
         }
-        let batch_size = recommend_batch_size(
-            HostInfo::detect(),
-            self.base_config.threads,
-            Some(Mode::NearExact),
-            self.base_config.speculation.is_some(),
-            falcon_ocr::cpu::available_memory_bytes(),
-            Some(pending_r2.len()),
-        );
+        let batch_size = self.batch_size(fixed_batch, Mode::NearExact, pending_r2.len());
         match self.load_runner(&self.near_exact, batch_size, shared_stock_head) {
             Ok(near_runner) => {
                 let mut groups: Rung2Groups = BTreeMap::new();
@@ -324,14 +336,13 @@ impl DeferredEscalation {
                 for (_, (group_opts, items)) in groups {
                     let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _, _)| todo[idx].1).collect();
                     let mut r2_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
-                    let run_res =
-                        near_runner.recognize_files_pipelined(&group_paths, &group_opts, pipeline, |i, res| {
-                            if let Ok(r) = &res {
-                                print_tuning(r);
-                            }
-                            r2_results[i] = Some(res);
-                            ControlFlow::Continue(())
-                        });
+                    let run_res = recognize_rereads(&near_runner, &group_paths, &group_opts, pipeline, |i, res| {
+                        if let Ok(r) = &res {
+                            print_tuning(r);
+                        }
+                        r2_results[i] = Some(res);
+                        ControlFlow::Continue(())
+                    });
                     let group_err = run_res.err().map(|e| format!("{e:#}"));
                     for (res_opt, (slot_idx, primary, fast_fallback)) in r2_results.into_iter().zip(items) {
                         let near_outcome = match res_opt {

@@ -309,7 +309,7 @@ fn main() -> Result<()> {
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
     if let Command::Doctor { text, load, probe } = &cli.command {
         if cli.runner.batch_size == Some(BatchSize::Auto) {
-            let doc_mode = draft_mode.or(Some(Mode::NearExact));
+            let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
             config.batch_size = recommend_batch_size(
                 HostInfo::detect(),
                 config.threads,
@@ -422,7 +422,7 @@ fn main() -> Result<()> {
     });
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
-        return job.run(runner, escalation);
+        return job.run(runner, escalation, auto_batch);
     }
     match cli.command {
         Command::Trace {

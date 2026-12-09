@@ -257,6 +257,9 @@ pub struct Resolved {
     pub repetition_counting: bool,
     /// Prefill and decode thread-count plan.
     pub threads: ThreadPlan,
+    /// Effective concurrent page limit, absent in older result plans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
     /// KV cache record format after the prefix is sealed.
     pub kv_cache: String,
     /// Per-token and per-position memory-bandwidth byte budget.
@@ -318,6 +321,7 @@ impl Resolved {
                 prefill: threads,
                 decode,
             },
+            batch_size: Some(config.batch_size),
             kv_cache: kv_cache_label(profile).to_owned(),
             bytes: {
                 let mut budget = byte_budget(&facts.config, profile, config.head, facts.output_bf16);
@@ -468,6 +472,9 @@ impl std::fmt::Display for Resolved {
             if self.repetition_stop { "on" } else { "off" },
             self.exp,
         )?;
+        if let Some(size) = self.batch_size {
+            write!(f, " | batch_size={size}")?;
+        }
         if let Some(floor) = self.tuning.routed_margin_floor.filter(|&v| v.is_finite() && v > 0.0) {
             write!(f, " | routed margin floor {floor}")?;
         }

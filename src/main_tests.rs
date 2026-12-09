@@ -293,6 +293,8 @@ fn deferred_escalation_isolates_draft_head_and_kv_layers_across_rungs() {
         true,
     );
     assert!(esc.stock_draft_head.is_none());
+    assert_eq!(esc.batch_size(Some(1), Mode::Fast, 10), 1);
+    assert_eq!(esc.batch_size(Some(1), Mode::NearExact, 10), 1);
 
     for (label, rung_plan) in [("fast", &fast_plan), ("near-exact", &near_plan)] {
         let cfg = esc.rung_config(rung_plan, 4);

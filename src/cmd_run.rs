@@ -428,7 +428,7 @@ impl RunJob {
     /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
     /// Pass 1 finishes and drops the primary runner), then print the summary.
     /// Fails at the end when a page failed.
-    pub(crate) fn run(self, runner: Runner, escalation: Option<DeferredEscalation>) -> Result<()> {
+    pub(crate) fn run(self, runner: Runner, escalation: Option<DeferredEscalation>, auto_batch: bool) -> Result<()> {
         let resolved = runner.resolved();
         let this = book::this_run(
             resolved.mode,
@@ -685,12 +685,16 @@ impl RunJob {
                 );
             }
             // Free primary model weights, sessions, and spin teams before loading Rung 1 / Rung 2.
+            let fixed_batch = (!auto_batch).then_some(runner.config().batch_size);
             drop(runner);
-            let esc_pipeline = self
-                .pipeline
-                .or_else(|| self.adaptive.map(|a| a.pipeline))
-                .unwrap_or_default();
-            esc.run_batched(&todo, options, &esc_pipeline, &mut slots, &pending_esc);
+            esc.run_batched(
+                &todo,
+                options,
+                self.pipeline.as_ref(),
+                fixed_batch,
+                &mut slots,
+                &pending_esc,
+            );
         }
         if !write_failed
             && let Err(error) = flush_leading_slots(
