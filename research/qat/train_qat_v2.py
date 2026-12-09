@@ -930,14 +930,7 @@ def main():
         param_groups.append({"params": lsq_params, "lr": args.lr * args.lsq_lr_mult})
     all_trainable = body_params + proj_params + lsq_params
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = tq.cosine_scheduler(optimizer, args, floor=0.03)
 
     t0 = time.time()
     records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)

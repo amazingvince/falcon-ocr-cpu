@@ -815,6 +815,16 @@ def _save_overlay_if_w4(
         save_w4g64_overlay(student, run_dir / f"{prefix}_w4g64.safetensors")
 
 
+def cosine_scheduler(optimizer, args, *, floor: float):
+    def lr_lambda(step: int) -> float:
+        if step < args.warmup:
+            return max(step, 1) / max(args.warmup, 1)
+        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
@@ -908,14 +918,7 @@ def main():
     trainable = [p for p in student.parameters() if p.requires_grad]
     print(f"[qat] trainable params: {sum(p.numel() for p in trainable):,}")
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = cosine_scheduler(optimizer, args, floor=0.05)
 
     # Load Stage 3 pages + deterministic 1536px validation split
     t0 = time.time()

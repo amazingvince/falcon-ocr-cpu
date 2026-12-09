@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import pathlib
 import random
 import sys
@@ -491,14 +490,7 @@ def main():
     print(f"[v3-sparse] trainable body params: {sum(p.numel() for p in trainable):,}", flush=True)
 
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = tq.cosine_scheduler(optimizer, args, floor=0.05)
 
     records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)
     # Deterministic stratified split (separate from held-out eval sets!)
