@@ -6,7 +6,7 @@ Upgrades over `train_eagle_lab.py`:
      runtime routing (`1536`, `1536-safe`, `1280-safe`, `1280-aggr`, `1024-safe`,
      `1024-aggr`, `768-safe`) via `v4.crop_first_student_image` + `sp.pack_sparse_view`,
      validated across 5 adaptive views (`v4.VAL_VIEWS`) on the disjoint 32 dev pages.
-  2. Target-aligned input prefix + self-feed calibration (`unroll_v5` with
+  2. Target-aligned input prefix + self-feed calibration (`unroll_eagle` with
      `--self-feed-prob 0.25`): verified base prefix `0..end-1` uses `y_orig`,
      unrolled steps `j >= 2` feed target-aligned `s_arg` or the drafter's own
      detached greedy prediction, with confidence suppression on wrong branches.
@@ -282,7 +282,7 @@ class EagleLabHead(nn.Module):
                 blk.w2.weight.mul_(0.05)
 
 
-def unroll_v5(
+def unroll_eagle(
     model: EagleLabHead,
     text_feats: torch.Tensor,
     base_tokens: torch.Tensor,
@@ -292,30 +292,23 @@ def unroll_v5(
     width: int,
     steps: int,
     *,
-    q8_prefix: bool = True,
-    self_feed: bool = False,
-    draft_window: int | None = None,
+    self_feed: bool,
+    causal_upper_prefix: bool,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Deployment-exact V5 EAGLE-3 training-time-test unroll with target-aligned
-    chain tokens and optional self-feed rollout at steps `j >= 2`.
-
-    Verified prefix positions `0..end-1` observe `base_tokens` (`y_orig`, matching
-    teacher-forced target KV history). Unrolled chain steps `j >= 2` feed either
-    `chain_tokens` (target-aligned `s_arg` when `chain_tokens` is provided) or,
-    when `self_feed=True`, the drafter's own detached greedy token from step `j-1`.
-    When `draft_window > 0`, verified base attention is masked to the newest
-    `draft_window` base positions (`pos_k >= pos_q + 1 - draft_window`), matching
-    Rust `bases.saturating_sub(window)`, while always attending to all in-flight
-    draft chain tokens.
+    """Deployment-exact EAGLE-3 unroll with sink-pinned sliding-window attention:
+    when `eff_window > 0`, position `q` attends to
+    `(k <= q) & ((k < eff_sinks) | (k >= q + 1 - (eff_window - eff_sinks)))`
+    where `eff_sinks = min(draft_sink_tokens, eff_window // 2)`, matching Rust `attend.rs` 100%.
     """
     device = text_feats.device
     end = start + width
     window = torch.arange(start, end, device=device)
     base_pos = torch.arange(end, device=device)
     chain_src = chain_tokens if chain_tokens is not None else base_tokens
-    eff_window = model.draft_window if draft_window is None else int(draft_window)
+    eff_window = getattr(model, "draft_window", 0)
+    eff_sinks = min(getattr(model, "draft_sink_tokens", 0), eff_window // 2)
 
-    vis_kv = model.compute_vis_kv(img_feats, q8_prefix=q8_prefix)
+    vis_kv = model.compute_vis_kv(img_feats, q8_prefix=True)
     use_vis_prefix = (model.vis_mode == "prefix") and (vis_kv is not None)
     xattn_kv = vis_kv if (model.vis_mode == "xattn") else None
     n_vis = vis_kv[0].shape[0] if use_vis_prefix else 0
@@ -332,7 +325,10 @@ def unroll_v5(
     if end > 0 and (use_vis_prefix or eff_window > 0):
         causal_base = torch.tril(torch.ones((end, end), dtype=torch.bool, device=device))
         if eff_window > 0:
-            causal_base = causal_base & (base_pos[None, :] >= (base_pos[:, None] + 1 - eff_window))
+            win_b = base_pos[None, :] >= (base_pos[:, None] + 1 - (eff_window - eff_sinks))
+            if eff_sinks > 0:
+                win_b = win_b | (base_pos[None, :] < eff_sinks)
+            causal_base = causal_base & win_b
         if use_vis_prefix:
             vis_vis = torch.ones((end, n_vis), dtype=torch.bool, device=device)
             base_mask = torch.cat([vis_vis, causal_base], dim=1)
@@ -343,10 +339,7 @@ def unroll_v5(
 
     for li, blk in enumerate(model.blocks):
         q_b, k_b, v_b = blk.qkv_proj(cur_base_h, base_tok_emb if li == 0 else None, base_pos)
-        if q8_prefix:
-            k_b_q, v_b_q = q8_prefix_row(k_b), q8_prefix_row(v_b)
-        else:
-            k_b_q, v_b_q = k_b, v_b
+        k_b_q, v_b_q = q8_prefix_row(k_b), q8_prefix_row(v_b)
 
         if li == 0 and use_vis_prefix:
             base_keys.append(torch.cat([vis_kv[0], k_b_q], dim=0))
@@ -359,7 +352,7 @@ def unroll_v5(
         first_step_in_h.append(cur_base_h[start:end])
 
         if li + 1 < model.num_layers:
-            if (li == 0 and use_vis_prefix) or base_mask is not None:
+            if (li == 0 and use_vis_prefix) or (base_mask is not None and not causal_upper_prefix):
                 m_b = base_mask if (li == 0 or not use_vis_prefix) else base_mask[:, n_vis:]
                 attn_b = blk.attend(q_b, base_keys[li], base_vals[li], m_b, is_causal=False)
             else:
@@ -370,7 +363,10 @@ def unroll_v5(
     chain_vals: list[list[torch.Tensor]] = [[base_vals[li]] for li in range(model.num_layers)]
     base_vis_text = base_pos[None, :] <= window[:, None]
     if eff_window > 0:
-        base_vis_text = base_vis_text & (base_pos[None, :] >= (window[:, None] + 1 - eff_window))
+        win_t = base_pos[None, :] >= (window[:, None] + 1 - (eff_window - eff_sinks))
+        if eff_sinks > 0:
+            win_t = win_t | (base_pos[None, :] < eff_sinks)
+        base_vis_text = base_vis_text & win_t
     if use_vis_prefix:
         base_vis_l0 = torch.cat([torch.ones((width, n_vis), dtype=torch.bool, device=device), base_vis_text], dim=1)
     else:
@@ -486,20 +482,8 @@ def compute_v5_loss(
     return total_loss / step_weights.sum()
 
 
-class LabDraftQAT(nn.Module):
+class EagleDraftQAT(tdq.DraftQAT):
     """Deployment-exact W4G32-Asym straight-through QAT wrapper for any EagleLabHead."""
-
-    def __init__(self, draft: EagleLabHead):
-        super().__init__()
-        self.draft = draft
-        self.grids: dict[str, torch.Tensor] = {}
-
-    def refresh(self):
-        self.grids = {
-            f"draft.{name}.weight": tdq.deployment_weight(layer.weight)
-            for name, layer in self.draft.named_modules()
-            if isinstance(layer, nn.Linear)
-        }
 
     def forward(
         self,
@@ -512,7 +496,7 @@ class LabDraftQAT(nn.Module):
         steps: int,
         self_feed: bool = False,
     ):
-        return unroll_v5(
+        return unroll_eagle(
             self.draft,
             text_feats,
             base_tokens,
@@ -521,20 +505,9 @@ class LabDraftQAT(nn.Module):
             start,
             width,
             steps,
-            q8_prefix=True,
             self_feed=self_feed,
-            draft_window=self.draft.draft_window,
+            causal_upper_prefix=chain_tokens is None,
         )
-
-    def quantized_forward(self, *args, **kwargs):
-        if not self.grids:
-            raise RuntimeError("refresh deployment weight grids before unrolling")
-        proxies = {
-            name: tdq.StraightThroughWeight.apply(self.get_parameter(name), grid)
-            for name, grid in self.grids.items()
-        }
-        return torch.func.functional_call(self, proxies, args, kwargs)
-
 
 class AdaptiveDraftDataset(Dataset):
     """Samples across all 7 adaptive crop-first + sparse-pruned views per page."""
@@ -761,16 +734,17 @@ def extract_student_features_sparse(
 
 
 @torch.no_grad()
-def evaluate_v5(
+def evaluate_eagle(
     draft: EagleLabHead,
     val_cache: list[tuple[str, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]],
     steps: int,
     device: torch.device,
     *,
-    confidence: float = 0.45,
+    transcript_chain: bool = False,
     tail_start: int | None = None,
 ) -> dict:
     """Deployment-exact W4G32-Asym + Q8-KV evaluation across adaptive or long-context validation views."""
+    confidence = 0.45
     eval_draft = copy.deepcopy(draft, {id(draft.embedding): draft.embedding}).eval()
     for layer in eval_draft.modules():
         if isinstance(layer, nn.Linear):
@@ -802,17 +776,17 @@ def evaluate_v5(
             v_runs, v_confs, v_hits = [], [], []
             for start in range(0, n - 1, 1024):
                 width = min(1024, n - 1 - start)
-                logits, _ = unroll_v5(
+                logits, _ = unroll_eagle(
                     eval_draft,
                     text_feats,
                     in_tokens,
-                    tg_tokens,
+                    None if transcript_chain else tg_tokens,
                     img_feats,
                     start,
                     width,
                     steps,
-                    q8_prefix=True,
                     self_feed=False,
+                    causal_upper_prefix=transcript_chain,
                 )
                 window = torch.arange(start, start + width, device=device)
                 ok_prev = torch.ones(width, dtype=torch.bool, device=device)
@@ -1160,10 +1134,10 @@ def main():
         meta_base["target_master"] = args.master.name
 
     def _evaluate_all(cur_step: int, best_so_far: float | None = None) -> dict:
-        m = evaluate_v5(draft, val_cache, args.steps, device)
+        m = evaluate_eagle(draft, val_cache, args.steps, device)
         long_str = ""
         if long_val_cache:
-            lm = evaluate_v5(draft, long_val_cache, args.steps, device, tail_start=2048)
+            lm = evaluate_eagle(draft, long_val_cache, args.steps, device, tail_start=2048)
             m["long_ver_045"] = lm["verified_045"]
             m["long_mean_accept"] = lm["mean_accept"]
             m["tail_2k_ver_045"] = lm["tail_2k_ver_045"]
@@ -1209,7 +1183,7 @@ def main():
         _step_meta(0, m0),
     )
 
-    qat = LabDraftQAT(draft)
+    qat = EagleDraftQAT(draft)
     new_params, base_params = [], []
     for name, param in draft.named_parameters():
         if not param.requires_grad:

@@ -171,12 +171,12 @@ class DraftQAT(torch.nn.Module):
     def forward(self, feats, tokens, start, width, steps):
         return unroll(self.draft, feats, tokens, None, start, width, steps, q8_prefix=True)
 
-    def quantized_forward(self, *args):
+    def quantized_forward(self, *args, **kwargs):
         if not self.grids:
             raise RuntimeError("refresh the deployment weight grids before unrolling")
         proxies = {name: StraightThroughWeight.apply(self.get_parameter(name), grid)
                    for name, grid in self.grids.items()}
-        return torch.func.functional_call(self, proxies, args)
+        return torch.func.functional_call(self, proxies, args, kwargs)
 
 
 @torch.no_grad()

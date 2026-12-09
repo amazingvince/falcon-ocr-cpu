@@ -23,7 +23,6 @@ deployment weight grid + Q8 KV, reporting per-view and overall:
 from __future__ import annotations
 
 import argparse
-import copy
 import json
 import math
 import pathlib
@@ -50,7 +49,9 @@ import research.qat.train_qat_v2 as v2  # noqa: E402
 import research.qat.train_qat_v3_sparse as sp  # noqa: E402
 import research.qat.train_draft_qat as tdq  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
-from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, gated_speedups, q8_prefix_row, rope  # noqa: E402
+from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, q8_prefix_row, rope  # noqa: E402
+
+import research.qat.train_eagle_v5 as ev5  # noqa: E402
 
 FORMAT_V1 = "falcon-ocr-draft-head-v1"
 FORMAT_V2 = "falcon-ocr-draft-head-v2"
@@ -256,159 +257,6 @@ class EagleLabHead(nn.Module):
                 blk.w2.weight.mul_(0.05)
 
 
-def unroll_lab(
-    model: EagleLabHead,
-    text_feats: torch.Tensor,
-    tokens: torch.Tensor,
-    img_feats: torch.Tensor | None,
-    start: int,
-    width: int,
-    steps: int,
-    *,
-    q8_prefix: bool = True,
-) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
-    """Deployment-exact EAGLE-3 training-time-test unroll for 1..N layers and optional pooled visual KV.
-
-    Every verified position `0..end-1` builds its Q8 prefix KV cache for every block
-    in topological order, then steps `j = 1..steps` unroll on window `[start, end)`
-    using FP32 in-flight branch KV (matching Rust `DraftHead` bit-for-bit).
-    """
-    device = text_feats.device
-    end = start + width
-    window = torch.arange(start, end, device=device)
-    base_pos = torch.arange(end, device=device)
-
-    vis_kv = model.compute_vis_kv(img_feats, q8_prefix=q8_prefix)
-    use_vis_prefix = (model.vis_mode == "prefix") and (vis_kv is not None)
-    xattn_kv = vis_kv if (model.vis_mode == "xattn") else None
-    n_vis = vis_kv[0].shape[0] if use_vis_prefix else 0
-
-    # Precompute base verified KV caches for all layers 0..L-1 in causal order.
-    base_hidden = model.fuse(text_feats[:end])
-    base_tok_emb = model.embedding(tokens[:end].clamp(min=0))
-
-    base_keys: list[torch.Tensor] = []
-    base_vals: list[torch.Tensor] = []
-    cur_base_h = base_hidden
-    first_step_q: list[torch.Tensor] = []
-    first_step_in_h: list[torch.Tensor] = []
-
-    if end > 0:
-        causal_base = torch.tril(torch.ones((end, end), dtype=torch.bool, device=device))
-        if use_vis_prefix:
-            vis_vis = torch.ones((end, n_vis), dtype=torch.bool, device=device)
-            base_mask = torch.cat([vis_vis, causal_base], dim=1)
-        else:
-            base_mask = None  # pure causal SDPA fast path
-    else:
-        base_mask = None
-
-    for li, blk in enumerate(model.blocks):
-        q_b, k_b, v_b = blk.qkv_proj(cur_base_h, base_tok_emb if li == 0 else None, base_pos)
-        if q8_prefix:
-            k_b_q, v_b_q = q8_prefix_row(k_b), q8_prefix_row(v_b)
-        else:
-            k_b_q, v_b_q = k_b, v_b
-
-        if li == 0 and use_vis_prefix:
-            k_pref = torch.cat([vis_kv[0], k_b_q], dim=0)
-            v_pref = torch.cat([vis_kv[1], v_b_q], dim=0)
-            base_keys.append(k_pref)
-            base_vals.append(v_pref)
-        else:
-            base_keys.append(k_b_q)
-            base_vals.append(v_b_q)
-
-        first_step_q.append(q_b[start:end])
-        first_step_in_h.append(cur_base_h[start:end])
-
-        # Deeper layers need the causal output of earlier layers across ALL `0..end-1`
-        # verified positions so their prefix KV cache matches live incremental `observe`.
-        if li + 1 < model.num_layers:
-            if li == 0 and use_vis_prefix:
-                attn_b = blk.attend(q_b, base_keys[li], base_vals[li], base_mask, is_causal=False)
-            else:
-                attn_b = blk.attend(q_b, base_keys[li], base_vals[li], None, is_causal=True)
-            cur_base_h = blk.finish(cur_base_h, attn_b, xattn_kv if li == 0 else None)
-
-    # Step 1..steps unrolling over bases `window = [start..end)`.
-    chain_keys: list[list[torch.Tensor]] = [[base_keys[li]] for li in range(model.num_layers)]
-    chain_vals: list[list[torch.Tensor]] = [[base_vals[li]] for li in range(model.num_layers)]
-    base_vis_text = torch.arange(end, device=device)[None, :] <= window[:, None]
-    if use_vis_prefix:
-        base_vis_l0 = torch.cat([torch.ones((width, n_vis), dtype=torch.bool, device=device), base_vis_text], dim=1)
-    else:
-        base_vis_l0 = base_vis_text
-    eye_w = torch.eye(width, dtype=torch.bool, device=device)
-
-    logits_out: list[torch.Tensor] = []
-    targets: list[torch.Tensor] = []
-    hidden = base_hidden[start:end]
-
-    for j in range(1, steps + 1):
-        step_pos = window + j - 1
-        chains = [eye_w] * (j - 1)
-        mask_l0 = torch.cat([base_vis_l0] + chains, dim=1) if chains else base_vis_l0
-        mask_hi = torch.cat([base_vis_text] + chains, dim=1) if chains else base_vis_text
-
-        if j == 1:
-            # Step 1 reuses exact verified queries & base hidden states (identical to Rust root step!).
-            # For multi-layer, blocks 0..L-2 were already computed on `0..end-1` above,
-            # so only the final block L-1 needs to run on `window`!
-            last_li = model.num_layers - 1
-            blk = model.blocks[last_li]
-            m_use = mask_l0 if last_li == 0 else mask_hi
-            attn = blk.attend(first_step_q[last_li], chain_keys[last_li][0], chain_vals[last_li][0], m_use)
-            hidden = blk.finish(first_step_in_h[last_li], attn, xattn_kv if last_li == 0 else None)
-        else:
-            tok_emb = model.embedding(tokens[step_pos].clamp(min=0))
-            h_cur = hidden
-            for li, blk in enumerate(model.blocks):
-                q, k, v = blk.qkv_proj(h_cur, tok_emb if li == 0 else None, step_pos)
-                chain_keys[li].append(k)
-                chain_vals[li].append(v)
-                k_all = torch.cat(chain_keys[li], dim=0)
-                v_all = torch.cat(chain_vals[li], dim=0)
-                m_use = mask_l0 if li == 0 else mask_hi
-                attn = blk.attend(q, k_all, v_all, m_use)
-                h_cur = blk.finish(h_cur, attn, xattn_kv if li == 0 else None)
-            hidden = h_cur
-
-        logits = model.head(model.norm(hidden))
-        logits_out.append(logits)
-        targets.append(tokens[window + j])
-
-    return logits_out, targets
-
-
-class LabDraftQAT(nn.Module):
-    """Deployment-exact W4G32-Asym straight-through QAT wrapper for any EagleLabHead."""
-
-    def __init__(self, draft: EagleLabHead):
-        super().__init__()
-        self.draft = draft
-        self.grids: dict[str, torch.Tensor] = {}
-
-    def refresh(self):
-        self.grids = {
-            f"draft.{name}.weight": tdq.deployment_weight(layer.weight)
-            for name, layer in self.draft.named_modules()
-            if isinstance(layer, nn.Linear)
-        }
-
-    def forward(self, text_feats, tokens, img_feats, start, width, steps):
-        return unroll_lab(self.draft, text_feats, tokens, img_feats, start, width, steps, q8_prefix=True)
-
-    def quantized_forward(self, *args):
-        if not self.grids:
-            raise RuntimeError("refresh deployment weight grids before unrolling")
-        proxies = {
-            name: tdq.StraightThroughWeight.apply(self.get_parameter(name), grid)
-            for name, grid in self.grids.items()
-        }
-        return torch.func.functional_call(self, proxies, args)
-
-
 class MultiViewDraftDataset(Dataset):
     """Samples one of `{1280-crop, 1280-crop-safe, 1280-crop-aggr}` per page for draft training."""
 
@@ -606,105 +454,6 @@ def extract_student_features_sparse(
     return text_feats, img_feats, y_orig, s_arg, s_probs
 
 
-@torch.no_grad()
-def evaluate_lab(
-    draft: EagleLabHead,
-    val_cache: list[tuple[str, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]],
-    steps: int,
-    device: torch.device,
-    *,
-    confidence: float = 0.45,
-) -> dict:
-    """Deployment-exact W4G32-Asym + Q8-KV evaluation across all views."""
-    eval_draft = copy.deepcopy(draft, {id(draft.embedding): draft.embedding}).eval()
-    for layer in eval_draft.modules():
-        if isinstance(layer, nn.Linear):
-            layer.weight.copy_(tdq.deployment_weight(layer.weight))
-
-    by_view: dict[str, dict] = {}
-    all_runs, all_confs, all_hits = [], [], []
-    correct = torch.zeros(steps)
-    counted = torch.zeros(steps)
-    in_vocab = 0
-    total_toks = 0
-    vocab_set = torch.zeros(65536, dtype=torch.bool, device=device)
-    vocab_set[eval_draft.vocab_ids] = True
-
-    with torch.autocast(device.type, enabled=False):
-        for view, text_feats, img_feats, y_orig, s_arg in val_cache:
-            n = y_orig.shape[0]
-            if n < 8:
-                continue
-            in_vocab += int(vocab_set[s_arg].sum().item())
-            total_toks += n
-            in_tokens = torch.cat([y_orig, torch.full((steps + 1,), -1, dtype=torch.long, device=device)])
-            tg_tokens = torch.cat([s_arg, torch.full((steps + 1,), -1, dtype=torch.long, device=device)])
-            v_runs, v_confs, v_hits = [], [], []
-            for start in range(0, n - 1, 1024):
-                width = min(1024, n - 1 - start)
-                logits, _ = unroll_lab(eval_draft, text_feats, in_tokens, img_feats, start, width, steps, q8_prefix=True)
-                window = torch.arange(start, start + width, device=device)
-                ok_prev = torch.ones(width, dtype=torch.bool, device=device)
-                run = torch.zeros(width, device=device)
-                step_conf, step_hit = [], []
-                for j, lg in enumerate(logits):
-                    tg = tg_tokens[window + j + 1]
-                    valid = tg >= 0
-                    pred = eval_draft.vocab_ids[lg.argmax(-1)]
-                    hit = (pred == tg) & valid
-                    step_conf.append(lg.float().softmax(-1).amax(-1).masked_fill(~valid, 0.0))
-                    step_hit.append(ok_prev & hit)
-                    correct[j] += hit.sum().item()
-                    counted[j] += valid.sum().item()
-                    ok_prev = ok_prev & hit
-                    run += ok_prev.float()
-                    ok_prev = ok_prev & (tg == in_tokens[window + j + 1])
-                v_runs.append(run.cpu())
-                v_confs.append(torch.stack(step_conf, 1).cpu())
-                v_hits.append(torch.stack(step_hit, 1).cpu())
-            vr, vc, vh = torch.cat(v_runs), torch.cat(v_confs), torch.cat(v_hits)
-            all_runs.append(vr)
-            all_confs.append(vc)
-            all_hits.append(vh)
-            bucket = by_view.setdefault(view, {"runs": [], "confs": [], "hits": []})
-            bucket["runs"].append(vr)
-            bucket["confs"].append(vc)
-            bucket["hits"].append(vh)
-
-    runs = torch.cat(all_runs)
-    confs = torch.cat(all_confs)
-    hits = torch.cat(all_hits)
-    acc = [round(x, 4) for x in (correct / counted.clamp(min=1)).tolist()]
-    reach = [round(float((runs >= j).float().mean().item()), 4) for j in range(1, steps + 1)]
-    gated = gated_speedups(confs, hits, single=5.0, rows=(1.2, 0.8), draft_ms=0.5)
-    props = (confs >= confidence).int().cumprod(1)
-    ver_045 = float((props * hits).sum(1).float().mean().item())
-    prop_045 = float(props.sum(1).float().mean().item())
-
-    per_view = {}
-    for v, b in by_view.items():
-        vr = torch.cat(b["runs"])
-        vc = torch.cat(b["confs"])
-        vh = torch.cat(b["hits"])
-        vp = (vc >= confidence).int().cumprod(1)
-        per_view[v] = {
-            "mean_accept": round(float(vr.mean().item()), 4),
-            "verified_045": round(float((vp * vh).sum(1).float().mean().item()), 4),
-            "proposed_045": round(float(vp.sum(1).float().mean().item()), 4),
-        }
-
-    return {
-        "mean_accept": round(float(runs.mean().item()), 4),
-        "verified_045": round(ver_045, 4),
-        "proposed_045": round(prop_045, 4),
-        "acc": acc,
-        "reach": reach,
-        "vocab_coverage": round(in_vocab / max(total_toks, 1), 5),
-        "per_view": per_view,
-        "gated": gated,
-    }
-
-
 def export_lab_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_meta: dict[str, str]):
     """Export FP32 safetensors. Uses exact `v1` tensor schema when compatible (`1L, 3feat, none`)."""
     is_v1 = (draft.num_layers == 1) and (draft.feature_layers == (2, 11, 19)) and (draft.vis_mode == "none")
@@ -872,7 +621,7 @@ def main():
         "draft_qat": "true",
     }
 
-    m0 = evaluate_lab(draft, val_cache, args.steps, device)
+    m0 = ev5.evaluate_eagle(draft, val_cache, args.steps, device, transcript_chain=True)
     print(
         f"[step    0] VAL ver@0.45={m0['verified_045']:.4f} mean_acc={m0['mean_accept']:.4f} "
         f"acc={m0['acc']} cov={m0['vocab_coverage']:.4f} views={m0['per_view']}",
@@ -887,7 +636,7 @@ def main():
     best_sel = m0["verified_045"]
     export_lab_safetensors(draft, args.run / "best-draft-head.safetensors", {**meta_base, "step": "0", "verified_045": f"{best_sel:.4f}"})
 
-    qat = LabDraftQAT(draft)
+    qat = ev5.EagleDraftQAT(draft)
     new_params, base_params = [], []
     for name, p in draft.named_parameters():
         if not p.requires_grad:
@@ -949,7 +698,7 @@ def main():
             start = random.randint(0, n - 1 - width)
             window = torch.arange(start, start + width, device=device)
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                logits, _ = qat.quantized_forward(text_feats, in_tokens, img_feats, start, width, args.steps)
+                logits, _ = qat.quantized_forward(text_feats, in_tokens, None, img_feats, start, width, args.steps)
                 loss = 0.0
                 for j, lg in enumerate(logits):
                     pos_j = window + j + 1
@@ -992,7 +741,7 @@ def main():
                 )
                 acc_loss = 0.0
             if step % args.eval_every == 0 or step == total_steps:
-                m = evaluate_lab(draft, val_cache, args.steps, device)
+                m = ev5.evaluate_eagle(draft, val_cache, args.steps, device, transcript_chain=True)
                 sel = m["verified_045"]
                 print(
                     f"[step {step:4d}] VAL ver@0.45={sel:.4f} (best={best_sel:.4f}) "
