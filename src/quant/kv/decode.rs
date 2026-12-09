@@ -257,27 +257,11 @@ impl<const W: usize> RecordStore for F32Rec<'_, W> {
     #[inline(always)]
     unsafe fn load32_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 2] {
         use std::arch::x86_64::*;
-        debug_assert!((record + 1) * W <= self.0.len());
+        debug_assert!((record + 1) * W <= self.0.len() && offset + 32 <= W);
         // SAFETY: `record * W + offset + 32 <= self.0.len()` and `avx512f` is enabled.
         unsafe {
             let p = self.0.as_ptr().add(record * W + offset);
             [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))]
-        }
-    }
-    #[cfg(target_arch = "x86_64")]
-    #[inline(always)]
-    unsafe fn load64_wide(&self, record: usize, offset: usize) -> [std::arch::x86_64::__m512; 4] {
-        use std::arch::x86_64::*;
-        debug_assert!((record + 1) * W <= self.0.len() && offset + 64 <= W);
-        // SAFETY: `avx512f` is enabled and `record * W + offset + 64 <= self.0.len()`.
-        unsafe {
-            let p = self.0.as_ptr().add(record * W + offset);
-            [
-                _mm512_loadu_ps(p),
-                _mm512_loadu_ps(p.add(16)),
-                _mm512_loadu_ps(p.add(32)),
-                _mm512_loadu_ps(p.add(48)),
-            ]
         }
     }
 }
