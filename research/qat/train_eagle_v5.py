@@ -615,18 +615,6 @@ def load_frozen_student_overlay(
     src = load_file(str(model_dir / "model.safetensors"))
     s_model = mod.FalconOCRForCausalLM(config)
     s_model.load_state_dict(src, strict=True, assign=True)
-    if master_path is not None:
-        master_ov = load_file(str(master_path))
-        with torch.no_grad():
-            if "img_projector.weight" in master_ov:
-                s_model.img_projector.weight.copy_(master_ov["img_projector.weight"].float())
-            if "norm.weight" in master_ov:
-                s_model.norm.weight.copy_(master_ov["norm.weight"].float())
-            for i in range(config.n_layers):
-                sinks_k = f"layers.{i}.attention.sinks"
-                if sinks_k in master_ov:
-                    s_model.layers[str(i)].attention.sinks.copy_(master_ov[sinks_k].float())
-        del master_ov
     with safe_open(str(overlay_path), framework="pt") as ckpt:
         meta = ckpt.metadata() or {}
     kv_q8_layers = {int(x) for x in meta.get("kv_q8_layers", "").split(",") if x.strip()}
@@ -667,6 +655,19 @@ def load_frozen_student_overlay(
                     w_deq = (q_full * sc + zr).reshape(rows, half_cols * 2)
                     lin.weight.copy_(w_deq)
                     n_w4 += 1
+    del ov
+    if master_path is not None:
+        master_ov = load_file(str(master_path))
+        with torch.no_grad():
+            if "img_projector.weight" in master_ov:
+                s_model.img_projector.weight.copy_(master_ov["img_projector.weight"].float())
+            if "norm.weight" in master_ov:
+                s_model.norm.weight.copy_(master_ov["norm.weight"].float())
+            for i in range(config.n_layers):
+                sinks_k = f"layers.{i}.attention.sinks"
+                if sinks_k in master_ov:
+                    s_model.layers[str(i)].attention.sinks.copy_(master_ov[sinks_k].float())
+        del master_ov
     for _, param in s_model.named_parameters():
         param.data = param.data.to(device=device, dtype=torch.float32)
         param.requires_grad_(False)
