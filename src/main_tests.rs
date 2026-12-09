@@ -504,6 +504,14 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
     });
     assert_eq!(taken, (3, 1));
     assert_eq!(pending_esc, [1]);
+    // An unread earlier slot prevents writing the recovered escalation.
+    let mut blocked = pending_esc.clone();
+    crate::cmd_run::keep_writable_escalations(&slots, 0, &mut blocked);
+    assert!(blocked.is_empty());
+    // Once the gap is settled, the queued result can reach the output.
+    let mut writable = pending_esc.clone();
+    crate::cmd_run::keep_writable_escalations(&slots, 1, &mut writable);
+    assert_eq!(writable, [1]);
     assert_eq!(held.keys().collect::<Vec<_>>(), ["other.png"]);
     assert!(matches!(slots[1], Some(PageSlot::NeedsEscalation(_))));
     assert!(matches!(slots[2], Some(PageSlot::Ready(_))) && matches!(slots[3], Some(PageSlot::Ready(_))));

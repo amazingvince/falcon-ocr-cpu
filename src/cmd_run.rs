@@ -386,6 +386,14 @@ pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize)
     })
 }
 
+/// Keep the escalation requests that can reach the output in input order.
+pub(crate) fn keep_writable_escalations(slots: &[Option<PageSlot>], next_emit: usize, pending: &mut Vec<usize>) {
+    let end = (next_emit..slots.len())
+        .find(|&index| slots[index].is_none())
+        .unwrap_or(slots.len());
+    pending.retain(|&index| index < end);
+}
+
 /// Put the first attempts an earlier run held back (`held`, by input path)
 /// into the `slots` of their pages, as that run left them: queued for
 /// escalation again (`pending_esc`) where `needs_escalation` says so, else
@@ -663,11 +671,9 @@ impl RunJob {
             write_failed = true;
             failure.get_or_insert(error.context("write the output"));
         }
-        // A failed page does not undo the pages that finished before it: on a
-        // failed run too, the pages queued for escalation are reread, so that
-        // they and the finished pages held behind them reach the output, as
-        // they did when escalation ran as each page finished. Only an output
-        // that cannot be written leaves them unwritten.
+        // A fail-fast error leaves a gap in the output. Reread queued pages
+        // before that gap and keep later attempts for resume.
+        keep_writable_escalations(&slots, next_emit, &mut pending_esc);
         if !write_failed
             && !pending_esc.is_empty()
             && let Some(esc) = escalation
