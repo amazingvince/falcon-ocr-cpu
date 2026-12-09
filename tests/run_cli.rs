@@ -8,7 +8,15 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
+use falcon_ocr::{
+    model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
+    quant::Profile,
+};
 use image::{ImageFormat, Rgb, RgbImage};
+
+#[path = "support/packed_fixture.rs"]
+mod packed_fixture;
+use packed_fixture::fabricate_packed;
 
 struct Case {
     directory: tempfile::TempDir,
@@ -225,23 +233,6 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
         // Without an output nothing is recorded, and the page runs.
         assert_error(&run(&[]), NO_MODEL);
     }
-}
-
-/// A header-only kernel-ready file of `profile`: enough for the weights
-/// resolution and `ModelFacts::from_plan`, which read no tensors.
-fn fabricate_packed(path: &Path, profile: &str) {
-    let data = [0u8; 4];
-    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &data).unwrap();
-    let metadata = [
-        ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT.to_owned()),
-        ("profile".to_owned(), profile.to_owned()),
-        (
-            "config".to_owned(),
-            include_str!("fixtures/model-config.json").to_owned(),
-        ),
-    ]
-    .into();
-    safetensors::serialize_to_file(vec![("t", view)], Some(metadata), path).unwrap();
 }
 
 #[test]

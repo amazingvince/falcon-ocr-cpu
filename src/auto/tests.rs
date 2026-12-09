@@ -2,24 +2,11 @@
 //! and `doctor`.
 use super::*;
 
-fn fabricate_packed(path: &Path, profile: &str) {
-    let parsed = Profile::parse(profile).unwrap();
-    let data = [0u8; 4];
-    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &data).unwrap();
-    let mut metadata = std::collections::HashMap::new();
-    let format = if parsed.quantizes_body() {
-        crate::model::PACKED_FORMAT
-    } else {
-        crate::model::PACKED_FORMAT_FP32
-    };
-    metadata.insert("format".to_owned(), format.to_owned());
-    metadata.insert("profile".to_owned(), profile.to_owned());
-    metadata.insert(
-        "config".to_owned(),
-        include_str!("../../tests/fixtures/model-config.json").to_owned(),
-    );
-    safetensors::serialize_to_file(vec![("t", view)], Some(metadata), path).unwrap();
-}
+use crate::model::{PACKED_FORMAT, PACKED_FORMAT_FP32};
+
+#[path = "../../tests/support/packed_fixture.rs"]
+mod packed_fixture;
+use packed_fixture::fabricate_packed;
 
 #[test]
 fn mode_labels_profiles_and_packed_names_round_trip() {
