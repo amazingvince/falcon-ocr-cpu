@@ -446,6 +446,24 @@ class V51LongCtxTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, message):
                 pack_draft_head.check_draft_window(meta)
 
+    def test_eagle_v52_exports_the_effective_window_and_sink_count(self):
+        embed = torch.randn(4, ev5.DIM)
+        ids = torch.tensor([0, 2])
+        norm = torch.ones(ev5.DIM)
+        with self.assertRaisesRegex(ValueError, "draft_window must be 0 or at least 2"):
+            ev52.EagleV52Head(ids, embed, embed, norm, draft_window=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            for window, sinks in ((0, 0), (2, 1)):
+                with self.subTest(window=window):
+                    head = ev52.EagleV52Head(ids, embed, embed, norm, draft_window=window)
+                    self.assertEqual(head.draft_sink_tokens, sinks)
+                    path = pathlib.Path(tmp) / f"window-{window}.safetensors"
+                    ev5.export_v5_safetensors(head, path, {})
+                    packed = path.with_name(f"{path.stem}-w4.safetensors")
+                    with safe_open(str(packed), framework="pt") as f:
+                        self.assertEqual(int(f.metadata()["draft_window"]), window)
+                        self.assertEqual(int(f.metadata().get("draft_sink_tokens", "0")), sinks)
+
     def test_eagle_warm_starts_from_v1_and_v2_block_keys(self):
         names = ("qkv", "o", "w13", "w2")
         matrix = lambda: nn.Linear(2, 2, bias=False)

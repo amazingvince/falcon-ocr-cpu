@@ -64,6 +64,8 @@ class EagleV52Head(ev5.EagleLabHead):
         draft_window: int = 1024,
         draft_sink_tokens: int = 4,
     ):
+        if draft_window == 1:
+            raise ValueError("draft_window must be 0 or at least 2")
         super().__init__(
             vocab_ids,
             embedding,
@@ -77,7 +79,7 @@ class EagleV52Head(ev5.EagleLabHead):
         )
         if draft_sink_tokens < 0:
             raise ValueError("draft_sink_tokens must be >= 0")
-        self.draft_sink_tokens = int(draft_sink_tokens)
+        self.draft_sink_tokens = min(int(draft_sink_tokens), self.draft_window // 2)
 
 
 def build_refreshed_vocab_ids(
@@ -539,8 +541,8 @@ def main():
     p.add_argument("--steps", type=int, default=7)
     p.add_argument("--step-decay", type=float, default=0.85)
     p.add_argument("--window", type=int, default=384)
-    p.add_argument("--draft-window", type=int, default=1024)
-    p.add_argument("--draft-sink-tokens", type=int, default=4)
+    p.add_argument("--draft-window", type=int, default=1024, help="Verified KV window (0 = unlimited, otherwise at least 2)")
+    p.add_argument("--draft-sink-tokens", type=int, default=4, help="Pinned verified tokens, capped at half the window")
     p.add_argument("--windows-per-page", type=int, default=3)
     p.add_argument("--accum", type=int, default=8)
     p.add_argument("--lr", type=float, default=2.5e-5)
@@ -659,8 +661,8 @@ def main():
         flush=True,
     )
     print(
-        f"[eagle-v52] run={args.run} layers={feature_layers} draft_window={args.draft_window} "
-        f"draft_sink_tokens={args.draft_sink_tokens} max_steps={args.max_steps} lr={args.lr} "
+        f"[eagle-v52] run={args.run} layers={feature_layers} draft_window={draft.draft_window} "
+        f"draft_sink_tokens={draft.draft_sink_tokens} max_steps={args.max_steps} lr={args.lr} "
         f"gpu={torch.cuda.get_device_name(0)}",
         flush=True,
     )
