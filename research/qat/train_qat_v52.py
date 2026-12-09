@@ -70,130 +70,6 @@ V52_PROBS = [s[4] for s in V52_SPECS]
 VAL_VIEWS_V5 = v5.VAL_VIEWS_V5
 
 
-def _has_box2_step(grid: np.ndarray, limit: int) -> np.ndarray:
-    """Vectorized check over `(gh, gw, 15, 15)` for `dx/dy in {1, 2}` > `limit`."""
-    bad = np.zeros(grid.shape[:2], dtype=bool)
-    bad |= (np.abs(grid[:, :, :, 1:] - grid[:, :, :, :-1]) > limit).any(axis=(2, 3))
-    bad |= (np.abs(grid[:, :, 1:, :] - grid[:, :, :-1, :]) > limit).any(axis=(2, 3))
-    bad |= (np.abs(grid[:, :, :, 2:] - grid[:, :, :, :-2]) > limit).any(axis=(2, 3))
-    bad |= (np.abs(grid[:, :, 2:, :] - grid[:, :, :-2, :]) > limit).any(axis=(2, 3))
-    return bad
-
-
-def compute_keep_patch_mask_scansafe_from_pv(pv: torch.Tensor, pm: torch.Tensor) -> np.ndarray | None:
-    """Bit-exact Python match to Rust `src/preprocess/mod.rs::BlankPatchPrune::ScanSafe`."""
-    pm_2d = pm[0, 0].bool().numpy()
-    ys = np.flatnonzero(pm_2d.any(axis=1))
-    xs = np.flatnonzero(pm_2d.any(axis=0))
-    if ys.size == 0 or xs.size == 0:
-        return None
-    h_v = int(ys[-1] + 1)
-    w_v = int(xs[-1] + 1)
-    gh, gw = h_v // 16, w_v // 16
-    if gh == 0 or gw == 0:
-        return None
-
-    rgb = np.rint((pv[0, 0, :h_v, :w_v].float().numpy() * 0.5 + 0.5) * 255.0).clip(0.0, 255.0).astype(np.int32)
-    luma = ((rgb[..., 0] * 19595 + rgb[..., 1] * 38470 + rgb[..., 2] * 7471 + 0x8000) >> 16).astype(np.int32)
-
-    hist = np.bincount(luma.ravel(), minlength=256)
-    rank_50 = (h_v * w_v) // 2
-    p50 = int(np.flatnonzero(np.cumsum(hist) > rank_50)[0])
-    if p50 < 85:
-        return None
-
-    # 3x3 impulse despeckle matching `is_scan_safe_ink_patch`
-    nbr_sum = np.zeros((h_v, w_v), dtype=np.int32)
-    nbr_cnt = np.zeros((h_v, w_v), dtype=np.int32)
-    nbr_min = np.full((h_v, w_v), 255, dtype=np.int32)
-    nbr_max = np.zeros((h_v, w_v), dtype=np.int32)
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy == 0 and dx == 0:
-                continue
-            y0, y1 = max(0, -dy), min(h_v, h_v - dy)
-            x0, x1 = max(0, -dx), min(w_v, w_v - dx)
-            dy0, dy1 = max(0, dy), min(h_v, h_v + dy)
-            dx0, dx1 = max(0, dx), min(w_v, w_v + dx)
-            sub = luma[y0:y1, x0:x1]
-            nbr_sum[dy0:dy1, dx0:dx1] += sub
-            nbr_cnt[dy0:dy1, dx0:dx1] += 1
-            nbr_min[dy0:dy1, dx0:dx1] = np.minimum(nbr_min[dy0:dy1, dx0:dx1], sub)
-            nbr_max[dy0:dy1, dx0:dx1] = np.maximum(nbr_max[dy0:dy1, dx0:dx1], sub)
-    nbr_mean = (nbr_sum + (nbr_cnt >> 1)) // np.maximum(nbr_cnt, 1)
-    replace = (nbr_cnt > 0) & ((nbr_max - nbr_min) <= 18) & (np.abs(luma - nbr_mean) > 18)
-    clean = np.where(replace, nbr_mean, luma)
-
-    clean_p = clean[: gh * 16, : gw * 16].reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
-    sorted_p = np.sort(clean_p.reshape(gh, gw, 256), axis=-1)
-    p10 = sorted_p[..., 25]
-    p90 = sorted_p[..., 230]
-    ink = (p90 - p10) > 16
-
-    sum2 = clean_p[:, :, :-1, :-1] + clean_p[:, :, :-1, 1:] + clean_p[:, :, 1:, :-1] + clean_p[:, :, 1:, 1:]
-    ink |= _has_box2_step(sum2, 18 * 4)
-
-    rg = (rgb[: gh * 16, : gw * 16, 0] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
-    bg = (rgb[: gh * 16, : gw * 16, 2] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
-    rg2 = rg[:, :, :-1, :-1] + rg[:, :, :-1, 1:] + rg[:, :, 1:, :-1] + rg[:, :, 1:, 1:]
-    bg2 = bg[:, :, :-1, :-1] + bg[:, :, :-1, 1:] + bg[:, :, 1:, :-1] + bg[:, :, 1:, 1:]
-    ink |= _has_box2_step(rg2, 96) | _has_box2_step(bg2, 96)
-
-    keep = v3.dilate_mask_2d(ink, 1)
-    keep[::4, ::4] = True
-    kept = int(keep.sum())
-    if kept == 0 or kept == gh * gw:
-        return None
-    return keep.reshape(-1)
-
-
-def pack_sparse_view_v52(config, batch: dict, extra_ids: list[int], prune_mode: str | None) -> dict:
-    """Variant of `v3.pack_sparse_view` adding `prune_mode == 'scansafe'`."""
-    if prune_mode != "scansafe":
-        return v3.pack_sparse_view(config, batch, extra_ids, prune_mode)
-
-    prompt_tokens = batch["tokens"]
-    pos_t = batch["pos_t"]
-    pos_hw = batch["pos_hw"]
-    pv = batch["pixel_values"]
-    pm = batch["pixel_mask"]
-    valid_patches = v3.extract_valid_patches(config, pv, pm)
-
-    km = compute_keep_patch_mask_scansafe_from_pv(pv, pm)
-    if km is not None:
-        km_t = torch.from_numpy(km)
-        if km_t.numel() != valid_patches.shape[0]:
-            raise ValueError(f"keep_mask length ({km_t.numel()}) != valid_patches count ({valid_patches.shape[0]})")
-        valid_patches = valid_patches[km_t].contiguous()
-        tok_1d = prompt_tokens[0]
-        is_img = tok_1d == config.img_id
-        if int(is_img.sum().item()) != km_t.numel():
-            raise ValueError(f"prompt img_id count ({int(is_img.sum().item())}) != keep_mask length ({km_t.numel()})")
-        keep_tok = torch.ones_like(is_img)
-        img_idx = torch.nonzero(is_img, as_tuple=False).squeeze(-1)
-        keep_tok[img_idx] = km_t
-        prompt_tokens = prompt_tokens[:, keep_tok].contiguous()
-        pos_t = pos_t[:, keep_tok].contiguous()
-        pos_hw = pos_hw[:, keep_tok].contiguous()
-
-    prompt_len = prompt_tokens.shape[1]
-    extra_len = len(extra_ids)
-    extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-    tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-    last_t = int(pos_t[0, -1])
-    pos_t_all = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
-    pos_hw_all = torch.cat(
-        [pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1
-    )
-    return {
-        "tokens": tokens_all,
-        "pos_t": pos_t_all,
-        "pos_hw": pos_hw_all,
-        "valid_patches": valid_patches,
-        "prompt_len": prompt_len,
-    }
-
-
 def maybe_augment_scan_and_camera(img: Image.Image, prob: float) -> Image.Image:
     """Synthetic gray/tinted/speckled scan augmentation (white scaled by `uniform(0.62, 0.92)` + grain)
     mixed with mild camera/JPEG perturbation at overall probability `prob`.
@@ -301,7 +177,7 @@ class AdaptiveMultiViewV52Dataset(Dataset):
                     min_dimension=16,
                     max_dimension=max(dim, max(img_s.size)),
                 )
-                s_view = pack_sparse_view_v52(self.config, s_batch, extra_ids, prune_mode=prune_mode)
+                s_view = v3.pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
             except Exception:
                 return None
 

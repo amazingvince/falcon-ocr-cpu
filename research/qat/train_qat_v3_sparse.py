@@ -105,6 +105,83 @@ def compute_keep_patch_mask_from_pv(pv: torch.Tensor, pm: torch.Tensor, mode: st
     return keep.reshape(-1)
 
 
+def _has_box2_step(grid: np.ndarray, limit: int) -> np.ndarray:
+    """Vectorized check over `(gh, gw, 15, 15)` for `dx/dy in {1, 2}` > `limit`."""
+    bad = np.zeros(grid.shape[:2], dtype=bool)
+    bad |= (np.abs(grid[:, :, :, 1:] - grid[:, :, :, :-1]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, 1:, :] - grid[:, :, :-1, :]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, :, 2:] - grid[:, :, :, :-2]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, 2:, :] - grid[:, :, :-2, :]) > limit).any(axis=(2, 3))
+    return bad
+
+
+def compute_keep_patch_mask_scansafe_from_pv(pv: torch.Tensor, pm: torch.Tensor) -> np.ndarray | None:
+    """Bit-exact Python match to Rust `src/preprocess/mod.rs::BlankPatchPrune::ScanSafe`."""
+    pm_2d = pm[0, 0].bool().numpy()
+    ys = np.flatnonzero(pm_2d.any(axis=1))
+    xs = np.flatnonzero(pm_2d.any(axis=0))
+    if ys.size == 0 or xs.size == 0:
+        return None
+    h_v = int(ys[-1] + 1)
+    w_v = int(xs[-1] + 1)
+    gh, gw = h_v // 16, w_v // 16
+    if gh == 0 or gw == 0:
+        return None
+
+    rgb = np.rint((pv[0, 0, :h_v, :w_v].float().numpy() * 0.5 + 0.5) * 255.0).clip(0.0, 255.0).astype(np.int32)
+    luma = ((rgb[..., 0] * 19595 + rgb[..., 1] * 38470 + rgb[..., 2] * 7471 + 0x8000) >> 16).astype(np.int32)
+
+    hist = np.bincount(luma.ravel(), minlength=256)
+    rank_50 = (h_v * w_v) // 2
+    p50 = int(np.flatnonzero(np.cumsum(hist) > rank_50)[0])
+    if p50 < 85:
+        return None
+
+    # 3x3 impulse despeckle matching `is_scan_safe_ink_patch`
+    nbr_sum = np.zeros((h_v, w_v), dtype=np.int32)
+    nbr_cnt = np.zeros((h_v, w_v), dtype=np.int32)
+    nbr_min = np.full((h_v, w_v), 255, dtype=np.int32)
+    nbr_max = np.zeros((h_v, w_v), dtype=np.int32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            y0, y1 = max(0, -dy), min(h_v, h_v - dy)
+            x0, x1 = max(0, -dx), min(w_v, w_v - dx)
+            dy0, dy1 = max(0, dy), min(h_v, h_v + dy)
+            dx0, dx1 = max(0, dx), min(w_v, w_v + dx)
+            sub = luma[y0:y1, x0:x1]
+            nbr_sum[dy0:dy1, dx0:dx1] += sub
+            nbr_cnt[dy0:dy1, dx0:dx1] += 1
+            nbr_min[dy0:dy1, dx0:dx1] = np.minimum(nbr_min[dy0:dy1, dx0:dx1], sub)
+            nbr_max[dy0:dy1, dx0:dx1] = np.maximum(nbr_max[dy0:dy1, dx0:dx1], sub)
+    nbr_mean = (nbr_sum + (nbr_cnt >> 1)) // np.maximum(nbr_cnt, 1)
+    replace = (nbr_cnt > 0) & ((nbr_max - nbr_min) <= 18) & (np.abs(luma - nbr_mean) > 18)
+    clean = np.where(replace, nbr_mean, luma)
+
+    clean_p = clean[: gh * 16, : gw * 16].reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    sorted_p = np.sort(clean_p.reshape(gh, gw, 256), axis=-1)
+    p10 = sorted_p[..., 25]
+    p90 = sorted_p[..., 230]
+    ink = (p90 - p10) > 16
+
+    sum2 = clean_p[:, :, :-1, :-1] + clean_p[:, :, :-1, 1:] + clean_p[:, :, 1:, :-1] + clean_p[:, :, 1:, 1:]
+    ink |= _has_box2_step(sum2, 18 * 4)
+
+    rg = (rgb[: gh * 16, : gw * 16, 0] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    bg = (rgb[: gh * 16, : gw * 16, 2] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    rg2 = rg[:, :, :-1, :-1] + rg[:, :, :-1, 1:] + rg[:, :, 1:, :-1] + rg[:, :, 1:, 1:]
+    bg2 = bg[:, :, :-1, :-1] + bg[:, :, :-1, 1:] + bg[:, :, 1:, :-1] + bg[:, :, 1:, 1:]
+    ink |= _has_box2_step(rg2, 96) | _has_box2_step(bg2, 96)
+
+    keep = dilate_mask_2d(ink, 1)
+    keep[::4, ::4] = True
+    kept = int(keep.sum())
+    if kept == 0 or kept == gh * gw:
+        return None
+    return keep.reshape(-1)
+
+
 def extract_valid_patches(config, pv: torch.Tensor, pm: torch.Tensor) -> torch.Tensor:
     c = config
     patches = E.rearrange(
@@ -129,7 +206,11 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
     valid_patches = extract_valid_patches(config, pv, pm)
 
     if prune_mode is not None:
-        km = compute_keep_patch_mask_from_pv(pv, pm, prune_mode)
+        km = (
+            compute_keep_patch_mask_scansafe_from_pv(pv, pm)
+            if prune_mode == "scansafe"
+            else compute_keep_patch_mask_from_pv(pv, pm, prune_mode)
+        )
         if km is not None:
             km_t = torch.from_numpy(km)
             if km_t.numel() != valid_patches.shape[0]:

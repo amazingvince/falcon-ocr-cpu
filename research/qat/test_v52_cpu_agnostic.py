@@ -168,7 +168,6 @@ class TestV52CpuAgnostic(unittest.TestCase):
             with (
                 patch(f"{__name__}.resize_image_if_necessary", side_effect=lambda image, *_: image, create=True),
                 patch.object(v52.v3, "pack_sparse_view"),
-                patch.object(v52, "pack_sparse_view_v52"),
             ):
                 self.assertIsNotNone(view[0])
         np.testing.assert_array_equal(images[0], arr)
