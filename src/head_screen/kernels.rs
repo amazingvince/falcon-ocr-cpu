@@ -1,72 +1,8 @@
 //! Quantization and SIMD block-screening kernels for [`super::ScreenedHead`].
 
 use super::{ETA, GROUP, MAX_ROWS};
+use crate::kernels::VectorIsa;
 use anyhow::{Result, ensure};
-
-/// Vector backend resolved once per [`super::ScreenedHead`] call from `Simd`.
-#[derive(Clone, Copy)]
-pub(super) enum ScreenIsa {
-    /// 16-lane AVX-512F + AVX2/FMA implementation (`1..=12` ZMM accumulators).
-    #[cfg(target_arch = "x86_64")]
-    Avx512,
-    /// 8-lane AVX2/FMA implementation.
-    #[cfg(target_arch = "x86_64")]
-    Avx2,
-    /// AArch64 NEON implementation.
-    #[cfg(target_arch = "aarch64")]
-    Neon,
-    /// Portable scalar `f32::mul_add` reference implementation.
-    Portable,
-}
-
-impl ScreenIsa {
-    /// Whether screening with this backend beats evaluating the full FP32 head.
-    ///
-    /// Only the vector backends do. The portable screen is exact too, but each
-    /// of its `vocab * dim` products is an `f32::mul_add`, which without a
-    /// compile-time FMA target is a libm call (and software arithmetic on a
-    /// CPU without FMA), while the full head's scalar reference dot is a plain
-    /// multiply and add. Measured on an FMA host for a 65536 x 768 head on one
-    /// thread: 180 ms per token for the portable screen against 66 ms for the
-    /// scalar FP32 head. [`super::ScreenedHead::select`] and
-    /// [`super::ScreenedHead::select_rows`] therefore report `Fallback` for it,
-    /// as they did before the screen had a portable backend.
-    pub(super) fn beats_full_head(self) -> bool {
-        !matches!(self, Self::Portable)
-    }
-
-    /// Resolve `simd` against detected host vector features.
-    pub(super) fn for_simd(simd: crate::kernels::Simd) -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            /// Cached `(avx512f, avx2_and_fma)` host feature flags.
-            static FEATURES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-            let (avx512, avx2) = *FEATURES.get_or_init(|| {
-                (
-                    std::is_x86_feature_detected!("avx512f"),
-                    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma"),
-                )
-            });
-            match simd {
-                crate::kernels::Simd::Auto if avx512 && avx2 => Self::Avx512,
-                crate::kernels::Simd::Auto | crate::kernels::Simd::Avx2 if avx2 => Self::Avx2,
-                _ => Self::Portable,
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            match simd {
-                crate::kernels::Simd::Auto | crate::kernels::Simd::Neon => Self::Neon,
-                _ => Self::Portable,
-            }
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = simd;
-            Self::Portable
-        }
-    }
-}
 
 /// Quantize one [`GROUP`]-element weight slice and verify the bound premise.
 /// Returns the group's maximum absolute weight.
@@ -562,9 +498,9 @@ unsafe fn screen_block_rows_avx2(
     unsafe { screen_block_rows::<crate::simd::Avx2, 4>(inputs, norms, codes, scales, kappa, upper) }
 }
 
-/// Dispatch multi-row block screening to the selected [`ScreenIsa`].
+/// Dispatch multi-row block screening to the selected [`VectorIsa`] or the portable oracle.
 pub(super) fn screen_block_rows_dispatch(
-    isa: ScreenIsa,
+    isa: Option<VectorIsa>,
     inputs: &[&[f32]],
     norms: &[&[f32]],
     codes: &[i8],
@@ -572,19 +508,20 @@ pub(super) fn screen_block_rows_dispatch(
     kappa: f32,
     upper: &mut [&mut [f32]],
 ) -> [f32; MAX_ROWS] {
-    // SAFETY: `ScreenIsa::for_simd` already verified CPU feature availability
+    // SAFETY: `VectorIsa::for_simd` already verified CPU feature availability
     // for `isa`, and `select_rows` validated all slice shapes for `1..=MAX_ROWS`.
     unsafe {
         match isa {
             #[cfg(target_arch = "x86_64")]
-            ScreenIsa::Avx512 => screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper),
+            Some(VectorIsa::Avx512) => screen_block_rows_avx512(inputs, norms, codes, scales, kappa, upper),
             #[cfg(target_arch = "x86_64")]
-            ScreenIsa::Avx2 => screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper),
+            Some(VectorIsa::Avx2) => screen_block_rows_avx2(inputs, norms, codes, scales, kappa, upper),
             #[cfg(target_arch = "aarch64")]
-            ScreenIsa::Neon => screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper),
-            ScreenIsa::Portable => {
-                screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper)
+            Some(VectorIsa::Neon) => {
+                screen_block_rows::<crate::simd::Neon, 4>(inputs, norms, codes, scales, kappa, upper)
             }
+            Some(_) => unreachable!("unsupported vector backend"),
+            None => screen_block_rows::<crate::simd::Portable, 4>(inputs, norms, codes, scales, kappa, upper),
         }
     }
 }

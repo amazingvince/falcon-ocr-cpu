@@ -453,7 +453,7 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
                 crate::head_screen::Screened::Fallback { verified } => [-1.0, verified as f32],
             };
             outputs.push(chosen.to_vec());
-            if let Some(isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+            if let Some(isa) = VectorIsa::for_simd(Simd::Auto) {
                 let mut panels = Vec::new();
                 let row = |r: usize, dst: &mut [f32]| dst.copy_from_slice(&weights[r * dim..(r + 1) * dim]);
                 panel_gemm::pack_panels(out, dim, row, &mut panels);
@@ -686,7 +686,7 @@ fn fp32_static_softmax_is_near_exact_default_and_never_exact() {
                     let case = format!("{simd:?} {bits:?} misfit {misfit} {bf16:?}");
                     assert_eq!(online.attention.fp32_softmax(), PrefillSoftmax::Online, "{case}");
                     assert_eq!(fixed.projection, online.projection, "{case}");
-                    let quantized = bits.is_some() && panel_gemm::Isa::for_simd(simd).is_some();
+                    let quantized = bits.is_some() && VectorIsa::for_simd(simd).is_some();
                     let expected = match online.attention {
                         PrefillAttention::Avx2 if quantized => PrefillAttention::Avx2Static,
                         PrefillAttention::Avx512Wide if quantized => PrefillAttention::Avx512WideStatic,
@@ -773,7 +773,7 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                     #[cfg(target_arch = "x86_64")]
                     if projections == PrefillProjections::I16
                         && matches!(bits, Some(4 | 8))
-                        && panel_gemm::Isa::for_simd(simd).is_some()
+                        && VectorIsa::for_simd(simd).is_some()
                     {
                         let vnni = simd == Simd::Auto && kernel_isa().avx512vnni;
                         let expected = if vnni {

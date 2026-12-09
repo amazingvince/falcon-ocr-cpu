@@ -87,6 +87,51 @@ fn kernel_isa() -> KernelIsa {
     })
 }
 
+/// Native vector backends for FP32 panels and vocabulary screening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VectorIsa {
+    /// 16-lane AVX-512F vectors (`avx512f`, `avx2`, `fma`).
+    Avx512,
+    /// 8-lane AVX2/FMA vectors (`avx2`, `fma`).
+    Avx2,
+    /// 8-lane NEON vectors (`aarch64`).
+    Neon,
+}
+
+impl VectorIsa {
+    /// Whether this CPU runs `self` natively (detected once per process).
+    pub(crate) fn available(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let isa = kernel_isa();
+            match self {
+                Self::Avx512 => isa.avx512f && isa.avx2,
+                Self::Avx2 => isa.avx2,
+                Self::Neon => false,
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            matches!(self, Self::Neon)
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    /// Resolve the native vector ISA for `simd` (`None` for `Scalar` or unsupported hosts).
+    pub(crate) fn for_simd(simd: Simd) -> Option<Self> {
+        match simd {
+            Simd::Auto if Self::Avx512.available() => Some(Self::Avx512),
+            Simd::Auto | Simd::Avx2 if Self::Avx2.available() => Some(Self::Avx2),
+            Simd::Auto | Simd::Neon if Self::Neon.available() => Some(Self::Neon),
+            _ => None,
+        }
+    }
+}
+
 /// Whether this CPU runs the BF16 prefill attention (AVX2/FMA, AVX-512F and
 /// AVX512-BF16).
 #[inline]
@@ -265,7 +310,7 @@ pub fn prefill_plan(
 ) -> PrefillPlan {
     use crate::config::{PrefillBf16, PrefillProjections, PrefillSoftmax};
     let (prefill_bf16, softmax) = (tuning.prefill_bf16, tuning.prefill_softmax);
-    let panel = body_bits.is_some() && panel_gemm::Isa::for_simd(simd).is_some();
+    let panel = body_bits.is_some() && VectorIsa::for_simd(simd).is_some();
     // The near-exact-softmax-gate-v1 budget qualified the static softmax
     // for 16-bit bodies (near-exact mode); fast mode's FP32 fallback was not
     // gated and keeps the online one, and exact mode's FP32 body keeps the

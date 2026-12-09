@@ -15,6 +15,7 @@
 //! order of the `gemm` crate, so results differ from it at rounding level.
 //! The row-block scheduler is `driver::tiled_gemm`, shared with the INT16
 //! kernels.
+use crate::kernels::VectorIsa;
 use rayon::prelude::*;
 
 use super::driver::{self, MR, PanelKernel};
@@ -30,51 +31,6 @@ pub(crate) enum Epilogue<'a> {
     Glu(&'a mut [f32]),
     /// `out[m][n] += C[m][n]` (a residual add fused into the product).
     Add(&'a mut [f32]),
-}
-
-/// The floating-point panel micro-kernel ISA. All variants agree bit for bit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Isa {
-    /// 16-lane AVX-512F 6x16 tile (`avx512f`, `avx2`, `fma`).
-    Avx512,
-    /// 8-lane AVX2/FMA 6x16 tile (`avx2`, `fma`).
-    Avx2,
-    /// 8-lane NEON 6x16 tile (`aarch64`).
-    Neon,
-}
-
-impl Isa {
-    /// Whether this CPU runs `self` natively (detected once per process).
-    pub(crate) fn available(self) -> bool {
-        #[cfg(target_arch = "x86_64")]
-        {
-            let isa = crate::kernels::kernel_isa();
-            match self {
-                Self::Avx512 => isa.avx512f && isa.avx2,
-                Self::Avx2 => isa.avx2,
-                Self::Neon => false,
-            }
-        }
-        #[cfg(target_arch = "aarch64")]
-        {
-            matches!(self, Self::Neon)
-        }
-        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-        {
-            let _ = self;
-            false
-        }
-    }
-
-    /// Resolve the FP32 panel ISA for `simd` (`None` for `Scalar` or unsupported hosts).
-    pub(crate) fn for_simd(simd: crate::kernels::Simd) -> Option<Self> {
-        match simd {
-            crate::kernels::Simd::Auto if Self::Avx512.available() => Some(Self::Avx512),
-            crate::kernels::Simd::Auto | crate::kernels::Simd::Avx2 if Self::Avx2.available() => Some(Self::Avx2),
-            crate::kernels::Simd::Auto | crate::kernels::Simd::Neon if Self::Neon.available() => Some(Self::Neon),
-            _ => None,
-        }
-    }
 }
 
 /// Dequantize an `n x k` matrix into panels: `row(r, dst)` writes output
@@ -105,10 +61,10 @@ pub(crate) fn pack_panels(n: usize, k: usize, row: impl Fn(usize, &mut [f32]) + 
 }
 
 /// FP32 weight panels from [`pack_panels`] (`[n / 16][k][16]`) paired with
-/// the once-resolved tile [`Isa`].
+/// the once-resolved tile [`VectorIsa`].
 struct F32Panels<'a> {
     panels: &'a [f32],
-    isa: Isa,
+    isa: VectorIsa,
 }
 
 impl PanelKernel<NR> for F32Panels<'_> {
@@ -155,7 +111,7 @@ impl PanelKernel<NR> for F32Panels<'_> {
 /// packing: the same product `rms_norm_row` stores).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gemm(
-    isa: Isa,
+    isa: VectorIsa,
     a: &[f32],
     m: usize,
     k: usize,
@@ -171,14 +127,14 @@ pub(crate) fn gemm(
 
 /// One 6x16 tile over the whole reduction on `isa` (no per-tile CPUID).
 #[inline(always)]
-unsafe fn kernel(isa: Isa, k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
+unsafe fn kernel(isa: VectorIsa, k: usize, a: &[f32], b: &[f32], tile: &mut [[f32; NR]; MR]) {
     match isa {
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx512 => unsafe { kernel_avx512(k, a.as_ptr(), b.as_ptr(), tile) },
+        VectorIsa::Avx512 => unsafe { kernel_avx512(k, a.as_ptr(), b.as_ptr(), tile) },
         #[cfg(target_arch = "x86_64")]
-        Isa::Avx2 => unsafe { kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile) },
+        VectorIsa::Avx2 => unsafe { kernel_avx2(k, a.as_ptr(), b.as_ptr(), tile) },
         #[cfg(target_arch = "aarch64")]
-        Isa::Neon => unsafe { kernel_generic::<crate::simd::Neon>(k, a.as_ptr(), b.as_ptr(), tile) },
+        VectorIsa::Neon => unsafe { kernel_generic::<crate::simd::Neon>(k, a.as_ptr(), b.as_ptr(), tile) },
         _ => {
             let _ = (k, a, b, tile);
             unreachable!("panel GEMM ISA {isa:?} checked by caller")
@@ -328,7 +284,7 @@ mod tests {
 
     #[test]
     fn matches_f64_reference_and_glu_is_gated_store() {
-        let Some(isa) = Isa::for_simd(Simd::Auto) else {
+        let Some(isa) = VectorIsa::for_simd(Simd::Auto) else {
             return;
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(7).build().unwrap();
@@ -381,9 +337,20 @@ mod tests {
             let mut again = vec![f32::NAN; m * n];
             single.install(|| gemm(isa, &a, m, k, &panels, n, None, Epilogue::Store(&mut again)));
             assert!(out.iter().zip(&again).all(|(x, y)| x.to_bits() == y.to_bits()));
-            if Isa::Avx2.available() && isa != Isa::Avx2 {
+            if VectorIsa::Avx2.available() && isa != VectorIsa::Avx2 {
                 let mut avx2_out = vec![f32::NAN; m * n];
-                pool.install(|| gemm(Isa::Avx2, &a, m, k, &panels, n, None, Epilogue::Store(&mut avx2_out)));
+                pool.install(|| {
+                    gemm(
+                        VectorIsa::Avx2,
+                        &a,
+                        m,
+                        k,
+                        &panels,
+                        n,
+                        None,
+                        Epilogue::Store(&mut avx2_out),
+                    )
+                });
                 assert!(out.iter().zip(&avx2_out).all(|(x, y)| x.to_bits() == y.to_bits()));
             }
         }
@@ -393,7 +360,7 @@ mod tests {
     /// instantiation and, on x86, the original handwritten AVX2 intrinsics.
     #[test]
     fn generic_kernel_is_bitwise_the_portable_and_handwritten_kernels() {
-        if Isa::for_simd(Simd::Auto).is_none() {
+        if VectorIsa::for_simd(Simd::Auto).is_none() {
             return;
         }
         for k in [7, 64, 768, 2304] {
@@ -404,7 +371,7 @@ mod tests {
                 kernel_generic::<crate::simd::Portable>(k, a.as_ptr(), b.as_ptr(), &mut portable);
             }
             let bits = |tile: &[[f32; NR]; MR]| tile.map(|row| row.map(f32::to_bits));
-            for isa in [Isa::Avx512, Isa::Avx2, Isa::Neon] {
+            for isa in [VectorIsa::Avx512, VectorIsa::Avx2, VectorIsa::Neon] {
                 if !isa.available() {
                     continue;
                 }
@@ -425,7 +392,7 @@ mod tests {
     #[test]
     #[ignore = "timing probe; run in release with --nocapture"]
     fn prefill_throughput_probe() {
-        let Some(isa) = Isa::for_simd(Simd::Auto) else {
+        let Some(isa) = VectorIsa::for_simd(Simd::Auto) else {
             return;
         };
         let m = 6544;

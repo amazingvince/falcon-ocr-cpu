@@ -239,7 +239,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
         let mut got = vec![f32::NAN; m * n];
         gemm::<NR>(isa, &a, m, k, &panels, n, Some(&row_scale), Epilogue::Store(&mut got));
         let mut fp32 = vec![f32::NAN; m * n];
-        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+        if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             panel_gemm::pack_panels(
                 n,
@@ -285,7 +285,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
                 let v = got[r * n + c] as f64;
                 assert!((v - exact).abs() <= bound, "({r},{c}) {v} vs {exact}, bound {bound}");
                 worst = worst.max((v - exact).abs() / bound);
-                if panel_gemm::Isa::for_simd(Simd::Auto).is_some() {
+                if crate::kernels::VectorIsa::for_simd(Simd::Auto).is_some() {
                     let f = fp32[r * n + c] as f64;
                     let fp32_bound = k as f64 * f32::EPSILON as f64 * mag;
                     assert!((v - f).abs() <= bound + fp32_bound, "({r},{c}) {v} vs FP32 panels {f}");
@@ -709,7 +709,7 @@ fn i16_prefill_throughput_probe() {
                 *d = codes[r * k + i] as f32 * scales[r * groups + i / GROUP];
             }
         };
-        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+        if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             let t = timed(reps, || panel_gemm::pack_panels(n, k, dequantize, &mut dense));
             println!("{name} f32 pack: {:.2} ms", t.0 * 1e3);
@@ -756,7 +756,7 @@ fn i16_prefill_throughput_probe() {
             macs / s / (mhz * 1e6),
         );
     };
-    if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+    if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
         let mut dense = Vec::new();
         panel_gemm::pack_panels(
             n,

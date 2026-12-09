@@ -60,7 +60,7 @@ fn layer(c: &ModelConfig, bits: u32) -> Layer {
 
 #[test]
 fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
-    if kernels::panel_gemm::Isa::for_simd(Simd::Auto).is_none() {
+    if kernels::VectorIsa::for_simd(Simd::Auto).is_none() {
         return;
     }
     let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();

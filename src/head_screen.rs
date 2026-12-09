@@ -30,7 +30,8 @@ mod kernels;
 #[cfg(test)]
 mod tests;
 
-use kernels::{ScreenIsa, quantize_row, quantize_row_bf16, screen_block_rows_dispatch};
+use crate::kernels::VectorIsa;
+use kernels::{quantize_row, quantize_row_bf16, screen_block_rows_dispatch};
 
 /// Input channels per quantization group.
 pub(crate) const GROUP: usize = 64;
@@ -277,7 +278,7 @@ impl ScreenedHead {
     /// reference kernel used for full-head logits (`kernels::dot_kernel`).
     /// Without a vector backend for `simd` (no AVX2/FMA or NEON, or
     /// `Simd::Scalar`) this returns `Fallback` without screening: the full
-    /// FP32 head is the faster exact path there ([`ScreenIsa::beats_full_head`]).
+    /// FP32 head is the faster exact path there.
     ///
     /// Can probe the exact top-two logit margin when `probe_margin` is set.
     pub(crate) fn select(
@@ -289,8 +290,8 @@ impl ScreenedHead {
         scratch: &mut HeadScratch,
         probe_margin: bool,
     ) -> Screened {
-        let isa = ScreenIsa::for_simd(simd);
-        if !isa.beats_full_head() {
+        let isa = VectorIsa::for_simd(simd);
+        if isa.is_none() {
             assert_eq!(x.len(), self.dim, "screened head input width");
             assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
             return Screened::Fallback { verified: 0 };
@@ -304,7 +305,7 @@ impl ScreenedHead {
         &self,
         x: &[f32],
         weights: HeadWeights<'_>,
-        isa: ScreenIsa,
+        isa: Option<VectorIsa>,
         dot: Dot,
         scratch: &mut HeadScratch,
         probe_margin: bool,
@@ -563,8 +564,8 @@ impl ScreenedHead {
         scratch: &mut [HeadScratch],
         out: &mut [Screened],
     ) {
-        let isa = ScreenIsa::for_simd(simd);
-        if !isa.beats_full_head() {
+        let isa = VectorIsa::for_simd(simd);
+        if isa.is_none() {
             assert!(rows <= MAX_ROWS && rows <= out.len());
             assert_eq!(xs.len(), rows * self.dim, "screened head input shape");
             assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
@@ -582,7 +583,7 @@ impl ScreenedHead {
         rows: usize,
         probe_mask: u16,
         weights: HeadWeights<'_>,
-        isa: ScreenIsa,
+        isa: Option<VectorIsa>,
         dot: Dot,
         scratch: &mut [HeadScratch],
         out: &mut [Screened],

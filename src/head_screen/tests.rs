@@ -95,7 +95,7 @@ fn screened_argmax_equals_full_argmax_including_ties() {
             match screened.select_isa(
                 &x,
                 HeadWeights::F32(&head),
-                ScreenIsa::for_simd(simd),
+                VectorIsa::for_simd(simd),
                 dot,
                 &mut scratch,
                 false,
@@ -138,7 +138,7 @@ fn select_rows_equals_select_per_row() {
             }
             let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
             let mut joint = [Screened::Fallback { verified: 0 }; MAX_ROWS];
-            let isa = ScreenIsa::for_simd(simd);
+            let isa = VectorIsa::for_simd(simd);
             screened.select_rows_isa(
                 &xs,
                 rows,
@@ -227,7 +227,7 @@ fn scalar_backend_falls_back_to_the_full_head() {
     let xs: Vec<f32> = (0..3 * dim).map(|_| rng.next() * 3.0).collect();
     for simd in backends() {
         let dot = dot_kernel(simd.resolved());
-        let vector = ScreenIsa::for_simd(simd).beats_full_head();
+        let vector = VectorIsa::for_simd(simd).is_some();
         assert_eq!(vector, simd != Simd::Scalar, "{simd:?}");
         let mut scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
         let single = screened.select(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0], false);
@@ -294,39 +294,18 @@ fn nonfinite_or_degenerate_inputs_fall_back() {
     let mut x = vec![0.5_f32; dim];
     x[7] = f32::NAN;
     assert!(matches!(
-        screened.select_isa(
-            &x,
-            HeadWeights::F32(&head),
-            ScreenIsa::Portable,
-            dot,
-            &mut scratch,
-            false
-        ),
+        screened.select_isa(&x, HeadWeights::F32(&head), None, dot, &mut scratch, false),
         Screened::Fallback { .. }
     ));
     // All-zero input ties every row; the candidate limit forces fallback.
     let zero = vec![0.0_f32; dim];
     assert!(matches!(
-        screened.select_isa(
-            &zero,
-            HeadWeights::F32(&head),
-            ScreenIsa::Portable,
-            dot,
-            &mut scratch,
-            false
-        ),
+        screened.select_isa(&zero, HeadWeights::F32(&head), None, dot, &mut scratch, false),
         Screened::Fallback { .. }
     ));
     let huge = vec![f32::MAX / 4.0; dim];
     assert!(matches!(
-        screened.select_isa(
-            &huge,
-            HeadWeights::F32(&head),
-            ScreenIsa::Portable,
-            dot,
-            &mut scratch,
-            false
-        ),
+        screened.select_isa(&huge, HeadWeights::F32(&head), None, dot, &mut scratch, false),
         Screened::Fallback { .. }
     ));
 }
@@ -349,7 +328,7 @@ fn subnormal_row_scale_rounds_up_preserving_argmax() {
         match screened.select_isa(
             &x,
             HeadWeights::F32(&head),
-            ScreenIsa::for_simd(simd),
+            VectorIsa::for_simd(simd),
             dot,
             &mut scratch,
             false,
@@ -393,7 +372,7 @@ fn bf16_screened_argmax_equals_full_bf16_argmax_including_ties() {
     let row_buf_cap = scratch.row_buf.capacity();
     for simd in backends() {
         let dot = dot_kernel(simd.resolved());
-        let isa = ScreenIsa::for_simd(simd);
+        let isa = VectorIsa::for_simd(simd);
         for trial in 0..40 {
             let mut x: Vec<f32> = (0..dim).map(|_| rng.next() * 3.0).collect();
             if trial % 3 == 0 {
@@ -485,7 +464,7 @@ fn select_rows_twelve_matches_full_argmax_all_backends() {
     }
     for simd in backends() {
         let dot = dot_kernel(simd.resolved());
-        let isa = ScreenIsa::for_simd(simd);
+        let isa = VectorIsa::for_simd(simd);
         let mut scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
         let mut out = [Screened::Fallback { verified: 0 }; MAX_ROWS];
         screened.select_rows_isa(
@@ -537,7 +516,7 @@ fn select_probed_returns_exact_margin_f32_and_bf16() {
     let probe_mask: u16 = 0b1010_0101_0011;
     for simd in backends() {
         let dot = dot_kernel(simd.resolved());
-        let isa = ScreenIsa::for_simd(simd);
+        let isa = VectorIsa::for_simd(simd);
         let mut single_scratch = HeadScratch::default();
         for r in 0..4 {
             let x = &xs[r * dim..(r + 1) * dim];
@@ -691,7 +670,7 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         let mut scratch = HeadScratch::default();
         scratch.reserve(&screened);
         assert!(screened.prepare(&x, &mut scratch));
-        let isa = ScreenIsa::for_simd(simd);
+        let isa = VectorIsa::for_simd(simd);
         let lower = screen_block_rows_dispatch(
             isa,
             &[&x],

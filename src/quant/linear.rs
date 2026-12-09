@@ -805,7 +805,7 @@ impl QuantLinear {
         }
         if rows > SMALL_M_MAX_ROWS
             && self.panel_shaped()
-            && let Some(isa) = crate::kernels::panel_gemm::Isa::for_simd(simd)
+            && let Some(isa) = crate::kernels::VectorIsa::for_simd(simd)
         {
             // Prefill: dequantize once into cache-resident panels (see
             // `kernels::panel_gemm`); rounding-level different from the path below.
@@ -866,7 +866,7 @@ impl QuantLinear {
         simd.validate().map_err(anyhow::Error::msg)?;
         if rows > SMALL_M_MAX_ROWS
             && self.panel_shaped()
-            && let Some(isa) = crate::kernels::panel_gemm::Isa::for_simd(simd)
+            && let Some(isa) = crate::kernels::VectorIsa::for_simd(simd)
         {
             // Prefill: the gate runs in the GEMM epilogue, so the interleaved
             // intermediate is never stored.
@@ -1020,12 +1020,14 @@ impl QuantLinear {
             }
         }
         let (fp32_isa, fill_simd) = match kernel {
-            crate::kernels::PrefillProjection::PanelAvx512 => (panel_gemm::Isa::Avx512, crate::kernels::Simd::Auto),
+            crate::kernels::PrefillProjection::PanelAvx512 => {
+                (crate::kernels::VectorIsa::Avx512, crate::kernels::Simd::Auto)
+            }
             crate::kernels::PrefillProjection::PanelAvx2 => {
                 #[cfg(target_arch = "aarch64")]
-                let (isa, s) = (panel_gemm::Isa::Neon, crate::kernels::Simd::Neon);
+                let (isa, s) = (crate::kernels::VectorIsa::Neon, crate::kernels::Simd::Neon);
                 #[cfg(not(target_arch = "aarch64"))]
-                let (isa, s) = (panel_gemm::Isa::Avx2, crate::kernels::Simd::Avx2);
+                let (isa, s) = (crate::kernels::VectorIsa::Avx2, crate::kernels::Simd::Avx2);
                 (isa, s)
             }
             other => panic!("unexpected FP32 panel kernel {other}"),
@@ -1051,7 +1053,7 @@ impl QuantLinear {
     /// Whether large-M products use `kernels::panel_gemm` here.
     #[cfg(test)]
     pub(crate) fn panel_gemm(&self, simd: crate::kernels::Simd) -> bool {
-        crate::kernels::panel_gemm::Isa::for_simd(simd).is_some() && self.panel_shaped()
+        crate::kernels::VectorIsa::for_simd(simd).is_some() && self.panel_shaped()
     }
     /// Whether the output dimension fills whole panels (`kernels::panel_gemm::NR`).
     pub(crate) fn panel_shaped(&self) -> bool {
