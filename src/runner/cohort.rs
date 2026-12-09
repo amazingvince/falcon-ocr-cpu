@@ -5,7 +5,7 @@
 //! single-page path. Also the page preparation that every multi-page run
 //! shares (`Runner::prepare_path`).
 use super::{
-    DecodeTeam, OcrResult, Runner, Timings, argmax, argmax_and_margin,
+    DecodeTeam, OcrResult, RoutedStop, Runner, Timings, argmax, argmax_and_margin,
     generate::{Generation, Page},
     prepare_first_for_options, require_uncropped, select_with_margin,
     stream::Emitter,
@@ -68,9 +68,10 @@ impl Runner {
             }
             let first = chunk_index * self.config.batch_size;
             let requests: Vec<usize> = (first..first + chunk.len()).collect();
-            let early_routed: Vec<bool> = routes
+            let early_routed: Vec<RoutedStop> = routes
                 .iter()
-                .map(|route| super::uses_early_routed_stop(options, super::has_capped_fallback(route.as_ref())))
+                .zip(&inputs)
+                .map(|(route, input)| RoutedStop::for_page(options, route.as_ref(), input.prepared.crop.is_some()))
                 .collect();
             let outputs = self
                 .pool
@@ -214,9 +215,10 @@ impl Runner {
             return Ok(ControlFlow::Continue(()));
         }
         let requests: Vec<usize> = pages.iter().map(|&(index, _)| index).collect();
-        let early_routed: Vec<bool> = pages
+        let early_routed: Vec<RoutedStop> = pages
             .iter()
-            .map(|(_, route)| super::uses_early_routed_stop(options, super::has_capped_fallback(route.as_ref())))
+            .zip(&inputs)
+            .map(|((_, route), input)| RoutedStop::for_page(options, route.as_ref(), input.prepared.crop.is_some()))
             .collect();
         let outputs = self
             .pool
@@ -257,14 +259,14 @@ impl Runner {
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
         let page_options = page.options(options);
-        let early_routed = super::uses_early_routed_stop(options, super::has_capped_fallback(page.route.as_ref()));
+        let early_routed = page.routed_stop(options);
         let BatchInput {
             prepared,
             tokens,
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let (mut result, margin64) = self.run_prepared_scoped_early(
+        let (mut result, margin64) = self.run_attempt(
             prepared,
             tokens,
             &page_options,
@@ -307,8 +309,8 @@ impl Runner {
         options: &GenerationOptions,
     ) -> Result<(PreparedImage, Option<Planned>)> {
         let (first, route, pre_crop) = if options.route {
-            let (first, route, capped, pre_crop) = self.plan_route(first_at, options)?;
-            (first, Some((route, capped)), pre_crop)
+            let (first, plan, pre_crop) = self.plan_route(first_at, options)?;
+            (first, Some(plan), pre_crop)
         } else {
             (first_at(options.max_dimension)?, None, None)
         };
@@ -357,7 +359,7 @@ impl Runner {
         &self,
         inputs: Vec<BatchInput>,
         options: &GenerationOptions,
-        early_routed: &[bool],
+        early_routed: &[RoutedStop],
         chunk_started: Instant,
         trace: &mut dyn Trace,
         requests: &[usize],
@@ -421,7 +423,7 @@ impl Runner {
                 .forward(&mut hidden, &pos_t, &pos_hw, &mut session, trace, &phase)?;
             let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
             let digit_cap = (!trace.enabled()).then(|| self.digit_probe_cap()).flatten();
-            let (token, first_margin) = if (early && self.repetition_stop) || digit_cap.is_some() {
+            let (token, first_margin) = if early != RoutedStop::Off || digit_cap.is_some() {
                 let (tok, m) = argmax_and_margin(logits)?;
                 (tok, Some(m))
             } else {
@@ -430,7 +432,7 @@ impl Runner {
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.;
             let first_token_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
             let mut generation = Generation::new(budget, self.repetition_stop);
-            generation.set_early_routed_stop(early && self.repetition_stop);
+            generation.set_early_routed_stop(early);
             generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
             generation.set_probe_digits_limit(digit_cap);
             let finished = generation.push_with_margin(token, first_margin, &stops);
@@ -587,6 +589,11 @@ pub(super) struct PreparedPage {
     pub(super) route: Option<Planned>,
 }
 impl PreparedPage {
+    /// Confidence and retry policy of this prepared input.
+    pub(super) fn routed_stop(&self, options: &GenerationOptions) -> RoutedStop {
+        RoutedStop::for_page(options, self.route.as_ref(), self.input.prepared.crop.is_some())
+    }
+
     /// `options` specialized to the resolution and pruning tier this page runs at.
     pub(super) fn options(&self, options: &GenerationOptions) -> GenerationOptions {
         self.route

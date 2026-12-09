@@ -28,8 +28,8 @@ use generate::{DecodeLoop, Generation, Page};
 pub use pipeline::{AdaptivePipeline, Pipeline};
 pub(crate) use routed::count_non_ws_chars;
 use routed::{
-    has_broken_structure, has_capped_fallback, has_premature_eos, needs_safety_net_rerun, prepare_first_for_options,
-    safety_net_rerun_options, uses_early_routed_stop,
+    RoutedStop, has_broken_structure, has_premature_eos, needs_safety_net_rerun, prepare_first_for_options,
+    safety_net_rerun_options,
 };
 pub use std::ops::ControlFlow;
 
@@ -626,7 +626,7 @@ impl Runner {
         start: Instant,
     ) -> Result<OcrResult> {
         Ok(self
-            .recognize_first_with_crop(first, None, decode_ms, options, false, trace, start)?
+            .recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
             .0)
     }
 
@@ -634,13 +634,13 @@ impl Runner {
     /// avoiding double-cropping when crop-first adaptive routing already cut
     /// the margins at `router::CAP`.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn recognize_first_with_crop(
+    fn recognize_first_with_crop(
         &self,
         first: RgbImage,
         pre_crop: Option<Crop>,
         decode_ms: f64,
         options: &GenerationOptions,
-        early_routed_stop: bool,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<(OcrResult, Option<f32>)> {
@@ -657,7 +657,7 @@ impl Runner {
         let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
         crate::model::report_memory(self.config.tuning.phases, "preprocess");
         let (mut result, margin64) =
-            self.run_prepared_scoped_early(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
+            self.run_attempt(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
         result.timings.image_decode_ms = decode_ms;
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
@@ -672,23 +672,23 @@ impl Runner {
         options: &GenerationOptions,
         prep_ms: f64,
         trace: &mut dyn Trace,
-        teacher_tokens: &[u32],
+        teacher: &[u32],
     ) -> Result<OcrResult> {
         Ok(self
-            .run_prepared_scoped_early(prepared, tokens, options, prep_ms, false, trace, teacher_tokens)?
+            .run_attempt(prepared, tokens, options, prep_ms, RoutedStop::Off, trace, teacher)?
             .0)
     }
 
     /// Prefill and decode `prepared` on `self.pool` with an explicit
     /// `early_routed_stop` loop-window choice.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_prepared_scoped_early(
+    fn run_attempt(
         &self,
         prepared: PreparedImage,
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
-        early_routed_stop: bool,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
     ) -> Result<(OcrResult, Option<f32>)> {
@@ -721,7 +721,7 @@ impl Runner {
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
-        early_routed_stop: bool,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
         decoder: Decoder,
@@ -783,9 +783,7 @@ impl Runner {
             session.reserve_screened_head(&self.model, decode_rows);
         }
         let probe_digits = self.probes_digits() && teacher_tokens.is_empty() && !trace.enabled();
-        let probe_first = ((early_routed_stop && self.repetition_stop) || probe_digits)
-            && teacher_tokens.is_empty()
-            && !trace.enabled();
+        let probe_first = early_routed_stop != RoutedStop::Off || probe_digits;
         let transformer_started = Instant::now();
         let next = self.model.forward_next(
             &mut hidden,
@@ -875,7 +873,7 @@ impl Runner {
             None
         };
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
-        generation.set_early_routed_stop(early_routed_stop && stop_loops);
+        generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);
         let mut team = DecodeTeam::new(self);
@@ -1062,8 +1060,8 @@ struct Prefilled {
     max_new_tokens: usize,
     /// True when `max_new_tokens` was clamped to fit `max_seq_len`.
     budget_clamped: bool,
-    /// Whether the 128-token early periodic repetition window is active.
-    pub(super) early_routed_stop: bool,
+    /// Confidence probing and early stops for the adaptive attempt.
+    early_routed_stop: RoutedStop,
     /// True when decoding uses the exact INT8 screened vocabulary head.
     screen: bool,
     /// Resolved kernel SIMD dispatch policy.

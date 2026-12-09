@@ -944,9 +944,8 @@ impl Runner {
     /// that ended at its first token releases its cache.
     pub(super) fn prefill_row(&self, page: PreparedPage, options: &GenerationOptions) -> Result<Started> {
         let page_options = page.options(options);
+        let early_routed = page.routed_stop(options);
         let PreparedPage { input, route } = page;
-        let early_routed =
-            super::super::uses_early_routed_stop(options, super::super::has_capped_fallback(route.as_ref()));
         let BatchInput {
             prepared,
             tokens,
@@ -979,7 +978,7 @@ impl Runner {
         let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
         // Use the faster 128-token routed loop stop and 64-token margin probe
         // under the adaptive policy when a dense 1536 fallback is ready.
-        generation.set_early_routed_stop(early_routed && self.repetition_stop);
+        generation.set_early_routed_stop(early_routed);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(self.digit_probe_cap());
         let finished = generation.push_with_margin(next_token, next_margin, &self.tokenizer.stop_ids());

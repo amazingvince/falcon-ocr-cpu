@@ -768,7 +768,7 @@ fn round_to_patch(value: u32) -> u32 {
 }
 
 /// Compute patch-aligned second-resize dimensions within `[MIN_PIXELS..=MAX_PIXELS]`.
-fn aligned_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
+pub(crate) fn aligned_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
     ensure!(
         width >= 16 && height >= 16,
         "image width and height must be at least one 16-pixel patch after resizing"

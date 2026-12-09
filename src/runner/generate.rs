@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::{DecodeTeam, FinishReason, OcrResult, Runner, Timings, select_with_margin};
+use super::{DecodeTeam, FinishReason, OcrResult, RoutedStop, Runner, Timings, select_with_margin};
 use crate::{
     kernels,
     model::{Next, Session},
@@ -30,7 +30,7 @@ pub(super) struct Generation {
     /// Stop on repetition loops (off for teacher-forced runs).
     stop_loops: bool,
     /// Use the shorter 128-token routed loop window when a 1536 dense fallback exists.
-    early_routed_stop: bool,
+    early_routed_stop: RoutedStop,
     /// Sum of probed `L_top1 - L_top2` margins over the first 64 tokens.
     margin64_sum: f32,
     /// Count of margin samples accumulated in `margin64_sum` (at most 64).
@@ -57,7 +57,7 @@ impl Generation {
             repetition: RepetitionStop::new(),
             reason: FinishReason::Length,
             stop_loops,
-            early_routed_stop: false,
+            early_routed_stop: RoutedStop::Off,
             margin64_sum: 0.0,
             margin64_count: 0,
             low_confidence_floor: 0.0,
@@ -70,8 +70,8 @@ impl Generation {
     }
     /// Enable the shorter routed loop stop window on routed/pruned attempts
     /// that carry a dense `1536` safety-net fallback.
-    pub(super) fn set_early_routed_stop(&mut self, enabled: bool) {
-        self.early_routed_stop = enabled;
+    pub(super) fn set_early_routed_stop(&mut self, mode: RoutedStop) {
+        self.early_routed_stop = mode;
     }
     /// Set the minimum mean `margin64` floor (`0.0` disables `LowConfidence` stops).
     pub(super) fn set_low_confidence_floor(&mut self, floor: f32) {
@@ -93,7 +93,7 @@ impl Generation {
     }
     /// Whether the next generated token still sits in the 64-token margin probe window.
     pub(super) fn probes_margin64(&self) -> bool {
-        self.early_routed_stop && self.tokens.len() < 64
+        self.early_routed_stop != RoutedStop::Off && self.tokens.len() < 64
     }
     /// Whether the next generated step requires a top-2 logit margin probe.
     pub(super) fn probes_margin(&self) -> bool {
@@ -148,12 +148,12 @@ impl Generation {
         if self.stop_loops
             && self
                 .repetition
-                .push_with_early_routed(&self.tokens, self.early_routed_stop)
+                .push_with_early_routed(&self.tokens, self.early_routed_stop == RoutedStop::Retry)
         {
             self.reason = FinishReason::Repetition;
             return true;
         }
-        if self.early_routed_stop
+        if self.early_routed_stop == RoutedStop::Retry
             && self.low_confidence_floor > 0.0
             && self.tokens.len() == 64
             && let Some(mean) = self.mean_margin64()
@@ -325,8 +325,8 @@ mod tests {
 
     #[test]
     fn low_confidence_stops_at_token_64_when_enabled() {
-        let mut generation = Generation::new(128, true);
-        generation.set_early_routed_stop(true);
+        let mut generation = Generation::new(128, false);
+        generation.set_early_routed_stop(RoutedStop::Retry);
         generation.set_low_confidence_floor(1.5);
         for i in 0..80_u32 {
             let done = generation.push_with_margin(1000 + i, Some(0.8), &[11]);
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn digit_probe_limit_short_circuits_after_saturation() {
         let mut generation = Generation::new(256, true);
-        generation.set_early_routed_stop(true);
+        generation.set_early_routed_stop(RoutedStop::Retry);
         generation.set_probe_digits_limit(Some(3));
         assert!(generation.probes_margin());
         for _ in 0..3 {

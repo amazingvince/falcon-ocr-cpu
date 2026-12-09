@@ -88,14 +88,19 @@ impl OcrTokenizer {
         })
     }
 
+    /// Count the image and text tokens without building the prompt.
+    pub(crate) fn prompt_len(&self, patch_count: usize) -> Result<usize> {
+        ensure!(patch_count > 0, "an OCR prompt requires at least one image patch");
+        patch_count
+            .checked_add(IMAGE_PREFIX.len() + 1)
+            .and_then(|v| v.checked_add(self.prompt_suffix.len()))
+            .context("OCR prompt length overflow")
+    }
+
     /// Build the prompt with one image token per patch. Rejects zero patches
     /// and lengths that overflow.
     pub fn prompt(&self, patch_count: usize) -> Result<Vec<u32>> {
-        ensure!(patch_count > 0, "an OCR prompt requires at least one image patch");
-        let capacity = patch_count
-            .checked_add(6)
-            .and_then(|v| v.checked_add(self.prompt_suffix.len()))
-            .context("OCR prompt length overflow")?;
+        let capacity = self.prompt_len(patch_count)?;
         let mut ids = Vec::with_capacity(capacity);
         ids.extend_from_slice(&IMAGE_PREFIX);
         ids.resize(IMAGE_PREFIX.len() + patch_count, IMAGE_ID);

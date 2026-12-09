@@ -4,12 +4,12 @@ use std::{path::Path, time::Instant};
 use anyhow::Result;
 use image::RgbImage;
 
-use super::{FinishReason, OcrResult, Runner};
+use super::{FinishReason, OcrResult, Runner, cohort::Planned};
 use crate::{
     config::GenerationOptions,
     preprocess::{
-        BlankPatchPrune, Crop, PreparedImage, decode_file, first_resize_rgb, margin_crop_adaptive,
-        prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive,
+        BlankPatchPrune, Crop, PATCH_SIZE, PreparedImage, aligned_dimensions, decode_file, first_resize_rgb,
+        margin_crop_adaptive, prepare_first_cropped_pruned, prepare_first_cropped_pruned_adaptive,
     },
     router::{self, Route, RoutePolicy, RoutedAttempt},
     tokenizer::OcrTokenizer,
@@ -115,18 +115,34 @@ fn paragraph_break_tokens(tokenizer: &OcrTokenizer, vocab_size: usize, stops: &[
     single_nl.map_or_else(Vec::new, |nl| vec![nl, nl])
 }
 
-/// Shared predicate enabling the 128-token early periodic repetition stop
-/// uniformly across single-page, pipelined, cohort, and batched execution.
-pub(super) fn uses_early_routed_stop(options: &GenerationOptions, has_capped_fallback: bool) -> bool {
-    options.route_policy == RoutePolicy::Adaptive && has_capped_fallback
+/// Margin sampling and early exits for the first adaptive attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoutedStop {
+    /// Ordinary decoding, including dense reruns.
+    Off,
+    /// Measure confidence without truncating the only usable attempt.
+    Probe,
+    /// A different dense input fits, so a short attempt can be replaced.
+    Retry,
 }
 
-/// Whether a routed page still has its dense `router::CAP` rerun ahead of it:
-/// the capped page is kept and the safety net has not run yet. A safety-net
-/// rerun keeps the capped page of a multi-column route for the gutter rescue,
-/// but nothing rereads it after an early stop, so it must not enable one.
-pub(super) fn has_capped_fallback<T>(route: Option<&(Route, Option<T>)>) -> bool {
-    route.is_some_and(|(route, capped)| capped.is_some() && route.safety_net.is_none())
+impl RoutedStop {
+    /// Only allow early exits when a different dense prompt can replace this attempt.
+    pub(super) fn for_page(options: &GenerationOptions, plan: Option<&Planned>, cropped: bool) -> Self {
+        let Some((route, capped)) = plan else { return Self::Off };
+        if options.route_policy != RoutePolicy::Adaptive || route.safety_net.is_some() {
+            return Self::Off;
+        }
+        let changed =
+            route.max_dimension < router::CAP || route.prune_patches.or(options.prune_patches).is_some() || cropped;
+        if changed && capped.is_some() {
+            Self::Retry
+        } else if changed || route.multicol_tile {
+            Self::Probe
+        } else {
+            Self::Off
+        }
+    }
 }
 
 /// Whether recognized output ends with an unclosed HTML or LaTeX table block
@@ -202,11 +218,7 @@ pub(super) fn needs_safety_net_rerun(
         return false;
     }
     if reason == FinishReason::LowConfidence {
-        // Only the early routed stop ends a page this way, 64 tokens in, and
-        // it runs only while the capped page is kept for this rerun
-        // (`has_capped_fallback`): always read the page in full. A dense
-        // multi-column route at `CAP` keeps its capped page without being
-        // routed down, pruned or cropped, and nothing else rereads it.
+        // Only the first adaptive attempt with a dense retry can stop here.
         return true;
     }
     if matches!(reason, FinishReason::Repetition | FinishReason::Length) {
@@ -262,9 +274,10 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
-        let (first, mut route, capped, pre_crop) = self.plan_route(first_at, options)?;
-        let page_options = options.at_route(&route);
-        let early_routed = uses_early_routed_stop(options, capped.is_some());
+        let (first, plan, pre_crop) = self.plan_route(first_at, options)?;
+        let page_options = options.at_route(&plan.0);
+        let early_routed = RoutedStop::for_page(options, Some(&plan), pre_crop.is_some());
+        let (mut route, capped) = plan;
         let (routed, margin64) =
             self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, early_routed, trace, start)?;
         route.margin64 = margin64;
@@ -281,7 +294,7 @@ impl Runner {
         &self,
         first_at: &dyn Fn(u32) -> Result<RgbImage>,
         options: &GenerationOptions,
-    ) -> Result<(RgbImage, Route, Option<RgbImage>, Option<Crop>)> {
+    ) -> Result<(RgbImage, Planned, Option<Crop>)> {
         let capped = first_at(router::CAP)?;
         let pre_crop = (options.route_policy == RoutePolicy::Adaptive)
             .then(|| options.crop_margins.and_then(|pad| margin_crop_adaptive(&capped, pad)))
@@ -305,6 +318,16 @@ impl Runner {
                 }
             }
         };
+        // Only arm early stops if the dense retry can honor the same
+        // output budget. Adaptive always retries the uncropped CAP image.
+        let fits = if options.route_policy == RoutePolicy::Adaptive {
+            let (w, h) = aligned_dimensions(capped.width(), capped.height())?;
+            let patches = (w as usize / PATCH_SIZE) * (h as usize / PATCH_SIZE);
+            let prompt = self.tokenizer.prompt_len(patches)?;
+            options.budget(prompt, self.model.config.max_seq_len).is_ok()
+        } else {
+            true
+        };
         if let Some(crop) = pre_crop {
             route.max_dimension = router::promote_tier_for_min_patch_side(route.max_dimension, crop.width, crop.height);
             // Crop margins at CAP first so white borders never consume the
@@ -315,9 +338,7 @@ impl Runner {
             } else {
                 cropped
             };
-            // Always keep `capped` when crop-first was applied so the safety
-            // net can retry the uncropped full-resolution page on a loop.
-            return Ok((resized, route, Some(capped), Some(crop)));
+            return Ok((resized, (route, fits.then_some(capped)), Some(crop)));
         }
         route.max_dimension =
             router::promote_tier_for_min_patch_side(route.max_dimension, capped.width(), capped.height());
@@ -326,10 +347,10 @@ impl Runner {
             || options.prune_patches.is_some()
             || (options.route_policy == RoutePolicy::Adaptive && route.multicol_tile);
         if route.max_dimension == router::CAP {
-            let fallback = keep_capped.then(|| capped.clone());
-            return Ok((capped, route, fallback, None));
+            let fallback = (fits && keep_capped).then(|| capped.clone());
+            return Ok((capped, (route, fallback), None));
         }
-        Ok((first_at(route.max_dimension)?, route, Some(capped), None))
+        Ok((first_at(route.max_dimension)?, (route, fits.then_some(capped)), None))
     }
 
     /// Rerun a routed or pruned page at the cap (dense) when it stopped by
