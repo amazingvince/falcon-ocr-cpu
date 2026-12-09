@@ -150,6 +150,13 @@ fn three_column_dense_page_splits_into_three_ordered_crops() {
     assert!(crops[1].x <= 518 && crops[1].x + crops[1].width >= 982);
     assert!(crops[2].x <= 1018 && crops[2].x + crops[2].width == 1500);
     assert!(crops[0].x < crops[1].x && crops[1].x < crops[2].x);
+
+    // A short heading crosses only the first gutter in the body.
+    draw_text_block(&mut img, 440, 744, 560, 756, 8);
+    let crops = plan_gutter_tiles(&img, 7.2, &cfg);
+    assert_eq!(crops.len(), 2);
+    assert!(crops[0].width >= 982);
+    assert!(crops[1].x <= 1018);
 }
 
 #[test]

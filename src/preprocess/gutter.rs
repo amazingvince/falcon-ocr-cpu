@@ -51,7 +51,7 @@ const V_ZONE_SCAN_TOP_PCT: u64 = 18;
 const V_ZONE_SCAN_BOT_PCT: u64 = 82;
 /// Minimum vertical extent (in pixels) required to emit a spanning header or footer zone.
 const MIN_SPAN_ZONE_HEIGHT: u32 = 32;
-/// Minimum gutter-blocking rows required inside a top/bottom zone to classify it as spanning ink.
+/// Minimum gutter-blocking rows that count as spanning ink.
 const MIN_SPAN_INK_ROWS: usize = 4;
 /// Minimum dark pixels inside the gutter probe on a row to treat that row as blocking the gutter.
 const MIN_GUTTER_ROW_INK_PX: usize = 2;
@@ -699,14 +699,9 @@ fn measure_horizontal_gap_up(
 
 /// Return `true` when at least [`MIN_GUTTER_ROW_INK_PX`] pixels inside the horizontal
 /// probe centered on any chosen column split `x` at row `y` are non-paper (`luma < paper_thresh`).
-fn row_blocks_any_gutter(
-    raw: &[u8],
-    width: u32,
-    y: u32,
-    splits: &[WhitespaceGap],
-    probe_half: u32,
-    paper_thresh: u8,
-) -> bool {
+fn row_blocks_any_gutter(raw: &[u8], width: u32, y: u32, splits: &[WhitespaceGap], paper_thresh: u8) -> bool {
+    let probe_half =
+        ((width / V_MIN_GUTTER_DIV).max(V_MIN_GUTTER_PX) / 2).clamp(GUTTER_PROBE_HALF_MIN, GUTTER_PROBE_HALF_MAX);
     let row_off = y as usize * width as usize * 3;
     splits.iter().any(|split| {
         let probe_l = split.center.saturating_sub(probe_half);
@@ -722,6 +717,13 @@ fn row_blocks_any_gutter(
     })
 }
 
+/// Ignore isolated specks when checking for text across a proposed cut.
+fn spanning_ink(raw: &[u8], width: u32, rows: std::ops::Range<u32>, splits: &[WhitespaceGap], paper: u8) -> bool {
+    rows.filter(|&y| row_blocks_any_gutter(raw, width, y, splits, paper))
+        .nth(MIN_SPAN_INK_ROWS - 1)
+        .is_some()
+}
+
 /// Scan upward from 18% height and downward from 82% height to find the vertical
 /// interval `[y_col_top..y_col_bot)` where the chosen column gutters stay open,
 /// plus whether significant spanning ink occupies the top/bottom zones.
@@ -732,14 +734,12 @@ fn find_column_vertical_bounds(
     splits: &[WhitespaceGap],
     paper_thresh: u8,
 ) -> (u32, u32, bool, bool) {
-    let probe_half =
-        ((width / V_MIN_GUTTER_DIV).max(V_MIN_GUTTER_PX) / 2).clamp(GUTTER_PROBE_HALF_MIN, GUTTER_PROBE_HALF_MAX);
     let scan_top = ((height as u64 * V_ZONE_SCAN_TOP_PCT) / 100).min((height - 1) as u64) as u32;
     let scan_bot = ((height as u64 * V_ZONE_SCAN_BOT_PCT) / 100).min(height as u64) as u32;
 
     let mut y_col_top = 0u32;
     for y in (0..=scan_top).rev() {
-        if row_blocks_any_gutter(raw, width, y, splits, probe_half, paper_thresh) {
+        if row_blocks_any_gutter(raw, width, y, splits, paper_thresh) {
             y_col_top = y + 1;
             break;
         }
@@ -747,25 +747,16 @@ fn find_column_vertical_bounds(
 
     let mut y_col_bot = height;
     for y in scan_bot..height {
-        if row_blocks_any_gutter(raw, width, y, splits, probe_half, paper_thresh) {
+        if row_blocks_any_gutter(raw, width, y, splits, paper_thresh) {
             y_col_bot = y;
             break;
         }
     }
 
-    let top_has_spanning_ink = y_col_top >= MIN_SPAN_ZONE_HEIGHT
-        && (0..y_col_top)
-            .filter(|&y| row_blocks_any_gutter(raw, width, y, splits, probe_half, paper_thresh))
-            .take(MIN_SPAN_INK_ROWS)
-            .count()
-            >= MIN_SPAN_INK_ROWS;
-
+    let top_has_spanning_ink =
+        y_col_top >= MIN_SPAN_ZONE_HEIGHT && spanning_ink(raw, width, 0..y_col_top, splits, paper_thresh);
     let bot_has_spanning_ink = height.saturating_sub(y_col_bot) >= MIN_SPAN_ZONE_HEIGHT
-        && (y_col_bot..height)
-            .filter(|&y| row_blocks_any_gutter(raw, width, y, splits, probe_half, paper_thresh))
-            .take(MIN_SPAN_INK_ROWS)
-            .count()
-            >= MIN_SPAN_INK_ROWS;
+        && spanning_ink(raw, width, y_col_bot..height, splits, paper_thresh);
 
     (y_col_top, y_col_bot, top_has_spanning_ink, bot_has_spanning_ink)
 }
@@ -856,6 +847,16 @@ fn build_three_zone_column_tiles(
         return Vec::new();
     }
 
+    // A heading can bridge an otherwise clean gutter anywhere in the body.
+    splits.retain(|split| {
+        !spanning_ink(
+            raw,
+            width,
+            y_body_start..y_body_end,
+            std::slice::from_ref(split),
+            paper_thresh,
+        )
+    });
     filter_vertical_splits_by_ink(
         raw,
         width,
