@@ -732,6 +732,7 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
             Simd::Auto,
             dot,
             &mut head_scratch,
+            false,
         ) {
             crate::head_screen::Screened::Token { token, .. } => assert_eq!(token, full_best),
             crate::head_screen::Screened::Fallback { .. } => panic!("unexpected fallback"),

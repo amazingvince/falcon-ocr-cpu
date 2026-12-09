@@ -447,6 +447,7 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
                 Simd::Auto,
                 dot_kernel(Simd::Auto.resolved()),
                 &mut scratch,
+                false,
             ) {
                 crate::head_screen::Screened::Token { token, verified, .. } => [token as f32, verified as f32],
                 crate::head_screen::Screened::Fallback { verified } => [-1.0, verified as f32],

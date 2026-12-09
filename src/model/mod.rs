@@ -628,11 +628,14 @@ impl Model {
             && let Some(head) = self.screened.get()
         {
             let dot = kernels::dot_kernel(simd.resolved());
-            let screened = if probe_margin {
-                head.select_probed(norm, self.head_weights(&self.output), simd, dot, &mut work.head)
-            } else {
-                head.select(norm, self.head_weights(&self.output), simd, dot, &mut work.head)
-            };
+            let screened = head.select(
+                norm,
+                self.head_weights(&self.output),
+                simd,
+                dot,
+                &mut work.head,
+                probe_margin,
+            );
             match screened {
                 Screened::Token {
                     token,
@@ -1036,7 +1039,7 @@ impl Model {
             }
             let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
             let dot = kernels::dot_kernel(simd.resolved());
-            head.select_rows_probed(
+            head.select_rows(
                 norm,
                 rows,
                 probe_mask,
@@ -1285,7 +1288,7 @@ impl Model {
                     }
                 }
                 let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
-                head.select_rows_probed(
+                head.select_rows(
                     &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
                     chunk,
                     chunk_mask,
@@ -1504,7 +1507,7 @@ impl Model {
             let dot = kernels::dot_kernel(simd.resolved());
             let head_weights = self.head_weights(&self.output);
             let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
-            head.select_rows_probed(
+            head.select_rows(
                 &work.normalized[..total_rows * c.dim],
                 total_rows,
                 probe_mask,

@@ -30,7 +30,7 @@ mod kernels;
 #[cfg(test)]
 mod tests;
 
-use kernels::{ScreenIsa, quantize_row, quantize_row_bf16, screen_block_dispatch, screen_block_rows_dispatch};
+use kernels::{ScreenIsa, quantize_row, quantize_row_bf16, screen_block_rows_dispatch};
 
 /// Input channels per quantization group.
 pub(crate) const GROUP: usize = 64;
@@ -278,31 +278,9 @@ impl ScreenedHead {
     /// Without a vector backend for `simd` (no AVX2/FMA or NEON, or
     /// `Simd::Scalar`) this returns `Fallback` without screening: the full
     /// FP32 head is the faster exact path there ([`ScreenIsa::beats_full_head`]).
+    ///
+    /// Can probe the exact top-two logit margin when `probe_margin` is set.
     pub(crate) fn select(
-        &self,
-        x: &[f32],
-        weights: HeadWeights<'_>,
-        simd: crate::kernels::Simd,
-        dot: Dot,
-        scratch: &mut HeadScratch,
-    ) -> Screened {
-        self.select_inner(x, weights, simd, dot, scratch, false)
-    }
-
-    /// [`ScreenedHead::select`] with exact Cauchy-Schwarz `L_top1 - L_top2` margin probing.
-    pub(crate) fn select_probed(
-        &self,
-        x: &[f32],
-        weights: HeadWeights<'_>,
-        simd: crate::kernels::Simd,
-        dot: Dot,
-        scratch: &mut HeadScratch,
-    ) -> Screened {
-        self.select_inner(x, weights, simd, dot, scratch, true)
-    }
-
-    /// Inner single-row screen shared by [`ScreenedHead::select`] and [`ScreenedHead::select_probed`].
-    fn select_inner(
         &self,
         x: &[f32],
         weights: HeadWeights<'_>,
@@ -348,7 +326,7 @@ impl ScreenedHead {
             let rows = start..start + upper.len();
             let codes = &self.codes[rows.start * dim..rows.end * dim];
             let scales = &self.scales[rows.start * groups..rows.end * groups];
-            let lower_max = screen_block_dispatch(isa, x, codes, scales, norms, kappa, upper);
+            let lower_max = screen_block_rows_dispatch(isa, &[x], &[norms], codes, scales, kappa, &mut [upper])[0];
             // SAFETY: one maximum slot per block.
             unsafe { lower_all.slice(block, 1)[0] = lower_max };
         });
@@ -572,42 +550,9 @@ impl ScreenedHead {
     /// `select` returns for input `r` (the token is the exact argmax,
     /// whatever the screen's evaluation order). Like `select`, every row is a
     /// `Fallback` when `simd` has no vector backend.
-    #[cfg(test)]
+    /// Bit `r` of `probe_mask` probes the exact logit margin for row `r`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_rows(
-        &self,
-        xs: &[f32],
-        rows: usize,
-        weights: HeadWeights<'_>,
-        simd: crate::kernels::Simd,
-        dot: Dot,
-        scratch: &mut [HeadScratch],
-        out: &mut [Screened],
-    ) {
-        self.select_rows_inner(xs, rows, 0, weights, simd, dot, scratch, out);
-    }
-
-    /// [`ScreenedHead::select_rows`] with per-row `probe_mask` (bit `r` probes
-    /// exact `L_top1 - L_top2` margin for row `r`).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn select_rows_probed(
-        &self,
-        xs: &[f32],
-        rows: usize,
-        probe_mask: u16,
-        weights: HeadWeights<'_>,
-        simd: crate::kernels::Simd,
-        dot: Dot,
-        scratch: &mut [HeadScratch],
-        out: &mut [Screened],
-    ) {
-        self.select_rows_inner(xs, rows, probe_mask, weights, simd, dot, scratch, out);
-    }
-
-    /// Inner batched multi-row screen shared by [`ScreenedHead::select_rows`]
-    /// and [`ScreenedHead::select_rows_probed`].
-    #[allow(clippy::too_many_arguments)]
-    fn select_rows_inner(
         &self,
         xs: &[f32],
         rows: usize,
@@ -629,7 +574,7 @@ impl ScreenedHead {
         self.select_rows_isa(xs, rows, probe_mask, weights, isa, dot, scratch, out);
     }
 
-    /// [`ScreenedHead::select_rows_probed`] on a given backend, whatever its speed.
+    /// [`ScreenedHead::select_rows`] on a given backend, whatever its speed.
     #[allow(clippy::too_many_arguments)]
     fn select_rows_isa(
         &self,

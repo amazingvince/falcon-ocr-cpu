@@ -189,7 +189,7 @@ fn bound_covers_adversarial_rounding_direction() {
         let norms: Vec<f32> = x.chunks(GROUP).map(|g| g.iter().map(|v| v.abs()).sum()).collect();
         {
             // SAFETY: `Portable` needs no target features and slice lengths match `ScreenedHead::build`.
-            let (q, s) = unsafe { screen_row::<crate::simd::Portable>(&x, codes, scales, &norms) };
+            let ([q], [s]) = unsafe { screen_row_multi::<crate::simd::Portable, 1>(&[&x], codes, scales, &[&norms]) };
             let bound = f64::from(screened.kappa) * f64::from(s);
             assert!((exact - f64::from(q)).abs() <= bound, "row {row}");
         }
@@ -230,20 +230,20 @@ fn scalar_backend_falls_back_to_the_full_head() {
         let vector = ScreenIsa::for_simd(simd).beats_full_head();
         assert_eq!(vector, simd != Simd::Scalar, "{simd:?}");
         let mut scratch: Vec<HeadScratch> = (0..3).map(|_| HeadScratch::default()).collect();
-        let single = screened.select(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0]);
-        let single_probed = screened.select_probed(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0]);
+        let single = screened.select(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0], false);
+        let single_probed = screened.select(&xs[..dim], HeadWeights::F32(&head), simd, dot, &mut scratch[0], true);
         let mut joint = [Screened::Token {
             token: 0,
             verified: 0,
             margin: None,
         }; 3];
-        screened.select_rows(&xs, 3, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
+        screened.select_rows(&xs, 3, 0, HeadWeights::F32(&head), simd, dot, &mut scratch, &mut joint);
         let mut joint_probed = [Screened::Token {
             token: 0,
             verified: 0,
             margin: None,
         }; 3];
-        screened.select_rows_probed(
+        screened.select_rows(
             &xs,
             3,
             0b111,
@@ -692,15 +692,15 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         scratch.reserve(&screened);
         assert!(screened.prepare(&x, &mut scratch));
         let isa = ScreenIsa::for_simd(simd);
-        let lower = screen_block_dispatch(
+        let lower = screen_block_rows_dispatch(
             isa,
-            &x,
+            &[&x],
+            &[&scratch.norms],
             &screened.codes,
             &screened.scales,
-            &scratch.norms,
             screened.kappa,
-            &mut scratch.upper,
-        );
+            &mut [&mut scratch.upper],
+        )[0];
         scratch.lower_max[0] = lower;
         // Confirm this fixture triggers >64 non-candidate margin probes above L_200.
         let tau = lower;
