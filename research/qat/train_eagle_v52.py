@@ -555,6 +555,8 @@ def main():
     p.add_argument("--seed", type=int, default=20261152)
     p.add_argument("--require-gpu-substr", type=str, default=None, help="Optional required substring in active CUDA device name")
     args = p.parse_args()
+    if args.stage_packed_out is not None and (args.num_layers != 1 or args.vis_mode != "none"):
+        p.error("--stage-packed-out requires a one-layer text-only draft head")
 
     args.run.mkdir(parents=True, exist_ok=True)
     random.seed(args.seed)
