@@ -391,7 +391,8 @@ def main():
     rot_mats = tq.build_kv_rotation_matrices(device)
     num_mask = v4.build_numeric_vocab_mask(tokenizer, config.vocab_size, device)
     eos_id = tokenizer.eos_token_id if tokenizer.eos_token_id is not None else -1
-    protected_ids = (config.img_id, config.image_cls_token_id, config.img_end_id)
+    eoq_id = tokenizer.get_vocab().get("<|end_of_query|>", -1)
+    protected_ids = (config.img_id, config.image_cls_token_id, config.img_end_id, eoq_id)
     print(f"[v5-hillclimb] numeric/table vocab tokens: {int(num_mask.sum().item())} / {config.vocab_size}", flush=True)
 
     # Frozen BF16 teacher with exact FP32 LM head (matching Rust)
