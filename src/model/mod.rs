@@ -997,43 +997,11 @@ impl Model {
         Ok(())
     }
 
-    /// Verify drafted tokens: `h` holds the embeddings of the last accepted
-    /// token followed by drafts at consecutive text `positions` (at most
-    /// `head_screen::MAX_ROWS`). Runs the layers once for all rows and returns
-    /// the greedy next token of every row: `Tokens` through the exact screened
-    /// head, or full per-row `Logits` when any row falls outside the screen.
-    /// Per row this is bitwise the single-row `forward_next` step.
+    /// Verify a chain or tree of drafts after the last accepted token.
+    /// Tree rows use per-node RoPE positions and ancestor masks. Each row
+    /// matches single-row decode along its path. If any screen falls back,
+    /// return full logits for the entire verification step.
     pub(crate) fn verify_next<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        session: &'s mut Session,
-        screen: bool,
-        probe_mask: u16,
-    ) -> Result<Next<'s>> {
-        self.verify_with_masks(h, positions, None, session, screen, probe_mask)
-    }
-
-    /// Verify a speculative draft tree: `h` holds the embeddings of the root
-    /// verified token followed by up to `MAX_TREE - 1` drafted tree nodes,
-    /// `positions[r]` is each node's RoPE text position (`base_pos + depth[r]`),
-    /// and `masks[r]` is its ancestor bitmask within `0..rows`. Per node, the
-    /// output is bitwise identical to single-row decode along its ancestor path.
-    pub(crate) fn verify_tree_next<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        masks: &[u8],
-        session: &'s mut Session,
-        screen: bool,
-        probe_mask: u16,
-    ) -> Result<Next<'s>> {
-        ensure!(masks.len() == positions.len(), "tree mask count mismatch");
-        self.verify_with_masks(h, positions, Some(masks), session, screen, probe_mask)
-    }
-
-    /// Shared linear-chain and tree verification driver (`2..=MAX_ROWS` rows).
-    fn verify_with_masks<'s>(
         &self,
         h: &mut [f32],
         positions: &[usize],
@@ -1041,13 +1009,15 @@ impl Model {
         session: &'s mut Session,
         screen: bool,
         probe_mask: u16,
+        trace: &mut dyn Trace,
     ) -> Result<Next<'s>> {
         let rows = positions.len();
         ensure!(
             (2..=crate::head_screen::MAX_ROWS).contains(&rows),
             "verification needs 2..=12 rows"
         );
-        if tree_masks.is_some() {
+        if let Some(masks) = tree_masks {
+            ensure!(masks.len() == rows, "tree mask count mismatch");
             ensure!(
                 rows <= crate::draft_head::MAX_TREE,
                 "tree verification needs at most {} rows",
@@ -1087,6 +1057,12 @@ impl Model {
                 &mut work.head_rows,
                 &mut results,
             );
+            for result in &results[..rows] {
+                match *result {
+                    Screened::Token { verified, .. } => trace.head_screen(verified, false),
+                    Screened::Fallback { verified } => trace.head_screen(verified, true),
+                }
+            }
             if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
                 if work.selected.len() < rows {
                     work.selected.resize(rows, 0);

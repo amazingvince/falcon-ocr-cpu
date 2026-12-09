@@ -125,13 +125,14 @@ impl Runner {
                 positions.extend((0..rows).map(|r| base_pos + tree.depth[r] as usize));
                 self.model.embed(&tree.tokens[..rows], None, d.simd, d.hidden)?;
                 let probe_mask = if probe { (1_u16 << rows) - 1 } else { 0 };
-                let next = self.model.verify_tree_next(
+                let next = self.model.verify_next(
                     d.hidden,
                     &positions,
-                    &tree.mask[..rows],
+                    Some(&tree.mask[..rows]),
                     d.session,
                     d.screen,
                     probe_mask,
+                    d.trace,
                 )?;
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                 let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
@@ -190,7 +191,7 @@ impl Runner {
             let probe_mask = if probe { (1_u16 << rows) - 1 } else { 0 };
             let next = self
                 .model
-                .verify_next(d.hidden, &positions, d.session, d.screen, probe_mask)?;
+                .verify_next(d.hidden, &positions, None, d.session, d.screen, probe_mask, d.trace)?;
             // predicted[r]: the greedy token after inputs[..=r].
             let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
             let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
