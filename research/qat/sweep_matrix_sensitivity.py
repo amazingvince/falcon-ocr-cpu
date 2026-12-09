@@ -29,6 +29,7 @@ import research.qat.train_qat_v3_sparse as v3  # noqa: E402
 import research.qat.train_qat_v4_adaptive as v4  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
 
+CACHE_CHUNK = 128
 PHASE1_VIEWS = ("1536", "1280-safe", "1024-safe")
 PHASE2_VIEWS = v4.VAL_VIEWS  # ("1536", "1280-safe", "1280-aggr", "1024-safe", "768-safe")
 
@@ -80,15 +81,7 @@ def _forward_from_layer(
     m = wrapper.model
     c = m.config
     for i in range(start_layer, c.n_layers):
-        layer = m.layers[str(i)]
-        a, f = layer.attention, layer.feed_forward
-        kv_mode = 2 if i in wrapper.kv_q8_layers else 1
-        w_mode = wrapper.weight_modes[i]
-        h = tq._compiled_student_layer_split(
-            h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
-            cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-            wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
-        )
+        h = _forward_one_layer(wrapper, h, i, cos_all, sin_all, prompt_len, prefill_mask, decode_mask)
     return F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
 
 
@@ -122,7 +115,6 @@ def precompute_teacher_cache(
     img_cls_id: int,
     img_end_id: int,
     device: torch.device,
-    chunk: int = 128,
     max_gpu_cache_bytes: int = 6 * 1024**3,
 ) -> dict[str, dict]:
     """Run the frozen 1536px BF16 teacher ONCE per unique dev page and cache
@@ -147,8 +139,8 @@ def precompute_teacher_cache(
         t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y].detach()
 
         chunks = []
-        for s in range(0, n_y, chunk):
-            e = min(s + chunk, n_y)
+        for s in range(0, n_y, CACHE_CHUNK):
+            e = min(s + CACHE_CHUNK, n_y)
             t_lg = F.linear(t_sel[s:e].float(), w_out).float()
             t_logp = F.log_softmax(t_lg, dim=-1)
             t_p = t_logp.exp()
@@ -215,7 +207,6 @@ def score_student_hidden_against_cache(
     w_out: torch.Tensor,
     t_entry: dict,
     device: torch.device,
-    chunk: int = 128,
 ) -> tuple[float, int, int, int, int, int]:
     """Return `(fkl_sum, all_toks, dec_flips, dec_toks, num_flips, num_toks)` matching `eval_v4_views`."""
     n_y = t_entry["n_y"]
@@ -224,8 +215,8 @@ def score_student_hidden_against_cache(
     dec_toks = 0
     num_flips = 0
     num_toks = 0
-    for c_idx, s in enumerate(range(0, n_y, chunk)):
-        e = min(s + chunk, n_y)
+    for c_idx, s in enumerate(range(0, n_y, CACHE_CHUNK)):
+        e = min(s + CACHE_CHUNK, n_y)
         t_logp_c, t_p_c, t_arg_c, is_num_c = t_entry["chunks"][c_idx]
         if t_logp_c.device != device:
             t_logp_c = t_logp_c.to(device, non_blocking=True)
@@ -306,12 +297,12 @@ def build_candidate_masks(
     """Build the 4 candidate W8 masks from ranked `per_matrix` sensitivity results."""
     ranked = sorted(per_matrix, key=lambda x: x["efficiency"], reverse=True)
 
-    def greedy_fill(initial: set[str], extra_budget_mb: float, exclude: set[str] = frozenset()) -> set[str]:
+    def greedy_fill(initial: set[str], extra_budget_mb: float) -> set[str]:
         chosen = set(initial)
         used = 0.0
         for row in ranked:
             name = row["name"]
-            if name in chosen or name in exclude or row["efficiency"] <= 0.0:
+            if name in chosen or row["efficiency"] <= 0.0:
                 continue
             if used + row["delta_mb"] <= extra_budget_mb + 1e-9:
                 chosen.add(name)
