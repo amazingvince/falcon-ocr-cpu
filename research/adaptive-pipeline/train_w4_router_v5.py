@@ -427,8 +427,10 @@ def step_a_feature_cache(
         f"router_features.LAYOUT_FEATURES mismatch: {LAYOUT_FEATURES}"
     )
 
-    cache_jsonl = work_dir / "features_v52.jsonl"
-    crop_dir = work_dir / "cropped_cache_v52"
+    # Recompute boxes and PNGs made by the paper-white stroke detector.
+    # OCR reuse still depends on the actual crop box in _view_signature.
+    cache_jsonl = work_dir / "features_v52_strokes.jsonl"
+    crop_dir = work_dir / "cropped_cache_v52_strokes"
     crop_dir.mkdir(parents=True, exist_ok=True)
 
     cache_keys = {p["id"]: _stable_cache_key(p["id"], p["path"]) for p in pages}
