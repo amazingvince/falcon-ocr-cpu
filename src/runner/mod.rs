@@ -191,9 +191,8 @@ pub struct Runner {
     head: HeadMode,
     /// Stop for degenerate repetition loops (`crate::repetition`).
     repetition_stop: bool,
-    /// Spin-waiting workers for decode steps (prefill keeps using `pool`): one
-    /// fixed team, or one team per candidate size with the tuner choosing
-    /// between them (`DecodeThreads::Auto`).
+    /// Spin-waiting workers for decode steps (prefill keeps using `pool`),
+    /// with a fixed or automatically tuned participant count.
     decode: Decode,
     /// Speculative decoding (`RunnerConfig::speculation`): at most this many
     /// drafted tokens per step and the minimum n-gram match; `None` is off.
@@ -209,41 +208,26 @@ pub struct Runner {
 enum Decode {
     /// Single fixed-size spin team.
     Fixed(crate::team::Team),
-    /// Candidate spin teams managed by [`crate::tune::Tuner`].
+    /// One spin pool sized for the largest candidate of [`crate::tune::Tuner`].
     Auto(Box<AutoThreads>),
 }
 
-/// Candidate decode spin teams and active step-time [`crate::tune::Tuner`].
+/// Shared decode spin pool and active step-time [`crate::tune::Tuner`].
 struct AutoThreads {
-    /// One team per size the tuner can hand out, sizes distinct.
-    teams: Vec<crate::team::Team>,
+    /// Workers shared by every team size the tuner can hand out.
+    team: crate::team::Team,
     /// Mutex-guarded online decode-thread tuner.
     tuner: std::sync::Mutex<crate::tune::Tuner>,
 }
 
-impl AutoThreads {
-    /// Look up the spin team of `size` workers.
-    fn team(&self, size: usize) -> &crate::team::Team {
-        let team = self.teams.iter().find(|team| team.size() == size);
-        team.expect("a team for every size the tuner hands out")
-    }
-}
-
-/// One spin team per candidate decode size for a `pool_threads`-thread prefill
-/// pool on `host`, and the tuner that picks between them (`crate::tune`). Half
-/// of the threads may be held in reserve for a page pipeline ([`Pipeline`],
-/// `crate::tune::pipeline_reserve`), with a team of its own.
+/// Build one decode spin pool for all auto-tuning candidates.
 fn auto_threads(host: &crate::auto::HostInfo, pool_threads: usize, speculating: bool) -> std::io::Result<AutoThreads> {
     let (sizes, start) = crate::tune::auto_candidates(host, pool_threads, speculating);
     let reserve = crate::tune::pipeline_reserve(&sizes, pool_threads);
+    let team = crate::team::Team::new(*sizes.last().expect("at least one decode team candidate"))?;
     let tuner = crate::tune::Tuner::new(sizes, start).with_reserve(reserve);
-    let teams = tuner
-        .team_sizes()
-        .into_iter()
-        .map(crate::team::Team::new)
-        .collect::<std::io::Result<Vec<_>>>()?;
     Ok(AutoThreads {
-        teams,
+        team,
         tuner: std::sync::Mutex::new(tuner),
     })
 }
@@ -251,7 +235,7 @@ fn auto_threads(host: &crate::auto::HostInfo, pool_threads: usize, speculating: 
 /// The decode team for the coming step: the fixed team, or the candidate the
 /// automatic tuner wants measured or has chosen.
 struct DecodeTeam<'a> {
-    /// Owning runner holding candidate teams.
+    /// Owning runner holding the decode team.
     runner: &'a Runner,
     /// The tuner's index of the candidate in use.
     index: usize,
@@ -290,20 +274,20 @@ impl<'a> DecodeTeam<'a> {
     }
     /// Enter the team for the next step (a no-op unless the tuner switches).
     fn select(&mut self) {
-        let (index, team) = match (&self.runner.decode, self.override_size) {
-            (Decode::Auto(auto), Some(size)) => (0, auto.team(size)),
+        let (index, team, size) = match (&self.runner.decode, self.override_size) {
+            (Decode::Auto(auto), Some(size)) => (0, &auto.team, size),
             (Decode::Auto(auto), None) => {
                 let tuner = auto.tuner.lock().unwrap();
                 let index = tuner.current();
-                (index, auto.team(tuner.size(index)))
+                (index, &auto.team, tuner.size(index))
             }
-            (Decode::Fixed(team), _) => (0, team),
+            (Decode::Fixed(team), _) => (0, team, team.size()),
         };
         self.index = index;
-        if team.size() != self.size {
+        if size != self.size {
             self.entered = None;
-            self.entered = team.enter();
-            self.size = team.size();
+            self.entered = team.enter(size);
+            self.size = size;
         }
     }
     /// Whether this guard currently holds the spin team lock.

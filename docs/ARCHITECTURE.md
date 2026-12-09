@@ -146,7 +146,7 @@ would have fewer than two threads, so prefill runs between decodes. When
 every candidate is larger than half, the tuner measures a half-size team,
 reported as `decode auto {6,8; 4 with --pipeline}`. Explicit
 `--prefill-threads` sizes the pool and leaves the team unlimited, so that
-reserve team goes unused. Prefill outputs are independent of the pool's
+reserve size goes unused. Prefill outputs are independent of the pool's
 thread count, so the pipeline keeps the sequential run's tokens.
 
 ## Long runs
@@ -470,7 +470,9 @@ Decode is memory-bound: it streams the body weights, the head and the KV
 cache once per token. A spin team (`team.rs`) runs the roughly 110 short
 parallel loops of a step without Rayon's wake-up latency; `tune.rs` times a
 few team sizes on the first steps and keeps the smallest within 2% of the
-fastest (tokens never depend on it).
+fastest (tokens never depend on it). Automatic sizes share one pool, with
+enough workers for the largest candidate and only the selected workers
+participating in each parallel loop.
 
 The screened head selects the argmax through an INT8 copy with a proven
 error bound and recomputes only the rows that can win.

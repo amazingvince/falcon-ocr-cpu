@@ -171,7 +171,7 @@ fn draft_step_profile() {
     let path = std::path::PathBuf::from(std::env::var("FALCON_OCR_DRAFT_HEAD").expect("FALCON_OCR_DRAFT_HEAD"));
     let head = DraftHead::load(&path).unwrap();
     let team = crate::team::Team::new(12).unwrap();
-    let _entered = team.enter();
+    let _entered = team.enter(team.size());
     let simd = Simd::Auto;
     let embedding = vec![0.01_f32; DIM];
     let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 37 % 101) as f32 - 50.0) / 7.0).collect();

@@ -218,6 +218,7 @@ impl Tuner {
 
     /// Every team size the tuner can hand out: the candidates and the
     /// reserve.
+    #[cfg(test)]
     pub(crate) fn team_sizes(&self) -> Vec<usize> {
         self.reserve.into_iter().chain(self.sizes.iter().copied()).collect()
     }

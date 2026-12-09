@@ -321,6 +321,13 @@ prefill capacity when the tuner's similar timings would otherwise leave too
 few threads. [ARCHITECTURE.md](ARCHITECTURE.md#execution-order) describes
 the pool and reserve behavior.
 
+Sharing the automatic team's workers reduced peak process threads from 43 to
+28 on a Ryzen 7 7700X with 16 prefill threads. Three interleaved runs per
+binary used two copies of the comparison page in W4 with batch size 2, the
+screened head, speculation off, and 64 output tokens per page. The median
+joint decode time was 348.1 → 327.7 ms and median process wall time was
+1.36 → 1.31 s. Tokens and finish reasons matched in all six runs.
+
 The tuner measures before prefill overlaps decode. Across the book runs,
 fast mode's 8- and 12-thread candidates time within 4.3% on single steps
 and 7.4% on 4-row batch steps. In the second `--batch-size 4 --pipeline`

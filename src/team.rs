@@ -8,6 +8,8 @@
 //! step is in progress. The calling thread publishes a loop, participates in
 //! it, and waits for the workers; tasks are claimed from a shared counter.
 //! Workers park after `IDLE_SPIN` without work, so an idle runner costs no CPU.
+//! An automatic runner shares one pool across candidate sizes and publishes
+//! jobs to a prefix of its workers.
 //!
 //! Kernels call [`for_each`], which uses the team entered on the current
 //! thread (see [`Team::enter`]) and otherwise falls back to Rayon, so prefill
@@ -24,6 +26,8 @@ use std::time::{Duration, Instant};
 /// Spin this long without work before parking (a decode step's serial gaps
 /// are microseconds; the gap between requests is much longer).
 const IDLE_SPIN: Duration = Duration::from_millis(2);
+/// The low half of a job stamp holds its participating worker count.
+const WORKER_MASK: u64 = u32::MAX as u64;
 
 /// One published parallel loop; lives on the caller's stack until every
 /// worker has finished with it.
@@ -36,7 +40,7 @@ struct Job {
 
 /// Shared synchronization state between a [`Team`] publisher and its workers.
 struct Shared {
-    /// Monotonic epoch incremented to publish each new [`Job`].
+    /// Job epoch in the high half and participating worker count in the low half.
     epoch: AtomicU64,
     /// Pointer to the active stack-allocated [`Job`].
     job: AtomicPtr<Job>,
@@ -62,7 +66,7 @@ pub(crate) struct Team {
     shared: Arc<Shared>,
     /// Spawned persistent worker join handles (`size - 1` threads).
     workers: Vec<JoinHandle<()>>,
-    /// Total participant count including the calling thread.
+    /// Maximum participant count including the calling thread.
     size: usize,
     /// One caller at a time; a concurrent caller falls back to Rayon.
     busy: Mutex<()>,
@@ -112,9 +116,10 @@ impl Drop for Entered<'_> {
 }
 
 impl Team {
-    /// A team of `size` participants: the caller plus `size - 1` workers.
+    /// A team with room for `size` participants, including the caller.
     pub(crate) fn new(size: usize) -> std::io::Result<Self> {
         let size = size.max(1);
+        debug_assert!(u32::try_from(size).is_ok());
         let shared = Arc::new(Shared {
             epoch: AtomicU64::new(0),
             job: AtomicPtr::new(std::ptr::null_mut()),
@@ -144,24 +149,26 @@ impl Team {
         })
     }
 
-    /// Number of participants, including the caller.
+    /// Maximum number of participants, including the caller.
     pub(crate) fn size(&self) -> usize {
         self.size
     }
 
-    /// Route [`for_each`] on this thread to the team until the guard drops.
+    /// Route [`for_each`] on this thread to the first `size` participants until
+    /// the guard drops. The caller counts as one of those participants.
     /// Returns `None` (keep using Rayon) if another thread holds the team.
-    pub(crate) fn enter(&self) -> Option<Entered<'_>> {
+    pub(crate) fn enter(&self, size: usize) -> Option<Entered<'_>> {
+        assert!((1..=self.size).contains(&size));
         let busy = self.busy.try_lock().ok()?;
         let id = NEXT_ENTER_ID.fetch_add(1, Ordering::Relaxed);
         ACTIVE.with(|stack| {
             stack.borrow_mut().push(ActiveTeam {
                 id,
                 shared: Arc::clone(&self.shared),
-                size: self.size,
+                size,
             });
         });
-        ACTIVE_SIZE.with(|sz| sz.set(self.size));
+        ACTIVE_SIZE.with(|sz| sz.set(size));
         Some(Entered { id, _busy: busy })
     }
 }
@@ -215,15 +222,20 @@ impl Shared {
                 }
             }
         }
-        // SeqCst pairs with the workers' sleeping flag protocol below.
-        shared.epoch.fetch_add(1, Ordering::SeqCst);
+        // A single publisher holds the team. Publish the participant count
+        // in the same atomic update as the epoch, so an idle worker cannot
+        // confuse a later job's count with an earlier job's epoch. SeqCst
+        // pairs with the workers' sleeping flag protocol.
+        let stamp =
+            (shared.epoch.load(Ordering::Relaxed) & !WORKER_MASK).wrapping_add(WORKER_MASK + 1) | worker_count as u64;
+        shared.epoch.store(stamp, Ordering::SeqCst);
         let mut wait = WaitWorkers {
             shared,
             tasks,
             completed: false,
         };
         if let Some(threads) = shared.threads.get() {
-            for (flag, thread) in shared.sleeping.iter().zip(threads) {
+            for (flag, thread) in shared.sleeping.iter().zip(threads).take(worker_count) {
                 if flag.load(Ordering::SeqCst) {
                     thread.unpark();
                 }
@@ -287,7 +299,9 @@ fn worker(shared: &Shared, index: usize) {
             let epoch = shared.epoch.load(Ordering::Acquire);
             if epoch != seen {
                 seen = epoch;
-                break;
+                if index < (epoch & WORKER_MASK) as usize {
+                    break;
+                }
             }
             if shared.stop.load(Ordering::Relaxed) {
                 return;
@@ -304,8 +318,9 @@ fn worker(shared: &Shared, index: usize) {
                 idle_since = Instant::now();
             }
         }
-        // SAFETY: the publisher keeps `job` and its closure alive until
-        // `pending` reaches zero, which requires this worker's decrement.
+        // SAFETY: the acquired stamp includes this worker. The publisher
+        // cannot drop the job or publish another until this worker decrements
+        // `pending`. Idle workers never dereference the job pointer.
         let job = unsafe { &*shared.job.load(Ordering::Acquire) };
         // SAFETY: `job.task` points to the caller's live `dyn Fn(usize) + Sync` until `pending == 0`.
         let task = unsafe { &*job.task };
@@ -403,7 +418,7 @@ mod tests {
     #[test]
     fn team_runs_every_task_once_and_nests_serially() {
         let team = Team::new(4).unwrap();
-        let _entered = team.enter().unwrap();
+        let _entered = team.enter(team.size()).unwrap();
         for tasks in [0, 1, 2, 7, 64, 1000] {
             let counts: Vec<AtomicU32> = (0..tasks).map(|_| AtomicU32::new(0)).collect();
             for_each(tasks, |i| {
@@ -419,13 +434,13 @@ mod tests {
         }
         assert_eq!(threads(), 4);
         // A second caller cannot enter while the team is busy.
-        assert!(team.enter().is_none());
+        assert!(team.enter(team.size()).is_none());
     }
 
     #[test]
     fn workers_park_and_wake() {
         let team = Team::new(3).unwrap();
-        let _entered = team.enter().unwrap();
+        let _entered = team.enter(team.size()).unwrap();
         std::thread::sleep(IDLE_SPIN * 3);
         let hits = AtomicU32::new(0);
         for_each(10, |_| {
@@ -435,9 +450,28 @@ mod tests {
     }
 
     #[test]
+    fn one_pool_reuses_workers_for_smaller_and_larger_teams() {
+        let team = Team::new(4).unwrap();
+        for size in [1, 2, 4, 2, 3, 1, 4] {
+            let _entered = team.enter(size).unwrap();
+            assert_eq!(threads(), size);
+            std::thread::sleep(IDLE_SPIN * 3);
+            let counts = [const { AtomicU32::new(0) }; 64];
+            for_each(counts.len(), |i| {
+                let thread = std::thread::current();
+                if let Some(worker) = thread.name().and_then(|name| name.strip_prefix("falcon-decode-")) {
+                    assert!(worker.parse::<usize>().unwrap() + 1 < size);
+                }
+                counts[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        }
+    }
+
+    #[test]
     fn task_panic_propagates_without_deadlock_or_poisoning() {
         let team = Team::new(4).unwrap();
-        let _entered = team.enter().unwrap();
+        let _entered = team.enter(team.size()).unwrap();
         // Panic across many tasks so both caller and worker threads can hit it.
         for target in [0, 1, 7, 15] {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -462,10 +496,10 @@ mod tests {
     #[test]
     fn out_of_order_drop_and_forgotten_guard_never_dangles() {
         let team_a = Team::new(2).unwrap();
-        let g_a = team_a.enter().unwrap();
+        let g_a = team_a.enter(team_a.size()).unwrap();
         {
             let team_b = Team::new(3).unwrap();
-            let g_b = team_b.enter().unwrap();
+            let g_b = team_b.enter(team_b.size()).unwrap();
             assert_eq!(threads(), 3);
             drop(g_a);
             drop(team_a);
@@ -480,7 +514,7 @@ mod tests {
         // back cleanly through the live `Arc<Shared>` (`stop == true`) without UB.
         {
             let team_c = Team::new(2).unwrap();
-            let g_c = team_c.enter().unwrap();
+            let g_c = team_c.enter(team_c.size()).unwrap();
             std::mem::forget(g_c);
         }
         let hits = AtomicU32::new(0);
