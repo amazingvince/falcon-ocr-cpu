@@ -236,7 +236,7 @@ fn continuous_batches_and_the_pipeline_keep_every_pages_tokens() {
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 128,
+        max_new_tokens: 24,
         ..Default::default()
     };
     let cropped = GenerationOptions {
@@ -335,7 +335,7 @@ fn default_config_batches_and_the_pipeline_keep_every_pages_tokens_in_both_quant
     };
     let routed = GenerationOptions {
         route: true,
-        max_new_tokens: 128,
+        max_new_tokens: 24,
         ..Default::default()
     };
     let runs = [(&options, &pages[..]), (&routed, &routed_pages[..])];

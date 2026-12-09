@@ -194,7 +194,8 @@ pub(super) fn needs_safety_net_rerun(
     reason: FinishReason,
     text: &str,
 ) -> bool {
-    if reason == FinishReason::Length
+    if options.route_policy == RoutePolicy::Adaptive
+        && reason == FinishReason::Length
         && options.max_new_tokens < crate::repetition::EARLY_ROUTED_WINDOW
         && !budget_clamped
     {
