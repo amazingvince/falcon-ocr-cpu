@@ -494,10 +494,12 @@ def has_any_loop(tokens: list[int], min_repeats: int = 12, max_period: int = 32)
         need = min_repeats * p
         if n < need:
             break
-        step = max(1, p // 2)
-        for i in range(0, n - need + 1, step):
-            pat = tokens[i : i + p]
-            if tokens[i : i + need] == pat * min_repeats:
+        # Each match extends a periodic run by one token beyond its first
+        # period. Checking every offset also catches loops between probes.
+        matches = 0
+        for i in range(n):
+            matches = matches + 1 if i >= p and tokens[i] == tokens[i - p] else 0
+            if matches >= need - p:
                 return True
     return False
 

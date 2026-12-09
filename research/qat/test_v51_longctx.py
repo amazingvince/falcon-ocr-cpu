@@ -581,6 +581,13 @@ class V51LongCtxTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "at least one feature layer"):
                 pack_draft_head.pack(empty_src, tmp_p / "empty-w4.safetensors")
 
+    def test_finished_teacher_loop_between_periodic_probes(self):
+        # At token 128 the last repeat is incomplete. EOS follows it before
+        # the next probe, so the final scan must check the odd start offset.
+        for repeats, looped in [(31, False), (32, True)]:
+            tokens = [401] + [45, 46, 47, 48] * repeats + [263]
+            self.assertEqual(blti.evaluate_loop_status(tokens, finished=True, early_looped=False), looped)
+
 
 if __name__ == "__main__":
     unittest.main()
