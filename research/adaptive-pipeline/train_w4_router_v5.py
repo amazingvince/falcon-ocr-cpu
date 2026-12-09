@@ -105,14 +105,14 @@ def resolve_host_path(raw: str | pathlib.Path, repo_root: pathlib.Path = ROOT) -
 
 
 def _stable_cache_key(pid: str, path: pathlib.Path) -> str:
-    """Deterministic filesystem-safe cache key per page."""
-    digest = hashlib.sha1(f"{pid}\0{path}".encode("utf-8")).hexdigest()[:16]
+    """Identify a page and its current image bytes in the feature and OCR caches."""
+    digest = hashlib.sha1(f"{pid}\0{path}\0{_sha256_file(path)}".encode("utf-8")).hexdigest()[:16]
     stem = re.sub(r"[^A-Za-z0-9._-]+", "_", pid).strip("_")[:48]
     return f"{stem}_{digest}" if stem else digest
 
 
 def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = ROOT) -> list[dict[str, Any]]:
-    """Load deduplicated page entries (`id`, `path`, `cache_key`) from `.txt`, `.json`, or `.jsonl`."""
+    """Load deduplicated page entries from `.txt`, `.json`, or `.jsonl`."""
     pages: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     used_ids: set[str] = set()
@@ -132,11 +132,7 @@ def load_pages_list(list_paths: list[pathlib.Path], repo_root: pathlib.Path = RO
         if pid in used_ids:
             pid = f"{pid}#{hashlib.sha1(norm_key.encode('utf-8')).hexdigest()[:8]}"
         used_ids.add(pid)
-        pages.append({
-            "id": pid,
-            "path": resolved,
-            "cache_key": _stable_cache_key(pid, resolved),
-        })
+        pages.append({"id": pid, "path": resolved})
 
     for lp in list_paths:
         lp_resolved = resolve_host_path(lp, repo_root)
@@ -420,6 +416,7 @@ def step_a_feature_cache(
     crop_dir = work_dir / "cropped_cache_v52"
     crop_dir.mkdir(parents=True, exist_ok=True)
 
+    cache_keys = {p["id"]: _stable_cache_key(p["id"], p["path"]) for p in pages}
     cached: dict[str, dict[str, Any]] = {}
     if cache_jsonl.exists():
         for line in cache_jsonl.read_text(encoding="utf-8").splitlines():
@@ -428,6 +425,9 @@ def step_a_feature_cache(
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
+                continue
+            pid = rec["id"]
+            if pid not in cache_keys or rec.get("cache_key") != cache_keys[pid]:
                 continue
             feats = rec.get("features")
             if isinstance(feats, list) and len(feats) == 30 and "halo_prune" in rec and np.isfinite(feats).all():
@@ -442,7 +442,7 @@ def step_a_feature_cache(
 
     if todo:
         tasks = [
-            (p["id"], str(p["path"]), p["cache_key"], str(crop_dir))
+            (p["id"], str(p["path"]), cache_keys[p["id"]], str(crop_dir))
             for p in todo
         ]
         t0 = time.time()
@@ -569,7 +569,10 @@ def _resweep_transaction(journal: pathlib.Path, labels_out: pathlib.Path):
 def _view_signature(features: dict, crop_first: bool, prune_mode: str | None) -> dict:
     pruning = features.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
     crop = features.get("crop_box") if crop_first else None
-    return {"crop": crop, "prune": pruning}
+    signature = {"crop": crop, "prune": pruning}
+    if "cache_key" in features:
+        signature["source"] = features["cache_key"]
+    return signature
 
 
 def _existing_line_count(path: pathlib.Path) -> int:
@@ -608,12 +611,20 @@ def _stamp_new_views(path: pathlib.Path, previous_lines: int, signatures: dict) 
     _stage_lines(path, stamped()).replace(path)
 
 
-def _needs_resweep(record: dict, features: dict, crop_first: bool, prune_mode: str | None) -> bool:
-    """Whether the cached decode is truncated or used an obsolete input view."""
+def _needs_resweep(
+    record: dict, features: dict, crop_first: bool, prune_mode: str | None, resweep_truncated: bool,
+) -> bool:
+    """Reject stale source images and optionally refresh truncated or changed views."""
+    signature = _view_signature(features, crop_first, prune_mode)
+    recorded = record.get("router_view", {})
+    if recorded.get("source") != signature.get("source"):
+        return True
+    if not resweep_truncated:
+        return False
     if record.get("finish_reason") == "length":
         return True
     if "router_view" in record:
-        return record["router_view"] != _view_signature(features, crop_first, prune_mode)
+        return recorded != signature
     # Older runs used the legacy crop and safe halo.
     if not crop_first and prune_mode is None:
         return False
@@ -696,44 +707,35 @@ def step_b_rust_sweep(
             labels_out.unlink()
 
     preloaded_by_id: dict[str, dict[str, Any]] = {}
-    partial_views_kept = 0
-    needs_compaction = False
-    if (resume_sweeps or resweep_truncated) and not relabel_all:
-        raw_preloaded, needs_compaction = load_completed_label_records(labels_out)
-        if resweep_truncated and raw_preloaded:
-            invalidated_pages = 0
-            for pid, rec in raw_preloaded.items():
-                fc = feat_cache.get(pid)
-                if fc is None:
-                    continue
-                kept_for_page: dict[str, dict[str, Any]] = {}
-                for vn, _dim, crop_first, prune_mode in ALL_VIEWS:
-                    v_rec = rec["views"][vn]
-                    if not _needs_resweep(v_rec, fc, crop_first, prune_mode):
-                        kept_for_page[vn] = v_rec
-                if len(kept_for_page) == len(ALL_VIEWS):
-                    preloaded_by_id[pid] = rec
-                else:
-                    invalidated_pages += 1
-                    needs_compaction = True
-                    partial_views_kept += len(kept_for_page)
-                    rec["_partial_views"] = kept_for_page
-            # Store partial views temporarily on `raw_preloaded` for seeding `all_records` below.
-            partial_seed = {
-                pid: rec["_partial_views"]
-                for pid, rec in raw_preloaded.items()
-                if "_partial_views" in rec
-            }
-            print(
-                f"[step-b] --resweep-truncated: {len(preloaded_by_id)} pages 100% clean, "
-                f"{invalidated_pages} pages partially invalidated ({partial_views_kept} unchanged view records reused)",
-                flush=True,
-            )
+    partial_seed: dict[str, dict[str, Any]] = {}
+    raw_preloaded, needs_compaction = (
+        load_completed_label_records(labels_out)
+        if (resume_sweeps or resweep_truncated) and not relabel_all
+        else ({}, False)
+    )
+    for p in pages:
+        pid = p["id"]
+        rec = raw_preloaded.get(pid)
+        fc = feat_cache.get(pid)
+        if rec is None or fc is None:
+            continue
+        kept_for_page = {
+            vn: rec["views"][vn]
+            for vn, _, crop_first, prune_mode in ALL_VIEWS
+            if not _needs_resweep(rec["views"][vn], fc, crop_first, prune_mode, resweep_truncated)
+        }
+        if len(kept_for_page) == len(ALL_VIEWS):
+            preloaded_by_id[pid] = rec
         else:
-            preloaded_by_id = raw_preloaded
-            partial_seed = {}
-    else:
-        partial_seed = {}
+            partial_seed[pid] = kept_for_page
+            needs_compaction = True
+    if partial_seed:
+        partial_views_kept = sum(map(len, partial_seed.values()))
+        print(
+            f"[step-b] refreshing {len(partial_seed)} pages "
+            f"({partial_views_kept} unchanged view records reused)",
+            flush=True,
+        )
 
     # Map both original paths and cached crop paths back to page IDs.
     input_path_to_pid: dict[str, str] = {}
@@ -746,7 +748,7 @@ def step_b_rust_sweep(
             cp_s = str(fc["crop_path"])
             input_path_to_pid[cp_s.lower() if os.name == "nt" else cp_s] = pid
 
-    if resweep_truncated:
+    if not relabel_all:
         with _resweep_transaction(journal, labels_out) as stage:
             for vn, _, crop_first, prune_mode in ALL_VIEWS:
                 # The label and every subgroup JSONL are independent resume sources.
@@ -754,7 +756,7 @@ def step_b_rust_sweep(
                 def discard(pid: str, record: dict) -> bool:
                     return pid in feat_cache and (
                         (pid in partial_seed and vn not in partial_seed[pid])
-                        or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode)
+                        or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode, resweep_truncated)
                     )
                 _load_tier_records(tiers_dir, vn, input_path_to_pid, discard, stage)
 
