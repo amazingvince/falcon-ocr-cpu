@@ -509,11 +509,8 @@ class EagleDraftQAT(tdq.DraftQAT):
             causal_upper_prefix=chain_tokens is None,
         )
 
-class AdaptiveDraftDataset(Dataset):
-    """Samples across all 7 adaptive crop-first + sparse-pruned views per page."""
-
-    VIEWS = V5_DRAFT_VIEWS
-    PROBS = V5_DRAFT_PROBS
+class DraftDataset(Dataset):
+    SKIP_PACK_ERRORS = False
 
     def __init__(
         self,
@@ -523,7 +520,6 @@ class AdaptiveDraftDataset(Dataset):
         tokenizer,
         max_total_tokens: int,
         max_gen_tokens: int,
-        fixed_view: str | None = None,
     ):
         self.records = records
         self.mod = mod
@@ -531,14 +527,47 @@ class AdaptiveDraftDataset(Dataset):
         self.tokenizer = tokenizer
         self.max_total_tokens = max_total_tokens
         self.max_gen_tokens = max_gen_tokens
-        self.fixed_view = fixed_view
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> dict | None:
         r = self.records[idx]
-        view = self.fixed_view or r.get("view") or random.choices(self.VIEWS, weights=self.PROBS, k=1)[0]
+        view = r.get("view") or random.choices(self.VIEWS, weights=self.PROBS, k=1)[0]
+        processed = self.process_view(r, view)
+        if processed is None:
+            return None
+        batch, prune_mode = processed
+        pl = batch["tokens"].shape[1]
+        max_gen = min(self.max_gen_tokens, self.max_total_tokens - pl)
+        if max_gen < 8:
+            return None
+        gen_ids = list(r["token_ids"][:max_gen])
+        if len(gen_ids) < 8:
+            return None
+        extra_ids = list(gen_ids[:-1])
+        if len(extra_ids) < 256:
+            extra_ids.extend([0] * (256 - len(extra_ids)))
+        try:
+            packed = sp.pack_sparse_view(self.config, batch, extra_ids, prune_mode)
+        except Exception:
+            if self.SKIP_PACK_ERRORS:
+                return None
+            raise
+        packed["targets"] = torch.tensor(gen_ids, dtype=torch.long)
+        packed["view"] = view
+        packed["id"] = r["id"]
+        return packed
+
+
+class AdaptiveDraftDataset(DraftDataset):
+    """Samples across all 7 adaptive crop-first + sparse-pruned views per page."""
+
+    VIEWS = V5_DRAFT_VIEWS
+    PROBS = V5_DRAFT_PROBS
+    SKIP_PACK_ERRORS = True
+
+    def process_view(self, r, view):
         dim, crop_first, prune_mode = v4.V4_BY_NAME[view]
         try:
             raw_image = Image.open(r["path"])
@@ -564,24 +593,7 @@ class AdaptiveDraftDataset(Dataset):
                 )
         except Exception:
             return None
-        pl = batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - pl)
-        if max_gen < 8:
-            return None
-        gen_ids = list(r["token_ids"][:max_gen])
-        if len(gen_ids) < 8:
-            return None
-        extra_ids = list(gen_ids[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
-        try:
-            packed = sp.pack_sparse_view(self.config, batch, extra_ids, prune_mode)
-        except Exception:
-            return None
-        packed["targets"] = torch.tensor(gen_ids, dtype=torch.long)
-        packed["view"] = view
-        packed["id"] = r["id"]
-        return packed
+        return batch, prune_mode
 
 
 def load_frozen_student_overlay(

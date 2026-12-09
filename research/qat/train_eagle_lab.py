@@ -37,7 +37,7 @@ import torch.nn.functional as F
 from PIL import Image
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -46,7 +46,6 @@ sys.path.insert(0, str(ROOT))
 
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
-import research.qat.train_qat_v3_sparse as sp  # noqa: E402
 import research.qat.train_draft_qat as tdq  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
 from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, q8_prefix_row, rope  # noqa: E402
@@ -257,36 +256,13 @@ class EagleLabHead(nn.Module):
                 blk.w2.weight.mul_(0.05)
 
 
-class MultiViewDraftDataset(Dataset):
+class MultiViewDraftDataset(ev5.DraftDataset):
     """Samples one of `{1280-crop, 1280-crop-safe, 1280-crop-aggr}` per page for draft training."""
 
     VIEWS = ("1280-crop", "1280-crop-safe", "1280-crop-aggr")
     PROBS = (0.34, 0.33, 0.33)
 
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        fixed_view: str | None = None,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.fixed_view = fixed_view
-
-    def __len__(self) -> int:
-        return len(self.records)
-
-    def __getitem__(self, idx: int) -> dict | None:
-        r = self.records[idx]
-        view = self.fixed_view or r.get("view") or random.choices(self.VIEWS, weights=self.PROBS, k=1)[0]
+    def process_view(self, r, view):
         try:
             img = Image.open(r["path"]).convert("RGB")
             img_v = student_image(self.mod, img, 1280, True)
@@ -300,22 +276,8 @@ class MultiViewDraftDataset(Dataset):
             )
         except Exception:
             return None
-        pl = batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - pl)
-        if max_gen < 8:
-            return None
-        gen_ids = list(r["token_ids"][:max_gen])
-        if len(gen_ids) < 8:
-            return None
-        extra_ids = list(gen_ids[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
         prune_mode = "safe" if view == "1280-crop-safe" else ("aggr" if view == "1280-crop-aggr" else None)
-        packed = sp.pack_sparse_view(self.config, batch, extra_ids, prune_mode)
-        packed["targets"] = torch.tensor(gen_ids, dtype=torch.long)
-        packed["view"] = view
-        packed["id"] = r["id"]
-        return packed
+        return batch, prune_mode
 
 
 def load_frozen_student_overlay(
