@@ -5,7 +5,7 @@ Builds on V5 (`train_qat_v5.py`), V4-Adaptive (`train_qat_v4_adaptive.py`), and
 V3-Sparse (`train_qat_v3_sparse.py`) with five long-context upgrades:
   1. 8k generation & 16k total context (`--max-gen-tokens 8192`,
      `--max-total-tokens 16384`) with per-layer activation checkpointing
-     (`forward_sparse_hidden_and_feats_ckpt`, `use_reentrant=False`) whenever
+     (`forward_sparse_hidden_and_feats`, `use_reentrant=False`) whenever
      `s_tok.shape[1] >= args.ckpt_seq_threshold` (default `7680`).
   2. Long-context sampling weights (`build_v51_sampling_weights`): starts from
      `v5.build_v5_sampling_weights` and multiplies by `3.5x` for
@@ -37,11 +37,9 @@ import random
 import sys
 import time
 
-import einops as E
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
-from torch.utils.checkpoint import checkpoint as torch_checkpoint
 from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
@@ -58,114 +56,6 @@ VAL_VIEWS_V5 = v5.VAL_VIEWS_V5
 LONG_VAL_VIEWS = ("1536", "1280-safe")
 CYCLE_PERIODS = (1, 2, 3, 4, 6, 8, 12, 16)
 TERM_CLOSING_TAGS = ("</table>", "</tbody>", "</tr>")
-
-
-def forward_sparse_hidden_and_feats_ckpt(
-    wrapper: v2.QATFalconV2,
-    tokens: torch.Tensor,
-    cos_all: torch.Tensor,
-    sin_all: torch.Tensor,
-    valid_patches: torch.Tensor,
-    prompt_len: int,
-    prefill_mask,
-    decode_mask,
-    full_mask,
-    capture_layers: tuple[int, ...] = v3.FEAT_LAYERS,
-    *,
-    ckpt_seq_threshold: int = 7680,
-    layer_fn=None,
-) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-    """Run sparse student/teacher forward pass, applying per-layer activation
-    checkpointing (`use_reentrant=False`) for student training passes with
-    sequence length `>= ckpt_seq_threshold` while keeping shorter sequences on the
-    uncheckpointed fast path.
-    """
-    use_ckpt = (
-        (not wrapper.is_teacher)
-        and torch.is_grad_enabled()
-        and ckpt_seq_threshold > 0
-        and tokens.shape[1] >= ckpt_seq_threshold
-    )
-    if (not use_ckpt) and layer_fn is None:
-        return v3.forward_sparse_hidden_and_feats(
-            wrapper,
-            tokens,
-            cos_all,
-            sin_all,
-            valid_patches,
-            prompt_len,
-            prefill_mask,
-            decode_mask,
-            full_mask,
-            capture_layers,
-        )
-
-    m = wrapper.model
-    c = m.config
-    h = m.tok_embeddings(tokens).to(torch.bfloat16)
-    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
-    img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
-    h = torch.masked_scatter(h, img_mask_h, valid_feats)
-
-    student_layer = layer_fn if layer_fn is not None else tq._compiled_student_layer_split
-    feats: dict[int, torch.Tensor] = {}
-    for i in range(c.n_layers):
-        layer = m.layers[str(i)]
-        a, f = layer.attention, layer.feed_forward
-        if wrapper.is_teacher:
-            h = tq._compiled_teacher_layer(
-                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
-            )
-        else:
-            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
-            w_mode = wrapper.weight_modes[i]
-
-            def _layer_step(
-                h_in,
-                wqkv_w,
-                wo_w,
-                sinks_w,
-                w13_w,
-                w2_w,
-                _w_mode=w_mode,
-                _kv_mode=kv_mode,
-            ):
-                return student_layer(
-                    h_in,
-                    wqkv_w,
-                    wo_w,
-                    sinks_w,
-                    w13_w,
-                    w2_w,
-                    cos_all,
-                    sin_all,
-                    prompt_len,
-                    prefill_mask,
-                    decode_mask,
-                    wrapper.rot_mats_t,
-                    wrapper.rot_mats,
-                    _w_mode,
-                    _kv_mode,
-                )
-
-            if use_ckpt:
-                h = torch_checkpoint(
-                    _layer_step,
-                    h,
-                    a.wqkv.weight,
-                    a.wo.weight,
-                    a.sinks,
-                    f.w13.weight,
-                    f.w2.weight,
-                    use_reentrant=False,
-                )
-            else:
-                h = _layer_step(h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight)
-        if i in capture_layers:
-            feats[i] = h
-
-    h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-    return h_out, feats
 
 
 def build_v51_sampling_weights(
@@ -377,9 +267,6 @@ def _sample_tail_anchors(n_y: int, num_rollouts: int, rollout_len: int, rng: ran
         return []
     half = min(n_y // 2, max_anchor)
 
-    def _far_enough(cand: int, chosen: list[int]) -> bool:
-        return all(abs(cand - prev) >= rollout_len for prev in chosen)
-
     anchors: list[int] = []
     if n_y > 3072 and max_anchor >= 2800:
         anchors.append(rng.randint(2800, max_anchor))
@@ -391,7 +278,7 @@ def _sample_tail_anchors(n_y: int, num_rollouts: int, rollout_len: int, rng: ran
                 cand = rng.randint(half, max_anchor)
             else:
                 cand = rng.randint(0, max(0, half - 1))
-            if _far_enough(cand, anchors):
+            if all(abs(cand - prev) >= rollout_len for prev in anchors):
                 picked = cand
                 break
         if picked is None:
@@ -422,8 +309,6 @@ def apply_tail_process_dagger(
     protected_ids: tuple[int, ...],
     *,
     rollout_len: int = 4,
-    rng: random.Random | None = None,
-    forward_fn=None,
 ) -> tuple[torch.Tensor, torch.Tensor, int]:
     """Process-level multi-segment autoregressive student rollout for long pages
     (`n_y >= 1536`). Substitutes `num_rollouts = 4 if n_y >= 3072 else 2` contiguous
@@ -434,10 +319,8 @@ def apply_tail_process_dagger(
         return t_tok, s_tok, 0
     if n_y - 16 < 0:
         return t_tok, s_tok, 0
-    rng = rng or random
-    fwd = forward_fn or v3.forward_sparse_hidden_and_feats
     num_rollouts = 4 if n_y >= 3072 else 2
-    anchors = _sample_tail_anchors(n_y, num_rollouts, rollout_len, rng)
+    anchors = _sample_tail_anchors(n_y, num_rollouts, rollout_len, random)
     if not anchors:
         return t_tok, s_tok, 0
 
@@ -452,7 +335,9 @@ def apply_tail_process_dagger(
         for step_offset in range(rollout_len):
             if not any(active):
                 break
-            s_h_ng, _ = fwd(student, s_cur, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
+            s_h_ng, _ = v3.forward_sparse_hidden_and_feats(
+                student, s_cur, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, (),
+            )
             for i, anchor in enumerate(anchors):
                 if not active[i]:
                     continue
@@ -972,9 +857,9 @@ def main():
                 t_h, t_feats = v3.forward_sparse_hidden_and_feats(
                     teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap
                 )
-            if s_tok.shape[1] >= args.ckpt_seq_threshold:
+            if 0 < args.ckpt_seq_threshold <= s_tok.shape[1]:
                 acc_ckpt_pages += 1
-            s_h, s_feats = forward_sparse_hidden_and_feats_ckpt(
+            s_h, s_feats = v3.forward_sparse_hidden_and_feats(
                 student,
                 s_tok,
                 s_cos,

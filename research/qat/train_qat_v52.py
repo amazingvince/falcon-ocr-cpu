@@ -1143,9 +1143,9 @@ def main():
                 t_h, t_feats = v3.forward_sparse_hidden_and_feats(
                     teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap
                 )
-            if s_tok.shape[1] >= args.ckpt_seq_threshold:
+            if 0 < args.ckpt_seq_threshold <= s_tok.shape[1]:
                 acc_ckpt_pages += 1
-            s_h, s_feats = v51.forward_sparse_hidden_and_feats_ckpt(
+            s_h, s_feats = v3.forward_sparse_hidden_and_feats(
                 student,
                 s_tok,
                 s_cos,

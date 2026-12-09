@@ -32,6 +32,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from transformers import AutoTokenizer
 
@@ -258,6 +259,8 @@ def forward_sparse_hidden_and_feats(
     decode_mask,
     full_mask,
     capture_layers: tuple[int, ...] = FEAT_LAYERS,
+    *,
+    ckpt_seq_threshold: int = 0,
 ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
     """Same compiled layers as QATFalconV2, taking pre-filtered `valid_patches` (N_kept, 768) directly."""
     m = wrapper.model
@@ -267,6 +270,12 @@ def forward_sparse_hidden_and_feats(
     img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
     h = torch.masked_scatter(h, img_mask_h, valid_feats)
 
+    use_ckpt = (
+        not wrapper.is_teacher
+        and torch.is_grad_enabled()
+        and ckpt_seq_threshold > 0
+        and tokens.shape[1] >= ckpt_seq_threshold
+    )
     feats: dict[int, torch.Tensor] = {}
     for i in range(c.n_layers):
         layer = m.layers[str(i)]
@@ -278,11 +287,15 @@ def forward_sparse_hidden_and_feats(
         else:
             kv_mode = 2 if i in wrapper.kv_q8_layers else 1
             w_mode = wrapper.weight_modes[i]
-            h = tq._compiled_student_layer_split(
+            args = (
                 h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
                 cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
                 wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
             )
+            if use_ckpt:
+                h = checkpoint(tq._compiled_student_layer_split, *args, use_reentrant=False)
+            else:
+                h = tq._compiled_student_layer_split(*args)
         if i in capture_layers:
             feats[i] = h
 
