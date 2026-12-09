@@ -37,8 +37,6 @@ pub struct Held {
     header: String,
     /// Whether the selected file already contained our header at startup.
     owned: bool,
-    /// Unmarked records from older releases may be read, but never modified.
-    legacy: HashMap<String, Map<String, Value>>,
     /// Open for appending once this run holds its first page.
     file: Option<File>,
     /// What the file held ends without a newline (a record cut by a crash):
@@ -77,23 +75,21 @@ impl Held {
             path: primary,
             header,
             owned: false,
-            legacy: HashMap::new(),
             file: None,
             unterminated: false,
             failed: false,
             found: HashMap::new(),
         };
-        match held.read_file(true) {
+        match held.read_file() {
             Ok(true) if held.owned => return held,
             Ok(false) if std::fs::symlink_metadata(&alternate).is_err() => return held,
             Ok(_) => {}
             Err(error) => crate::note!("warning: {}: {error:#}", held.path.display()),
         }
-        // A legacy sidecar and a separately named OCR output have the same
-        // bytes. Save new attempts separately while keeping compatible old
-        // records available for resume. Check the alternate on later runs too.
+        // Save separately when another file occupies the usual name.
+        // Check the alternate on later runs too.
         held.path = alternate;
-        match held.read_file(false) {
+        match held.read_file() {
             Ok(true) if !held.owned => {
                 held.failed = true;
                 crate::note!(
@@ -111,7 +107,7 @@ impl Held {
     }
 
     /// Load complete lines and return whether the file exists. Only the header establishes ownership.
-    fn read_file(&mut self, allow_legacy: bool) -> Result<bool> {
+    fn read_file(&mut self) -> Result<bool> {
         let metadata = match std::fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             other => other?,
@@ -121,22 +117,16 @@ impl Held {
         let text = String::from_utf8_lossy(&bytes);
         let mut lines = text.lines();
         self.owned = lines.clone().next() == Some(self.header.as_str());
-        if self.owned {
-            lines.next();
-            self.unterminated = !bytes.ends_with(b"\n");
-        } else if !allow_legacy
-            || lines.clone().next().is_some_and(|line| {
-                serde_json::from_str::<Value>(line).is_ok_and(|v| v.get("falcon_ocr_held_v1").is_some())
-            })
-        {
+        if !self.owned {
             return Ok(true);
         }
-        let records = if self.owned { &mut self.found } else { &mut self.legacy };
+        lines.next();
+        self.unterminated = !bytes.ends_with(b"\n");
         for line in lines {
             if let Ok(Value::Object(rec)) = serde_json::from_str(line)
                 && let Some(path) = rec.get("path").and_then(Value::as_str)
             {
-                records.insert(path.to_owned(), rec);
+                self.found.insert(path.to_owned(), rec);
             }
         }
         Ok(true)
@@ -154,9 +144,7 @@ impl Held {
 
     /// Whether an earlier run left a record for this input to match against the resolved plan.
     pub fn contains(&self, input: &Path) -> bool {
-        input
-            .to_str()
-            .is_some_and(|path| self.found.contains_key(path) || self.legacy.contains_key(path))
+        input.to_str().is_some_and(|path| self.found.contains_key(path))
     }
 
     /// Where the held pages are saved.
@@ -175,11 +163,7 @@ impl Held {
     /// records). The last record of a page counts.
     pub fn take(&self, this: &Run, needs: impl Fn(&str) -> bool) -> Taken {
         let mut taken = Taken::default();
-        for (path, record) in self
-            .found
-            .iter()
-            .chain(self.legacy.iter().filter(|(p, _)| !self.found.contains_key(*p)))
-        {
+        for (path, record) in &self.found {
             if !needs(path) {
                 continue;
             }
@@ -367,7 +351,8 @@ mod tests {
         drop(held);
         let held = Held::open(&output);
         let taken = held.take(&run_of(&options), |_| true);
-        assert_eq!(taken.results.len(), 2);
+        assert!(!held.contains(Path::new("old.png")));
+        assert_eq!(taken.results.keys().collect::<Vec<_>>(), ["new.png"]);
         held.finish(|path| path == "new.png");
         assert!(!alternate.exists());
         assert_eq!(std::fs::read_to_string(&primary).unwrap(), original);

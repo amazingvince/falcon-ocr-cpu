@@ -556,21 +556,34 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         (Some(second), Some(1))
     );
     assert_eq!(resumed[1]["token_ids"], resumed[0]["token_ids"], "the same image");
-    // The second page finished behind a queued page before an interruption.
-    // Only its held record is needed to append it to the output.
     fs::write(&output, &written).unwrap();
     let held = case.path("book.jsonl.held");
-    let legacy_bytes = format!("{}\n", resumed[1]);
-    fs::write(&held, &legacy_bytes).unwrap();
+    let unrelated = format!("{}\n", resumed[1]);
+    fs::write(&held, &unrelated).unwrap();
     fs::remove_file(second).unwrap();
+    // An ordinary output beside this one cannot stand in for a missing input.
+    let result = case.run_with(
+        &packed,
+        &[],
+        &[second, "--resume", "--max-new-tokens", "8", "--output", arg(&output)],
+    );
+    assert_error(&result, "reading image");
+    assert_eq!(fs::read_to_string(&output).unwrap(), written);
+    assert_eq!(fs::read_to_string(&held).unwrap(), unrelated);
+
+    // An owned recovery file is enough to append the missing page.
+    let saved = serde_json::from_value(resumed[1].clone()).unwrap();
+    let opts = serde_json::from_value(resumed[1]["options"].clone()).unwrap();
+    falcon_ocr::book::Held::open(&output).hold(Path::new(second), 1, &saved, Some(&opts));
     let stderr = run(&[first, second]);
     assert!(stderr.contains("took over 1 finished page"), "{stderr}");
     assert_eq!(
         records(&fs::read_to_string(&output).unwrap())[1]["text"],
         resumed[1]["text"]
     );
-    assert_eq!(fs::read_to_string(&held).unwrap(), legacy_bytes);
-    // An incompatible saved attempt with a missing source must leave the output untouched.
+    assert_eq!(fs::read_to_string(&held).unwrap(), unrelated);
+    // An incompatible held attempt with a missing source leaves the output untouched.
+    falcon_ocr::book::Held::open(&output).hold(Path::new(second), 1, &saved, Some(&opts));
     let torn = format!("{written}{{\"path\":");
     fs::write(&output, &torn).unwrap();
     let result = case.run_with(
@@ -582,11 +595,9 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     assert_eq!(fs::read_to_string(&output).unwrap(), torn);
     fs::remove_file(&held).unwrap();
 
-    // A separate page failure does not keep a sidecar whose own page was written.
+    // A separate failure still allows cleanup of the held page's sidecar.
     fs::write(&output, &written).unwrap();
-    let result = serde_json::from_value(resumed[1].clone()).unwrap();
-    let opts = serde_json::from_value(resumed[1]["options"].clone()).unwrap();
-    falcon_ocr::book::Held::open(&output).hold(Path::new(second), 1, &result, Some(&opts));
+    let alternate = falcon_ocr::book::Held::open(&output).path().to_owned();
     let cut = case.write("cut.png", &fs::read(first).unwrap()[..24]);
     let result = case.run_with(
         &packed,
@@ -606,7 +617,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let partial = records(&fs::read_to_string(&output).unwrap());
     assert_eq!(partial[1]["path"], second);
     assert!(partial[2]["error"].is_string());
-    assert!(!held.exists());
+    assert!(!alternate.exists());
     // An escalated page stays skipped with either policy, but resuming
     // without --escalate must disclose that later loops would run otherwise.
     let mut escalated = resumed[0].clone();
