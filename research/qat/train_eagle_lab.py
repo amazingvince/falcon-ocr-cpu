@@ -30,12 +30,10 @@ import random
 import sys
 import time
 
-import einops as E
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import save_file
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -44,10 +42,9 @@ sys.path.insert(0, str(ROOT / "research" / "draft-head" / "train"))
 sys.path.insert(0, str(ROOT))
 
 import research.qat.train_qat as tq  # noqa: E402
-import research.qat.train_qat_v2 as v2  # noqa: E402
-import research.qat.train_draft_qat as tdq  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
 from research.qat.eagle_head import EagleLabHead, load_eagle_head  # noqa: E402
+from research.qat.train_eagle_v5 import extract_student_features_sparse, load_frozen_student_overlay  # noqa: E402
 from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS  # noqa: E402
 
 import research.qat.train_eagle_v5 as ev5  # noqa: E402
@@ -78,142 +75,6 @@ class MultiViewDraftDataset(ev5.DraftDataset):
             return None
         prune_mode = "safe" if view == "1280-crop-safe" else ("aggr" if view == "1280-crop-aggr" else None)
         return batch, prune_mode
-
-
-def load_frozen_student_overlay(
-    model_dir: pathlib.Path,
-    overlay_path: pathlib.Path,
-    device: torch.device,
-):
-    """Load frozen bit-exact V2 / V3-Sparse mixed W4/W8 student overlay onto `device`."""
-    mod = tq.import_falcon_module(model_dir)
-    config = mod.FalconOCRConfig.from_json_file(str(model_dir / "config.json"))
-    src = load_file(str(model_dir / "model.safetensors"))
-    s_model = mod.FalconOCRForCausalLM(config)
-    s_model.load_state_dict(src, strict=True, assign=True)
-    with safe_open(str(overlay_path), framework="pt") as ckpt:
-        meta = ckpt.metadata() or {}
-    kv_q8_layers = {int(x) for x in meta.get("kv_q8_layers", "").split(",") if x.strip()}
-    ov = load_file(str(overlay_path))
-    n_w8, n_w4 = 0, 0
-    with torch.no_grad():
-        if "img_projector.weight" in ov:
-            s_model.img_projector.weight.copy_(ov["img_projector.weight"].float())
-        if "norm.weight" in ov:
-            s_model.norm.weight.copy_(ov["norm.weight"].float())
-        for i in range(config.n_layers):
-            layer = s_model.layers[str(i)]
-            sinks_k = f"layers.{i}.attention.sinks"
-            if sinks_k in ov:
-                layer.attention.sinks.copy_(ov[sinks_k].float())
-            for suffix, lin in (
-                ("attention.wqkv", layer.attention.wqkv),
-                ("attention.wo", layer.attention.wo),
-                ("feed_forward.w13", layer.feed_forward.w13),
-                ("feed_forward.w2", layer.feed_forward.w2),
-            ):
-                base = f"layers.{i}.{suffix}"
-                if f"{base}.w8_codes" in ov:
-                    codes = ov[f"{base}.w8_codes"].float()
-                    scales = ov[f"{base}.w8_scales"].float().unsqueeze(-1)
-                    w_deq = (codes.view(codes.shape[0], -1, 64) * scales).reshape_as(codes)
-                    lin.weight.copy_(w_deq)
-                    n_w8 += 1
-                else:
-                    qw = ov[f"{base}.qweight"]
-                    sc = ov[f"{base}.scales"].float().unsqueeze(-1)
-                    zr = ov[f"{base}.zeros"].float().unsqueeze(-1)
-                    rows, half_cols = qw.shape
-                    qw_g = qw.view(rows, half_cols // 16, 16)
-                    q_lo = (qw_g & 0x0F).float()
-                    q_hi = (qw_g >> 4).float()
-                    q_full = torch.cat([q_lo, q_hi], dim=-1)
-                    w_deq = (q_full * sc + zr).reshape(rows, half_cols * 2)
-                    lin.weight.copy_(w_deq)
-                    n_w4 += 1
-    for _, param in s_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.float32)
-        param.requires_grad_(False)
-    s_model.freqs_cis_golden = src["freqs_cis_golden"].float().to(device)
-    s_model._weights_fused = False
-    s_model._ensure_device_buffers()
-    s_model.eval()
-    rot_mats = tq.build_kv_rotation_matrices(device)
-    # Weights are already exact dequantized grid values, so w8_layers=empty & we use w_mode=0 (no re-quant).
-    wrapper = v2.QATFalconV2(s_model, mod, set(), kv_q8_layers, rot_mats, is_teacher=False).eval()
-    print(f"[eagle-lab] loaded exact overlay {overlay_path.name} ({n_w8} W8, {n_w4} W4, kv_q8={sorted(kv_q8_layers)})", flush=True)
-    return mod, config, wrapper
-
-
-@torch.no_grad()
-def extract_student_features_sparse(
-    student: v2.QATFalconV2,
-    mod,
-    item: dict,
-    feature_layers: tuple[int, ...],
-    vocab_ids: torch.Tensor,
-    output_weight: torch.Tensor,
-    device: torch.device,
-    *,
-    need_probs: bool = True,
-    need_img_feats: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Run exact W4/W8+Q4Rot student on one dense or blank-pruned page."""
-    tokens = item["tokens"].to(device, non_blocking=True)
-    pos_t = item["pos_t"].to(device, non_blocking=True)
-    pos_hw = item["pos_hw"].to(device, non_blocking=True)
-    valid_patches = item["valid_patches"].to(device, non_blocking=True)
-    y_orig = item["targets"].to(device, non_blocking=True)
-    pl = item["prompt_len"]
-    n = y_orig.shape[0]
-    gl = tokens.shape[1] - pl
-
-    m = student.model
-    c = m.config
-    cos_all, sin_all = tq.precompute_rope_real(mod, m.freqs_cis, m.freqs_cis_golden, pos_t, pos_hw)
-    prefill_mask = tq.make_prefill_mask(tokens[0, :pl], c.image_cls_token_id, c.img_end_id, device)
-    decode_mask = tq.make_decode_mask(pl, gl, device)
-
-    h = m.tok_embeddings(tokens).to(torch.bfloat16)
-    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
-    h = torch.masked_scatter(h, E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1)), valid_feats)
-
-    captured_text: list[torch.Tensor] = []
-    captured_img: list[torch.Tensor] = []
-    img_mask_prompt = (tokens[0, :pl] == c.img_id) if need_img_feats else None
-
-    for i in range(c.n_layers):
-        layer = m.layers[str(i)]
-        a, f = layer.attention, layer.feed_forward
-        kv_mode = 2 if i in student.kv_q8_layers else 1
-        # w_mode = 0: weights are already bit-exact dequantized W4/W8 overlay values!
-        h = tq._compiled_student_layer_split(
-            h,
-            a.wqkv.weight,
-            a.wo.weight,
-            a.sinks,
-            f.w13.weight,
-            f.w2.weight,
-            cos_all,
-            sin_all,
-            pl,
-            prefill_mask,
-            decode_mask,
-            student.rot_mats_t,
-            student.rot_mats,
-            0,
-            kv_mode,
-        )
-        if i in feature_layers:
-            captured_text.append(h[0, pl - 1 : pl - 1 + n].float())
-            if need_img_feats:
-                captured_img.append(h[0, :pl][img_mask_prompt].float())
-
-    h_norm = F.rms_norm(h[0, pl - 1 : pl - 1 + n], (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-    s_arg, s_probs = tdq.verifier_targets(h_norm, output_weight, vocab_ids, need_probs=need_probs)
-    text_feats = torch.cat(captured_text, dim=-1)
-    img_feats = torch.cat(captured_img, dim=-1) if need_img_feats else None
-    return text_feats, img_feats, y_orig, s_arg, s_probs
 
 
 def export_lab_safetensors(draft: EagleLabHead, out_path: pathlib.Path, extra_meta: dict[str, str]):

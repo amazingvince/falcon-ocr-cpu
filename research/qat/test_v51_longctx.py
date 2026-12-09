@@ -493,6 +493,39 @@ class V51LongCtxTests(unittest.TestCase):
                     for name in names:
                         torch.testing.assert_close(getattr(block, name).weight, state[f"{prefix}{name}.weight"])
 
+    def test_eagle_sparse_features_follow_requested_layer_order(self):
+        weights = SimpleNamespace(weight=torch.eye(2))
+        attention = SimpleNamespace(wqkv=weights, wo=weights, sinks=None)
+        ffn = SimpleNamespace(w13=weights, w2=weights)
+        model = SimpleNamespace(
+            config=SimpleNamespace(n_layers=3, img_id=1, image_cls_token_id=0, img_end_id=2, norm_eps=1e-5),
+            layers={str(i): SimpleNamespace(attention=attention, feed_forward=ffn) for i in range(3)},
+            freqs_cis=None, freqs_cis_golden=None, img_projector=weights,
+            tok_embeddings=nn.Embedding.from_pretrained(torch.zeros(4, 2)),
+            norm=nn.RMSNorm(2),
+        )
+        student = SimpleNamespace(model=model, kv_q8_layers=set(), rot_mats_t=None, rot_mats=None)
+        tokens = torch.tensor([[0, 1, 2, 3]])
+        item = {
+            "tokens": tokens,
+            "pos_t": torch.arange(4).reshape(1, -1),
+            "pos_hw": torch.zeros(1, 4, 2),
+            "valid_patches": torch.zeros(1, 2),
+            "prompt_len": 3,
+            "targets": torch.tensor([3]),
+        }
+        with (
+            patch.object(ev5.tq, "precompute_rope_real", return_value=(None, None)),
+            patch.object(ev5.tq, "_compiled_student_layer_split", side_effect=lambda h, *_: h + 1),
+        ):
+            text, image, _, _, _ = ev5.extract_student_features_sparse(
+                student, None, item, (2, 0, 1), torch.tensor([0]), torch.eye(2), torch.device("cpu"),
+                need_probs=False, need_img_feats=True,
+            )
+        expected = torch.tensor([[3., 3., 1., 1., 2., 2.]])
+        torch.testing.assert_close(text, expected)
+        torch.testing.assert_close(image, expected)
+
     def test_eagle_v5_v2_metadata_and_pack_draft_head_3layer_v2_and_duplicate_layers(self):
         from safetensors.torch import load_file, save_file
 
