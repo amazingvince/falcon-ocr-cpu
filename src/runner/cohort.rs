@@ -53,6 +53,10 @@ impl Runner {
                 let prep_start = Instant::now();
                 let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
                 let (prepared, route) = self.prepare_batch_page(&first_at, options)?;
+                if trace.enabled() {
+                    let resolved = route.as_ref().map(|(r, _)| options.at_route(r));
+                    require_uncropped(resolved.as_ref().unwrap_or(options), "a tensor trace")?;
+                }
                 routes.push(route);
                 let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
                 inputs.push(BatchInput {
@@ -177,6 +181,9 @@ impl Runner {
                 .prepare_path(path, options)
                 .with_context(|| format!("preparing {}", path.display()))
                 .and_then(|page| {
+                    if trace.enabled() {
+                        require_uncropped(&page.options(options), "a tensor trace")?;
+                    }
                     options.budget(page.input.tokens.len(), self.model.config.max_seq_len)?;
                     Ok(page)
                 });
@@ -357,9 +364,6 @@ impl Runner {
     ) -> Result<Vec<(OcrResult, Option<f32>)>> {
         debug_assert_eq!(requests.len(), inputs.len());
         debug_assert_eq!(early_routed.len(), inputs.len());
-        if trace.enabled() {
-            require_uncropped(options, "a tensor trace")?;
-        }
         let c = &self.model.config;
         let simd = self.config.backend.simd();
         let stops = self.tokenizer.stop_ids();
