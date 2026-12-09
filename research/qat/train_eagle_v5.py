@@ -714,8 +714,8 @@ def extract_student_features_sparse(
     valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
     h = torch.masked_scatter(h, E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1)), valid_feats)
 
-    captured_text: list[torch.Tensor] = []
-    captured_img: list[torch.Tensor] = []
+    captured_text: dict[int, torch.Tensor] = {}
+    captured_img: dict[int, torch.Tensor] = {}
     img_mask_prompt = (tokens[0, :pl] == c.img_id) if need_img_feats else None
 
     for i in range(c.n_layers):
@@ -740,14 +740,14 @@ def extract_student_features_sparse(
             kv_mode,
         )
         if i in feature_layers:
-            captured_text.append(h[0, pl - 1 : pl - 1 + n].float())
+            captured_text[i] = h[0, pl - 1 : pl - 1 + n].float()
             if need_img_feats:
-                captured_img.append(h[0, :pl][img_mask_prompt].float())
+                captured_img[i] = h[0, :pl][img_mask_prompt].float()
 
     h_norm = F.rms_norm(h[0, pl - 1 : pl - 1 + n], (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
     s_arg, s_probs = tdq.verifier_targets(h_norm, output_weight, vocab_ids, need_probs=need_probs)
-    text_feats = torch.cat(captured_text, dim=-1)
-    img_feats = torch.cat(captured_img, dim=-1) if need_img_feats else None
+    text_feats = torch.cat([captured_text[i] for i in feature_layers], dim=-1)
+    img_feats = torch.cat([captured_img[i] for i in feature_layers], dim=-1) if need_img_feats else None
     return text_feats, img_feats, y_orig, s_arg, s_probs
 
 
