@@ -10,7 +10,7 @@ Reproduces `RoutePolicy::Adaptive` (`src/runner/mod.rs` + `src/router/mod.rs`)
     on the uncropped capped page (matching `route_adaptive_with_crop` calling
     `layout_statistics(page)` on `&capped`). Also precomputes `margin_box(pad=24)`
     on `&capped` and caches cropped PNGs for crop-first tiers.
-  - Step B (Resumable free-running Rust tier sweep): executes `falcon-ocr.exe`
+  - Step B (Resumable free-running Rust tier sweep): executes `falcon-ocr`
     (`--mode w4 --batch-size auto run --pipeline`) across all 7 adaptive views:
       * `1536_dense`: uncropped, `--max-dimension 1536`
       * `1536_safe`:  24px crop-first at 1536 + `--prune-patches safe`
@@ -1268,8 +1268,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--binary",
         type=pathlib.Path,
-        default=ROOT / "target" / "release" / "falcon-ocr.exe",
-        help="Path to the compiled falcon-ocr binary",
+        default=ROOT / "target" / "release" / ("falcon-ocr.exe" if os.name == "nt" else "falcon-ocr"),
+        help="Path to the compiled falcon-ocr binary (default: native release build)",
     )
     ap.add_argument(
         "--model-dir",
