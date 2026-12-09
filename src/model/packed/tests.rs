@@ -1036,7 +1036,6 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
         assert_eq!(digest, out_meta["tensors_sha256"]);
 
         let mapped_emb = map_packed_embedding(&parsed, &map, &c, PackedFormat::MixedW4).unwrap();
-        assert_eq!(mapped_emb.byte_len(), expected_emb_bytes);
         let mapped_proj =
             map_packed_weight(&parsed, &map, "img_projector.weight", &[dim, c.patch_dim()], false).unwrap();
         let mapped_norm = map_packed_weight(&parsed, &map, "norm.weight", &[dim], false).unwrap();

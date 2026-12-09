@@ -100,17 +100,6 @@ enum EmbeddingWeight {
         scale_bf16: bool,
     },
 }
-impl EmbeddingWeight {
-    /// Total payload bytes occupied by the embedding tensor(s).
-    fn byte_len(&self) -> usize {
-        match self {
-            Self::Dense(w) => w.range.len(),
-            Self::Int8G64 {
-                q_range, scale_range, ..
-            } => q_range.len().saturating_add(scale_range.len()),
-        }
-    }
-}
 /// Per-layer transformer weights.
 struct Layer {
     /// Fused query/key/value projection (`[q_dim + 2 * kv_dim, dim]`).

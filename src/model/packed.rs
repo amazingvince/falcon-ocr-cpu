@@ -425,7 +425,12 @@ impl Model {
                 kv_q8_layers,
                 body_bytes: mixed_body_bytes,
                 has_w8: mixed_has_w8,
-                embedding_bytes: Some(embedding.byte_len()),
+                embedding_bytes: Some(match &embedding {
+                    super::EmbeddingWeight::Dense(w) => w.range.len(),
+                    super::EmbeddingWeight::Int8G64 {
+                        q_range, scale_range, ..
+                    } => q_range.len().saturating_add(scale_range.len()),
+                }),
             })
         } else {
             None
