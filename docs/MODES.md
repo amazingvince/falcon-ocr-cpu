@@ -801,9 +801,11 @@ when `--prune-patches` is explicitly set) with per-page
 [`safe`/`scan-safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
 
 - **Bezel-peeling & crop-first scale awareness:** when margin cropping is
-  active, dark scanner bezels (`<= 12%` per side, `mean_luma < 85`) and blank
-  margins are trimmed on the `1536`-capped page before downscaling to the
-  chosen tier so wide borders do not consume the target pixel budget. If
+  active, the cropper looks for dark scanner borders separated from the
+  page content by a light gap. It checks for contrasting strokes within
+  each border so it can keep colored titles and isolated page numbers.
+  It trims borders and blank margins on the `1536`-capped page before
+  downscaling to the chosen tier so they do not consume the pixel budget. If
   downscaling a narrow cropped strip would shrink its shorter side below 16
   pixels, the tier is promoted automatically so patch alignment never fails.
 - **Dense retries and gutter rescue.** When a dense `1536` retry fits and

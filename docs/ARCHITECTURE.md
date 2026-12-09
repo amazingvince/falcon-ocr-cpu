@@ -101,11 +101,11 @@ stock modes unless `--prune-patches` is set).
 
 Before allowing a 128-token loop stop or a low-confidence stop, the runner
 checks that a dense reread would change the input and that the aligned
-prompt fits the requested output budget. It still measures confidence when
-repetition stopping is disabled. Unclosed tables and low optical coverage
-can also trigger a dense reread. A dense multi-column page keeps the
-ordinary repetition window even when it qualifies for gutter tiling
-(`preprocess/gutter.rs`).
+prompt leaves room for the explicit output cap or a fitted default budget.
+It still measures confidence when repetition stopping is disabled.
+Unclosed tables and low optical coverage can also trigger a dense reread.
+A dense multi-column page keeps the ordinary repetition window even when
+it qualifies for gutter tiling (`preprocess/gutter.rs`).
 
 ### Multi-page execution
 
@@ -277,13 +277,15 @@ stops before that or cannot write the output. If the held file itself cannot
 be read or written, the run warns once and goes on without it.
 
 **Escalation.** `--escalate` (`runner/escalate.rs`, `deferred_escalate.rs`)
-rereads looping pages in `fast` mode with `near-exact`, and rereads looping,
-unclosed-table, low-coverage or low-digit-margin (`strict-digits`) pages in
-`w4` mode through a two-rung ladder (`fast` first, then `near-exact` only if
-`fast` also loops or truncates). Escalation runs after the primary pass drops
-its runner and loads one model at a time. Each reread uses the primary pass's
-pipeline setting and fixed batch size. With `--batch-size auto`, each rung
-chooses a batch size for its model and page count.
+rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
+low optical coverage or low digit margins (`strict-digits`) can trigger a
+`fast` reread. A loop, low confidence, an unclosed table or substantial
+coverage loss on that reread can trigger `near-exact`. Reaching the token
+cap alone does not trigger another rung. Escalation runs after the primary
+pass drops its runner and loads one model at a time. Each reread uses the
+primary pass's pipeline setting and fixed batch size. With
+`--batch-size auto`, each rung chooses a batch size for its model and page
+count.
 Escalation reruns keep outer `crop_margins` (when not already uncropped by a
 safety-net fallback) with `prune_patches: None` so stock `fast` and
 `near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the
