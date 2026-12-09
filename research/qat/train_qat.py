@@ -45,6 +45,7 @@ Example (Stage 2B: Full-1536px W4G32-Asym + Q4Rot polish):
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import importlib
 import json
@@ -527,40 +528,22 @@ def append_decode_history(prompt_tokens, pos_t, pos_hw, extra_ids):
     return tokens, time_coords, spatial_coords
 
 
+@dataclass(eq=False, repr=False)
 class TranscriptDataset(Dataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
+    records: list[dict]
+    mod: object
+    config: object
+    tokenizer: object
+    max_total_tokens: int
+    max_gen_tokens: int
 
     def __len__(self):
         return len(self.records)
 
 
+@dataclass(eq=False, repr=False)
 class PageDataset(TranscriptDataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        max_dimension: int = 1536,
-    ):
-        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
-        self.max_dimension = max_dimension
+    max_dimension: int = 1536
 
     def __getitem__(self, idx: int):
         r = self.records[idx]

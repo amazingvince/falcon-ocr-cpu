@@ -19,6 +19,7 @@ Key upgrades over V2 / v3-1280-paired:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
 import pathlib
 import random
@@ -382,6 +383,7 @@ def mode_seeking_loss(
     return distill_loss, fkl_sum, ul_val, prem_val, flips, n, num_flips, num_toks
 
 
+@dataclass(eq=False, repr=False)
 class SparseMultiViewDataset(tq.TranscriptDataset):
     views = VIEWS
     view_probs = VIEW_PROBS
@@ -395,20 +397,8 @@ class SparseMultiViewDataset(tq.TranscriptDataset):
     build_student_image = staticmethod(student_image)
     augment_image = staticmethod(v2.maybe_augment_camera)
 
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        fixed_view: str | None = None,
-        aug_prob: float = 0.0,
-    ):
-        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
-        self.fixed_view = fixed_view
-        self.aug_prob = aug_prob
+    fixed_view: str | None = None
+    aug_prob: float = 0.0
 
     def __getitem__(self, idx: int):
         r = self.records[idx]

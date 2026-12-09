@@ -18,6 +18,7 @@ Upgrades over V1 (`train_qat.py`):
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import collections
 import hashlib
 import io
@@ -366,26 +367,12 @@ def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
     return img
 
 
+@dataclass(eq=False, repr=False)
 class AugmentedPageDataset(tq.TranscriptDataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        max_dimension: int = 1536,
-        student_dims: tuple[int, ...] = (1536,),
-        student_dim_probs: tuple[float, ...] = (1.0,),
-        aug_prob: float = 0.0,
-    ):
-        super().__init__(records, mod, config, tokenizer, max_total_tokens, max_gen_tokens)
-        self.max_dimension = max_dimension
-        self.student_dims = student_dims
-        self.student_dim_probs = student_dim_probs
-        self.aug_prob = aug_prob
-
+    max_dimension: int = 1536
+    student_dims: tuple[int, ...] = (1536,)
+    student_dim_probs: tuple[float, ...] = (1.0,)
+    aug_prob: float = 0.0
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
