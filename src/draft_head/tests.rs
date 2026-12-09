@@ -4,8 +4,9 @@ use std::path::Path;
 use safetensors::SafeTensors;
 
 use super::{
-    BatchDraftScratch, DIM, DraftHead, DraftOptions, DraftState, DraftTree, FFN, GROUP, HEAD_DIM, HEADS, Head,
-    KV_WIDTH, QKV, Scratch, Simd,
+    BatchDraftScratch, DIM, DraftHead, DraftOptions,
+    DraftRows::{Batch, Single},
+    DraftState, DraftTree, FFN, GROUP, HEAD_DIM, HEADS, Head, KV_WIDTH, QKV, Scratch, Simd,
     attend::{attend, top_probability},
     tensor_f32,
 };
@@ -187,9 +188,8 @@ fn draft_step_profile() {
             let mut st = DraftState::new(options(kv, window));
             for _ in 0..1500 {
                 head.push_rows(
-                    &mut st,
-                    &[42],
-                    |_| &features,
+                    Single(&mut st, &[42]),
+                    |_, _| &features,
                     &|_, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding),
                     simd,
                 )
@@ -259,9 +259,8 @@ fn draft_step_profile() {
     let mut st2 = DraftState::new(options(DraftKv::F32, 0));
     time("feed one position", 300, &mut || {
         head.push_rows(
-            &mut st2,
-            &[42],
-            |_| &features,
+            Single(&mut st2, &[42]),
+            |_, _| &features,
             &|_, buf: &mut [f32; DIM]| buf.copy_from_slice(&embedding),
             simd,
         )
@@ -307,8 +306,9 @@ fn matches_the_pytorch_chain() {
     for kv in [DraftKv::F32, DraftKv::Q8] {
         let mut st = DraftState::new(options(kv, 0));
         let row = |i: usize| &features[i * 3 * DIM..(i + 1) * 3 * DIM];
-        head.push_rows(&mut st, &tokens[..4], row, &embed, simd).unwrap();
-        head.push_rows(&mut st, &tokens[4..], |r| row(4 + r), &embed, simd)
+        head.push_rows(Single(&mut st, &tokens[..4]), |_, r| row(r), &embed, simd)
+            .unwrap();
+        head.push_rows(Single(&mut st, &tokens[4..]), |_, r| row(4 + r), &embed, simd)
             .unwrap();
         let mut out = Vec::new();
         head.draft(&mut st, 4, &embed, &mut out, simd).unwrap();
@@ -376,7 +376,7 @@ fn draft_head_validation_rejects_bad_vocab_and_layers() {
     let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
     for kv_mode in [DraftKv::F32, DraftKv::Q8] {
         let mut st = DraftState::new(options(kv_mode, 0));
-        head.push_rows(&mut st, &[1], |_| &nan_features, &copy_emb, Simd::Scalar)
+        head.push_rows(Single(&mut st, &[1]), |_, _| &nan_features, &copy_emb, Simd::Scalar)
             .unwrap();
         let mut drafted = Vec::new();
         head.draft(&mut st, 4, &copy_emb, &mut drafted, Simd::Scalar).unwrap();
@@ -453,7 +453,7 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
     let features: Vec<f32> = (0..3 * DIM).map(|i| ((i * 13) % 31) as f32 * 0.03 - 0.4).collect();
     let emb: Vec<f32> = (0..DIM).map(|i| ((i * 7) % 23) as f32 * 0.04 - 0.4).collect();
     let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
-    head.push_rows(&mut st, &[101], |_| &features, &copy_emb, Simd::Auto)
+    head.push_rows(Single(&mut st, &[101]), |_, _| &features, &copy_emb, Simd::Auto)
         .unwrap();
 
     let mut chain = Vec::new();
@@ -479,9 +479,9 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
     let copy_both = |t: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(if t == 101 { &emb } else { &emb2 });
     let mut s1 = DraftState::new(opt);
     let mut s2 = DraftState::new(opt);
-    head.push_rows(&mut s1, &[101], |_| &features, &copy_emb, Simd::Auto)
+    head.push_rows(Single(&mut s1, &[101]), |_, _| &features, &copy_emb, Simd::Auto)
         .unwrap();
-    head.push_rows(&mut s2, &[102], |_| &features2, &copy_emb2, Simd::Auto)
+    head.push_rows(Single(&mut s2, &[102]), |_, _| &features2, &copy_emb2, Simd::Auto)
         .unwrap();
     let mut t1_ref = DraftTree::default();
     let mut t2_ref = DraftTree::default();
@@ -493,12 +493,10 @@ fn draft_tree_preserves_topology_and_matches_root_of_chain() {
     let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
     let mut work = BatchDraftScratch::default();
     let toks: [&[u32]; 2] = [&[101], &[102]];
-    head.push_rows_batch(
-        &mut b_states,
-        &toks,
+    head.push_rows(
+        Batch(&mut b_states, &toks, &mut work),
         |p, _| if p == 0 { &features } else { &features2 },
         &copy_both,
-        &mut work,
         Simd::Auto,
     )
     .unwrap();
@@ -555,8 +553,10 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
     let copy_emb = |_: u32, buf: &mut [f32; DIM]| buf.copy_from_slice(&emb);
     let mut s1 = DraftState::new(opt);
     let mut s2 = DraftState::new(opt);
-    head.push_rows(&mut s1, &[101], |_| &f1, &copy_emb, Simd::Auto).unwrap();
-    head.push_rows(&mut s2, &[102], |_| &f2, &copy_emb, Simd::Auto).unwrap();
+    head.push_rows(Single(&mut s1, &[101]), |_, _| &f1, &copy_emb, Simd::Auto)
+        .unwrap();
+    head.push_rows(Single(&mut s2, &[102]), |_, _| &f2, &copy_emb, Simd::Auto)
+        .unwrap();
     let mut t1_ref = DraftTree::default();
     let mut t2_ref = DraftTree::default();
     head.draft_tree(&mut s1, 3, 3, &copy_emb, &mut t1_ref, Simd::Auto)
@@ -567,12 +567,10 @@ fn four_layer_draft_head_push_and_tree_batch_match() {
     let mut b_states = [DraftState::new(opt), DraftState::new(opt)];
     let mut work = BatchDraftScratch::default();
     let toks: [&[u32]; 2] = [&[101], &[102]];
-    head.push_rows_batch(
-        &mut b_states,
-        &toks,
+    head.push_rows(
+        Batch(&mut b_states, &toks, &mut work),
         |p, _| if p == 0 { &f1 } else { &f2 },
         &copy_emb,
-        &mut work,
         Simd::Auto,
     )
     .unwrap();
@@ -658,9 +656,8 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
                 let mut singles: Vec<DraftState> = (0..4).map(|_| head.new_state(opt, 16)).collect();
                 for p in 0..4 {
                     head.push_rows(
-                        &mut singles[p],
-                        &toks[p],
-                        |r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
+                        Single(&mut singles[p], &toks[p]),
+                        |_, r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
                         &emb_of,
                         simd,
                     )
@@ -671,12 +668,10 @@ fn push_rows_batch_and_draft_roots_batch_match_single_page_bitwise() {
                 let mut work = BatchDraftScratch::default();
                 head.reserve_batch_scratch(&mut work, 4, 16);
                 let tok_refs: Vec<&[u32]> = toks.iter().map(Vec::as_slice).collect();
-                head.push_rows_batch(
-                    &mut batched,
-                    &tok_refs,
+                head.push_rows(
+                    Batch(&mut batched, &tok_refs, &mut work),
                     |p, r| &feats[p][r * 3 * DIM..(r + 1) * 3 * DIM],
                     &emb_of,
-                    &mut work,
                     simd,
                 )
                 .unwrap();
@@ -1123,12 +1118,10 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
 
     let mut states = [DraftState::new(opt), DraftState::new(opt)];
     let mut work = BatchDraftScratch::default();
-    head.push_rows_batch(
-        &mut states,
-        &[&[101], &[102]],
+    head.push_rows(
+        Batch(&mut states, &[&[101], &[102]], &mut work),
         |p, _| if p == 0 { &f1 } else { &f2 },
         &copy_emb,
-        &mut work,
         Simd::Auto,
     )
     .unwrap();
@@ -1198,12 +1191,10 @@ fn global_batch_tree_respects_skip_and_does_not_penalize_budget_starved_pages() 
     let mut pb_states = [DraftState::new(phase_b_opt), DraftState::new(phase_b_opt)];
     let emb_fn = |_: u32, dst: &mut [f32; DIM]| dst.copy_from_slice(&emb);
     uniform_head
-        .push_rows_batch(
-            &mut pb_states,
-            &[&[100], &[100]],
+        .push_rows(
+            Batch(&mut pb_states, &[&[100], &[100]], &mut work),
             |_, _| &f1,
             &emb_fn,
-            &mut work,
             Simd::Auto,
         )
         .unwrap();
@@ -1307,7 +1298,12 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
     let mut work = BatchDraftScratch::default();
     let tok_refs: [&[u32]; 4] = [&[100]; 4];
     head_low
-        .push_rows_batch(&mut states, &tok_refs, |_, _| &f_zero, &copy_emb, &mut work, Simd::Auto)
+        .push_rows(
+            Batch(&mut states, &tok_refs, &mut work),
+            |_, _| &f_zero,
+            &copy_emb,
+            Simd::Auto,
+        )
         .unwrap();
     head_low.draft_roots_batch(&states, &mut work, Simd::Auto).unwrap();
     let mut trees = [
@@ -1338,12 +1334,10 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
     opt.confidence = 0.45;
     let mut root_states: Vec<_> = (0..6).map(|_| DraftState::new(opt)).collect();
     head_low
-        .push_rows_batch(
-            &mut root_states,
-            &[&[100_u32][..]; 6],
+        .push_rows(
+            Batch(&mut root_states, &[&[100_u32][..]; 6], &mut work),
             |_, _| &f_zero,
             &copy_emb,
-            &mut work,
             Simd::Auto,
         )
         .unwrap();
@@ -1379,12 +1373,10 @@ fn global_batch_tree_gates_tail_chunk_and_fills_twelve_rows() {
     let f_pos = vec![1.0_f32; 3 * DIM];
     let mut states_hi: Vec<DraftState> = (0..4).map(|_| DraftState::new(opt)).collect();
     head_high
-        .push_rows_batch(
-            &mut states_hi,
-            &tok_refs,
+        .push_rows(
+            Batch(&mut states_hi, &tok_refs, &mut work),
             |_, _| &f_pos,
             &copy_emb,
-            &mut work,
             Simd::Auto,
         )
         .unwrap();
@@ -1471,10 +1463,11 @@ fn draft_window_caps_base_kv_while_keeping_tree_ancestors() {
     for pos in 0..10 {
         let fa = make_feat(pos);
         let fb = if pos < 6 { make_feat(pos + 100) } else { fa.clone() };
-        head.push_rows(&mut st_a, &[100 + (pos % 8) as u32], |_| &fa, &copy_emb, Simd::Scalar)
-            .unwrap();
-        head.push_rows(&mut st_b, &[100 + (pos % 8) as u32], |_| &fb, &copy_emb, Simd::Scalar)
-            .unwrap();
+        let tok = 100 + (pos % 8) as u32;
+        for (state, features) in [(&mut st_a, &fa), (&mut st_b, &fb)] {
+            head.push_rows(Single(state, &[tok]), |_, _| features, &copy_emb, Simd::Scalar)
+                .unwrap();
+        }
     }
 
     let mut tree_a = DraftTree::default();
@@ -1631,12 +1624,14 @@ fn sink_pinned_window_attends_over_sinks_and_tail_on_single_and_tree_steps() {
             };
             let f_sink = if pos < 4 { make_feat(pos + 400) } else { fa.clone() };
             let tok = 100 + (pos % 16) as u32;
-            head.push_rows(&mut st_a, &[tok], |_| &fa, &copy_emb, Simd::Auto)
-                .unwrap();
-            head.push_rows(&mut st_mid_changed, &[tok], |_| &f_mid, &copy_emb, Simd::Auto)
-                .unwrap();
-            head.push_rows(&mut st_sink_changed, &[tok], |_| &f_sink, &copy_emb, Simd::Auto)
-                .unwrap();
+            for (state, features) in [
+                (&mut st_a, &fa),
+                (&mut st_mid_changed, &f_mid),
+                (&mut st_sink_changed, &f_sink),
+            ] {
+                head.push_rows(Single(state, &[tok]), |_, _| features, &copy_emb, Simd::Auto)
+                    .unwrap();
+            }
         }
 
         // Single-chain steps: evicted middle [4..12] has zero effect; pinned sinks [0..4] are attended.
@@ -1851,7 +1846,8 @@ fn q8_window_1024_sink_4_bitwise_parity_across_scalar_avx2_and_auto() {
                 st.kv.push(&keys[at.clone()], &values[at]);
             }
             st.len = bases - 1;
-            head.push_rows(&mut st, &[tok], |_| &feat, &copy_emb, simd).unwrap();
+            head.push_rows(Single(&mut st, &[tok]), |_, _| &feat, &copy_emb, simd)
+                .unwrap();
             assert_eq!(st.len, bases);
 
             let mut work = BatchDraftScratch::default();
@@ -1953,7 +1949,7 @@ fn q8_window_1024_sink_4_bitwise_parity_across_scalar_avx2_and_auto() {
             }
             st.len = b - 1;
             let feat = feat_for(b);
-            head.push_rows(&mut st, &[100 + (b % 16) as u32], |_| &feat, &copy_emb, simd)
+            head.push_rows(Single(&mut st, &[100 + (b % 16) as u32]), |_, _| &feat, &copy_emb, simd)
                 .unwrap();
             st
         };

@@ -334,6 +334,14 @@ pub(crate) struct BatchDraftScratch {
     buf: Buffers,
 }
 
+/// Page state, verified tokens, and scratch for a draft-head update.
+pub(crate) enum DraftRows<'a> {
+    /// One page uses the scratch kept in its state.
+    Single(&'a mut DraftState, &'a [u32]),
+    /// Several pages share scratch across weight passes.
+    Batch(&'a mut [DraftState], &'a [&'a [u32]], &'a mut BatchDraftScratch),
+}
+
 /// Read an exact-shape `F32` tensor from `tensors` as a native-endian `Vec<f32>`.
 fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     let t = tensors
@@ -655,50 +663,6 @@ impl DraftHead {
             .logits_rows(&b.normed, rows, &mut b.low, &mut b.logits, scratch, simd)
     }
 
-    /// Record verified positions in order (`features(r)` holds `layers.len() * 768`
-    /// floats for `tokens[r]`).
-    pub(crate) fn push_rows<'f>(
-        &self,
-        st: &mut DraftState,
-        tokens: &[u32],
-        features: impl Fn(usize) -> &'f [f32],
-        embedding: &impl EmbedRow,
-        simd: Simd,
-    ) -> Result<()> {
-        let rows = tokens.len();
-        if rows == 0 {
-            return Ok(());
-        }
-        let n_feat = self.layers.len();
-        st.buf.fused_in.resize(rows * n_feat * DIM, 0.0);
-        for r in 0..rows {
-            let f = features(r);
-            ensure!(f.len() == n_feat * DIM, "draft head feature shape");
-            for l in 0..n_feat {
-                let at = (r * n_feat + l) * DIM;
-                rms(&f[l * DIM..(l + 1) * DIM], &mut st.buf.fused_in[at..at + DIM]);
-            }
-        }
-        let mut hidden = std::mem::take(&mut st.buf.h);
-        hidden.resize(rows * DIM, 0.0);
-        self.fc
-            .linear(&st.buf.fused_in, rows, &mut hidden, &mut st.scratch, simd)?;
-        let pos = st.len;
-        self.qkv(st, rows, &hidden, |r| tokens[r], embedding, pos, simd)?;
-        let k = HEADS * HEAD_DIM;
-        for r in 0..rows {
-            let row = &st.buf.qkv[r * QKV + k..][..2 * KV_WIDTH];
-            st.kv.push(&row[..KV_WIDTH], &row[KV_WIDTH..]);
-        }
-        let last = rows - 1;
-        st.query.copy_from_slice(&st.buf.qkv[last * QKV..last * QKV + k]);
-        st.hidden.copy_from_slice(&hidden[last * DIM..(last + 1) * DIM]);
-        st.buf.h = hidden;
-        st.token = tokens[last];
-        st.len += rows;
-        Ok(())
-    }
-
     /// Propose up to `limit` linear draft tokens from `st` into `out`.
     #[cfg(test)]
     pub(crate) fn draft(
@@ -783,44 +747,50 @@ impl DraftHead {
         Ok(())
     }
 
-    /// Record verified positions across several pages in one `fc` + `qkv`
-    /// weight pass.
-    pub(crate) fn push_rows_batch<'f>(
+    /// Record verified positions in order in one `fc` + `qkv` weight pass.
+    /// `features(p, r)` holds the target hidden states for `tokens_per_page[p][r]`.
+    pub(crate) fn push_rows<'f>(
         &self,
-        states: &mut [DraftState],
-        tokens_per_page: &[&[u32]],
+        rows: DraftRows<'_>,
         features: impl Fn(usize, usize) -> &'f [f32],
         embedding: &impl EmbedRow,
-        work: &mut BatchDraftScratch,
         simd: Simd,
     ) -> Result<()> {
-        let pages = states.len();
-        debug_assert_eq!(pages, tokens_per_page.len());
+        let single_tokens;
+        let (states, tokens_per_page, mut work) = match rows {
+            DraftRows::Single(state, tokens) => {
+                single_tokens = [tokens];
+                (std::slice::from_mut(state), single_tokens.as_slice(), None)
+            }
+            DraftRows::Batch(states, tokens, work) => {
+                let work = (states.len() > 1).then_some(work);
+                (states, tokens, work)
+            }
+        };
+        debug_assert_eq!(states.len(), tokens_per_page.len());
         let total_rows: usize = tokens_per_page.iter().map(|t| t.len()).sum();
         if total_rows == 0 {
             return Ok(());
         }
-        if pages == 1 {
-            return self.push_rows(&mut states[0], tokens_per_page[0], |r| features(0, r), embedding, simd);
-        }
-        let n_feat = self.layers.len();
-        let b = &mut work.buf;
-        b.fused_in.resize(total_rows * n_feat * DIM, 0.0);
+        let (b, scratch) = if let Some(work) = work.as_deref_mut() {
+            (&mut work.buf, &mut work.scratch)
+        } else {
+            let st = &mut states[0];
+            (&mut st.buf, &mut st.scratch)
+        };
+        let width = self.layers.len() * DIM;
+        b.fused_in.resize(total_rows * width, 0.0);
         let mut flat_row = 0;
         for (p, tokens) in tokens_per_page.iter().enumerate() {
             for r in 0..tokens.len() {
                 let f = features(p, r);
-                ensure!(f.len() == n_feat * DIM, "draft head feature shape");
-                for l in 0..n_feat {
-                    let at = (flat_row * n_feat + l) * DIM;
-                    rms(&f[l * DIM..(l + 1) * DIM], &mut b.fused_in[at..at + DIM]);
-                }
+                ensure!(f.len() == width, "draft head feature shape");
+                kernels::rms_norm(f, &mut b.fused_in[flat_row * width..][..width], DIM, f32::EPSILON, None);
                 flat_row += 1;
             }
         }
         b.h.resize(total_rows * DIM, 0.0);
-        self.fc
-            .linear(&b.fused_in, total_rows, &mut b.h, &mut work.scratch, simd)?;
+        self.fc.linear(&b.fused_in, total_rows, &mut b.h, scratch, simd)?;
         b.a.resize(total_rows * 2 * DIM, 0.0);
         let mut emb_buf = [0.0_f32; DIM];
         flat_row = 0;
@@ -833,7 +803,7 @@ impl DraftHead {
             }
         }
         b.qkv.resize(total_rows * QKV, 0.0);
-        self.qkv.linear(&b.a, total_rows, &mut b.qkv, &mut work.scratch, simd)?;
+        self.qkv.linear(&b.a, total_rows, &mut b.qkv, scratch, simd)?;
         let k = HEADS * HEAD_DIM;
         let mut head = [0.0_f32; HEAD_DIM];
         flat_row = 0;
@@ -842,6 +812,11 @@ impl DraftHead {
                 continue;
             }
             let st = &mut states[p];
+            let b = if let Some(work) = work.as_deref_mut() {
+                &mut work.buf
+            } else {
+                &mut st.buf
+            };
             let base_pos = st.len;
             for r in 0..tokens.len() {
                 let factors = self.rope_factors(base_pos + r);

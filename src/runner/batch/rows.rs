@@ -1,5 +1,7 @@
 //! The runner's [`Engine`]: rows of pages decoded jointly, each prefilled
 //! as a single page is and finished with its own result.
+use crate::draft_head::DraftRows::Batch;
+
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -276,34 +278,24 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             let draft_batch = &mut self.draft_batch;
             let states = &mut taken[..feed_count];
             let slices = &tok_slices[..feed_count];
-            let res = if self.team.is_some() {
-                h.push_rows_batch(
-                    states,
-                    slices,
+            let mut push = || {
+                h.push_rows(
+                    Batch(states, slices, draft_batch),
                     |p, r| {
                         let row = rows_ref[feed_pages[p]].as_ref().unwrap();
                         let fed_row = row.spec.as_ref().unwrap().fed_rows[r];
                         sessions_ref[sess_idx[p]].features().expect("captured").row(fed_row)
                     },
                     model,
-                    draft_batch,
                     simd,
                 )
+            };
+            let res = if self.team.is_some() {
+                push()
             } else {
                 runner.pool.install(|| {
                     let _team = DecodeTeam::new(runner, None);
-                    h.push_rows_batch(
-                        states,
-                        slices,
-                        |p, r| {
-                            let row = rows_ref[feed_pages[p]].as_ref().unwrap();
-                            let fed_row = row.spec.as_ref().unwrap().fed_rows[r];
-                            sessions_ref[sess_idx[p]].features().expect("captured").row(fed_row)
-                        },
-                        model,
-                        draft_batch,
-                        simd,
-                    )
+                    push()
                 })
             };
             for i in 0..feed_count {

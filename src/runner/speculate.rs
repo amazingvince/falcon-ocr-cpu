@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 
+use crate::draft_head::DraftRows::Single;
+
 use super::{Runner, generate::DecodeLoop, select_with_margin};
 
 impl Runner {
@@ -63,7 +65,7 @@ impl Runner {
                 fed_rows.push(last_feature_row);
                 let features = d.session.features().expect("captured");
                 let model = &*self.model;
-                h.push_rows(state, &fed, |r| features.row(fed_rows[r]), model, d.simd)?;
+                h.push_rows(Single(state, &fed), |_, r| features.row(fed_rows[r]), model, d.simd)?;
                 fed.clear();
                 fed_rows.clear();
             }
