@@ -147,6 +147,11 @@ fn the_published_draft_head_drafts_unless_a_drafter_was_chosen() {
     };
     assert_eq!(model_files_dir(&request), dir.path());
     let request = ModelRequest {
+        model_file: Some(Path::new("model.safetensors")),
+        ..request
+    };
+    assert_eq!(model_files_dir(&request), Path::new("."));
+    let request = ModelRequest {
         model_dir: dir.path(),
         ..ModelRequest::default()
     };

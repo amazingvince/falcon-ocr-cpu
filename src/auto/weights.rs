@@ -56,7 +56,13 @@ pub fn model_files_dir(request: &ModelRequest<'_>) -> PathBuf {
     request
         .model_file
         .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            }
+        })
         .unwrap_or(request.model_dir)
         .to_path_buf()
 }
