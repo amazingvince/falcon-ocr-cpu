@@ -147,11 +147,6 @@ pub(crate) struct DeferredEscalation {
 }
 
 impl DeferredEscalation {
-    /// Whether `result` needs escalation under this run's tuning.
-    pub(crate) fn needs_escalation(&self, result: &OcrResult) -> bool {
-        escalate::needs_escalation_with_tuning(result, self.strict_digits)
-    }
-
     /// The requested fixed batch size, or an automatic size for this rung.
     pub(crate) fn batch_size(&self, fixed: Option<usize>, mode: Mode, pages: usize) -> usize {
         fixed.unwrap_or_else(|| {

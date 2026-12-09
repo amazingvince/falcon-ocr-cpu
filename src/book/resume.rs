@@ -534,44 +534,33 @@ pub struct Existing {
 fn w4_eos_record_would_escalate(record: &Map<String, Value>) -> bool {
     let text_str = record.get("text").and_then(Value::as_str).unwrap_or_default();
     let route = record.get("route");
-    if route
-        .and_then(|r| r.get("expected_min_chars"))
-        .and_then(Value::as_u64)
-        .is_some_and(|min_c| (crate::runner::count_non_ws_chars(text_str) as u64) < min_c)
-    {
-        return true;
-    }
-    let Some(digits) = record
+    let expected_min_chars = route.and_then(|r| r.get("expected_min_chars")).and_then(Value::as_u64);
+    let digits = record
         .get("low_margin_digits")
         .and_then(Value::as_u64)
-        .and_then(|d| u32::try_from(d).ok())
-    else {
-        return false;
-    };
-    let plan_strict = record
+        .and_then(|d| u32::try_from(d).ok());
+    let threshold = record
         .get("plan")
         .and_then(|p| p.get("tuning"))
         .and_then(|t| t.get("strict_digits"))
-        .and_then(Value::as_u64);
-    if plan_strict == Some(0) {
-        return false;
-    }
-    let threshold = plan_strict.and_then(|n| u32::try_from(n).ok()).unwrap_or(10);
-    let out_toks = record.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let ascii_digits = text_str.bytes().filter(u8::is_ascii_digit).count();
-    let tabular = text_str.contains("<table") || (out_toks >= 96 && ascii_digits >= 24);
-    if tabular && digits >= threshold {
-        return true;
-    }
-    let formula = text_str.contains("$$") || text_str.contains("\\frac") || text_str.contains("\\sum");
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(10);
     let margin64 = route
         .and_then(|r| r.get("margin64"))
         .and_then(Value::as_f64)
         .map(|v| v as f32);
-    threshold >= 8
-        && digits >= threshold.saturating_sub(2).max(1)
-        && margin64.is_some_and(|m| m < 7.0)
-        && (tabular || formula)
+    crate::runner::escalate::w4_eos_needs_escalation(
+        text_str,
+        expected_min_chars,
+        margin64,
+        Some(threshold),
+        digits,
+        || {
+            let out_toks = record.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+            text_str.contains("<table") || (out_toks >= 96 && text_str.bytes().filter(u8::is_ascii_digit).count() >= 24)
+        },
+    )
 }
 
 impl Existing {

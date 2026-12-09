@@ -236,28 +236,38 @@ pub fn needs_escalation_with_tuning(result: &OcrResult, strict_digits: Option<u3
     if result.mode != Some(Mode::W4) || result.finish_reason != FinishReason::Eos {
         return false;
     }
-    if result
-        .route
-        .as_ref()
-        .and_then(|r| r.expected_min_chars)
-        .is_some_and(|min_c| super::count_non_ws_chars(&result.text) < min_c)
-    {
+    let route = result.route.as_ref();
+    w4_eos_needs_escalation(
+        &result.text,
+        route.and_then(|r| r.expected_min_chars).map(|n| n as u64),
+        route.and_then(|r| r.margin64),
+        strict_digits,
+        result.low_margin_digits,
+        || is_tabular_output(result),
+    )
+}
+
+/// Whether a W4 EOS page needs a reread for coverage or low-margin digits.
+pub(crate) fn w4_eos_needs_escalation(
+    text: &str,
+    expected_min_chars: Option<u64>,
+    margin64: Option<f32>,
+    strict_digits: Option<u32>,
+    low_margin_digits: Option<u32>,
+    is_tabular: impl FnOnce() -> bool,
+) -> bool {
+    if expected_min_chars.is_some_and(|min_c| (super::count_non_ws_chars(text) as u64) < min_c) {
         return true;
     }
-    let Some(threshold) = strict_digits.filter(|&n| n > 0) else {
+    let (Some(threshold), Some(digits)) = (strict_digits.filter(|&n| n > 0), low_margin_digits) else {
         return false;
     };
-    let Some(digits) = result.low_margin_digits else {
-        return false;
-    };
-    let tabular = is_tabular_output(result);
-    if tabular && digits >= threshold {
-        return true;
-    }
-    threshold >= 8
-        && digits >= threshold.saturating_sub(2).max(1)
-        && result.route.as_ref().and_then(|r| r.margin64).is_some_and(|m| m < 7.0)
-        && (tabular || result.text.contains("$$") || result.text.contains("\\frac") || result.text.contains("\\sum"))
+    let tabular = is_tabular();
+    (tabular && digits >= threshold)
+        || (threshold >= 8
+            && digits >= threshold - 2
+            && margin64.is_some_and(|m| m < 7.0)
+            && (tabular || text.contains("$$") || text.contains("\\frac") || text.contains("\\sum")))
 }
 
 /// The options that reread `fast`'s page: `options` at the size `fast` was
@@ -433,15 +443,6 @@ struct EscalationLadder<'a, R> {
 }
 
 impl<'a, R> EscalationLadder<'a, R> {
-    /// Single-rung near-exact escalation ladder.
-    fn single(load_near_exact: impl FnMut() -> Result<R> + 'a) -> Self {
-        Self {
-            fast: None,
-            near_exact: Rung::new("near-exact", load_near_exact),
-            strict_digits: None,
-        }
-    }
-
     /// Two-rung ladder (`Mode::Fast` first for `Mode::W4`, then `Mode::NearExact`).
     fn with_fast(load_fast: impl FnMut() -> Result<R> + 'a, load_near_exact: impl FnMut() -> Result<R> + 'a) -> Self {
         Self {
@@ -499,7 +500,11 @@ impl<'a> Escalation<'a> {
     /// `load` builds the near-exact runner (see [`near_exact_weights`]).
     pub fn new(load: impl FnMut() -> Result<Runner> + 'a) -> Self {
         Self {
-            ladder: EscalationLadder::single(load),
+            ladder: EscalationLadder {
+                fast: None,
+                near_exact: Rung::new("near-exact", load),
+                strict_digits: None,
+            },
         }
     }
 

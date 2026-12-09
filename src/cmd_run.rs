@@ -9,7 +9,7 @@ use anyhow::{Result, bail, ensure};
 use falcon_ocr::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
     book::{self, Existing, Sink, Summary},
-    runner::ControlFlow,
+    runner::{ControlFlow, escalate::needs_escalation_with_tuning},
 };
 
 use crate::{Command, deferred_escalate::DeferredEscalation};
@@ -445,7 +445,11 @@ impl RunJob {
             this = this.with_w4_rereads(esc.fast.is_some(), near_mask);
         }
         let mut taken = book::Taken::default();
-        let needs_escalation = |result: &OcrResult| escalation.as_ref().is_some_and(|esc| esc.needs_escalation(result));
+        let needs_escalation = |result: &OcrResult| {
+            escalation
+                .as_ref()
+                .is_some_and(|esc| needs_escalation_with_tuning(result, esc.strict_digits))
+        };
         let output = self.open_output(|existing| {
             if self.resume
                 && let Some(held) = &self.held
@@ -541,7 +545,7 @@ impl RunJob {
                 match result {
                     Ok(result) => {
                         print_tuning(&result);
-                        if escalation.as_ref().is_some_and(|esc| esc.needs_escalation(&result)) {
+                        if needs_escalation(&result) {
                             let mode_label = result.mode.map_or("primary", Mode::label);
                             if result.finish_reason == falcon_ocr::FinishReason::Repetition {
                                 note!(
