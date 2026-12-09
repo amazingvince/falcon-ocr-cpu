@@ -566,12 +566,14 @@ def _resweep_transaction(journal: pathlib.Path, labels_out: pathlib.Path):
     _finish_resweep(journal, labels_out)
 
 
-def _view_signature(features: dict, crop_first: bool, prune_mode: str | None) -> dict:
+def _view_signature(features: dict, crop_first: bool, prune_mode: str | None, model_sha256: str | None) -> dict:
     pruning = features.get("halo_prune", "safe") if prune_mode == "safe" else prune_mode
     crop = features.get("crop_box") if crop_first else None
     signature = {"crop": crop, "prune": pruning}
     if "cache_key" in features:
         signature["source"] = features["cache_key"]
+    if model_sha256 is not None:
+        signature["model_sha256"] = model_sha256
     return signature
 
 
@@ -612,12 +614,13 @@ def _stamp_new_views(path: pathlib.Path, previous_lines: int, signatures: dict) 
 
 
 def _needs_resweep(
-    record: dict, features: dict, crop_first: bool, prune_mode: str | None, resweep_truncated: bool,
+    record: dict, features: dict, crop_first: bool, prune_mode: str | None, model_sha256: str | None,
+    resweep_truncated: bool,
 ) -> bool:
-    """Reject stale source images and optionally refresh truncated or changed views."""
-    signature = _view_signature(features, crop_first, prune_mode)
+    """Reject changed inputs or weights and optionally refresh truncated or changed views."""
+    signature = _view_signature(features, crop_first, prune_mode, model_sha256)
     recorded = record.get("router_view", {})
-    if recorded.get("source") != signature.get("source"):
+    if any(recorded.get(key) != signature.get(key) for key in ("source", "model_sha256")):
         return True
     if not resweep_truncated:
         return False
@@ -691,6 +694,8 @@ def step_b_rust_sweep(
     resweep_truncated: bool = False,
 ) -> tuple[dict[str, dict[str, dict[str, Any]]], bool]:
     """Step B: incremental, resume-safe `falcon-ocr --mode w4` sweep across all 7 adaptive views."""
+    packed_w4 = model_dir / "falcon-ocr-v1.5-int4-qat-g32.safetensors"
+    model_sha256 = _sha256_file(packed_w4) if packed_w4.is_file() else None
     tiers_dir = work_dir / "tiers"
     lists_dir = work_dir / "lists"
     tiers_dir.mkdir(parents=True, exist_ok=True)
@@ -722,7 +727,7 @@ def step_b_rust_sweep(
         kept_for_page = {
             vn: rec["views"][vn]
             for vn, _, crop_first, prune_mode in ALL_VIEWS
-            if not _needs_resweep(rec["views"][vn], fc, crop_first, prune_mode, resweep_truncated)
+            if not _needs_resweep(rec["views"][vn], fc, crop_first, prune_mode, model_sha256, resweep_truncated)
         }
         if len(kept_for_page) == len(ALL_VIEWS):
             preloaded_by_id[pid] = rec
@@ -756,7 +761,9 @@ def step_b_rust_sweep(
                 def discard(pid: str, record: dict) -> bool:
                     return pid in feat_cache and (
                         (pid in partial_seed and vn not in partial_seed[pid])
-                        or _needs_resweep(record, feat_cache[pid], crop_first, prune_mode, resweep_truncated)
+                        or _needs_resweep(
+                            record, feat_cache[pid], crop_first, prune_mode, model_sha256, resweep_truncated,
+                        )
                     )
                 _load_tier_records(tiers_dir, vn, input_path_to_pid, discard, stage)
 
@@ -895,8 +902,10 @@ def step_b_rust_sweep(
                     previous_lines = _existing_line_count(out_jsonl)
                     proc = subprocess.run(cmd, check=False)
                     group_ids = [input_path_to_pid[p.lower() if os.name == "nt" else p] for p in group_paths]
-                    signatures = {raw: _view_signature(feat_cache[pid], crop_first, prune_mode)
-                                  for raw, pid in zip(cli_group_paths, group_ids)}
+                    signatures = {
+                        raw: _view_signature(feat_cache[pid], crop_first, prune_mode, model_sha256)
+                        for raw, pid in zip(cli_group_paths, group_ids)
+                    }
                     _stamp_new_views(out_jsonl, previous_lines, signatures)
                     after = _load_tier_records(tiers_dir, view_name, input_path_to_pid)
                     missing_after = set(group_ids).difference(after)
