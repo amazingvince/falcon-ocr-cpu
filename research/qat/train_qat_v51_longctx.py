@@ -535,15 +535,7 @@ def main():
     source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_out = source["output.weight"].float().to(device)
-    t_model = mod.FalconOCRForCausalLM(config)
-    t_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in t_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    t_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    t_model._weights_fused = False
-    t_model._ensure_device_buffers()
-    t_model.eval()
+    t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     teacher = v2.QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
     teacher.fp32_output_weight = fp32_out
 

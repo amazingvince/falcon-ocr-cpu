@@ -825,6 +825,18 @@ def cosine_scheduler(optimizer, args, *, floor: float):
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
 
+def load_frozen_bf16_teacher_model(mod, config, source, device):
+    model = mod.FalconOCRForCausalLM(config)
+    model.load_state_dict(source, strict=True, assign=True)
+    for _, param in model.named_parameters():
+        param.data = param.data.to(device=device, dtype=torch.bfloat16)
+        param.requires_grad_(False)
+    model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
+    model._weights_fused = False
+    model._ensure_device_buffers()
+    return model.eval()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
@@ -886,16 +898,8 @@ def main():
     # base checkpoint (embeddings, LM head) the overlay belongs to.
     source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
-    teacher_model = mod.FalconOCRForCausalLM(config)
-    teacher_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in teacher_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    teacher_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    teacher_model._weights_fused = False
-    teacher_model._ensure_device_buffers()
+    teacher_model = load_frozen_bf16_teacher_model(mod, config, source, device)
     assert teacher_model.freqs_cis.is_complex(), "teacher freqs_cis must be complex64"
-    teacher_model.eval()
     teacher = QATFalconWrapper(teacher_model, mod, "none", "none", set(), rot_mats, is_teacher=True).eval()
 
     # Load trainable FP32 master-weight student
