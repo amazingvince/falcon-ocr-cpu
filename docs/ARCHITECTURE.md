@@ -97,10 +97,15 @@ valleys, horizontal/vertical rule ratios and row cell gaps). In `--mode w4`,
 an embedded cost-sensitive regret GBDT (`src/router/trees_w4.json`) pairs the
 chosen tier with per-page blank-patch pruning (`safe`, `scan-safe` or
 `aggressive`, keeping sparse slides unpruned and preserving contiguous grids in
-stock modes unless `--prune-patches` is set). Adaptive routed attempts use a
-128-token exact-cycle loop window plus unclosed-table and optical coverage
-checks to rerun truncated or looping pages at `1536` dense (and 3-zone
-multi-column gutter tiling in `preprocess/gutter.rs` when needed).
+stock modes unless `--prune-patches` is set).
+
+Before allowing a 128-token loop stop or a low-confidence stop, the runner
+checks that a dense reread would change the input and that the aligned
+prompt fits the requested output budget. It still measures confidence when
+repetition stopping is disabled. Unclosed tables and low optical coverage
+can also trigger a dense reread. A dense multi-column page keeps the
+ordinary repetition window even when it qualifies for gutter tiling
+(`preprocess/gutter.rs`).
 
 ### Multi-page execution
 
