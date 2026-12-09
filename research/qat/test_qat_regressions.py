@@ -366,7 +366,7 @@ class QatRegressions(unittest.TestCase):
         self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1536, 16), 1536)
         self.assertEqual(v4_mod.promote_tier_for_min_patch_side(768, 1100, 1536), 768)
 
-        # 2. `weighted_mode_seeking_loss` uses frozen FP32 `fp32_output_weight`.
+        # 2. `mode_seeking_loss` uses frozen FP32 `fp32_output_weight`.
         torch.manual_seed(11)
         fp32_w = torch.randn(9, 4, dtype=torch.float32)
         bf16_zero = torch.zeros(9, 4, dtype=torch.bfloat16)
