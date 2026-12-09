@@ -1155,14 +1155,15 @@ def main() -> None:
                 )
                 return out, time.time() - t_b
             except torch.cuda.OutOfMemoryError:
-                torch.cuda.empty_cache()
                 if len(batch_recs) == 1:
                     raise
-                mid = len(batch_recs) // 2
-                print(f"[oom] splitting batch {len(batch_recs)} -> {mid}+{len(batch_recs)-mid}", flush=True)
-                left_out, dt1 = run_batch_with_oom_fallback(batch_recs[:mid])
-                right_out, dt2 = run_batch_with_oom_fallback(batch_recs[mid:])
-                return left_out + right_out, dt1 + dt2
+            # Leave the handler so the traceback releases the failed batch's tensors.
+            torch.cuda.empty_cache()
+            mid = len(batch_recs) // 2
+            print(f"[oom] splitting batch {len(batch_recs)} -> {mid}+{len(batch_recs)-mid}", flush=True)
+            left_out, dt1 = run_batch_with_oom_fallback(batch_recs[:mid])
+            right_out, dt2 = run_batch_with_oom_fallback(batch_recs[mid:])
+            return left_out + right_out, dt1 + dt2
 
         pos_idx = 0
         with retrans_path.open("a", encoding="utf-8") as out_f:
