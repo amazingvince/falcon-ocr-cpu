@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-12-04.
+Status: current as of 2026-12-09.
 
 ## Model contract
 
@@ -244,11 +244,12 @@ result unless escalation is enabled.
 **Held pages.** Records are written in input order, and a page queued for
 escalation has no final record until the escalation pass, which runs after
 the last page. Every page that finishes behind it waits in memory until
-then. So that a run killed in between loses none of them, the first attempt
-of each queued page and each finished page waiting behind one are appended,
-as they finish, to `FILE.held` beside a regular `--output FILE`
-(`book/held.rs`), in the record format above. A run that writes to stdout or
-a pipe keeps no held file.
+then. The runner appends these results to `FILE.held` beside a regular
+`--output FILE` as they finish. During continuous batching, results can
+finish out of order, so the runner saves them before the ordered callback.
+The recovery file starts with a header identifying its sibling output and
+stores pages in the record format above. A run that writes to stdout or a
+pipe keeps no held file.
 
 `--resume` takes over the held first attempts of the pages that still lack a
 record: a page that was queued is queued again, and the others are written

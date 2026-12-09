@@ -46,6 +46,8 @@ pub struct Held {
     failed: bool,
     /// The last complete record for each input path.
     found: HashMap<String, Map<String, Value>>,
+    /// Pages appended during this run, by input index.
+    saved: HashMap<usize, String>,
 }
 
 /// The held results a resumed run takes over ([`Held::take`]).
@@ -79,6 +81,7 @@ impl Held {
             unterminated: false,
             failed: false,
             found: HashMap::new(),
+            saved: HashMap::new(),
         };
         match held.read_file() {
             Ok(true) if held.owned => return held,
@@ -189,7 +192,7 @@ impl Held {
     /// failure is a warning, once: the run goes on, and its held pages are
     /// lost only if it is then killed, as before.
     pub fn hold(&mut self, path: &Path, page: usize, result: &OcrResult, options: Option<&GenerationOptions>) {
-        if self.failed {
+        if self.failed || self.saved.contains_key(&page) {
             return;
         }
         if let Err(error) = self.try_hold(path, page, result, options) {
@@ -230,7 +233,9 @@ impl Held {
                 self.file.insert(file)
             }
         };
-        append(file, &line)
+        append(file, &line)?;
+        self.saved.insert(page, path.to_string_lossy().into_owned());
+        Ok(())
     }
 
     /// Every page this run held has its record in the output: remove the
@@ -238,7 +243,7 @@ impl Held {
     /// (one the output has no record of and this run did not read), which a
     /// later `--resume` can still take over.
     pub fn finish(self, settled: impl Fn(&str) -> bool) {
-        if self.failed || !self.owned || !self.found.iter().all(|(path, _)| settled(path)) {
+        if self.failed || !self.owned || !self.found.keys().chain(self.saved.values()).all(|path| settled(path)) {
             return;
         }
         drop(self.file);
@@ -286,7 +291,8 @@ mod tests {
         let mut held = Held::open(&output);
         held.hold(Path::new("p1.png"), 1, &test_result("one"), Some(&options));
         held.hold(Path::new("p2.png"), 2, &test_result("two"), Some(&options));
-        drop(held);
+        held.hold(Path::new("p2.png"), 2, &test_result("two"), Some(&options));
+        held.finish(|path| path == "p1.png");
         let text = std::fs::read_to_string(held_path(&output)).unwrap();
         assert_eq!(text.lines().count(), 3);
         assert!(text.ends_with('\n') && text.contains("\"path\":\"p1.png\""));

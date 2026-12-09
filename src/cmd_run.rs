@@ -488,8 +488,9 @@ impl RunJob {
         // that finishes behind it are saved beside the output as they finish
         // (`book::Held`). A resumed run takes them over instead of reading
         // their pages again, so a run that is killed loses none of them.
-        let mut held = self.held;
-        if self.resume && held.is_some() {
+        let save_waiting = self.held.is_some();
+        let held = std::cell::RefCell::new(self.held);
+        if self.resume && save_waiting {
             let (resumed, queued) = take_over_held(
                 &mut taken.results,
                 &todo,
@@ -548,7 +549,7 @@ impl RunJob {
                                     result.output_tokens
                                 );
                             }
-                            if let Some(held) = &mut held {
+                            if let Some(held) = held.borrow_mut().as_mut() {
                                 held.hold(path, page, &result, Some(options));
                             }
                             if let Some(slot) = slots.get_mut(index) {
@@ -575,7 +576,7 @@ impl RunJob {
                             return ControlFlow::Break(());
                         }
                         // Still behind a page queued for escalation: save it.
-                        if let Some(held) = &mut held
+                        if let Some(held) = held.borrow_mut().as_mut()
                             && let Some(Some(PageSlot::Ready(result))) = slots.get(index)
                         {
                             held.hold(path, page, result, Some(options));
@@ -621,9 +622,19 @@ impl RunJob {
                     }
                 }
             };
+            let on_waiting = |index: usize, result: &OcrResult| {
+                if let Some(held) = held.borrow_mut().as_mut() {
+                    let (page, path) = todo[remaining[index]];
+                    held.hold(path, page, result, Some(options));
+                }
+            };
             match (&self.adaptive, &self.pipeline) {
                 // Every page was taken over from the held file.
                 _ if paths.is_empty() => Ok(()),
+                // run_settings already applied the adaptive routing options.
+                (_, pipeline) if save_waiting => {
+                    runner.recognize_files_saving_waiting(&paths, options, pipeline.as_ref(), on_page, on_waiting)
+                }
                 (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
                 (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
                 (None, None) => runner.recognize_files_streaming(&paths, options, on_page),
@@ -691,7 +702,7 @@ impl RunJob {
             failure.get_or_insert(error.context("write the output"));
         }
         let buffered = count_buffered_pass1(&slots, next_emit);
-        match held {
+        match held.into_inner() {
             // Every held page has its record: the held file has done its job.
             Some(held) if buffered == 0 && !write_failed => {
                 let written = existing.as_ref().map(|existing| &existing.done);

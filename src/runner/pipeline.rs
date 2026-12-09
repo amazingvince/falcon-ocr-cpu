@@ -183,6 +183,46 @@ impl Runner {
         pipeline: &Pipeline,
         mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
     ) -> Result<()> {
+        self.recognize_files_pipelined_inner(paths, options, pipeline, &mut Emitter::new(&mut on_page))
+    }
+
+    /// Stream pages in input order and observe successful results waiting
+    /// behind unfinished pages. The book runner saves those results before
+    /// an interruption can discard the runner's queue.
+    #[doc(hidden)]
+    pub fn recognize_files_saving_waiting<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        pipeline: Option<&Pipeline>,
+        mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+        mut on_waiting: impl FnMut(usize, &OcrResult),
+    ) -> Result<()> {
+        if pipeline.is_none() && self.config.batch_size == 1 {
+            return self.recognize_files_streaming(paths, options, on_page);
+        }
+        let mut waiting = |index, result: &Result<OcrResult>| {
+            if let Ok(page) = result {
+                on_waiting(index, page);
+            }
+        };
+        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut waiting);
+        if let Some(pipeline) = pipeline {
+            self.recognize_files_pipelined_inner(paths, options, pipeline, &mut emit)
+        } else {
+            options.validate()?;
+            self.stream_rows(paths, options, &mut NoTrace, &mut emit);
+            Ok(())
+        }
+    }
+
+    fn recognize_files_pipelined_inner<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        pipeline: &Pipeline,
+        emit: &mut Emitter<'_, Result<OcrResult>>,
+    ) -> Result<()> {
         options.validate()?;
         let threads = self.pool.current_num_threads();
         ensure!(
@@ -194,9 +234,8 @@ impl Runner {
         if pipeline.prefill_threads.is_none() {
             self.leave_half_to_prefill(threads, self.config.batch_size);
         }
-        let mut emit = Emitter::new(&mut on_page);
         if self.config.batch_size > 1 {
-            self.stream_rows_pipelined(paths, options, pipeline, &mut emit);
+            self.stream_rows_pipelined(paths, options, pipeline, emit);
             return Ok(());
         }
         // Each call is one document for cross-page drafts.
