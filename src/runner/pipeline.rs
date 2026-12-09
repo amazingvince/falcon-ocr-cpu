@@ -85,6 +85,43 @@ pub struct Pipeline {
     pub prefill_threads: Option<usize>,
 }
 
+/// Configuration for [`Runner::recognize_files_adaptive`]: combines overlapped
+/// prefill/decode pipelining with 4-tier `{768, 1024, 1280, 1536}` resolution
+/// routing, crop-first margin trimming, per-page blank-patch pruning, and a
+/// dense 1536 safety-net retry on repetition or length stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptivePipeline {
+    /// Prefill/decode overlap configuration (`--prefill-threads`).
+    pub pipeline: Pipeline,
+    /// Blank margin padding kept around detected page content before routing
+    /// and downscaling (`Some(24)` by default; `None` disables margin cropping).
+    pub crop_margins: Option<u32>,
+}
+
+impl Default for AdaptivePipeline {
+    fn default() -> Self {
+        Self {
+            pipeline: Pipeline::default(),
+            crop_margins: Some(24),
+        }
+    }
+}
+
+impl AdaptivePipeline {
+    /// Apply this adaptive pipeline's routing and margin-crop settings onto
+    /// base [`GenerationOptions`]. An explicit `prune_patches` on `base` is
+    /// respected; otherwise the adaptive router selects per-page pruning.
+    pub fn apply(&self, base: &GenerationOptions) -> GenerationOptions {
+        GenerationOptions {
+            max_dimension: crate::router::CAP,
+            route: true,
+            route_policy: crate::router::RoutePolicy::Adaptive,
+            crop_margins: base.crop_margins.or(self.crop_margins),
+            ..base.clone()
+        }
+    }
+}
+
 /// The second pool of a run, decided once the decode team's size is
 /// settled: the pool, or `None` when there is none (pages then prefill
 /// between decodes).
@@ -105,12 +142,32 @@ pub(super) type Prefetch = mpsc::SyncSender<(usize, Result<PreparedPage>)>;
 
 /// A page after its prefill, with what its result still needs.
 struct Staged {
+    /// Prefilled KV session and initial token.
     prefilled: Prefilled,
+    /// Computed route and optional full-cap fallback image.
     route: Option<Planned>,
+    /// File decode duration in milliseconds.
     image_decode_ms: f64,
 }
 
 impl Runner {
+    /// Unified high-throughput adaptive OCR pipeline: routes every page to its
+    /// best `{768, 1024, 1280, 1536}` resolution and per-page blank-patch
+    /// pruning tier (`Safe`, `Aggressive`, or dense) using crop-first margin
+    /// trimming and optical density guards, overlaps prefetch/prefill with
+    /// batched speculative decoding, and automatically retries any repetition
+    /// or length stop at full dense `1536`.
+    pub fn recognize_files_adaptive<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        adaptive: &AdaptivePipeline,
+        on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let routed = adaptive.apply(options);
+        self.recognize_files_pipelined(paths, &routed, &adaptive.pipeline, on_page)
+    }
+
     /// [`Runner::recognize_files_streaming`] with the page pipeline: the next
     /// pages are read and prepared on a prefetch thread, and the next page's
     /// prefill overlaps the current page's decode on a second pool (see the
@@ -126,6 +183,46 @@ impl Runner {
         pipeline: &Pipeline,
         mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
     ) -> Result<()> {
+        self.recognize_files_pipelined_inner(paths, options, pipeline, &mut Emitter::new(&mut on_page))
+    }
+
+    /// Stream pages in input order and observe successful results waiting
+    /// behind unfinished pages. The book runner saves those results before
+    /// an interruption can discard the runner's queue.
+    #[doc(hidden)]
+    pub fn recognize_files_saving_waiting<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        pipeline: Option<&Pipeline>,
+        mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+        mut on_waiting: impl FnMut(usize, &OcrResult),
+    ) -> Result<()> {
+        if pipeline.is_none() && self.config.batch_size == 1 {
+            return self.recognize_files_streaming(paths, options, on_page);
+        }
+        let mut waiting = |index, result: &Result<OcrResult>| {
+            if let Ok(page) = result {
+                on_waiting(index, page);
+            }
+        };
+        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut waiting);
+        if let Some(pipeline) = pipeline {
+            self.recognize_files_pipelined_inner(paths, options, pipeline, &mut emit)
+        } else {
+            options.validate()?;
+            self.stream_rows(paths, options, &mut NoTrace, &mut emit);
+            Ok(())
+        }
+    }
+
+    fn recognize_files_pipelined_inner<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        pipeline: &Pipeline,
+        emit: &mut Emitter<'_, Result<OcrResult>>,
+    ) -> Result<()> {
         options.validate()?;
         let threads = self.pool.current_num_threads();
         ensure!(
@@ -135,11 +232,10 @@ impl Runner {
             "the page pipeline's prefill threads must be 1..={threads}, the runner's threads"
         );
         if pipeline.prefill_threads.is_none() {
-            self.leave_half_to_prefill(threads);
+            self.leave_half_to_prefill(threads, self.config.batch_size);
         }
-        let mut emit = Emitter::new(&mut on_page);
         if self.config.batch_size > 1 {
-            self.stream_rows_pipelined(paths, options, pipeline, &mut emit);
+            self.stream_rows_pipelined(paths, options, pipeline, emit);
             return Ok(());
         }
         // Each call is one document for cross-page drafts.
@@ -215,15 +311,17 @@ impl Runner {
         }
     }
 
-    /// Let an automatic decode team take at most half of the runner's
-    /// `threads` ([`crate::tune::pipeline_half`]), so that the second pool
-    /// keeps at least the other half (see the module notes); below three
-    /// threads the team keeps them all. The limit stays for the runner's
-    /// later calls; it is reported once, when it drops a candidate.
-    fn leave_half_to_prefill(&self, threads: usize) {
+    /// Let an automatic decode team take at most [`crate::tune::pipeline_decode_cap`]
+    /// of the runner's `threads`, so that the second pool keeps the remaining
+    /// prefill share (half for single-page runs, `1/(B+1)` clamped to
+    /// `2..=threads/3` for `batch_size >= 2`); below three threads the team
+    /// keeps them all. The limit stays for the runner's later calls; it is
+    /// reported once, when it drops a candidate.
+    fn leave_half_to_prefill(&self, threads: usize, batch_size: usize) {
+        let physical = crate::auto::HostInfo::detect().physical_cores;
         if let Decode::Auto(auto) = &self.decode
-            && let Some(half) = crate::tune::pipeline_half(threads)
-            && let Some(largest) = auto.tuner.lock().unwrap().limit(half)
+            && let Some(cap) = crate::tune::pipeline_decode_cap(physical, threads, batch_size)
+            && let Some(largest) = auto.tuner.lock().unwrap().limit(cap)
         {
             crate::note!(
                 "pipeline: the automatic decode team uses at most {largest} of {threads} threads, so the next \
@@ -282,6 +380,7 @@ impl Runner {
             .context("the page reader stopped")?;
         let staged = page.and_then(|page| {
             let page_options = page.options(options);
+            let early_routed = page.routed_stop(options);
             let BatchInput {
                 prepared,
                 tokens,
@@ -294,6 +393,7 @@ impl Runner {
                     tokens,
                     &page_options,
                     preprocessing_ms,
+                    early_routed,
                     &mut NoTrace,
                     &[],
                     Decoder::Page,
@@ -316,14 +416,14 @@ impl Runner {
             route,
             image_decode_ms,
         } = staged;
-        let mut result = self
+        let (mut result, margin64) = self
             .pool
             .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[]))?;
         let timings = &mut result.timings;
         timings.image_decode_ms = image_decode_ms;
         timings.time_to_first_token_ms = image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
         timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
-        self.finish_batch_page(result, route, options, &mut NoTrace)
+        self.finish_batch_page(result, margin64, route, options, &mut NoTrace)
     }
 }
 

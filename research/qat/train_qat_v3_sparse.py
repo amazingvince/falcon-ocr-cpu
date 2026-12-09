@@ -19,8 +19,8 @@ Key upgrades over V2 / v3-1280-paired:
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 import json
-import math
 import pathlib
 import random
 import sys
@@ -33,16 +33,16 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
 import research.qat.train_qat_v2 as v2  # noqa: E402
 from research.qat.crop_views import paired_split, student_image  # noqa: E402
 
-FEAT_LAYERS = (2, 11, 19, 21)
 VIEWS = ("1536", "1280-crop", "1280-crop-safe", "1280-crop-aggr")
 VIEW_PROBS = (0.30, 0.20, 0.25, 0.25)
 
@@ -106,6 +106,83 @@ def compute_keep_patch_mask_from_pv(pv: torch.Tensor, pm: torch.Tensor, mode: st
     return keep.reshape(-1)
 
 
+def _has_box2_step(grid: np.ndarray, limit: int) -> np.ndarray:
+    """Vectorized check over `(gh, gw, 15, 15)` for `dx/dy in {1, 2}` > `limit`."""
+    bad = np.zeros(grid.shape[:2], dtype=bool)
+    bad |= (np.abs(grid[:, :, :, 1:] - grid[:, :, :, :-1]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, 1:, :] - grid[:, :, :-1, :]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, :, 2:] - grid[:, :, :, :-2]) > limit).any(axis=(2, 3))
+    bad |= (np.abs(grid[:, :, 2:, :] - grid[:, :, :-2, :]) > limit).any(axis=(2, 3))
+    return bad
+
+
+def compute_keep_patch_mask_scansafe_from_pv(pv: torch.Tensor, pm: torch.Tensor) -> np.ndarray | None:
+    """Bit-exact Python match to Rust `src/preprocess/mod.rs::BlankPatchPrune::ScanSafe`."""
+    pm_2d = pm[0, 0].bool().numpy()
+    ys = np.flatnonzero(pm_2d.any(axis=1))
+    xs = np.flatnonzero(pm_2d.any(axis=0))
+    if ys.size == 0 or xs.size == 0:
+        return None
+    h_v = int(ys[-1] + 1)
+    w_v = int(xs[-1] + 1)
+    gh, gw = h_v // 16, w_v // 16
+    if gh == 0 or gw == 0:
+        return None
+
+    rgb = np.rint((pv[0, 0, :h_v, :w_v].float().numpy() * 0.5 + 0.5) * 255.0).clip(0.0, 255.0).astype(np.int32)
+    luma = ((rgb[..., 0] * 19595 + rgb[..., 1] * 38470 + rgb[..., 2] * 7471 + 0x8000) >> 16).astype(np.int32)
+
+    hist = np.bincount(luma.ravel(), minlength=256)
+    rank_50 = (h_v * w_v) // 2
+    p50 = int(np.flatnonzero(np.cumsum(hist) > rank_50)[0])
+    if p50 < 85:
+        return None
+
+    # 3x3 impulse despeckle matching `is_scan_safe_ink_patch`
+    nbr_sum = np.zeros((h_v, w_v), dtype=np.int32)
+    nbr_cnt = np.zeros((h_v, w_v), dtype=np.int32)
+    nbr_min = np.full((h_v, w_v), 255, dtype=np.int32)
+    nbr_max = np.zeros((h_v, w_v), dtype=np.int32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dy == 0 and dx == 0:
+                continue
+            y0, y1 = max(0, -dy), min(h_v, h_v - dy)
+            x0, x1 = max(0, -dx), min(w_v, w_v - dx)
+            dy0, dy1 = max(0, dy), min(h_v, h_v + dy)
+            dx0, dx1 = max(0, dx), min(w_v, w_v + dx)
+            sub = luma[y0:y1, x0:x1]
+            nbr_sum[dy0:dy1, dx0:dx1] += sub
+            nbr_cnt[dy0:dy1, dx0:dx1] += 1
+            nbr_min[dy0:dy1, dx0:dx1] = np.minimum(nbr_min[dy0:dy1, dx0:dx1], sub)
+            nbr_max[dy0:dy1, dx0:dx1] = np.maximum(nbr_max[dy0:dy1, dx0:dx1], sub)
+    nbr_mean = (nbr_sum + (nbr_cnt >> 1)) // np.maximum(nbr_cnt, 1)
+    replace = (nbr_cnt > 0) & ((nbr_max - nbr_min) <= 18) & (np.abs(luma - nbr_mean) > 18)
+    clean = np.where(replace, nbr_mean, luma)
+
+    clean_p = clean[: gh * 16, : gw * 16].reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    sorted_p = np.sort(clean_p.reshape(gh, gw, 256), axis=-1)
+    p10 = sorted_p[..., 25]
+    p90 = sorted_p[..., 230]
+    ink = (p90 - p10) > 16
+
+    sum2 = clean_p[:, :, :-1, :-1] + clean_p[:, :, :-1, 1:] + clean_p[:, :, 1:, :-1] + clean_p[:, :, 1:, 1:]
+    ink |= _has_box2_step(sum2, 18 * 4)
+
+    rg = (rgb[: gh * 16, : gw * 16, 0] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    bg = (rgb[: gh * 16, : gw * 16, 2] - rgb[: gh * 16, : gw * 16, 1]).reshape(gh, 16, gw, 16).transpose(0, 2, 1, 3)
+    rg2 = rg[:, :, :-1, :-1] + rg[:, :, :-1, 1:] + rg[:, :, 1:, :-1] + rg[:, :, 1:, 1:]
+    bg2 = bg[:, :, :-1, :-1] + bg[:, :, :-1, 1:] + bg[:, :, 1:, :-1] + bg[:, :, 1:, 1:]
+    ink |= _has_box2_step(rg2, 96) | _has_box2_step(bg2, 96)
+
+    keep = dilate_mask_2d(ink, 1)
+    keep[::4, ::4] = True
+    kept = int(keep.sum())
+    if kept == 0 or kept == gh * gw:
+        return None
+    return keep.reshape(-1)
+
+
 def extract_valid_patches(config, pv: torch.Tensor, pm: torch.Tensor) -> torch.Tensor:
     c = config
     patches = E.rearrange(
@@ -130,7 +207,11 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
     valid_patches = extract_valid_patches(config, pv, pm)
 
     if prune_mode is not None:
-        km = compute_keep_patch_mask_from_pv(pv, pm, prune_mode)
+        km = (
+            compute_keep_patch_mask_scansafe_from_pv(pv, pm)
+            if prune_mode == "scansafe"
+            else compute_keep_patch_mask_from_pv(pv, pm, prune_mode)
+        )
         if km is not None:
             km_t = torch.from_numpy(km)
             if km_t.numel() != valid_patches.shape[0]:
@@ -152,12 +233,7 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
             pos_hw = pos_hw[:, keep_tok].contiguous()
 
     prompt_len = prompt_tokens.shape[1]
-    extra_len = len(extra_ids)
-    extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-    tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-    last_t = int(pos_t[0, -1])
-    pos_t_all = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
-    pos_hw_all = torch.cat([pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1)
+    tokens_all, pos_t_all, pos_hw_all = tq.append_decode_history(prompt_tokens, pos_t, pos_hw, extra_ids)
     return {
         "tokens": tokens_all,
         "pos_t": pos_t_all,
@@ -167,134 +243,173 @@ def pack_sparse_view(config, batch: dict, extra_ids: list[int], prune_mode: str 
     }
 
 
-def forward_sparse_hidden_and_feats(
-    wrapper: v2.QATFalconV2,
-    tokens: torch.Tensor,
-    cos_all: torch.Tensor,
-    sin_all: torch.Tensor,
-    valid_patches: torch.Tensor,
-    prompt_len: int,
-    prefill_mask,
-    decode_mask,
-    full_mask,
-    capture_layers: tuple[int, ...] = FEAT_LAYERS,
-) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
-    """Same compiled layers as QATFalconV2, taking pre-filtered `valid_patches` (N_kept, 768) directly."""
-    m = wrapper.model
-    c = m.config
-    h = m.tok_embeddings(tokens).to(torch.bfloat16)
-    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
-    img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
-    h = torch.masked_scatter(h, img_mask_h, valid_feats)
-
-    feats: dict[int, torch.Tensor] = {}
-    for i in range(c.n_layers):
-        layer = m.layers[str(i)]
-        a, f = layer.attention, layer.feed_forward
-        if wrapper.is_teacher:
-            h = tq._compiled_teacher_layer(
-                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
-            )
-        else:
-            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
-            w_mode = 3 if i in wrapper.w8_layers else 1
-            h = tq._compiled_student_layer_split(
-                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
-                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
-            )
-        if i in capture_layers:
-            feats[i] = h
-
-    h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-    return h_out, feats
-
-
-def mode_seeking_chunked_loss(
+def mode_seeking_loss(
     student: v2.QATFalconV2,
     teacher: v2.QATFalconV2,
     s_hidden: torch.Tensor,
     t_hidden: torch.Tensor,
+    num_mask: torch.Tensor | None = None,
+    *,
+    bf16_student_head: bool = False,
+    digit_boost: float = 1.0,
+    stop_ids: tuple[int, ...] = (),
+    stop_boost: float = 1.0,
+    final_stop_boost: float = 1.0,
+    term_mask: torch.Tensor | None = None,
+    tail_term_boost: float = 1.0,
+    premature_stop_w: float = 0.0,
+    dec_prefix: torch.Tensor | None = None,
+    cycle_periods: tuple[int, ...] = (),
     fkl_w: float = 0.50,
     rkl_w: float = 0.30,
     hard_ce_w: float = 0.20,
+    unlikelihood_w: float = 0.0,
     chunk: int = 128,
-) -> tuple[torch.Tensor, float, int, int]:
-    """Chunked 65,536-vocab mode-seeking distillation loss:
-      loss = fkl_w * KL(p_T || p_S) + rkl_w * KL(p_S || p_T) + hard_ce_w * CE(s_logits, argmax_T)
-    Using the frozen FP32 target LM head (`teacher.fp32_output_weight`, falling back to
-    `student.model.output.weight` in FP32) to stay exact to Rust's FP32 LM head!
-    Returns (total_loss_tensor, fkl_sum_float, flip_count, n_tokens).
-    """
+) -> tuple[torch.Tensor, float, float, float, int, int, int, int]:
     n = s_hidden.shape[0]
-    w_out = getattr(teacher, "fp32_output_weight", None)
-    if w_out is None:
-        w_out = student.model.output.weight
-    w_out = w_out.float()
+    t_w_out = getattr(teacher, "fp32_output_weight", None)
+    if t_w_out is None:
+        fallback_model = student.model if num_mask is None else teacher.model
+        t_w_out = fallback_model.output.weight
+    t_w_out = t_w_out.float()
+    s_w_out = t_w_out
+    if bf16_student_head:
+        s_w_out = getattr(student, "bf16_output_weight", None)
+        if s_w_out is None:
+            s_w_out = t_w_out.bfloat16().float()
+
+    stop_ids = tuple(token for token in stop_ids if token >= 0)
+    use_prem_stop = premature_stop_w > 0.0 and bool(stop_ids)
+    use_ul = bool(cycle_periods) and unlikelihood_w > 0.0 and dec_prefix is not None and dec_prefix.numel() >= 2
     total_loss = None
+    total_ul = None
+    total_prem_ul = None
+    weight_sum = 0.0
     fkl_sum = 0.0
     flips = 0
+    num_flips = 0
+    num_toks = 0
+
     for s in range(0, n, chunk):
         e = min(s + chunk, n)
         sh = s_hidden[s:e]
         th = t_hidden[s:e]
+        idx = torch.arange(s, e, device=s_hidden.device)
         with torch.no_grad():
-            t_lg = F.linear(th.float(), w_out)
+            t_lg = F.linear(th.float(), t_w_out).float()
             t_logp = F.log_softmax(t_lg, dim=-1)
             t_p = t_logp.exp()
             t_arg = t_lg.argmax(dim=-1)
-        s_lg = F.linear(sh.float(), w_out)
+            is_num = num_mask[t_arg] if num_mask is not None else torch.zeros_like(t_arg, dtype=torch.bool)
+            tok_w = torch.where(is_num, digit_boost, 1.0)
+            is_stop = torch.zeros_like(t_arg, dtype=torch.bool)
+            for token in stop_ids:
+                is_stop |= t_arg == token
+            if stop_boost > 1.0:
+                tok_w = torch.where(is_stop, torch.clamp(tok_w, min=stop_boost), tok_w)
+            if final_stop_boost > 1.0:
+                is_final_stop = (idx == n - 1) & is_stop
+                tok_w = torch.where(is_final_stop, torch.clamp(tok_w, min=final_stop_boost), tok_w)
+            if term_mask is not None and tail_term_boost > 1.0:
+                is_tail_term = (idx >= 2048) & term_mask[t_arg]
+                tok_w = torch.where(is_tail_term, torch.clamp(tok_w, min=tail_term_boost), tok_w)
+            non_stop = ~is_stop
+
+        s_lg = F.linear(sh.float(), s_w_out).float()
         s_logp = F.log_softmax(s_lg, dim=-1)
         s_p = s_logp.exp()
 
-        # Forward KL: sum p_T * (log p_T - log p_S)
         fkl_tok = (t_p * (t_logp - s_logp)).sum(dim=-1)
-        # Reverse KL: sum p_S * (log p_S - log p_T) (mode-seeking — sharpens greedy margins!)
         rkl_tok = (s_p * (s_logp - t_logp)).sum(dim=-1)
-        # Hard CE against teacher's exact greedy argmax token
         hce_tok = F.cross_entropy(s_lg, t_arg, reduction="none")
 
-        comb = fkl_w * fkl_tok + rkl_w * rkl_tok + hard_ce_w * hce_tok
+        comb = (fkl_w * fkl_tok + rkl_w * rkl_tok + hard_ce_w * hce_tok) * tok_w
         chunk_sum = comb.sum()
         total_loss = chunk_sum if total_loss is None else total_loss + chunk_sum
+        weight_sum += float(tok_w.sum().item())
+
+        if use_prem_stop and non_stop.any():
+            stop_p = torch.zeros_like(s_p[:, 0])
+            for token in stop_ids:
+                stop_p = stop_p + s_p[:, token]
+            prem_chunk = ((-torch.log(1.0 - stop_p.clamp(max=0.99))) * non_stop.float()).sum()
+            total_prem_ul = prem_chunk if total_prem_ul is None else total_prem_ul + prem_chunk
+
+        if use_ul:
+            with torch.no_grad():
+                cand_toks = []
+                cand_valid = []
+                max_pref = dec_prefix.numel() - 1
+                for p in cycle_periods:
+                    valid_t = idx >= (2 * p)
+                    is_cyc = valid_t.clone()
+                    for r in range(p):
+                        a_idx = (idx - p + r).clamp(min=0, max=max_pref)
+                        b_idx = (idx - 2 * p + r).clamp(min=0, max=max_pref)
+                        is_cyc &= dec_prefix[a_idx] == dec_prefix[b_idx]
+                    tok_1p = dec_prefix[(idx - p).clamp(min=0, max=max_pref)]
+                    is_cyc &= t_arg != tok_1p
+                    cand_toks.append(tok_1p)
+                    cand_valid.append(is_cyc)
+                ct = torch.stack(cand_toks, dim=-1)
+                cv = torch.stack(cand_valid, dim=-1)
+                for k in range(1, len(cycle_periods)):
+                    dup = (cv[:, :k] & (ct[:, :k] == ct[:, k : k + 1])).any(dim=1)
+                    cv[:, k] &= ~dup
+            if cv.any():
+                bad_p = s_p.gather(-1, ct).clamp(max=0.999)
+                ul_chunk = ((-torch.log(1.0 - bad_p)) * cv.float()).sum()
+                total_ul = ul_chunk if total_ul is None else total_ul + ul_chunk
 
         with torch.no_grad():
             fkl_sum += float(fkl_tok.sum().item())
-            flips += int((s_lg.argmax(dim=-1) != t_arg).sum().item())
+            diff = s_lg.argmax(dim=-1) != t_arg
+            flips += int(diff.sum().item())
+            num_flips += int((diff & is_num).sum().item())
+            num_toks += int(is_num.sum().item())
 
-    return total_loss / max(n, 1), fkl_sum, flips, n
+    distill_loss = total_loss / max(weight_sum, 1.0)
+    if total_ul is not None:
+        ul_loss = total_ul / max(n, 1)
+        distill_loss = distill_loss + unlikelihood_w * ul_loss
+        ul_val = float(ul_loss.detach().item())
+    else:
+        ul_val = 0.0
+    if total_prem_ul is not None:
+        prem_loss = total_prem_ul / max(n, 1)
+        distill_loss = distill_loss + premature_stop_w * prem_loss
+        prem_val = float(prem_loss.detach().item())
+    else:
+        prem_val = 0.0
+    return distill_loss, fkl_sum, ul_val, prem_val, flips, n, num_flips, num_toks
 
 
-class SparseMultiViewDataset(Dataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        fixed_view: str | None = None,
-        aug_prob: float = 0.0,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.fixed_view = fixed_view
-        self.aug_prob = aug_prob
+@dataclass(eq=False, repr=False)
+class SparseMultiViewDataset(tq.TranscriptDataset):
+    views = VIEWS
+    view_probs = VIEW_PROBS
+    view_specs = {
+        "1280-crop": (1280, True, None),
+        "1280-crop-safe": (1280, True, "safe"),
+        "1280-crop-aggr": (1280, True, "aggr"),
+    }
+    force_rgb = True
+    student_min_dimension = 64
+    build_student_image = staticmethod(student_image)
+    augment_image = staticmethod(tq.maybe_augment_camera)
 
-    def __len__(self):
-        return len(self.records)
+    fixed_view: str | None = None
+    aug_prob: float = 0.0
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
         try:
-            image = Image.open(r["path"]).convert("RGB")
+            image = Image.open(r["path"])
+            image.load()
+            if self.force_rgb or self.aug_prob > 0.0:
+                image = image.convert("RGB")
             if self.aug_prob > 0.0:
-                image = v2.maybe_augment_camera(image, self.aug_prob)
+                image = self.augment_image(image, self.aug_prob)
             # Teacher ALWAYS sees full uncropped 1536px!
             t_batch = self.mod.process_batch(
                 self.tokenizer, self.config, [(image, tq.PROMPT)],
@@ -304,29 +419,28 @@ class SparseMultiViewDataset(Dataset):
             return None
 
         t_pl = t_batch["tokens"].shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_pl)
-        if max_gen < 8:
+        transcript = tq.prepare_transcript(r, t_pl, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        if len(extra_ids) < 256:
-            extra_ids.extend([0] * (256 - len(extra_ids)))
+        y, extra_ids = transcript
 
         t_view = pack_sparse_view(self.config, t_batch, extra_ids, prune_mode=None)
-        view_name = self.fixed_view if self.fixed_view is not None else random.choices(VIEWS, weights=VIEW_PROBS, k=1)[0]
+        view_name = self.fixed_view if self.fixed_view is not None else random.choices(self.views, weights=self.view_probs, k=1)[0]
 
         if view_name == "1536":
             same_view = True
             s_view = None
         else:
             same_view = False
+            dim, crop_first, prune_mode = self.view_specs[view_name]
             try:
-                img_s = student_image(self.mod, image, 1280, True)
+                img_s = self.build_student_image(self.mod, image, dim, crop_first)
                 s_batch = self.mod.process_batch(
                     self.tokenizer, self.config, [(img_s, tq.PROMPT)],
-                    max_length=self.config.max_seq_len, min_dimension=64, max_dimension=1280,
+                    max_length=self.config.max_seq_len,
+                    min_dimension=self.student_min_dimension,
+                    max_dimension=max(dim, *img_s.size),
                 )
-                prune_mode = "safe" if view_name == "1280-crop-safe" else ("aggr" if view_name == "1280-crop-aggr" else None)
                 s_view = pack_sparse_view(self.config, s_batch, extra_ids, prune_mode=prune_mode)
             except Exception:
                 return None
@@ -341,6 +455,41 @@ class SparseMultiViewDataset(Dataset):
         }
 
 
+def paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id, device):
+    tv = item["t_view"]
+    t_tok = tv["tokens"].to(device)
+    t_pt = tv["pos_t"].to(device)
+    t_phw = tv["pos_hw"].to(device)
+    t_vp = tv["valid_patches"].to(device)
+    t_pl = tv["prompt_len"]
+    n_y = item["n_y"]
+
+    t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
+    t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
+    t_h, _ = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
+
+    if item["same_view"] or item["s_view"] is None:
+        s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
+    else:
+        sv = item["s_view"]
+        s_tok = sv["tokens"].to(device)
+        s_pt = sv["pos_t"].to(device)
+        s_phw = sv["pos_hw"].to(device)
+        s_vp = sv["valid_patches"].to(device)
+        s_pl = sv["prompt_len"]
+        s_cos, s_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, s_pt, s_phw)
+        s_fm = tq.make_full_mask(s_tok[0], img_cls_id, img_end_id, device)
+
+    s_gl = s_tok.shape[1] - s_pl
+    s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], img_cls_id, img_end_id, device)
+    s_dm = tq.make_decode_mask(s_pl, s_gl, device)
+    s_h, _ = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
+
+    t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
+    s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
+    return s_sel, t_sel
+
+
 @torch.no_grad()
 def eval_4views(student, teacher, mod, val_by_view: dict[str, list[dict]], img_cls_id: int, img_end_id: int, device: torch.device):
     student.eval()
@@ -353,41 +502,11 @@ def eval_4views(student, teacher, mod, val_by_view: dict[str, list[dict]], img_c
         toks = 0
         dec_toks = 0
         for item in val_by_view[vn]:
-            tv = item["t_view"]
-            t_tok = tv["tokens"].to(device)
-            t_pt = tv["pos_t"].to(device)
-            t_phw = tv["pos_hw"].to(device)
-            t_vp = tv["valid_patches"].to(device)
-            t_pl = tv["prompt_len"]
-            n_y = item["n_y"]
-
-            t_cos, t_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, t_pt, t_phw)
-            t_fm = tq.make_full_mask(t_tok[0], img_cls_id, img_end_id, device)
-            t_h, _ = forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, ())
-
-            if item["same_view"] or item["s_view"] is None:
-                s_tok, s_cos, s_sin, s_vp, s_pl, s_fm = t_tok, t_cos, t_sin, t_vp, t_pl, t_fm
-            else:
-                sv = item["s_view"]
-                s_tok = sv["tokens"].to(device)
-                s_pt = sv["pos_t"].to(device)
-                s_phw = sv["pos_hw"].to(device)
-                s_vp = sv["valid_patches"].to(device)
-                s_pl = sv["prompt_len"]
-                s_cos, s_sin = tq.precompute_rope_real(mod, teacher.model.freqs_cis, teacher.model.freqs_cis_golden, s_pt, s_phw)
-                s_fm = tq.make_full_mask(s_tok[0], img_cls_id, img_end_id, device)
-
-            s_gl = s_tok.shape[1] - s_pl
-            s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], img_cls_id, img_end_id, device)
-            s_dm = tq.make_decode_mask(s_pl, s_gl, device)
-            s_h, _ = forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, ())
-
-            t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
-            s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            _, fkl_s, fl, n = mode_seeking_chunked_loss(student, teacher, s_sel, t_sel)
+            s_sel, t_sel = paired_validation_hidden(student, teacher, mod, item, img_cls_id, img_end_id, device)
+            _, fkl_s, _, _, fl, n, _, _ = mode_seeking_loss(student, teacher, s_sel, t_sel)
             fkl_tot += fkl_s; flips += fl; toks += n
             if n > 1:
-                _, _, dfl, dn = mode_seeking_chunked_loss(student, teacher, s_sel[1:], t_sel[1:])
+                _, _, _, _, dfl, dn, _, _ = mode_seeking_loss(student, teacher, s_sel[1:], t_sel[1:])
                 dec_flips += dfl; dec_toks += dn
         kl_v = fkl_tot / max(toks, 1)
         df_v = 100.0 * dec_flips / max(dec_toks, 1)
@@ -449,18 +568,10 @@ def main():
 
     # Full unquantized stock BF16 teacher, retaining exact FP32 LM head weights for distillation
     # Recorded in every exported overlay (see `tq.overlay_provenance`).
-    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
     fp32_output_weight = source["output.weight"].to(device=device, dtype=torch.float32)
-    t_model = mod.FalconOCRForCausalLM(config)
-    t_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in t_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    t_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    t_model._weights_fused = False
-    t_model._ensure_device_buffers()
-    t_model.eval()
+    t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     teacher = v2.QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
     teacher.fp32_output_weight = fp32_output_weight
 
@@ -491,14 +602,7 @@ def main():
     print(f"[v3-sparse] trainable body params: {sum(p.numel() for p in trainable):,}", flush=True)
 
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = tq.cosine_scheduler(optimizer, args, floor=0.05)
 
     records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)
     # Deterministic stratified split (separate from held-out eval sets!)
@@ -583,14 +687,14 @@ def main():
             s_pm = tq.make_prefill_mask(s_tok[0, :s_pl], config.image_cls_token_id, config.img_end_id, device)
             s_dm = tq.make_decode_mask(s_pl, s_gl, device)
 
-            cap = FEAT_LAYERS if args.feat_weight > 0.0 else ()
+            cap = v2.FEAT_LAYERS if args.feat_weight > 0.0 else ()
             with torch.no_grad():
-                t_h, t_feats = forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
-            s_h, s_feats = forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
+                t_h, t_feats = v2.forward_sparse_hidden_and_feats(teacher, t_tok, t_cos, t_sin, t_vp, t_pl, None, None, t_fm, cap)
+            s_h, s_feats = v2.forward_sparse_hidden_and_feats(student, s_tok, s_cos, s_sin, s_vp, s_pl, s_pm, s_dm, s_fm, cap)
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            distill_loss, fkl_s, fl, n = mode_seeking_chunked_loss(
+            distill_loss, fkl_s, _, _, fl, n, _, _ = mode_seeking_loss(
                 student, teacher, s_sel, t_sel,
                 fkl_w=args.fkl_w, rkl_w=args.rkl_w, hard_ce_w=args.hard_ce_w,
             )

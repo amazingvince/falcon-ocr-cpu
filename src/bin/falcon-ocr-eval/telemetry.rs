@@ -64,8 +64,8 @@ pub fn process_memory() -> serde_json::Value {
 pub struct Telemetry {
     pub decode_forwards: usize,
     pub decoded_request_rows: usize,
-    /// Bin i is the number of joint forwards with i active requests (0..=8).
-    pub active_rows_histogram: [usize; 9],
+    /// Bin i is the number of joint forwards with i active requests (up to the maximum supported batch size).
+    pub active_rows_histogram: [usize; falcon_ocr::BatchSize::MAX + 1],
     pub decode_kernel_ms: f64,
     pub prefix_seals: usize,
     pub prefix_seal_ms: f64,
@@ -76,9 +76,11 @@ pub struct Telemetry {
     /// Screened vocabulary-head selections and full-head fallbacks.
     pub head_screen_steps: usize,
     pub head_screen_fallbacks: usize,
+    /// Total exact dots evaluated inside the screen.
     pub head_candidates_sum: usize,
+    /// Most exact dots evaluated inside the screen for one input.
     pub head_candidates_max: usize,
-    /// Recomputed-row buckets: 1, 2-4, 5-16, 17-64, 65-256, 257-1024, >1024.
+    /// Exact-dot buckets: 0-1, 2-4, 5-16, 17-64, 65-256, 257-1024, >1024.
     pub head_candidates_histogram: [usize; 7],
 }
 impl falcon_ocr::trace::Trace for Telemetry {
@@ -91,8 +93,8 @@ impl falcon_ocr::trace::Trace for Telemetry {
     fn decode_step(&mut self, rows: usize, ms: f64, kv_bytes: usize) {
         self.decode_forwards += 1;
         self.decoded_request_rows += rows;
-        if rows <= 8 {
-            self.active_rows_histogram[rows] += 1;
+        if let Some(count) = self.active_rows_histogram.get_mut(rows) {
+            *count += 1;
         }
         self.decode_kernel_ms += ms;
         self.kv_allocated_high_water = self.kv_allocated_high_water.max(kv_bytes);
@@ -107,12 +109,12 @@ impl falcon_ocr::trace::Trace for Telemetry {
     fn cache_retired(&mut self, bytes: usize) {
         self.retired_cache_bytes_sum += bytes;
     }
-    fn head_screen(&mut self, candidates: usize, fallback: bool) {
+    fn head_screen(&mut self, verified: usize, fallback: bool) {
         self.head_screen_steps += 1;
         self.head_screen_fallbacks += usize::from(fallback);
-        self.head_candidates_sum += candidates;
-        self.head_candidates_max = self.head_candidates_max.max(candidates);
-        let bucket = match candidates {
+        self.head_candidates_sum += verified;
+        self.head_candidates_max = self.head_candidates_max.max(verified);
+        let bucket = match verified {
             0..=1 => 0,
             2..=4 => 1,
             5..=16 => 2,
@@ -134,8 +136,10 @@ mod tests {
         let mut t = Telemetry::default();
         t.decode_step(2, 1.0, 20);
         t.decode_step(1, 2.0, 10);
-        assert_eq!(t.decode_forwards, 2);
-        assert_eq!(t.decoded_request_rows, 3);
+        t.decode_step(12, 3.0, 120);
+        assert_eq!(t.active_rows_histogram[12], 1);
+        assert_eq!(t.decode_forwards, 3);
+        assert_eq!(t.decoded_request_rows, 15);
         assert_eq!(t.active_rows_histogram[1..=2], [1, 1]);
     }
 }

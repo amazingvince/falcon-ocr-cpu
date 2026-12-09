@@ -30,6 +30,7 @@ fn resume_finds_successful_records_and_drops_a_record_cut_by_a_crash() {
     let escalated = Run {
         mode: Some("fast".to_owned()),
         escalated: true,
+        final_mode: Some("near-exact".to_owned()),
         ..Run::default()
     };
     assert_eq!(existing.runs[&escalated], 1);
@@ -200,24 +201,18 @@ fn a_device_output_is_written_without_being_read() {
     sink.page(Path::new("a.png"), 0, &result("a")).unwrap();
 }
 
-/// `record` as a line of an output, with the `options` its run asked for.
-fn line(record: &str, options: &GenerationOptions) -> String {
-    let mut record: Map<String, Value> = serde_json::from_str(record).unwrap();
-    record.insert("options".to_owned(), serde_json::to_value(options).unwrap());
-    format!("{}\n", Value::Object(record))
-}
-
 #[test]
 fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
     let fixed = GenerationOptions {
         fit_budget: true,
         ..GenerationOptions::default()
     };
-    let existing = scan_output(&line(
-        concat!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(concat!(
             r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","#,
             r#""escalated_from":{"mode":"fast","precision":"w8-body-kv-q8","overlay_sha256":"0123456789abcdef"}}"#
-        ),
+        ))
+        .unwrap(),
         &fixed,
     ));
     // The fast run that wrote it reaches this page the same way again.
@@ -243,8 +238,8 @@ fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
     }
     // A record from before the weights were recorded has none to compare,
     // and still matches any run that reaches it.
-    let legacy = scan_output(&line(
-        r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#,
+    let legacy = scan_output(&line_with_options(
+        &serde_json::from_str(r#"{"path":"a.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#).unwrap(),
         &fixed,
     ));
     assert_eq!(resume_warning(&legacy, &same), None);
@@ -270,7 +265,7 @@ fn an_escalated_record_compares_the_weights_of_its_fast_attempt() {
         r#"{"path":"failed.png","text":"t","mode":"fast","finish_reason":"repetition","escalation_error":"no model"}"#,
         r#"{"path":"error.png","error":"unreadable"}"#,
     ]
-    .map(|record| line(record, &fixed))
+    .map(|record| line_with_options(&serde_json::from_str(record).unwrap(), &fixed))
     .concat();
     let ordinary = scan_output(&ordinary);
     assert_eq!(resume_warning(&ordinary, &same), None);
@@ -305,7 +300,7 @@ fn a_resume_from_another_mode_warns() {
         r#"{"path":"a.png","text":"t","mode":"fast","precision":"w8-body-kv-q8"}"#,
         r#"{"path":"b.png","text":"t","mode":"near-exact","precision":"w16-body-kv-q16","escalated_from":{"mode":"fast"}}"#,
     ]
-    .map(|record| line(record, &fixed))
+    .map(|record| line_with_options(&serde_json::from_str(record).unwrap(), &fixed))
     .concat();
     let existing = scan_output(&text);
     let fast_rtn = this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, None, true);
@@ -339,11 +334,12 @@ fn a_resume_from_another_mode_warns() {
     let warning = resume_warning(&existing, &routed).unwrap();
     assert!(warning.contains(": 1 escalated from fast, 1 in fast ("), "{warning}");
     // Records name their overlay in `plan` and their route in `route`.
-    let existing = scan_output(&line(
-        concat!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(concat!(
             r#"{"path":"c.png","text":"t","mode":"fast","precision":"w8-body-kv-q8","#,
             r#""plan":{"overlay_sha256":"0123456789abcdef"},"route":{"max_dimension":768}}"#
-        ),
+        ))
+        .unwrap(),
         &auto,
     ));
     let gptq_routed = this_run(
@@ -359,11 +355,11 @@ fn a_resume_from_another_mode_warns() {
     assert!(warning.ends_with("1 in fast (w8-body-kv-q8, overlay 0123456789ab, --max-dimension auto); --resume skips their pages, it does not reread them"), "{warning}");
     // An edited record's digest that is not hex is shortened by
     // characters, not bytes.
-    let existing = scan_output(&line(
-        &format!(
+    let existing = scan_output(&line_with_options(
+        &serde_json::from_str(&format!(
             r#"{{"path":"d.png","text":"t","mode":"fast","precision":"w8-body-kv-q8","plan":{{"overlay_sha256":"a{}"}}}}"#,
             "é".repeat(12)
-        ),
+        )).unwrap(),
         &fixed,
     ));
     let warning = resume_warning(&existing, &gptq).unwrap();
@@ -441,6 +437,95 @@ fn a_resume_with_other_options_warns() {
         warning.contains(": 1 in near-exact (w16-body-kv-q16, no options);"),
         "{warning}"
     );
+    // Standard (`auto`) and Adaptive (`adaptive`) routing policies warn when mixed.
+    let std_routed = with(&|options| {
+        options.route = true;
+        options.route_policy = crate::router::RoutePolicy::Standard;
+    });
+    let adp_routed = with(&|options| {
+        options.route = true;
+        options.route_policy = crate::router::RoutePolicy::Adaptive;
+    });
+    let mut routed_page = page.clone();
+    routed_page.route = Some(crate::router::Route {
+        max_dimension: 1024,
+        score_768: -1.0,
+        score_1024: 1.0,
+        line_height_px: 14.0,
+        statistics_ms: 2.0,
+        prune_patches: None,
+        safety_net: None,
+        margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
+        gutter_rescued: false,
+    });
+    let routed_text = record_line(Path::new("r.png"), 0, Ok(&routed_page), Some(&std_routed)).unwrap() + "\n";
+    let routed_existing = scan_output(&routed_text);
+    assert_eq!(
+        resume_warning(
+            &routed_existing,
+            &this_run(Some(Mode::NearExact), "w16-body-kv-q16", None, &std_routed, None, false),
+        ),
+        None
+    );
+    let policy_warn = resume_warning(
+        &routed_existing,
+        &this_run(Some(Mode::NearExact), "w16-body-kv-q16", None, &adp_routed, None, false),
+    )
+    .unwrap();
+    assert!(
+        policy_warn.contains("--max-dimension adaptive") && policy_warn.contains("--max-dimension auto"),
+        "{policy_warn}"
+    );
+    // W4 escalation matches its NearExact rerun cleanly despite W4 QAT `kv_q8_layers`,
+    // and warns on unescalated W4 repetition stops.
+    let w4_plan = serde_json::json!({
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q4r",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 3}
+    });
+    let ne_rerun_plan = serde_json::json!({
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q16",
+        "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 0}
+    });
+    let w4_escalated_rec = serde_json::json!({
+        "path": "w4_esc.png", "text": "t", "mode": "near-exact", "precision": "w16-body-kv-q16",
+        "plan": ne_rerun_plan,
+        "escalated_from": {
+            "mode": "w4", "precision": "w4-body-kv-q4r", "overlay_sha256": "deadbeefcafe",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"}
+        }
+    });
+    let w4_loop_rec = serde_json::json!({
+        "path": "w4_loop.png", "text": "t", "mode": "w4", "precision": "w4-body-kv-q4r",
+        "finish_reason": "repetition",
+        "plan": {
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "kv_cache": "q4r",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+            "overlay_sha256": "deadbeefcafe",
+            "tuning": {"kv_q8_layers": 3}
+        }
+    });
+    let w4_existing =
+        scan_output(&(line_with_options(&w4_escalated_rec, &fixed) + &line_with_options(&w4_loop_rec, &fixed)));
+    let w4_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("deadbeefcafe"),
+        &fixed,
+        Kernels::from_plan(&w4_plan),
+        true,
+    );
+    assert_eq!(resume_warning(&w4_existing, &w4_this), None);
+    let w4_esc_warn = escalation_warning(&w4_existing).unwrap();
+    assert!(w4_esc_warn.contains("1 w4-mode records"), "{w4_esc_warn}");
 }
 
 /// The FP32 tiles' softmax is a runner choice: records with the static
@@ -475,7 +560,7 @@ fn a_resume_compares_the_fp32_softmax() {
         ..GenerationOptions::default()
     };
     let warning = |record: &Value, attention: &str, fp32: Option<&str>| {
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(record, &fixed));
         let kernels = Kernels::from_plan(&plan(attention, fp32));
         resume_warning(
             &existing,
@@ -581,7 +666,7 @@ fn a_resume_tells_a_stop_without_counting_loops_apart() {
         });
         let kernels = Kernels::from_plan(&current);
         resume_warning(
-            &scan_output(&line(&record.to_string(), &fixed)),
+            &scan_output(&line_with_options(&record, &fixed)),
             &this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, kernels, true),
         )
     };
@@ -619,7 +704,7 @@ fn a_resume_with_other_runner_choices_warns() {
         "path": "a.png", "text": "t", "mode": "fast", "precision": "w8-body-kv-q8",
         "plan": plan(true, "fast", "avx512-wide", "panel-avx2")
     });
-    let existing = scan_output(&line(&record.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&record, &fixed));
     let run = |plan: Value| {
         let this = this_run(
             Some(Mode::Fast),
@@ -666,7 +751,7 @@ fn a_resume_with_other_runner_choices_warns() {
     ] {
         let mut kind = record.clone();
         kind["plan"] = plan(true, "fast", "avx2", saved);
-        let existing = scan_output(&line(&kind.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&kind, &fixed));
         let this = this_run(
             Some(Mode::Fast),
             "w8-body-kv-q8",
@@ -687,7 +772,7 @@ fn a_resume_with_other_runner_choices_warns() {
     escalated["mode"] = "near-exact".into();
     escalated["precision"] = "w16-body-kv-q16".into();
     escalated["escalated_from"] = serde_json::json!({"mode": "fast"});
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     assert_eq!(
         existing.runs.keys().next().unwrap().kernels,
         Kernels::from_plan(&escalated["plan"])
@@ -716,7 +801,7 @@ fn a_resume_with_other_runner_choices_warns() {
     let mut named = escalated.clone();
     named["escalated_from"]["prefill"] =
         serde_json::json!({"projection": "panel-i16-vnni", "attention": "bf16-static"});
-    let existing_named = scan_output(&line(&named.to_string(), &fixed));
+    let existing_named = scan_output(&line_with_options(&named, &fixed));
     for (attention, projection, matches) in [
         ("bf16-static", "panel-i16-vnni", true),
         ("bf16-static", "panel-i16-avx2", true),
@@ -743,7 +828,7 @@ fn a_resume_with_other_runner_choices_warns() {
         assert!(resume_warning(&existing, &resumed(other)).is_some());
     }
     escalated["plan"]["exp"] = "exact".into();
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     assert_eq!(
         resume_warning(&existing, &resumed(plan(true, "exact", "bf16", "panel-avx2"))),
         None
@@ -767,7 +852,7 @@ fn a_resume_with_other_runner_choices_warns() {
         saved["plan"]["image_decoder"] = "libjpeg-turbo (Pillow-exact)".into();
         let compare = |saved: &Value, current: &Value| {
             resume_warning(
-                &scan_output(&line(&saved.to_string(), &fixed)),
+                &scan_output(&line_with_options(saved, &fixed)),
                 &resumed(current.clone()),
             )
         };
@@ -801,7 +886,7 @@ fn a_resume_with_other_runner_choices_warns() {
     escalated["plan"]["exp"] = "fast".into();
     escalated["plan"]["kv_cache"] = "q16".into();
     escalated["plan"]["image_decoder"] = "libjpeg-turbo (Pillow-exact)".into();
-    let existing = scan_output(&line(&escalated.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&escalated, &fixed));
     let mut current = escalated["plan"].clone();
     current["kv_cache"] = "q8".into();
     current["prefill"]["attention"] = "bf16".into();
@@ -824,10 +909,12 @@ fn a_resume_with_other_runner_choices_warns() {
         body_bits: Some(8),
         qat_overlay: None,
         weights_sha256: None,
+        packed_tensors_sha256: None,
         unverified_weights: false,
         overlay_sha256: None,
         exception_bytes: 0,
         i16_misfit: false,
+        output_bf16: false,
     };
     let config = crate::RunnerConfig {
         repetition_stop: false,
@@ -904,7 +991,7 @@ fn a_resume_with_other_runner_choices_warns() {
             "precision": "w16-body-kv-q16", "plan": near,
             "escalated_from": {"mode": "fast", "prefill": fast.prefill}
         });
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&record, &fixed));
         let current = |plan| this_run(Some(Mode::Fast), "w8-body-kv-q8", None, &fixed, Kernels::of(plan), true);
         assert_eq!(resume_warning(&existing, &current(&fast)), None, "{body_bits:?}");
     }
@@ -929,7 +1016,7 @@ fn a_resume_with_other_runner_choices_warns() {
             "path": "mixed-kv.png", "text": "t", "mode": "near-exact",
             "precision": "w16-body-kv-q16", "plan": near
         });
-        let existing = scan_output(&line(&record.to_string(), &fixed));
+        let existing = scan_output(&line_with_options(&record, &fixed));
         let current = |plan| {
             this_run(
                 Some(Mode::NearExact),
@@ -961,7 +1048,7 @@ fn a_resume_with_other_runner_choices_warns() {
         "path": "pinned.png", "text": "t", "mode": "near-exact",
         "precision": "w16-body-kv-q16", "plan": pinned_plan
     });
-    let existing = scan_output(&line(&pinned_record.to_string(), &fixed));
+    let existing = scan_output(&line_with_options(&pinned_record, &fixed));
     let same_weights = this_run(
         Some(Mode::NearExact),
         "w16-body-kv-q16",
@@ -972,7 +1059,249 @@ fn a_resume_with_other_runner_choices_warns() {
     )
     .with_weights_sha256(Some(crate::config::WEIGHTS_SHA256));
     assert_eq!(resume_warning(&existing, &same_weights), None);
-    let other_weights = same_weights.with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
+    let other_weights = same_weights
+        .clone()
+        .with_weights_sha256(Some("deadbeefcafebabe0000000000000000"));
     let warning = resume_warning(&existing, &other_weights).expect("different weights_sha256 must warn");
     assert!(warning.contains("weights deadbeefcafe"), "{warning}");
+
+    // Records that differ only in their source checkpoint are counted apart,
+    // whichever comes first: a record of the pinned checkpoint must not stand
+    // for the ones another checkpoint wrote after it.
+    let other_near = crate::auto::ModelFacts {
+        weights_sha256: Some("deadbeefcafebabe0000000000000000".to_owned()),
+        ..near_exact.clone()
+    };
+    let other_plan = crate::Resolved::new(crate::HostInfo::detect(), &config, &other_near, Path::new("model"));
+    let other_record = serde_json::json!({
+        "path": "other.png", "text": "t", "mode": "near-exact",
+        "precision": "w16-body-kv-q16", "plan": other_plan
+    });
+    let (pinned_line, other_line) = (
+        line_with_options(&pinned_record, &fixed),
+        line_with_options(&other_record, &fixed),
+    );
+    for text in [
+        format!("{pinned_line}{other_line}{other_line}"),
+        format!("{other_line}{other_line}{pinned_line}"),
+    ] {
+        let existing = scan_output(&text);
+        assert_eq!(existing.runs.len(), 2, "{:?}", existing.runs);
+        let warning = resume_warning(&existing, &same_weights).expect("pages read on other weights must warn");
+        assert!(
+            warning.contains("2 in") && warning.contains("weights deadbeefcafe"),
+            "{warning}"
+        );
+        let warning = resume_warning(&existing, &other_weights).expect("pages read on the pinned weights must warn");
+        assert!(warning.contains("1 in") && !warning.contains("2 in"), "{warning}");
+    }
+}
+
+/// Wrap a JSON record value with serialized `options` so `scan_output` parses `Settings`.
+fn line_with_options(record: &Value, options: &GenerationOptions) -> String {
+    let mut obj = record.as_object().unwrap().clone();
+    obj.insert("options".to_owned(), serde_json::to_value(options).unwrap());
+    format!("{}\n", Value::Object(obj))
+}
+
+#[test]
+fn w4_recovery_distinguishes_packed_tensors_from_the_same_overlay() {
+    let options = GenerationOptions::default();
+    for (mode, precision) in [(Some(Mode::W4), "w4-body-kv-q4r"), (None, "w4-body-kv-q8")] {
+        let record = serde_json::json!({
+            "path": "p1.png", "text": "w4 text", "mode": mode.map(Mode::label),
+            "precision": precision,
+            "plan": {"packed_tensors_sha256": "old-tensors", "overlay_sha256": "same-overlay"}
+        });
+        let existing = scan_output(&line_with_options(&record, &options));
+        let saved = existing.runs.keys().next().unwrap();
+        let current = this_run(mode, precision, Some("same-overlay"), &options, None, false);
+        assert!(saved.matches(&current.clone().with_packed_tensors_sha256(Some("old-tensors"))));
+        assert!(!saved.matches(&current.with_packed_tensors_sha256(Some("new-tensors"))));
+    }
+}
+
+#[test]
+fn w4_adaptive_escalate_mixed_ladder_records_resume_without_warnings() {
+    let adaptive = GenerationOptions {
+        fit_budget: true,
+        route: true,
+        route_policy: RoutePolicy::Adaptive,
+        crop_margins: Some(24),
+        ..GenerationOptions::default()
+    };
+    let w4_plan = serde_json::json!({
+        "mode": "w4",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q4r",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "overlay_sha256": "w4qat00112233",
+        "tuning": {"kv_q8_layers": 3, "routed_margin_floor": 3.0, "strict_digits": 10}
+    });
+    let fast_plan = serde_json::json!({
+        "mode": "fast",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q8",
+        "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+        "escalation_prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "overlay_sha256": "fastgptq9988",
+        "tuning": {"kv_q8_layers": 0}
+    });
+    let near_plan = serde_json::json!({
+        "mode": "near-exact",
+        "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+        "kv_cache": "q16",
+        "prefill": {"projection": "panel-avx2", "attention": "avx512-wide-static"},
+        "tuning": {"kv_q8_layers": 0}
+    });
+
+    let rec_w4_eos = serde_json::json!({
+        "path": "p1.png", "text": "ok", "mode": "w4", "precision": "w4-body-kv-q4r",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 768, "score_768": 0.9, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": w4_plan
+    });
+    let rec_w4_to_fast = serde_json::json!({
+        "path": "p2.png", "text": "ok", "mode": "fast", "precision": "w8-body-kv-q8",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": fast_plan,
+        "escalated_from": {
+            "mode": "w4", "finish_reason": "repetition", "output_tokens": 120, "total_ms": 50.0,
+            "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "routed_margin_floor": 3.0, "strict_digits": 10
+        }
+    });
+    let rec_w4_to_near = serde_json::json!({
+        "path": "p3.png", "text": "ok", "mode": "near-exact", "precision": "w16-body-kv-q16",
+        "finish_reason": "eos",
+        "route": {"max_dimension": 1024, "score_768": 0.5, "score_1024": 0.9, "line_height_px": 14.0, "statistics_ms": 1.0},
+        "plan": near_plan,
+        "escalated_from": {
+            "mode": "w4", "finish_reason": "repetition", "output_tokens": 140, "total_ms": 60.0,
+            "precision": "w4-body-kv-q4r", "overlay_sha256": "w4qat00112233",
+            "prefill": {"projection": "panel-i16-vnni", "attention": "bf16-static"},
+            "routed_margin_floor": 3.0, "strict_digits": 10
+        }
+    });
+
+    let text = [
+        line_with_options(&rec_w4_eos, &adaptive),
+        line_with_options(&rec_w4_to_fast, &adaptive),
+        line_with_options(&rec_w4_to_near, &adaptive),
+    ]
+    .concat();
+    let existing = scan_output(&text);
+    assert_eq!(existing.done.len(), 3);
+    assert_eq!((existing.unescalated, existing.unescalated_w4), (0, 0));
+    assert_eq!(escalation_warning(&existing), None);
+
+    let w4_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("w4qat00112233"),
+        &adaptive,
+        Kernels::from_plan(&w4_plan),
+        true,
+    )
+    .with_w4_rereads(true, 0);
+    assert_eq!(resume_warning(&existing, &w4_this), None);
+
+    let unavailable = w4_this.clone().with_w4_rereads(false, 0);
+    let warning = resume_warning(&existing, &unavailable).unwrap();
+    assert!(
+        warning.contains("1 escalated from w4") && warning.contains("reread in fast"),
+        "{warning}"
+    );
+    assert!(!warning.contains("reread in near-exact"), "{warning}");
+
+    let mut direct_to_near = rec_w4_to_near.clone();
+    direct_to_near["escalated_from"]["fast_available"] = false.into();
+    let direct = scan_output(&line_with_options(&direct_to_near, &adaptive));
+    assert_eq!(resume_warning(&direct, &unavailable), None);
+    let warning = resume_warning(&direct, &w4_this).unwrap();
+    assert!(
+        warning.contains("reread in near-exact") && warning.contains("Fast unavailable"),
+        "{warning}"
+    );
+
+    // The primary already uses this mask from QAT. Only the NearExact
+    // reread changes when the caller explicitly requests it.
+    let explicit_mask = w4_this.clone().with_w4_rereads(true, 3);
+    let warning = resume_warning(&existing, &explicit_mask).unwrap();
+    assert!(
+        warning.contains("1 escalated from w4") && warning.contains("reread in near-exact"),
+        "{warning}"
+    );
+    assert!(!warning.contains("reread in fast"), "{warning}");
+
+    // Changes to primary thresholds also apply to records with a reread.
+    let mut changed_plan = w4_plan.clone();
+    changed_plan["tuning"]["strict_digits"] = 6.into();
+    changed_plan["tuning"]["routed_margin_floor"] = 1.5.into();
+    let changed_this = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("w4qat00112233"),
+        &adaptive,
+        Kernels::from_plan(&changed_plan),
+        true,
+    )
+    .with_w4_rereads(true, 0);
+    let tune_warn = resume_warning(&existing, &changed_this).expect("changed strict_digits/floor must warn");
+    assert!(tune_warn.contains("--tune routed-margin-floor=1.5"), "{tune_warn}");
+    assert!(tune_warn.contains("--tune strict-digits=6"), "{tune_warn}");
+    assert_eq!(tune_warn.matches("1 escalated from w4").count(), 2, "{tune_warn}");
+
+    // Display ignores `final_mode`, and disabling `--escalate` warns only on escalated pages.
+    let no_escalate = Run {
+        escalate: false,
+        ..w4_this.clone()
+    };
+    let warning = resume_warning(&existing, &no_escalate).expect("disabling --escalate must warn");
+    assert!(warning.contains("escalated from w4"), "{warning}");
+    assert!(!warning.contains(" in w4 ("), "{warning}");
+
+    // Changing W4 overlay warns on all 3 records.
+    let other_overlay = this_run(
+        Some(Mode::W4),
+        "w4-body-kv-q4r",
+        Some("different0000"),
+        &adaptive,
+        Kernels::from_plan(&w4_plan),
+        true,
+    );
+    let warning = resume_warning(&existing, &other_overlay).expect("changed W4 overlay must warn");
+    assert!(
+        warning.contains("1 in w4 (") && warning.contains("escalated from w4"),
+        "{warning}"
+    );
+
+    // Unescalated W4 `strict_digits` and `premature_eos` records are counted in `Existing`
+    // and surface via `escalation_warning` when resuming with `--escalate`.
+    let unesc_digits = serde_json::json!({
+        "path": "p_digits.png", "text": "<table><tr><td>12.34</td></tr></table>",
+        "mode": "w4", "precision": "w4-body-kv-q4r", "finish_reason": "eos",
+        "low_margin_digits": 11, "plan": w4_plan
+    });
+    let unesc_eos = serde_json::json!({
+        "path": "p_short.png", "text": "Column one only",
+        "mode": "w4", "precision": "w4-body-kv-q4r", "finish_reason": "eos",
+        "route": {"max_dimension": 1280, "expected_min_chars": 4000},
+        "plan": w4_plan
+    });
+    let unesc_scan =
+        scan_output(&(line_with_options(&unesc_digits, &adaptive) + &line_with_options(&unesc_eos, &adaptive)));
+    assert_eq!(
+        (
+            unesc_scan.unescalated,
+            unesc_scan.unescalated_w4,
+            unesc_scan.unescalated_eos
+        ),
+        (2, 2, 2)
+    );
+    let esc_warn = escalation_warning(&unesc_scan).expect("unescalated W4 EOS triggers must warn");
+    assert!(esc_warn.contains("2 w4-mode records"), "{esc_warn}");
 }

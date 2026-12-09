@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-03. Host, unless a section says otherwise:
+Status: current as of 2026-12-09. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -321,6 +321,13 @@ prefill capacity when the tuner's similar timings would otherwise leave too
 few threads. [ARCHITECTURE.md](ARCHITECTURE.md#execution-order) describes
 the pool and reserve behavior.
 
+Sharing the automatic team's workers reduced peak process threads from 43 to
+28 on a Ryzen 7 7700X with 16 prefill threads. Three interleaved runs per
+binary used two copies of the comparison page in W4 with batch size 2, the
+screened head, speculation off, and 64 output tokens per page. The median
+joint decode time was 348.1 → 327.7 ms and median process wall time was
+1.36 → 1.31 s. Tokens and finish reasons matched in all six runs.
+
 The tuner measures before prefill overlaps decode. Across the book runs,
 fast mode's 8- and 12-thread candidates time within 4.3% on single steps
 and 7.4% on 4-row batch steps. In the second `--batch-size 4 --pipeline`
@@ -486,7 +493,8 @@ exception columns' fused multiply-adds cost nothing measurable. In that 7700X
 run (before the AVX-512 `load32_wide` nibble unpack in
 [W4 QAT kernels, AVX-512 wide paths, and batched tree verification](#w4-qat-kernels-avx-512-wide-paths-and-batched-tree-verification)),
 `q4r` streamed fewer bytes than `q8` but unpacked its 4-bit codes to the 8-bit
-loads (`load8`/`load32`), as 8-lane paths still do, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
+loads (`load8`/`load32`), before `Simd::load_i4_32` vectorized 8-lane nibble
+unpacking on AVX2 and NEON, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
 step than `q16`; with the platform exp that its agreement run used, it
 decodes 21% faster without speculation and 7% faster with the draft head.
 The exception-column file had no draft head beside it, so its speculative
@@ -673,8 +681,8 @@ What each comparison shows:
   trims 3.3% off decode attention (`7.97 → 7.71 ms/step`).
 - **AVX-512 vs AVX2 `q4r` decode attention (`fast --kv-cache q4r`):**
   The 512-bit `q4r` decode attention path (wide two-key QK/PV accumulation plus
-  `load32_wide` nibble unpack, against the 8-lane AVX2 QK/PV path and
-  byte-nibble unpack; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
+  `load32_wide` nibble unpack, measured prior to `load64_wide` and 8-lane
+  `Simd::load_i4_32`; `load32_wide` is not isolated from QK/PV here) cuts `q4r`
   decode attention by 17.4% (`3.25 → 2.68 ms/step`), taking
   `fast --kv-cache q4r --speculate 0` decode from `7.85` to `7.32 ms/token`
   (below `fast` `q8`'s `8.28 ms/token`). SIMD `SealIsa` prefix sealing
@@ -699,6 +707,13 @@ What each comparison shows:
   7,688 [7,683–7,689] ms`; `299 → 140` steps, `502` proposed nodes, `337`
   matched) and by 8.1% in `w4` (`5,081 [5,078–5,084] → 4,672 [4,661–4,705] ms`;
   `299 → 137` steps, `488` proposed, `339` matched).
+
+- **Batched BF16 full head:** Widening each vocabulary weight row once for
+  the batch cuts joint decode from `297 ms [290–305]` to `180 ms [154–182]`
+  on a Ryzen 7 7700X under Linux. Three interleaved runs used eight copies
+  of the 256×128 smoke page, all producing identical 16-token outputs.
+  Flags were `--mode w4 --head full --threads 16 --decode-threads 8
+  --batch-size 8 --speculate 0` with a 256-pixel cap.
 
 ## Measuring
 

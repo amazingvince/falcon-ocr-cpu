@@ -13,19 +13,39 @@
 //! resampling, and the same few float64 operations in the same order. The
 //! trees (trees.json) come from train_trees.py.
 
-use crate::preprocess::{Filter, luma, resize_gray};
+use crate::{
+    auto::Mode,
+    preprocess::{
+        BlankPatchPrune, Filter, expected_min_non_ws_chars, luma, margin_crop_adaptive, resize_gray,
+        should_tile_multicol_page,
+    },
+};
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
 /// The resolution cap the router starts from and falls back to.
 pub const CAP: u32 = 1536;
-/// The candidate resolutions, smallest first.
+/// The candidate resolutions of the standard router, smallest first.
 pub const SIZES: [u32; 2] = [768, 1024];
+/// The candidate resolutions below `CAP` of the adaptive router, smallest first.
+pub const ADAPTIVE_SIZES: [u32; 3] = [768, 1024, 1280];
 /// Median text-line height, in pixels at the target resolution, below which
 /// a page is never routed there.
 pub const LINE_FLOOR_PX: f64 = 8.0;
+
+/// How the resolution router chooses per-page resolution (and optional pruning).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutePolicy {
+    /// Existing 3-tier `{768, 1024, 1536}` GBDT router (`--max-dimension auto`).
+    #[default]
+    Standard,
+    /// 4-tier `{768, 1024, 1280, 1536}` resolution + per-page blank-patch pruning
+    /// router with crop-aware scale estimation and layout/math guards (`--max-dimension adaptive`).
+    Adaptive,
+}
 
 /// Names of the router statistics in model input order.
 pub const FEATURES: [&str; 26] = [
@@ -56,7 +76,64 @@ pub const FEATURES: [&str; 26] = [
     "ink_edge_ratio",
     "laplacian",
 ];
+/// Names of the 30 layout-aware router statistics in v4 model input order.
+///
+/// Indices `0..26` match [`FEATURES`] verbatim; indices `26..30` add fast
+/// integer/float64 table and multi-column layout indicators.
+pub const LAYOUT_FEATURES: [&str; 30] = [
+    "width",
+    "height",
+    "aspect",
+    "megapixels",
+    "gray_mean",
+    "gray_std",
+    "ink",
+    "dark",
+    "saturation",
+    "edge",
+    "row_coverage",
+    "lines",
+    "line_height",
+    "line_height_p10",
+    "line_gap",
+    "line_height_px",
+    "col_gaps",
+    "col_coverage",
+    "ink_rows_std",
+    "small_blobs",
+    "loss_1024",
+    "loss_768",
+    "lossy_ink_1024",
+    "lossy_ink_768",
+    "ink_edge_ratio",
+    "laplacian",
+    "col_gutter_valleys",
+    "h_rule_ratio",
+    "v_rule_ratio",
+    "row_cell_gaps",
+];
+const ASPECT: usize = 2;
+const GRAY_MEAN: usize = 4;
+const GRAY_STD: usize = 5;
+const INK_RATIO: usize = 6;
+const SATURATION: usize = 8;
+const ROW_COVERAGE: usize = 10;
+const LINES: usize = 11;
+const LINE_HEIGHT_P10: usize = 13;
 const LINE_HEIGHT_PX: usize = 15;
+const SMALL_BLOBS: usize = 19;
+const LOSS_1024: usize = 20;
+/// Feature index of `col_gutter_valleys` in [`LAYOUT_FEATURES`].
+const COL_GUTTER_VALLEYS: usize = 26;
+/// Feature index of `h_rule_ratio` in [`LAYOUT_FEATURES`].
+const H_RULE_RATIO: usize = 27;
+/// Feature index of `v_rule_ratio` in [`LAYOUT_FEATURES`].
+const V_RULE_RATIO: usize = 28;
+/// Feature index of `row_cell_gaps` in [`LAYOUT_FEATURES`].
+const ROW_CELL_GAPS: usize = 29;
+
+/// Minimum mean luma required for adaptive routing/pruning (aligned with `SCAN_SAFE_MIN_MEDIAN_LUMA = 85`).
+const DARK_PAGE_MEAN_FLOOR: f64 = 85.0;
 
 const ANALYSIS: u32 = 1024;
 const INK: u8 = 160;
@@ -66,21 +143,25 @@ const EDGE: i32 = 40;
 
 /// Page statistics in the order named by [`FEATURES`].
 pub type Statistics = [f64; FEATURES.len()];
+/// Layout-aware page statistics in the order named by [`LAYOUT_FEATURES`].
+pub type LayoutStatistics = [f64; LAYOUT_FEATURES.len()];
 
 /// Pillow's `convert("L")` of the page.
 fn gray(page: &RgbImage) -> Vec<u8> {
     page.as_raw().chunks_exact(3).map(luma).collect()
 }
 
+/// Median of a non-empty sorted `u64` slice.
 fn median(sorted: &[u64]) -> f64 {
     let n = sorted.len();
-    if n % 2 == 1 {
+    if !n.is_multiple_of(2) {
         sorted[n / 2] as f64
     } else {
         (sorted[n / 2 - 1] + sorted[n / 2]) as f64 / 2.0
     }
 }
 
+/// Linearly interpolated 10th percentile of a non-empty sorted `u64` slice.
 fn percentile10(sorted: &[u64]) -> f64 {
     let position = 0.1 * (sorted.len() - 1) as f64;
     let low = position as usize;
@@ -88,6 +169,7 @@ fn percentile10(sorted: &[u64]) -> f64 {
     sorted[low] as f64 + (sorted[high] - sorted[low]) as f64 * (position - low as f64)
 }
 
+/// Population standard deviation from `(count, sum, sum_of_squares)`.
 fn std(count: u64, sum: u64, squares: u64) -> f64 {
     let mean = sum as f64 / count as f64;
     (squares as f64 / count as f64 - mean * mean).max(0.0).sqrt()
@@ -118,24 +200,40 @@ fn resample_loss(page: &[u8], width: u32, height: u32, ink_count: u64, size: u32
     (sum as f64 / ink_count as f64, lossy as f64 / ink_count as f64)
 }
 
-/// The 26 router statistics of a page after the first resize at `CAP`.
-/// The page-resolution passes run beside the analysis-image pass (rayon).
-pub fn statistics(page: &RgbImage) -> Statistics {
+/// Router statistics after the first resize at `CAP`.
+///
+/// The 26-feature [`Statistics`] form is the base. The 30-feature
+/// [`LayoutStatistics`] form adds four layout measurements with the same
+/// first 26 values. The page-resolution passes run beside the analysis-image
+/// pass.
+pub fn statistics<const N: usize>(page: &RgbImage) -> [f64; N] {
+    const { assert!(N == FEATURES.len() || N == LAYOUT_FEATURES.len()) };
     let (width, height) = page.dimensions();
+    if width == 0 || height == 0 {
+        return [0.0; N];
+    }
     let page_gray = gray(page);
     let ((analysis, saturation), native) = rayon::join(
-        || rayon::join(|| analysis_statistics(&page_gray, width, height), || saturation(page)),
+        || {
+            rayon::join(
+                || analysis_statistics_core::<N>(&page_gray, width, height),
+                || saturation(page),
+            )
+        },
         || native_statistics(&page_gray, width, height),
     );
-    let mut x = [0.0; FEATURES.len()];
+    let mut x = [0.0; N];
     x[0] = width as f64;
     x[1] = height as f64;
     x[2] = width as f64 / height as f64;
     x[3] = (width as u64 * height as u64) as f64 / 1e6;
     x[4..8].copy_from_slice(&analysis[..4]);
     x[8] = saturation;
-    x[9..20].copy_from_slice(&analysis[4..]);
-    x[20..].copy_from_slice(&native);
+    x[9..20].copy_from_slice(&analysis[4..15]);
+    x[20..26].copy_from_slice(&native);
+    if N == LAYOUT_FEATURES.len() {
+        x[26..].copy_from_slice(&analysis[15..]);
+    }
     x
 }
 
@@ -152,11 +250,15 @@ fn saturation(page: &RgbImage) -> f64 {
             samples += 1;
         }
     }
+    if samples == 0 {
+        return 0.0;
+    }
     total as f64 / samples as f64
 }
 
-/// Statistics 4-7 and 9-19 on the page scaled (bilinear) to a 1024-px long side.
-fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
+/// Core analysis-scale (1024-px long side) statistics pass.
+fn analysis_statistics_core<const N: usize>(page: &[u8], width: u32, height: u32) -> [f64; 19] {
+    let with_layout = N == LAYOUT_FEATURES.len();
     let scale = ANALYSIS as f64 / width.max(height) as f64;
     let aw = ((width as f64 * scale).round_ties_even() as u32).max(1);
     let ah = ((height as f64 * scale).round_ties_even() as u32).max(1);
@@ -168,8 +270,14 @@ fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
     let mut row_ink = vec![0u64; ah];
     let mut col_ink = vec![0u64; aw];
     let (mut dx, mut dy, mut transitions) = (0u64, 0u64, 0u64);
+    let mut cur_v_run = if with_layout { vec![0u32; aw] } else { Vec::new() };
+    let mut max_v_run = if with_layout { vec![0u32; aw] } else { Vec::new() };
+    let min_h_rule = (aw / 4).max(16);
+    let min_v_rule = (ah / 6).max(16);
+    let mut h_rule_rows = 0u64;
     for y in 0..ah {
         let row = &a[y * aw..][..aw];
+        let (mut cur_h_run, mut max_h_run) = (0usize, 0usize);
         for (x, &v) in row.iter().enumerate() {
             sum += v as u64;
             squares += v as u64 * v as u64;
@@ -178,7 +286,23 @@ fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
                 ink_count += 1;
                 row_ink[y] += 1;
                 col_ink[x] += 1;
+                if with_layout {
+                    cur_h_run += 1;
+                    if cur_h_run > max_h_run {
+                        max_h_run = cur_h_run;
+                    }
+                    cur_v_run[x] += 1;
+                    if cur_v_run[x] > max_v_run[x] {
+                        max_v_run[x] = cur_v_run[x];
+                    }
+                }
+            } else if with_layout {
+                cur_h_run = 0;
+                cur_v_run[x] = 0;
             }
+        }
+        if with_layout && max_h_run >= min_h_rule {
+            h_rule_rows += 1;
         }
         for pair in row.windows(2) {
             dx += pair[0].abs_diff(pair[1]) as u64;
@@ -238,6 +362,64 @@ fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
         }
     }
 
+    let (col_gutter_valleys, h_rule_ratio, v_rule_ratio, row_cell_gaps) = if with_layout {
+        let col_active: Vec<bool> = col_ink.iter().map(|&c| c * 200 >= ah as u64).collect();
+        let mut valleys = 0u64;
+        if let (Some(first_x), Some(last_x)) = (col_active.iter().position(|&b| b), col_active.iter().rposition(|&b| b))
+            && last_x > first_x
+        {
+            let min_valley = (aw / 64).max(6);
+            let mut run = 0usize;
+            for &active in &col_active[(first_x + 1)..last_x] {
+                if active {
+                    run = 0;
+                } else {
+                    run += 1;
+                    if run == min_valley {
+                        valleys += 1;
+                    }
+                }
+            }
+        }
+        let v_rule_cols = max_v_run.iter().filter(|&&r| r as usize >= min_v_rule).count();
+        let min_cell_gap = (aw / 64).max(8);
+        let (mut total_cell_gaps, mut text_row_count) = (0u64, 0u64);
+        for (y, &is_text) in text_rows.iter().enumerate() {
+            if !is_text {
+                continue;
+            }
+            text_row_count += 1;
+            let row = &a[y * aw..][..aw];
+            if let (Some(rx0), Some(rx1)) = (row.iter().position(|&v| v < INK), row.iter().rposition(|&v| v < INK))
+                && rx1 > rx0
+            {
+                let mut run = 0usize;
+                for &v in &row[(rx0 + 1)..rx1] {
+                    if v < INK {
+                        run = 0;
+                    } else {
+                        run += 1;
+                        if run == min_cell_gap {
+                            total_cell_gaps += 1;
+                        }
+                    }
+                }
+            }
+        }
+        (
+            valleys as f64,
+            h_rule_rows as f64 / ah as f64,
+            v_rule_cols as f64 / aw as f64,
+            if text_row_count > 0 {
+                total_cell_gaps as f64 / text_row_count as f64
+            } else {
+                0.0
+            },
+        )
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+
     let line = median(&runs);
     let row_sum: u64 = row_ink.iter().sum();
     let row_squares: u64 = row_ink.iter().map(|c| c * c).sum();
@@ -261,6 +443,10 @@ fn analysis_statistics(page: &[u8], width: u32, height: u32) -> [f64; 15] {
         band.iter().filter(|&&b| b).count() as f64 / aw as f64,
         std(ah as u64, row_sum, row_squares) / aw as f64,
         transitions as f64 / ink_count.max(1) as f64,
+        col_gutter_valleys,
+        h_rule_ratio,
+        v_rule_ratio,
+        row_cell_gaps,
     ]
 }
 
@@ -319,25 +505,34 @@ fn native_statistics(page: &[u8], width: u32, height: u32) -> [f64; 6] {
     ]
 }
 
+/// Decision-tree node inside a GBDT [`Model`].
 enum Node {
+    /// Terminal leaf additive logit contribution.
     Leaf(f64),
     /// `x[feature] <= threshold` goes left.
     Split {
+        /// Index into [`FEATURES`] or [`LAYOUT_FEATURES`].
         feature: usize,
+        /// Split threshold compared via `<=`.
         threshold: f64,
+        /// Child node index when `x[feature] <= threshold`.
         left: usize,
+        /// Child node index when `x[feature] > threshold`.
         right: usize,
     },
 }
 
+/// Binary gradient-boosted decision tree ensemble.
 struct Model {
+    /// Prior log-odds baseline added before tree leaf values.
     baseline: f64,
+    /// Ordered decision trees summed in scikit-learn order.
     trees: Vec<Vec<Node>>,
 }
 
 impl Model {
     /// scikit-learn's raw score, summed in its order: the baseline, then each tree.
-    fn raw(&self, x: &Statistics) -> f64 {
+    fn raw(&self, x: &[f64]) -> f64 {
         let mut raw = self.baseline;
         for nodes in &self.trees {
             let mut node = &nodes[0];
@@ -360,25 +555,70 @@ impl Model {
     }
 }
 
+/// Deserialized JSON container for embedded GBDT router models.
 #[derive(Deserialize)]
 struct ModelFile {
+    /// Schema version (`2` for standard router, `3` or `4` for W4 router).
     version: u32,
+    /// Resolution cap at which features were extracted (`1536`).
     cap: u32,
+    /// Ordered feature names expected by every model in `models`.
     features: Vec<String>,
+    /// Named GBDT heads keyed by resolution or tier name.
     models: std::collections::BTreeMap<String, RawModel>,
 }
 
+/// Raw serialized GBDT model inside [`ModelFile`].
 #[derive(Deserialize)]
 struct RawModel {
+    /// Initial log-odds bias.
     baseline: f64,
+    /// Trees encoded as compact `[leaf]` or `[feature, threshold, left, right]` arrays.
     trees: Vec<Vec<Vec<f64>>>,
 }
 
+/// Parsed standard two-head (`768`, `1024`) router models.
 struct Trees {
     /// In `SIZES` order.
     models: Vec<Model>,
 }
 
+/// Parse and validate one [`RawModel`] against `num_features`.
+fn parse_model(raw: &RawModel, num_features: usize) -> Result<Model> {
+    let mut trees = Vec::with_capacity(raw.trees.len());
+    for tree in &raw.trees {
+        let nodes = tree
+            .iter()
+            .map(|node| match node[..] {
+                [value] => Ok(Node::Leaf(value)),
+                [feature, threshold, left, right] => {
+                    let index = |v: f64, bound: usize| {
+                        ensure!(
+                            v >= 0.0 && v.fract() == 0.0 && (v as usize) < bound,
+                            "bad router tree node"
+                        );
+                        Ok(v as usize)
+                    };
+                    Ok(Node::Split {
+                        feature: index(feature, num_features)?,
+                        threshold,
+                        left: index(left, tree.len())?,
+                        right: index(right, tree.len())?,
+                    })
+                }
+                _ => anyhow::bail!("bad router tree node"),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!nodes.is_empty(), "empty router tree");
+        trees.push(nodes);
+    }
+    Ok(Model {
+        baseline: raw.baseline,
+        trees,
+    })
+}
+
+/// Parse and validate the embedded standard `trees.json` file.
 fn parse(json: &str) -> Result<Trees> {
     let file: ModelFile = serde_json::from_str(json).context("parsing the router trees")?;
     ensure!(file.version == 2 && file.cap == CAP, "unsupported router trees");
@@ -386,82 +626,145 @@ fn parse(json: &str) -> Result<Trees> {
     let mut models = Vec::new();
     for size in SIZES {
         let raw = file.models.get(&size.to_string()).context("router trees lack a size")?;
-        let mut trees = Vec::with_capacity(raw.trees.len());
-        for tree in &raw.trees {
-            let nodes = tree
-                .iter()
-                .map(|node| match node[..] {
-                    [value] => Ok(Node::Leaf(value)),
-                    [feature, threshold, left, right] => {
-                        let index = |v: f64, bound: usize| {
-                            ensure!(
-                                v >= 0.0 && v.fract() == 0.0 && (v as usize) < bound,
-                                "bad router tree node"
-                            );
-                            Ok(v as usize)
-                        };
-                        Ok(Node::Split {
-                            feature: index(feature, FEATURES.len())?,
-                            threshold,
-                            left: index(left, tree.len())?,
-                            right: index(right, tree.len())?,
-                        })
-                    }
-                    _ => anyhow::bail!("bad router tree node"),
-                })
-                .collect::<Result<Vec<_>>>()?;
-            ensure!(!nodes.is_empty(), "empty router tree");
-            trees.push(nodes);
-        }
-        models.push(Model {
-            baseline: raw.baseline,
-            trees,
-        });
+        models.push(parse_model(raw, FEATURES.len())?);
     }
     Ok(Trees { models })
 }
 
+/// Ordered tier keys inside `trees_w4.json` (cheapest to most expensive).
+const W4_TIER_KEYS: [&str; 6] = [
+    "768_safe",
+    "1024_aggr",
+    "1024_safe",
+    "1280_aggr",
+    "1280_safe",
+    "1536_safe",
+];
+
+/// Parsed six-head W4 adaptive router models (`trees_w4.json`).
+struct W4Trees {
+    /// Six binary GBDTs in [`W4_TIER_KEYS`] order.
+    models: [Model; 6],
+}
+
+/// Parse and validate a v3 (26-feature) or v4 (30-feature) `trees_w4.json` payload.
+fn parse_w4(json: &str) -> Result<W4Trees> {
+    let file: ModelFile = serde_json::from_str(json).context("parsing the W4 router trees")?;
+    ensure!(file.cap == CAP, "unsupported W4 router trees");
+    let valid_features =
+        (file.version == 3 && file.features == FEATURES) || (file.version == 4 && file.features == LAYOUT_FEATURES);
+    ensure!(valid_features, "unsupported W4 router trees or statistics");
+    let num_features = file.features.len();
+    let mut models = Vec::with_capacity(W4_TIER_KEYS.len());
+    for key in W4_TIER_KEYS {
+        let raw = file
+            .models
+            .get(key)
+            .with_context(|| format!("W4 router trees lack tier {key}"))?;
+        models.push(parse_model(raw, num_features)?);
+    }
+    Ok(W4Trees {
+        models: models.try_into().ok().expect("6 W4 router models"),
+    })
+}
+
+/// Lazily initialized singleton for the embedded standard router trees.
 fn trees() -> &'static Trees {
     static TREES: OnceLock<Trees> = OnceLock::new();
     TREES.get_or_init(|| parse(include_str!("trees.json")).expect("the embedded router trees are valid"))
 }
 
+/// Lazily initialized singleton for the embedded W4 adaptive router trees.
+fn w4_trees() -> &'static W4Trees {
+    static TREES: OnceLock<W4Trees> = OnceLock::new();
+    TREES.get_or_init(|| parse_w4(include_str!("trees_w4.json")).expect("the embedded W4 router trees are valid"))
+}
+
 /// The router's choice for one page.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Route {
-    /// The chosen maximum dimension: 768, 1024 or `CAP`.
+    /// The chosen maximum dimension: 768, 1024, 1280 or `CAP`.
     pub max_dimension: u32,
     /// Raw (logit) scores of the 768 and 1024 models; routable when >= 0.
     pub score_768: f64,
+    /// Raw (logit) score of the 1024 model; routable when >= 0.
     pub score_1024: f64,
     /// Median text-line height in pixels of the capped page.
     pub line_height_px: f64,
+    /// Wall-clock milliseconds spent computing router statistics.
     pub statistics_ms: f64,
-    /// Set when the routed run stopped by repetition or length and the page
-    /// was rerun at `CAP` (the result is the rerun's).
+    /// Blank-patch pruning chosen by the adaptive router for this page, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prune_patches: Option<BlankPatchPrune>,
+    /// Set when the routed run stopped by repetition, length, or low
+    /// confidence and the page was rerun at `CAP` (the result is the rerun's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_net: Option<RoutedAttempt>,
+    /// Mean `L_top1 - L_top2` logit margin over steps 1..=64 of an adaptive
+    /// routed attempt, recorded for confidence-floor calibration and gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin64: Option<f32>,
+    /// Conservative lower bound on expected non-whitespace characters for dense
+    /// multi-line pages (`None` when sparse or non-prose).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_min_chars: Option<usize>,
+    /// Whether optical layout indicates a dense multi-column page eligible for
+    /// sub-page gutter tiling if full-page `CAP` still truncates early at `Eos`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub multicol_tile: bool,
+    /// Set when full-page `CAP` output truncated below `expected_min_chars`
+    /// and the page was rescued via adaptive sub-page gutter tiling.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gutter_rescued: bool,
 }
 
 /// The routed run that the safety net replaced.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RoutedAttempt {
+    /// Target maximum dimension used on the replaced routed attempt.
     pub max_dimension: u32,
+    /// Stop reason that triggered the `CAP` safety-net rerun.
     pub finish_reason: crate::runner::FinishReason,
+    /// Generated token count of the replaced routed attempt.
     pub output_tokens: usize,
+    /// Wall-clock milliseconds spent on the replaced routed attempt.
     pub total_ms: f64,
 }
 
-/// A routed page's result that the safety net reruns at `CAP`.
+/// Conservative fallback [`Route`] returned for degenerate zero-dimension images.
+fn empty_route() -> Route {
+    Route {
+        max_dimension: CAP,
+        score_768: 0.0,
+        score_1024: 0.0,
+        line_height_px: 0.0,
+        statistics_ms: 0.0,
+        prune_patches: None,
+        safety_net: None,
+        margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
+        gutter_rescued: false,
+    }
+}
+
+/// A routed page's result that the safety net reruns at `CAP` (dense).
 pub fn needs_rerun(route: &Route, finish_reason: crate::runner::FinishReason) -> bool {
     use crate::runner::FinishReason;
-    route.max_dimension != CAP && matches!(finish_reason, FinishReason::Repetition | FinishReason::Length)
+    (route.max_dimension != CAP || route.prune_patches.is_some())
+        && matches!(
+            finish_reason,
+            FinishReason::Repetition | FinishReason::Length | FinishReason::LowConfidence
+        )
 }
 
 /// Choose the resolution for a page after the first resize at `CAP`.
 pub fn route(page: &RgbImage) -> Route {
+    if page.width() == 0 || page.height() == 0 {
+        return empty_route();
+    }
     let started = std::time::Instant::now();
-    let x = statistics(page);
+    let x: Statistics = statistics(page);
     let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&x)).collect();
     let line = x[LINE_HEIGHT_PX];
     Route {
@@ -470,8 +773,288 @@ pub fn route(page: &RgbImage) -> Route {
         score_1024: scores[1],
         line_height_px: line,
         statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
+        prune_patches: None,
         safety_net: None,
+        margin64: None,
+        expected_min_chars: None,
+        multicol_tile: false,
+        gutter_rescued: false,
     }
+}
+
+/// Promote `chosen` up through `[768, 1024, 1280, CAP]` when downscaling
+/// `(width, height)` to `chosen` would truncate the shorter side below the
+/// 16-pixel patch size (`aligned_dimensions` minimum).
+pub(crate) fn promote_tier_for_min_patch_side(chosen: u32, width: u32, height: u32) -> u32 {
+    let long = width.max(height);
+    let short = width.min(height);
+    if long <= chosen || short == 0 {
+        return chosen;
+    }
+    for tier in [768_u32, 1024, 1280, CAP] {
+        if tier < chosen {
+            continue;
+        }
+        if long <= tier {
+            return tier;
+        }
+        let (bw, bh) = crate::preprocess::bounded_dimensions(width, height, 1, tier);
+        let int_short = (u64::from(short) * u64::from(tier)) / u64::from(long);
+        if bw >= 16 && bh >= 16 && int_short >= 16 {
+            return tier;
+        }
+    }
+    CAP
+}
+
+/// Choose both resolution (`768`, `1024`, `1280` or `CAP`) and optional
+/// per-page blank-patch pruning from the `CAP`-resized page, taking an
+/// optional margin crop and active model mode into account.
+///
+/// When `crop_margins` is `Some(pad)` and a margin crop exists on `page`,
+/// effective line heights are computed against the cropped content box's
+/// longer side (matching crop-first preparation), so pages with wide white
+/// margins keep sharper text at lower target dimensions. When `mode == Some(Mode::W4)`,
+/// `explicit_prune` (if `Some`) or the adaptive policy's per-page choice
+/// (`Aggressive`, `Safe`, `ScanSafe`, or `None`) is returned; when
+/// `mode != Some(Mode::W4)`, `prune_patches` is always `None` because stock
+/// weights were trained on contiguous 2D patch grids without interior holes.
+pub fn route_adaptive(
+    page: &RgbImage,
+    mode: Option<Mode>,
+    crop_margins: Option<u32>,
+    explicit_prune: Option<BlankPatchPrune>,
+) -> Route {
+    let crop = crop_margins.and_then(|pad| margin_crop_adaptive(page, pad));
+    route_adaptive_with_crop(page, mode, crop, explicit_prune)
+}
+
+/// [`route_adaptive`] reusing a precomputed `CAP`-space [`crate::preprocess::Crop`]
+/// so `Runner::plan_route` does not compute `margin_crop_adaptive` twice per page.
+pub(crate) fn route_adaptive_with_crop(
+    page: &RgbImage,
+    mode: Option<Mode>,
+    crop: Option<crate::preprocess::Crop>,
+    explicit_prune: Option<BlankPatchPrune>,
+) -> Route {
+    if page.width() == 0 || page.height() == 0 {
+        return empty_route();
+    }
+    let started = std::time::Instant::now();
+    let stats: LayoutStatistics = statistics(page);
+    let line = stats[LINE_HEIGHT_PX];
+    let content_long = crop.map_or_else(|| stats[0].max(stats[1]), |crop| crop.width.max(crop.height) as f64);
+    let (raw_dim, adaptive_prune, score_768, score_1024) = if mode == Some(Mode::W4) {
+        let std_scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&stats[..FEATURES.len()])).collect();
+        let w4 = w4_trees();
+        let w4_scores: [f64; 6] = std::array::from_fn(|i| w4.models[i].raw(&stats));
+        let (dim, prune) = choose_w4_adaptive(&stats, &w4_scores, &std_scores, content_long);
+        (dim, prune, std_scores[0], std_scores[1])
+    } else {
+        let scores: Vec<f64> = trees().models.iter().map(|m| m.raw(&stats[..FEATURES.len()])).collect();
+        let (dim, _prune) = choose_adaptive(&stats, &scores, content_long);
+        // Stock Exact/NearExact/Fast weights were trained on contiguous 2D patch grids without interior holes.
+        (dim, None, scores[0], scores[1])
+    };
+    let (pw, ph) = page.dimensions();
+    let max_dimension = promote_tier_for_min_patch_side(raw_dim, pw, ph);
+    let prune_patches = if mode == Some(Mode::W4) {
+        explicit_prune.or(adaptive_prune)
+    } else {
+        None
+    };
+    let multicol_tile = should_tile_multicol_page(pw, ph, stats[COL_GUTTER_VALLEYS], line, stats[INK_RATIO]);
+    let raw_min_chars = expected_min_non_ws_chars(pw, ph, stats[INK_RATIO], stats[LINES], stats[ROW_COVERAGE]);
+    let adj_min_chars = if multicol_tile {
+        raw_min_chars
+    } else if line > 0.0 && line <= 12.5 {
+        raw_min_chars * 60 / 100
+    } else {
+        0
+    };
+    let expected_min_chars = (adj_min_chars >= 2200).then_some(adj_min_chars);
+    Route {
+        max_dimension,
+        score_768,
+        score_1024,
+        line_height_px: line,
+        statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
+        prune_patches,
+        safety_net: None,
+        margin64: None,
+        expected_min_chars,
+        multicol_tile,
+        gutter_rescued: false,
+    }
+}
+
+/// Returns `true` when optical layout statistics indicate ruled tables,
+/// borderless tabular grids, or multi-column layouts (calibrated against
+/// empirical 440-page layout percentiles so prose word-gaps, single header
+/// underlines, and medium-gray `120..160` background scans do not trigger table floors).
+fn is_tabular_or_multicol(x: &LayoutStatistics) -> bool {
+    let non_inverted_bg = x[GRAY_MEAN] >= 120.0 && x[GRAY_MEAN] + 0.6745 * x[GRAY_STD] >= 176.0 && x[INK_RATIO] < 0.65;
+    (non_inverted_bg && x[H_RULE_RATIO] >= 0.030 && x[V_RULE_RATIO] >= 0.008)
+        || (x[INK_RATIO] < 0.65 && x[COL_GUTTER_VALLEYS] >= 3.0)
+        || (non_inverted_bg && x[ROW_CELL_GAPS] >= 8.5)
+}
+
+/// Upgrade `Aggressive` pruning to `Safe` on tabular or multi-column pages
+/// so table borders, minus signs, and column gutters keep their 16-px halo.
+fn guard_tabular_prune(tabular: bool, prune: Option<BlankPatchPrune>) -> Option<BlankPatchPrune> {
+    if tabular && prune == Some(BlankPatchPrune::Aggressive) {
+        Some(BlankPatchPrune::Safe)
+    } else {
+        prune
+    }
+}
+
+struct AdaptiveFacts {
+    slide_like: bool,
+    dense_or_math: bool,
+    clean_prose: bool,
+    tabular: bool,
+    min_dim: u32,
+    halo_prune: Option<BlankPatchPrune>,
+    line_768: f64,
+    line_1024: f64,
+    line_1280: f64,
+}
+
+impl AdaptiveFacts {
+    fn new(x: &LayoutStatistics, content_long: f64) -> Self {
+        let gray_mean = x[GRAY_MEAN];
+        let saturation = x[SATURATION];
+        let slide_like = x[ASPECT] > 1.15 && saturation > 15.0;
+        let dense_or_math =
+            x[SMALL_BLOBS] >= 1.1 || x[LOSS_1024] >= 45.0 || x[LINE_HEIGHT_P10] < 0.0035 || gray_mean < 190.0;
+        let clean_prose = !dense_or_math && !slide_like && saturation < 12.0 && gray_mean >= 200.0;
+        let tabular = is_tabular_or_multicol(x);
+        let min_dim = if !tabular {
+            768
+        } else if x[SMALL_BLOBS] >= 1.05 || x[LINE_HEIGHT_PX] < 14.0 {
+            1280
+        } else {
+            1024
+        };
+        let halo_prune = if gray_mean < DARK_PAGE_MEAN_FLOOR || slide_like {
+            None
+        } else if gray_mean >= 200.0 && saturation <= 15.0 {
+            Some(BlankPatchPrune::Safe)
+        } else {
+            Some(BlankPatchPrune::ScanSafe)
+        };
+        let eff_line = |size: f64| x[LINE_HEIGHT_PX] * (size / content_long.max(1.0)).min(1.0);
+        Self {
+            slide_like,
+            dense_or_math,
+            clean_prose,
+            tabular,
+            min_dim,
+            halo_prune,
+            line_768: eff_line(768.0),
+            line_1024: eff_line(1024.0),
+            line_1280: eff_line(1280.0),
+        }
+    }
+}
+
+/// Ensemble adaptive router for `Mode::W4` combining the W4-native 6-head GBDT
+/// (`trees_w4.json`, trained on W4 decode-flip + numeric-flip outcomes) with
+/// the free-running multi-resolution GBDTs (`trees.json`) and optical
+/// prose/slide/density/table guards calibrated on `router-dev` multi-resolution sweeps.
+fn choose_w4_adaptive(
+    x: &LayoutStatistics,
+    w4_scores: &[f64; 6],
+    std_scores: &[f64],
+    content_long: f64,
+) -> (u32, Option<BlankPatchPrune>) {
+    if x[GRAY_MEAN] < DARK_PAGE_MEAN_FLOOR {
+        return (CAP, None);
+    }
+    let pw = w4_scores.map(sigmoid);
+    let p768_std = sigmoid(std_scores[0]);
+    let p1024_std = sigmoid(std_scores[1]);
+    let AdaptiveFacts {
+        slide_like,
+        clean_prose,
+        tabular,
+        min_dim,
+        halo_prune,
+        line_768,
+        line_1024,
+        line_1280,
+        dense_or_math,
+    } = AdaptiveFacts::new(x, content_long);
+
+    if min_dim <= 768 && pw[0] >= 0.52 && p768_std >= 0.50 && line_768 >= 9.0 && !slide_like && !dense_or_math {
+        return (768, halo_prune);
+    }
+    if min_dim <= 1024 && pw[1] >= 0.56 && p1024_std >= 0.55 && line_1024 >= LINE_FLOOR_PX && clean_prose {
+        return (1024, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
+    }
+    if min_dim <= 1024 && pw[2] >= 0.30 && p1024_std >= 0.48 && line_1024 >= LINE_FLOOR_PX {
+        return (1024, halo_prune);
+    }
+    if pw[3] >= 0.50 && p1024_std >= 0.38 && line_1280 >= LINE_FLOOR_PX && clean_prose {
+        return (1280, guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive)));
+    }
+    if pw[4] >= 0.26 && p1024_std >= 0.30 && line_1280 >= LINE_FLOOR_PX && !slide_like {
+        return (1280, halo_prune);
+    }
+    let allow_cap_prune = pw[5] >= 0.24 || (!tabular && (x[GRAY_MEAN] < 200.0 || x[SATURATION] > 15.0));
+    let prune = allow_cap_prune.then_some(halo_prune).flatten();
+    (CAP, prune)
+}
+
+/// Logistic sigmoid converting raw log-odds score into `[0, 1]` probability.
+fn sigmoid(logit: f64) -> f64 {
+    1.0 / (1.0 + (-logit).exp())
+}
+
+/// Adaptive 4-tier `{768, 1024, 1280, 1536}` resolution + per-page pruning
+/// policy calibrated on `router-dev` (389 English OmniDocBench pages).
+fn choose_adaptive(x: &LayoutStatistics, scores: &[f64], content_long: f64) -> (u32, Option<BlankPatchPrune>) {
+    if x[GRAY_MEAN] < DARK_PAGE_MEAN_FLOOR {
+        return (CAP, None);
+    }
+    let p768 = sigmoid(scores[0]);
+    let p1024 = sigmoid(scores[1]);
+    let AdaptiveFacts {
+        slide_like,
+        clean_prose,
+        tabular,
+        min_dim,
+        halo_prune,
+        line_768,
+        line_1024,
+        line_1280,
+        ..
+    } = AdaptiveFacts::new(x, content_long);
+
+    if min_dim <= 768 && p768 >= 0.55 && line_768 >= LINE_FLOOR_PX && !slide_like {
+        return (768, halo_prune);
+    }
+
+    if min_dim <= 1024 && p1024 >= 0.60 && line_1024 >= LINE_FLOOR_PX {
+        let prune = if clean_prose {
+            guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
+        } else {
+            halo_prune
+        };
+        return (1024, prune);
+    }
+
+    if p1024 >= 0.40 && line_1280 >= LINE_FLOOR_PX && !slide_like {
+        let prune = if clean_prose && x[GRAY_MEAN] >= 210.0 {
+            guard_tabular_prune(tabular, Some(BlankPatchPrune::Aggressive))
+        } else {
+            halo_prune
+        };
+        return (1280, prune);
+    }
+
+    (CAP, halo_prune)
 }
 
 /// The smallest size whose model says routable (score >= 0, i.e. p >= 0.5)
@@ -486,177 +1069,4 @@ fn choose(scores: &[f64], line: f64, long_side: f64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The synthetic page of tests/generate_router_fixtures.py.
-    pub(crate) fn synthetic(width: u32, height: u32, seed: u32) -> RgbImage {
-        let pitch = 18 + 5 * seed;
-        let glyph = 9 + 3 * seed;
-        RgbImage::from_fn(width, height, |x, y| {
-            let paper = (250 - (x * 7 + y * 13 + seed) % 6) as u8;
-            if (20..60).contains(&y) && (x / 40) % 2 == 0 {
-                return image::Rgb([200, 40 + (seed * 30) as u8, 40]);
-            }
-            let text = (60..width.saturating_sub(60)).contains(&x) && (80..height.saturating_sub(80)).contains(&y);
-            let gutter = seed == 2 && x.abs_diff(width / 2) < 20;
-            if text && !gutter && (y - 80) % pitch < glyph {
-                let (row, col) = ((y - 80) / pitch, (x - 60) / 7);
-                let blank = (col + row * 3) % 11 == 0;
-                if !blank && (x * 31 + y * 17 + row * 7 + col * 13 + seed) % 23 < 11 {
-                    let v = (20 + (x + y) % 30) as u8;
-                    return image::Rgb([v, v, v + (seed as u8) * 10]);
-                }
-            }
-            image::Rgb([paper, paper, paper])
-        })
-    }
-
-    fn fixtures() -> serde_json::Value {
-        serde_json::from_str(include_str!("../../tests/fixtures/router.json")).unwrap()
-    }
-
-    fn check(case: &serde_json::Value, page: &RgbImage) {
-        let name = case["name"].as_str().unwrap();
-        let got = statistics(page);
-        let want: Vec<f64> = case["features"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_f64().unwrap())
-            .collect();
-        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-            assert_eq!(g.to_bits(), w.to_bits(), "{name}: {} = {g}, Python {w}", FEATURES[i]);
-        }
-        let r = route(page);
-        assert_eq!(
-            r.score_768.to_bits(),
-            case["raw_768"].as_f64().unwrap().to_bits(),
-            "{name}"
-        );
-        assert_eq!(
-            r.score_1024.to_bits(),
-            case["raw_1024"].as_f64().unwrap().to_bits(),
-            "{name}"
-        );
-        assert_eq!(r.max_dimension as u64, case["route"].as_u64().unwrap(), "{name}");
-    }
-
-    #[test]
-    fn statistics_and_scores_match_python_on_synthetic_pages() {
-        let fixtures = fixtures();
-        let cases = fixtures["synthetic"].as_array().unwrap();
-        assert!(!cases.is_empty());
-        for case in cases {
-            let n = |k: &str| case[k].as_u64().unwrap() as u32;
-            check(case, &synthetic(n("width"), n("height"), n("seed")));
-        }
-    }
-
-    #[cfg(feature = "turbojpeg")]
-    #[test]
-    fn statistics_and_scores_match_python_on_decoded_files() {
-        let fixtures = fixtures();
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
-        for case in fixtures["files"].as_array().unwrap() {
-            let (source, _) = crate::preprocess::decode_file(&root.join(case["name"].as_str().unwrap())).unwrap();
-            check(case, &source.first_resize(64, CAP).unwrap());
-        }
-    }
-
-    #[test]
-    fn routes_are_distinct_on_the_fixtures() {
-        // The fixtures exercise every outcome, so the parity test covers each branch.
-        let fixtures = fixtures();
-        let routes: std::collections::BTreeSet<u64> = fixtures["synthetic"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["route"].as_u64().unwrap())
-            .collect();
-        assert!(routes.len() >= 2, "{routes:?}");
-    }
-
-    #[test]
-    fn a_route_does_not_depend_on_the_pool() {
-        // The page reader of a pipelined run routes on a one-thread pool of
-        // its own, other runs on the runner's pool.
-        let page = synthetic(1100, 1536, 1);
-        let on = |threads: usize| {
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-            pool.install(|| (statistics(&page), route(&page)))
-        };
-        let (want_statistics, want) = on(1);
-        for threads in [2, 3, 7] {
-            let (statistics, mut got) = on(threads);
-            let bits = |x: &Statistics| x.map(f64::to_bits);
-            assert_eq!(bits(&statistics), bits(&want_statistics), "{threads} threads");
-            got.statistics_ms = want.statistics_ms;
-            assert_eq!(got, want, "{threads} threads");
-        }
-    }
-
-    #[test]
-    fn choice_takes_the_smallest_routable_size_above_the_line_floor() {
-        // 16-px lines on a 1536-px page: 8 px at 768, 10.7 px at 1024.
-        assert_eq!(choose(&[0.0, 1.0], 16.0, 1536.0), 768);
-        assert_eq!(choose(&[-0.1, 1.0], 16.0, 1536.0), 1024);
-        assert_eq!(choose(&[-0.1, -0.1], 16.0, 1536.0), CAP);
-        // 15-px lines fall under the floor at 768 but not at 1024.
-        assert_eq!(choose(&[2.0, -0.1], 15.0, 1536.0), CAP);
-        assert_eq!(choose(&[2.0, 2.0], 15.0, 1536.0), 1024);
-        // A page already smaller than the target keeps its lines.
-        assert_eq!(choose(&[2.0, 2.0], 8.0, 700.0), 768);
-        assert_eq!(choose(&[2.0, 2.0], 7.9, 700.0), CAP);
-    }
-
-    #[test]
-    fn embedded_trees_parse() {
-        let t = trees();
-        assert_eq!(t.models.len(), SIZES.len());
-        assert!(t.models.iter().all(|m| !m.trees.is_empty()));
-    }
-
-    #[test]
-    #[ignore = "timing probe"]
-    fn statistics_breakdown() {
-        let page = synthetic(1187, 1536, 0);
-        let g = gray(&page);
-        let time = |label: &str, f: &mut dyn FnMut()| {
-            let started = std::time::Instant::now();
-            for _ in 0..10 {
-                f();
-            }
-            eprintln!("{label}: {:.2} ms", started.elapsed().as_secs_f64() * 100.0);
-        };
-        time("gray", &mut || _ = std::hint::black_box(gray(&page)));
-        time("analysis", &mut || {
-            _ = std::hint::black_box(resize_gray(&g, 1187, 1536, 791, 1024, Filter::Bilinear))
-        });
-        time("loss 1024", &mut || {
-            _ = std::hint::black_box(resample_loss(&g, 1187, 1536, 1, 1024))
-        });
-        time("loss 768", &mut || {
-            _ = std::hint::black_box(resample_loss(&g, 1187, 1536, 1, 768))
-        });
-        time("down 768", &mut || {
-            _ = std::hint::black_box(resize_gray(&g, 1187, 1536, 593, 768, Filter::Bicubic))
-        });
-        time("statistics", &mut || _ = std::hint::black_box(statistics(&page)));
-        time("trees", &mut || {
-            _ = std::hint::black_box(trees().models[0].raw(&statistics(&page)))
-        });
-    }
-
-    #[test]
-    #[ignore = "timing probe"]
-    fn statistics_profile() {
-        let page = synthetic(1187, 1536, 0);
-        let _ = route(&page);
-        let started = std::time::Instant::now();
-        for _ in 0..10 {
-            std::hint::black_box(route(&page));
-        }
-        eprintln!("route: {:.2} ms", started.elapsed().as_secs_f64() * 100.0);
-    }
-}
+mod tests;

@@ -88,20 +88,33 @@ impl OcrTokenizer {
         })
     }
 
+    /// Count the image and text tokens without building the prompt.
+    pub(crate) fn prompt_len(&self, patch_count: usize) -> Result<usize> {
+        ensure!(patch_count > 0, "an OCR prompt requires at least one image patch");
+        patch_count
+            .checked_add(IMAGE_PREFIX.len() + 1)
+            .and_then(|v| v.checked_add(self.prompt_suffix.len()))
+            .context("OCR prompt length overflow")
+    }
+
     /// Build the prompt with one image token per patch. Rejects zero patches
     /// and lengths that overflow.
     pub fn prompt(&self, patch_count: usize) -> Result<Vec<u32>> {
-        ensure!(patch_count > 0, "an OCR prompt requires at least one image patch");
-        let capacity = patch_count
-            .checked_add(6)
-            .and_then(|v| v.checked_add(self.prompt_suffix.len()))
-            .context("OCR prompt length overflow")?;
+        let capacity = self.prompt_len(patch_count)?;
         let mut ids = Vec::with_capacity(capacity);
         ids.extend_from_slice(&IMAGE_PREFIX);
         ids.resize(IMAGE_PREFIX.len() + patch_count, IMAGE_ID);
         ids.push(IMAGE_END);
         ids.extend_from_slice(&self.prompt_suffix);
         Ok(ids)
+    }
+
+    /// Encode the separator between OCR tiles without trimming whitespace.
+    pub(crate) fn paragraph_break(&self) -> Result<Vec<u32>> {
+        self.tokenizer
+            .encode("\n\n", false)
+            .map(|encoding| encoding.get_ids().to_vec())
+            .map_err(|e| anyhow!("encoding paragraph break: {e}"))
     }
 
     /// Decode IDs, remove stop-token spellings and trim Python whitespace.
@@ -180,6 +193,10 @@ mod tests {
         assert_eq!(&ids[..10], &[244, 245, 246, 247, 248, 227, 227, 227, 227, 230]);
         assert_eq!(ids.last(), Some(&257));
         assert_eq!(tokenizer.stop_ids(), vec![11, 263]);
+        let separator = tokenizer.paragraph_break().unwrap();
+        assert_eq!(separator, [864]);
+        let tiles = [DIGIT_ZERO, separator[0], DIGIT_ZERO + 1, 11];
+        assert_eq!(tokenizer.decode(&tiles).unwrap(), "0\n\n1");
         let encoded = tokenizer
             .tokenizer
             .encode("  Hello , OCR !\n<td>A</td><|end_of_query|>", false)

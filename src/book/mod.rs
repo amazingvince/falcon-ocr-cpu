@@ -1,8 +1,9 @@
 //! Long runs of `falcon-ocr run`, such as the few hundred pages of a book:
 //! the input list, the input check before the model loads, the per-page
-//! JSON record, the output file that `--resume` continues, and the summary
-//! printed at the end.
+//! JSON record, the output file that `--resume` continues, the pages an
+//! escalating run holds back beside it, and the summary printed at the end.
 
+mod held;
 mod resume;
 
 use std::{
@@ -15,9 +16,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 
 use crate::{GenerationOptions, OcrResult};
+pub use held::{Held, Taken, held_path};
 pub use resume::{
-    Existing, Kernels, Run, Settings, escalation_warning, is_file_or_missing, open_output, read_output, resume_warning,
-    scan_output, this_run,
+    Existing, Kernels, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
+    read_output, resume_warning, scan_output, this_run,
 };
 
 /// The input paths of `--list FILE`, one per line, in order. Blank lines

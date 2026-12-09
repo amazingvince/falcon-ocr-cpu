@@ -2,12 +2,10 @@
 use crate::{
     config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
-    preprocess::{
-        Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_first_cropped_pruned,
-    },
-    router::{self, Route, RoutedAttempt},
+    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_resized_rgb_pruned},
+    router::Route,
     tokenizer::OcrTokenizer,
-    trace::{NoTrace, PrefixedTrace, Trace},
+    trace::{NoTrace, Trace},
 };
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
@@ -20,27 +18,39 @@ mod cohort;
 pub mod escalate;
 mod generate;
 mod pipeline;
+mod routed;
 mod speculate;
 mod stream;
+#[cfg(test)]
+mod tests;
 
 use generate::{DecodeLoop, Generation, Page};
-pub use pipeline::Pipeline;
+pub use pipeline::{AdaptivePipeline, Pipeline};
+pub(crate) use routed::count_non_ws_chars;
+use routed::{
+    RoutedStop, has_broken_structure, needs_safety_net_rerun, prepare_first_for_options, safety_net_rerun_options,
+};
 pub use std::ops::ControlFlow;
 
 /// Why a page stopped generating tokens.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
+    /// Ended naturally at an end-of-sequence token.
     Eos,
+    /// Reached `max_new_tokens` (or context-clamped token budget).
     Length,
     /// Stopped by the repetition stop (`RunnerConfig::repetition_stop`).
     Repetition,
+    /// Stopped early at token 64 due to low routed `margin64` confidence.
+    LowConfidence,
 }
 /// Per-page durations in milliseconds for preparation and inference.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Timings {
     /// File decode time; zero for an already decoded RGB buffer.
     pub image_decode_ms: f64,
+    /// Image resize, cropping, patch extraction, and prompt setup duration in milliseconds.
     pub preprocessing_ms: f64,
     /// Image-projector linear call only; contained in prefill_ms. Excludes
     /// feature allocation and copying features/token embeddings into the prefix.
@@ -52,7 +62,9 @@ pub struct Timings {
     /// setup and argmax.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transformer_prefill_ms: Option<f64>,
+    /// End-to-end prefill duration in milliseconds.
     pub prefill_ms: f64,
+    /// Autoregressive decode duration in milliseconds.
     pub decode_ms: f64,
     /// Wall time of a page run on its own, from the start of its
     /// preparation. A page of a fixed cohort (`recognize_files` and
@@ -76,12 +88,19 @@ pub struct Timings {
 /// Recognized text, tokens, execution provenance, and timings for one page.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OcrResult {
+    /// Decoded UTF-8 page transcription.
     pub text: String,
+    /// Generated token IDs (including any trailing stop token).
     pub token_ids: Vec<u32>,
+    /// Reason generation terminated.
     pub finish_reason: FinishReason,
+    /// Final prepared model-input width in pixels.
     pub width: usize,
+    /// Final prepared model-input height in pixels.
     pub height: usize,
+    /// Prompt + image patch token count fed into prefill.
     pub input_tokens: usize,
+    /// Number of generated output tokens (`token_ids.len()`).
     pub output_tokens: usize,
     /// `fp32` for the exact profiles, else the weight/cache profile label.
     pub precision: String,
@@ -90,8 +109,8 @@ pub struct OcrResult {
     /// The mode the page ran in (`null` for a research profile).
     #[serde(default)]
     pub mode: Option<crate::auto::Mode>,
-    /// The decode team this page used: the fixed size, or the size the tuner
-    /// chose (`null` while it was still measuring).
+    /// Fixed or tuned decode team size (`null` while tuning), including a
+    /// larger team if this page used one after the prefill queue drained.
     #[serde(default)]
     pub decode_threads: Option<usize>,
     /// Everything `auto` decided for the runner (`Runner::resolved`).
@@ -104,13 +123,16 @@ pub struct OcrResult {
     /// Records written before compact caches existed were expanded.
     #[serde(default = "legacy_cache_layout")]
     pub cache_layout: CacheLayout,
+    /// Weight layout used for decode projections.
     #[serde(default)]
     pub weight_layout: WeightLayout,
     /// Shared packed tensor payload on Model, separate from per-request KV.
     #[serde(default)]
     pub packed_weight_bytes: usize,
+    /// Milliseconds spent preparing phase-packed weight copies on load.
     #[serde(default)]
     pub weight_packing_ms: f64,
+    /// True when run under teacher forcing (`score_teacher_file` / reference trace).
     pub teacher_forced: bool,
     /// `max_new_tokens` was lowered to fit the context
     /// (`GenerationOptions::fit_budget`).
@@ -137,9 +159,16 @@ pub struct OcrResult {
     /// (`--escalate`); the result is the fast one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_error: Option<String>,
+    /// Count of low-margin (`L_top1 - L_top2 < 1.25`) digit tokens observed
+    /// when full-page digit-margin probing was active (`Mode::W4` with
+    /// `strict-digits > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_margin_digits: Option<u32>,
+    /// Per-stage wall-clock timing breakdown in milliseconds.
     pub timings: Timings,
 }
 
+/// Default `serde` fallback for historical records written before compact KV caches.
 fn legacy_cache_layout() -> CacheLayout {
     CacheLayout::Expanded
 }
@@ -148,18 +177,22 @@ pub use crate::config::DecodeThreads;
 
 /// Runs OCR with a loaded model, tokenizer, and configured execution teams.
 pub struct Runner {
+    /// Loaded immutable model weights.
     model: Arc<Model>,
+    /// Prompt builder and token decoder.
     tokenizer: OcrTokenizer,
+    /// Compute Rayon thread pool used for prefill and routing.
     pool: rayon::ThreadPool,
+    /// Validated runner configuration.
     config: RunnerConfig,
     /// What this runner will do, for reports (`Runner::resolved`).
     resolved: crate::auto::Resolved,
+    /// Active greedy head evaluation mode.
     head: HeadMode,
     /// Stop for degenerate repetition loops (`crate::repetition`).
     repetition_stop: bool,
-    /// Spin-waiting workers for decode steps (prefill keeps using `pool`): one
-    /// fixed team, or one team per candidate size with the tuner choosing
-    /// between them (`DecodeThreads::Auto`).
+    /// Spin-waiting workers for decode steps (prefill keeps using `pool`),
+    /// with a fixed or automatically tuned participant count.
     decode: Decode,
     /// Speculative decoding (`RunnerConfig::speculation`): at most this many
     /// drafted tokens per step and the minimum n-gram match; `None` is off.
@@ -171,39 +204,30 @@ pub struct Runner {
     draft_head: Option<Arc<crate::draft_head::DraftHead>>,
 }
 
+/// Decode worker-team ownership policy.
 enum Decode {
+    /// Single fixed-size spin team.
     Fixed(crate::team::Team),
+    /// One spin pool sized for the largest candidate of [`crate::tune::Tuner`].
     Auto(Box<AutoThreads>),
 }
 
+/// Shared decode spin pool and active step-time [`crate::tune::Tuner`].
 struct AutoThreads {
-    /// One team per size the tuner can hand out, sizes distinct.
-    teams: Vec<crate::team::Team>,
+    /// Workers shared by every team size the tuner can hand out.
+    team: crate::team::Team,
+    /// Mutex-guarded online decode-thread tuner.
     tuner: std::sync::Mutex<crate::tune::Tuner>,
 }
 
-impl AutoThreads {
-    fn team(&self, size: usize) -> &crate::team::Team {
-        let team = self.teams.iter().find(|team| team.size() == size);
-        team.expect("a team for every size the tuner hands out")
-    }
-}
-
-/// One spin team per candidate decode size for a `pool_threads`-thread prefill
-/// pool on `host`, and the tuner that picks between them (`crate::tune`). Half
-/// of the threads may be held in reserve for a page pipeline ([`Pipeline`],
-/// `crate::tune::pipeline_reserve`), with a team of its own.
+/// Build one decode spin pool for all auto-tuning candidates.
 fn auto_threads(host: &crate::auto::HostInfo, pool_threads: usize, speculating: bool) -> std::io::Result<AutoThreads> {
     let (sizes, start) = crate::tune::auto_candidates(host, pool_threads, speculating);
     let reserve = crate::tune::pipeline_reserve(&sizes, pool_threads);
+    let team = crate::team::Team::new(*sizes.last().expect("at least one decode team candidate"))?;
     let tuner = crate::tune::Tuner::new(sizes, start).with_reserve(reserve);
-    let teams = tuner
-        .team_sizes()
-        .into_iter()
-        .map(crate::team::Team::new)
-        .collect::<std::io::Result<Vec<_>>>()?;
     Ok(AutoThreads {
-        teams,
+        team,
         tuner: std::sync::Mutex::new(tuner),
     })
 }
@@ -211,19 +235,26 @@ fn auto_threads(host: &crate::auto::HostInfo, pool_threads: usize, speculating: 
 /// The decode team for the coming step: the fixed team, or the candidate the
 /// automatic tuner wants measured or has chosen.
 struct DecodeTeam<'a> {
+    /// Owning runner holding the decode team.
     runner: &'a Runner,
     /// The tuner's index of the candidate in use.
     index: usize,
     /// Its size; candidates are inserted below it ([`crate::tune::Tuner::limit`]).
     size: usize,
+    /// Explicit team-size override used after the pipeline prefill queue drains
+    /// to reclaim all remaining cores for tail decode steps.
+    override_size: Option<usize>,
+    /// Active spin-team guard while entered.
     entered: Option<crate::team::Entered<'a>>,
 }
 impl<'a> DecodeTeam<'a> {
-    fn new(runner: &'a Runner) -> Self {
+    /// Enter the fixed or tuner-selected spin team, or enter an explicit `override_size`.
+    fn new(runner: &'a Runner, override_size: Option<usize>) -> Self {
         let mut team = Self {
             runner,
             index: usize::MAX,
             size: 0,
+            override_size,
             entered: None,
         };
         team.select();
@@ -231,21 +262,23 @@ impl<'a> DecodeTeam<'a> {
     }
     /// Enter the team for the next step (a no-op unless the tuner switches).
     fn select(&mut self) {
-        let (index, team) = match &self.runner.decode {
-            Decode::Auto(auto) => {
+        let (index, team, size) = match (&self.runner.decode, self.override_size) {
+            (Decode::Auto(auto), Some(size)) => (0, &auto.team, size),
+            (Decode::Auto(auto), None) => {
                 let tuner = auto.tuner.lock().unwrap();
                 let index = tuner.current();
-                (index, auto.team(tuner.size(index)))
+                (index, &auto.team, tuner.size(index))
             }
-            Decode::Fixed(team) => (0, team),
+            (Decode::Fixed(team), _) => (0, team, team.size()),
         };
         self.index = index;
-        if team.size() != self.size {
+        if size != self.size {
             self.entered = None;
-            self.entered = team.enter();
-            self.size = team.size();
+            self.entered = team.enter(size);
+            self.size = size;
         }
     }
+    /// Whether this guard currently holds the spin team lock.
     fn is_entered(&self) -> bool {
         self.entered.is_some()
     }
@@ -294,6 +327,7 @@ impl Runner {
         self.draft_head.as_ref().map(|h| SharedDraftHead(Arc::clone(h)))
     }
 
+    /// Validate `config` against `model`, construct Rayon and spin teams, and load the tokenizer.
     fn new_inner(
         model: Arc<Model>,
         model_dir: &Path,
@@ -310,7 +344,11 @@ impl Runner {
                 config.cache_layout == CacheLayout::Compact,
                 "quantized profiles require compact source caches"
             );
-            ensure!(config.batch_size <= 8, "quantized profiles support 1..=8 active rows");
+            ensure!(
+                config.batch_size <= crate::head_screen::MAX_ROWS,
+                "quantized profiles support 1..={} active rows",
+                crate::head_screen::MAX_ROWS
+            );
             ensure!(
                 config.weight_layout == WeightLayout::Unpacked,
                 "quantized profiles do not combine with phase-packed FP32 copies"
@@ -326,7 +364,7 @@ impl Runner {
         let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir);
         let speculation = config
             .speculation
-            .map(|s| (s.max_draft.min(crate::head_screen::MAX_ROWS - 1), s.min_match.max(1)));
+            .map(|s| (s.max_draft.min(crate::draft_head::MAX_TREE - 1), s.min_match.max(1)));
         let decode = match config.decode_threads {
             DecodeThreads::Auto => Decode::Auto(Box::new(auto_threads(host, pool_threads, speculation.is_some())?)),
             DecodeThreads::Fixed(threads) => {
@@ -371,6 +409,22 @@ impl Runner {
     pub fn repetition_stop(&self) -> bool {
         self.repetition_stop
     }
+    /// Active shipped inference [`crate::auto::Mode`], or `None` for a research profile.
+    pub(super) fn mode(&self) -> Option<crate::auto::Mode> {
+        self.resolved.mode
+    }
+    /// Whether full-page digit-margin probing is active (`Mode::W4` with
+    /// `Tuning::strict_digits > 0`).
+    pub(super) fn probes_digits(&self) -> bool {
+        self.mode() == Some(crate::auto::Mode::W4) && self.config.tuning.strict_digits.is_some_and(|n| n > 0)
+    }
+    /// Saturation cap on low-margin digit probes when [`Self::probes_digits`]
+    /// is active (`None` when disabled).
+    pub(super) fn digit_probe_cap(&self) -> Option<u32> {
+        self.probes_digits()
+            .then(|| self.config.tuning.strict_digits.unwrap_or(0).saturating_add(4).max(16))
+    }
+    /// Acquire cross-page n-gram document history when `document_drafts` is enabled.
     fn document_history(&self) -> Option<std::sync::MutexGuard<'_, crate::draft::DocumentHistory>> {
         self.document
             .as_ref()
@@ -469,7 +523,8 @@ impl Runner {
             let first = source.first_resize(options.min_dimension, options.max_dimension)?;
             // Free the decoded page before generation; only its first resize is needed.
             drop(source);
-            self.recognize_first(first, decode_ms, options, trace, start)?
+            self.recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
+                .0
         };
         self.record_document_page(&result, trace);
         Ok(result)
@@ -495,7 +550,9 @@ impl Runner {
         let (prepared, _) = prepare_file_timed(path.as_ref(), options.min_dimension, options.max_dimension)?;
         validate_prepared_bounds(&prepared, options)?;
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
-        self.run_prepared_scoped(prepared, tokens, options, 0.0, trace, teacher)
+        Ok(self
+            .run_attempt(prepared, tokens, options, 0.0, RoutedStop::Off, trace, teacher)?
+            .0)
     }
     /// Recognize a decoded RGB image, reporting zero file-decode time.
     /// Returns option-validation, preprocessing or inference failures.
@@ -517,123 +574,72 @@ impl Runner {
             self.recognize_routed(&first_at, 0., options, trace, start)?
         } else {
             let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
-            self.recognize_first(first, 0., options, trace, start)?
+            self.recognize_first_with_crop(first, None, 0., options, RoutedStop::Off, trace, start)?
+                .0
         };
         self.record_document_page(&result, trace);
         Ok(result)
     }
 
-    /// `--max-dimension auto`: route the page from its first resize at the
-    /// cap and run it at the chosen size (exactly the input a fixed run of
-    /// that size sees); the safety net reruns it at the cap if it loops or
-    /// hits the length limit. `first_at(max)` is the first resize at `max`.
-    fn recognize_routed(
-        &self,
-        first_at: &dyn Fn(u32) -> Result<RgbImage>,
-        decode_ms: f64,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-        start: Instant,
-    ) -> Result<OcrResult> {
-        let (first, mut route, capped) = self.plan_route(first_at)?;
-        let routed = self.recognize_first(first, decode_ms, &options.at(route.max_dimension), trace, start)?;
-        let mut result = self.safety_net(routed, &mut route, capped, options, trace)?;
-        result.route = Some(route);
-        Ok(result)
-    }
-
-    /// The router's choice for a page, the first resize at the chosen size,
-    /// and (when that is below the cap) the capped page for the safety net.
-    fn plan_route(&self, first_at: &dyn Fn(u32) -> Result<RgbImage>) -> Result<(RgbImage, Route, Option<RgbImage>)> {
-        let capped = first_at(router::CAP)?;
-        // A caller already on a pool routes there: the page reader of a
-        // pipelined run on its own one-thread pool (`read_pages`), away from
-        // the decode on the runner's pool. The route is the same on any pool.
-        let route = match rayon::current_thread_index() {
-            Some(_) => router::route(&capped),
-            None => self.pool.install(|| router::route(&capped)),
-        };
-        if route.max_dimension == router::CAP {
-            return Ok((capped, route, None));
-        }
-        Ok((first_at(route.max_dimension)?, route, Some(capped)))
-    }
-
-    /// Rerun a routed page at the cap when it stopped by repetition or
-    /// length; the rerun's `total_ms` includes the routed attempt, and its
-    /// tensors are traced under `rerun.`, apart from the attempt's.
-    fn safety_net(
-        &self,
-        routed: OcrResult,
-        route: &mut Route,
-        capped: Option<RgbImage>,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-    ) -> Result<OcrResult> {
-        let Some(capped) = capped.filter(|_| router::needs_rerun(route, routed.finish_reason)) else {
-            return Ok(routed);
-        };
-        route.safety_net = Some(RoutedAttempt {
-            max_dimension: route.max_dimension,
-            finish_reason: routed.finish_reason,
-            output_tokens: routed.output_tokens,
-            total_ms: routed.timings.total_ms,
-        });
-        let mut scoped = PrefixedTrace::new(trace, "rerun");
-        let rerun_options = options.at(router::CAP);
-        let mut rerun = self.recognize_first(capped, 0., &rerun_options, &mut scoped, Instant::now())?;
-        rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
-        rerun.timings.total_ms += routed.timings.total_ms;
-        Ok(rerun)
-    }
-
-    /// Prepare (with the margin crop `options` asks for) and run a
-    /// first-resized page, which is freed before generation; timings count
-    /// from `start`, which `decode_ms` of file decoding preceded.
-    fn recognize_first(
+    /// Prepare and recognize a first-resized page. `pre_crop` records a crop
+    /// that adaptive routing already applied to avoid cropping it twice.
+    #[allow(clippy::too_many_arguments)]
+    fn recognize_first_with_crop(
         &self,
         first: RgbImage,
+        pre_crop: Option<Crop>,
         decode_ms: f64,
         options: &GenerationOptions,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         start: Instant,
-    ) -> Result<OcrResult> {
-        let prepared = prepare_first_cropped_pruned(&first, options.crop_margins, options.prune_patches)?;
+    ) -> Result<(OcrResult, Option<f32>)> {
+        let prepared = match pre_crop {
+            Some(crop) => PreparedImage {
+                crop: Some(crop),
+                ..prepare_resized_rgb_pruned(&first, options.prune_patches)?
+            },
+            None => prepare_first_for_options(&first, options)?,
+        };
         drop(first);
         validate_prepared_bounds(&prepared, options)?;
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
         let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
         crate::model::report_memory(self.config.tuning.phases, "preprocess");
-        let mut result = self.run_prepared_scoped(prepared, tokens, options, prep_ms, trace, &[])?;
+        let (mut result, margin64) =
+            self.run_attempt(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
         result.timings.image_decode_ms = decode_ms;
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
-        Ok(result)
+        Ok((result, margin64))
     }
 
-    fn run_prepared_scoped(
+    /// Prefill and decode `prepared` on `self.pool` with an explicit
+    /// `early_routed_stop` loop-window choice.
+    #[allow(clippy::too_many_arguments)]
+    fn run_attempt(
         &self,
         prepared: PreparedImage,
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
-    ) -> Result<OcrResult> {
-        self.pool
-            .install(|| self.run_prepared(prepared, tokens, options, prep_ms, trace, teacher_tokens))
-    }
-    fn run_prepared(
-        &self,
-        prepared: PreparedImage,
-        tokens: Vec<u32>,
-        options: &GenerationOptions,
-        prep_ms: f64,
-        trace: &mut dyn Trace,
-        teacher_tokens: &[u32],
-    ) -> Result<OcrResult> {
-        let prefilled = self.prefill(prepared, tokens, options, prep_ms, trace, teacher_tokens, Decoder::Page)?;
-        self.decode_prefilled(prefilled, trace, teacher_tokens)
+    ) -> Result<(OcrResult, Option<f32>)> {
+        self.pool.install(|| {
+            let prefilled = self.prefill(
+                prepared,
+                tokens,
+                options,
+                prep_ms,
+                early_routed_stop,
+                trace,
+                teacher_tokens,
+                Decoder::Page,
+            )?;
+            self.decode_prefilled(prefilled, trace, teacher_tokens)
+        })
     }
 
     /// The first half of `run_prepared`: the session, the forward pass over
@@ -650,6 +656,7 @@ impl Runner {
         tokens: Vec<u32>,
         options: &GenerationOptions,
         prep_ms: f64,
+        early_routed_stop: RoutedStop,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
         decoder: Decoder,
@@ -710,23 +717,32 @@ impl Runner {
         if screen {
             session.reserve_screened_head(&self.model, decode_rows);
         }
+        let probe_digits = self.probes_digits() && teacher_tokens.is_empty() && !trace.enabled();
+        let probe_first = early_routed_stop != RoutedStop::Off || probe_digits;
         let transformer_started = Instant::now();
-        let next = self
-            .model
-            .forward_next(&mut hidden, &pos_t, &pos_hw, &mut session, trace, "prefill", screen)?;
+        let next = self.model.forward_next(
+            &mut hidden,
+            &pos_t,
+            &pos_hw,
+            &mut session,
+            trace,
+            "prefill",
+            screen,
+            probe_first,
+        )?;
         let transformer_prefill_ms = transformer_started.elapsed().as_secs_f64() * 1000.0;
         crate::model::report_memory(self.config.tuning.phases, "forward");
         let score = trace.scores_teacher();
-        let next_token = if let Some(&forced) = teacher_tokens.first() {
+        let (next_token, next_margin) = if let Some(&forced) = teacher_tokens.first() {
             if score {
                 trace.teacher_step(0, forced, select(&next, 0, c.vocab_size)?);
                 if let Next::Logits(logits) = &next {
                     trace.teacher_logits(0, &logits[..c.vocab_size]);
                 }
             }
-            forced
+            (forced, None)
         } else {
-            select(&next, 0, c.vocab_size)?
+            select_with_margin(&next, 0, c.vocab_size, probe_first)?
         };
         crate::model::report_memory(self.config.tuning.phases, "sealed");
         if decoder == Decoder::Row {
@@ -748,8 +764,10 @@ impl Runner {
             session,
             hidden,
             next_token,
+            next_margin,
             max_new_tokens: budget,
             budget_clamped,
+            early_routed_stop,
             screen,
             simd,
             input_tokens: tokens.len(),
@@ -764,11 +782,18 @@ impl Runner {
 
     /// The second half of `run_prepared`: decode a prefilled page to its
     /// result, on the calling thread's pool and the decode team.
-    fn decode_prefilled(&self, page: Prefilled, trace: &mut dyn Trace, teacher_tokens: &[u32]) -> Result<OcrResult> {
+    fn decode_prefilled(
+        &self,
+        page: Prefilled,
+        trace: &mut dyn Trace,
+        teacher_tokens: &[u32],
+    ) -> Result<(OcrResult, Option<f32>)> {
         let Prefilled {
             mut session,
             mut hidden,
             next_token,
+            next_margin,
+            early_routed_stop,
             screen,
             simd,
             ..
@@ -777,8 +802,16 @@ impl Runner {
         let score = trace.scores_teacher();
         let stops = self.tokenizer.stop_ids();
         let stop_loops = self.repetition_stop && teacher_tokens.is_empty();
+        let digit_cap = if teacher_tokens.is_empty() && !trace.enabled() {
+            self.digit_probe_cap()
+        } else {
+            None
+        };
         let mut generation = Generation::new(page.max_new_tokens, stop_loops);
-        let mut team = DecodeTeam::new(self);
+        generation.set_early_routed_stop(early_routed_stop);
+        generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
+        generation.set_probe_digits_limit(digit_cap);
+        let mut team = DecodeTeam::new(self, None);
         trace.decode_start();
         let speculate = self
             .speculation
@@ -795,6 +828,7 @@ impl Runner {
             screen,
             simd,
             next_token,
+            next_margin,
         };
         match speculate {
             Some((max_draft, min_match)) => self.decode_speculative(&mut decode, max_draft, min_match)?,
@@ -805,8 +839,10 @@ impl Runner {
         drop(team);
         crate::model::report_decode_phases(self.config.tuning.phases);
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.;
+        let margin64 = generation.mean_margin64();
+        let low_margin_digits = generation.recorded_low_margin_digits();
         let prepared = &page.retained.0;
-        self.finish_result(Page {
+        let result = self.finish_result(Page {
             tokens: generation.tokens,
             reason: generation.reason,
             width: prepared.width,
@@ -816,6 +852,7 @@ impl Runner {
             input_tokens: page.input_tokens,
             teacher_forced: !teacher_tokens.is_empty(),
             budget_clamped: page.budget_clamped,
+            low_margin_digits,
             timings: Timings {
                 image_decode_ms: 0.,
                 preprocessing_ms: page.prep_ms,
@@ -826,7 +863,8 @@ impl Runner {
                 total_ms: page.prep_ms + page.started.elapsed().as_secs_f64() * 1000.,
                 time_to_first_token_ms: page.prep_ms + page.prefill_ms,
             },
-        })
+        })?;
+        Ok((result, margin64))
     }
 
     /// Runs exported canonical patches/tokens, bypassing image decode/resize so the
@@ -928,7 +966,9 @@ impl Runner {
             max_new_tokens,
             ..Default::default()
         };
-        self.run_prepared_scoped(prepared, tokens, &options, 0., trace, &teacher_tokens)
+        Ok(self
+            .run_attempt(prepared, tokens, &options, 0., RoutedStop::Off, trace, &teacher_tokens)?
+            .0)
     }
 }
 
@@ -945,15 +985,25 @@ enum Decoder {
 /// A page after `Runner::prefill`, ready for `Runner::decode_prefilled` (or
 /// for its row).
 struct Prefilled {
+    /// Active transformer KV session with sealed prefix.
     session: Session,
+    /// Scratch hidden-state buffer reserved for decode.
     hidden: Vec<f32>,
     /// The first generated token (the model's choice, or the teacher's).
     next_token: u32,
+    /// Optional `L_top1 - L_top2` margin of `next_token` when probing routed steps.
+    next_margin: Option<f32>,
     /// The output budget after fitting it to the context.
     max_new_tokens: usize,
+    /// True when `max_new_tokens` was clamped to fit `max_seq_len`.
     budget_clamped: bool,
+    /// Confidence probing and early stops for the adaptive attempt.
+    early_routed_stop: RoutedStop,
+    /// True when decoding uses the exact INT8 screened vocabulary head.
     screen: bool,
+    /// Resolved kernel SIMD dispatch policy.
     simd: crate::kernels::Simd,
+    /// Prompt + image patch token count.
     input_tokens: usize,
     /// The page's patches and positions: released already under the
     /// profile's memory hygiene; the reference profile keeps them until the
@@ -961,9 +1011,13 @@ struct Prefilled {
     retained: (PreparedImage, Vec<usize>, Vec<[f32; 2]>),
     /// When the prefill started (`Timings::total_ms` counts from here).
     started: Instant,
+    /// Preprocessing duration in milliseconds.
     prep_ms: f64,
+    /// Image projector duration in milliseconds.
     image_projection_ms: f64,
+    /// Transformer forward prefill duration in milliseconds.
     transformer_prefill_ms: f64,
+    /// Total prefill duration in milliseconds.
     prefill_ms: f64,
 }
 
@@ -982,6 +1036,7 @@ fn require_uncropped(options: &GenerationOptions, run: &str) -> Result<()> {
     Ok(())
 }
 
+/// Ensure `prepared` pixel dimensions do not exceed `options.max_dimension`.
 fn validate_prepared_bounds(prepared: &PreparedImage, options: &GenerationOptions) -> Result<()> {
     ensure!(
         prepared.width <= options.max_dimension as usize && prepared.height <= options.max_dimension as usize,
@@ -993,6 +1048,7 @@ fn validate_prepared_bounds(prepared: &PreparedImage, options: &GenerationOption
     Ok(())
 }
 
+/// Greedy argmax over `logits` with finiteness verification and first-index tie breaking.
 fn argmax(logits: &[f32]) -> Result<u32> {
     ensure!(!logits.is_empty(), "nonfinite or empty logits");
     let mut best = 0;
@@ -1009,100 +1065,57 @@ fn argmax(logits: &[f32]) -> Result<u32> {
     Ok(best as u32)
 }
 
+/// Greedy token and exact `L_top1 - L_top2` margin over full FP32 `logits`.
+fn argmax_and_margin(logits: &[f32]) -> Result<(u32, f32)> {
+    ensure!(!logits.is_empty(), "nonfinite or empty logits");
+    let mut best = 0_usize;
+    let mut best_val = logits[0];
+    let mut second_val = f32::NEG_INFINITY;
+    let mut finite = best_val.is_finite();
+    for (i, &val) in logits.iter().enumerate().skip(1) {
+        finite &= val.is_finite();
+        if val > best_val {
+            second_val = best_val;
+            best = i;
+            best_val = val;
+        } else if val > second_val {
+            second_val = val;
+        }
+    }
+    ensure!(finite, "nonfinite or empty logits");
+    let margin = if logits.len() > 1 {
+        (best_val - second_val).max(0.0)
+    } else {
+        0.0
+    };
+    Ok((best as u32, margin))
+}
+
 /// Greedy token for `row`: the screened head's exact choice, or the argmax of
 /// that row's full FP32 logits.
 fn select(next: &Next<'_>, row: usize, vocab: usize) -> Result<u32> {
     match next {
-        Next::Tokens(tokens) => Ok(tokens[row]),
+        Next::Tokens(tokens) | Next::ProbedTokens { tokens, .. } => Ok(tokens[row]),
         Next::Logits(logits) => argmax(&logits[row * vocab..(row + 1) * vocab]),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::preprocess::prepare_rgb;
-    #[test]
-    fn argmax_handles_ties_and_rejects_nan() {
-        assert_eq!(argmax(&[2., 3., 3.]).unwrap(), 1);
-        assert!(argmax(&[f32::NAN]).is_err());
-    }
-
-    #[test]
-    fn minimum_area_alignment_cannot_exceed_runtime_image_bound() {
-        let options = GenerationOptions {
-            min_dimension: 16,
-            max_dimension: 32,
-            max_new_tokens: 1,
-            fit_budget: false,
-            route: false,
-            crop_margins: None,
-            prune_patches: None,
-        };
-        options.validate().unwrap();
-        let prepared = prepare_rgb(&RgbImage::new(33, 49), 16, 32).unwrap();
-        assert!(prepared.width > 32 || prepared.height > 32);
-        let error = validate_prepared_bounds(&prepared, &options).unwrap_err().to_string();
-        assert!(error.contains("minimum-area alignment conflicts"));
-        assert!(error.contains("max_dimension=32"));
-        assert!(
-            validate_prepared_bounds(
-                &prepared,
-                &GenerationOptions {
-                    max_dimension: 128,
-                    ..options
-                }
-            )
-            .is_ok()
-        );
-    }
-
-    #[test]
-    fn results_report_a_crop_only_when_one_was_applied() {
-        let record = serde_json::json!({
-            "text": "", "token_ids": [11], "finish_reason": "eos", "width": 544, "height": 544,
-            "input_tokens": 1173, "output_tokens": 1, "precision": "fp32", "backend": "avx2",
-            "teacher_forced": false, "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0,
-            "prefill_ms": 0.0, "decode_ms": 0.0, "total_ms": 0.0, "time_to_first_token_ms": 0.0}
-        });
-        // Records written before the field existed, and uncropped pages, carry no crop.
-        let mut result: OcrResult = serde_json::from_value(record).unwrap();
-        assert_eq!(result.crop, None);
-        assert!(serde_json::to_value(&result).unwrap().get("crop").is_none());
-        result.crop = Some(Crop {
-            x: 126,
-            y: 176,
-            width: 548,
-            height: 548,
-            first_width: 800,
-            first_height: 1000,
-        });
-        let value = serde_json::to_value(&result).unwrap();
-        assert_eq!(
-            value["crop"],
-            serde_json::json!({"x": 126, "y": 176, "width": 548, "height": 548, "first_width": 800, "first_height": 1000})
-        );
-        assert_eq!(serde_json::from_value::<OcrResult>(value).unwrap().crop, result.crop);
-    }
-
-    #[test]
-    fn traces_and_teacher_scoring_refuse_the_margin_crop() {
-        require_uncropped(&GenerationOptions::default(), "a tensor trace").unwrap();
-        let cropped = GenerationOptions {
-            crop_margins: Some(24),
-            ..GenerationOptions::default()
-        };
-        let error = require_uncropped(&cropped, "teacher scoring").unwrap_err().to_string();
-        assert!(
-            error.starts_with("teacher scoring compares with the uncropped page"),
-            "{error}"
-        );
-        assert!(error.contains("--crop-margins"), "{error}");
-        let pruned = GenerationOptions {
-            prune_patches: Some(crate::preprocess::BlankPatchPrune::Safe),
-            ..GenerationOptions::default()
-        };
-        let prune_err = require_uncropped(&pruned, "a tensor trace").unwrap_err().to_string();
-        assert!(prune_err.contains("--prune-patches"), "{prune_err}");
+/// Greedy token and optional `L_top1 - L_top2` margin for `row`.
+fn select_with_margin(next: &Next<'_>, row: usize, vocab: usize, need_margin: bool) -> Result<(u32, Option<f32>)> {
+    match next {
+        Next::Tokens(tokens) => Ok((tokens[row], None)),
+        Next::ProbedTokens { tokens, margins } => {
+            let m = margins[row];
+            Ok((tokens[row], (need_margin && m.is_finite()).then_some(m)))
+        }
+        Next::Logits(logits) => {
+            let slice = &logits[row * vocab..(row + 1) * vocab];
+            if need_margin {
+                let (token, margin) = argmax_and_margin(slice)?;
+                Ok((token, Some(margin)))
+            } else {
+                Ok((argmax(slice)?, None))
+            }
+        }
     }
 }

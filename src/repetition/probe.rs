@@ -53,7 +53,7 @@ fn recorded_outputs_probe() {
             for &token in ids.iter().take_while(|token| !stops.contains(token)) {
                 generated.push(token);
                 let (last, earlier) = generated.split_last().unwrap();
-                if stop.exact(*last, earlier) {
+                if stop.exact_with_early(*last, earlier, false) {
                     exact.get_or_insert(generated.len());
                 }
                 let cycles = stop.counting.push(*last, earlier.len());

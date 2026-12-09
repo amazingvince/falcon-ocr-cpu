@@ -55,7 +55,7 @@ fn fused_glu_is_bitwise_linear_then_gate() {
             *w = [f32::NAN, 0.0, -0.0, -3.0][i % 4];
         }
         for simd in implementations() {
-            for rows in 1..=8 {
+            for rows in 1..=12 {
                 let input = values(rows * in_dim, 11 + rows as u32);
                 let mut packed = vec![0.0; rows * 2 * ffn_dim];
                 linear_with_simd(&input, rows, in_dim, &weights, 2 * ffn_dim, &mut packed, simd);
@@ -71,10 +71,10 @@ fn fused_glu_is_bitwise_linear_then_gate() {
             }
         }
     }
-    let mut unused = vec![0.0; 9];
+    let mut unused = vec![0.0; 13];
     assert!(!linear_glu_with_simd(
-        &values(9 * 4, 1),
-        9,
+        &values(13 * 4, 1),
+        13,
         4,
         &values(2 * 4, 2),
         1,
@@ -110,7 +110,7 @@ fn multi_row_linear_is_bitwise_single_row() {
     for (in_dim, out_dim) in [(768, 64), (1024, 37), (65, 19), (7, 5)] {
         let weights = values(out_dim * in_dim, 41);
         for simd in implementations() {
-            for rows in 2..=8 {
+            for rows in 2..=12 {
                 let input = values(rows * in_dim, 53 + rows as u32);
                 let mut multi = vec![f32::NAN; rows * out_dim];
                 linear_with_simd(&input, rows, in_dim, &weights, out_dim, &mut multi, simd);
@@ -441,13 +441,19 @@ fn prefill_kernels_are_bitwise_independent_of_the_pool_size() {
             outputs.push(logits);
             let mut scratch = crate::head_screen::HeadScratch::default();
             scratch.reserve(&screened);
-            let chosen = match screened.select(last, &head, Simd::Auto, dot_kernel(Simd::Auto.resolved()), &mut scratch)
-            {
-                crate::head_screen::Screened::Token { token, candidates } => [token as f32, candidates as f32],
-                crate::head_screen::Screened::Fallback { candidates } => [-1.0, candidates as f32],
+            let chosen = match screened.select(
+                last,
+                crate::head_screen::HeadWeights::F32(&head),
+                Simd::Auto,
+                dot_kernel(Simd::Auto.resolved()),
+                &mut scratch,
+                false,
+            ) {
+                crate::head_screen::Screened::Token { token, verified, .. } => [token as f32, verified as f32],
+                crate::head_screen::Screened::Fallback { verified } => [-1.0, verified as f32],
             };
             outputs.push(chosen.to_vec());
-            if let Some(isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+            if let Some(isa) = VectorIsa::for_simd(Simd::Auto) {
                 let mut panels = Vec::new();
                 let row = |r: usize, dst: &mut [f32]| dst.copy_from_slice(&weights[r * dim..(r + 1) * dim]);
                 panel_gemm::pack_panels(out, dim, row, &mut panels);
@@ -680,7 +686,7 @@ fn fp32_static_softmax_is_near_exact_default_and_never_exact() {
                     let case = format!("{simd:?} {bits:?} misfit {misfit} {bf16:?}");
                     assert_eq!(online.attention.fp32_softmax(), PrefillSoftmax::Online, "{case}");
                     assert_eq!(fixed.projection, online.projection, "{case}");
-                    let quantized = bits.is_some() && panel_gemm::available(simd);
+                    let quantized = bits.is_some() && VectorIsa::for_simd(simd).is_some();
                     let expected = match online.attention {
                         PrefillAttention::Avx2 if quantized => PrefillAttention::Avx2Static,
                         PrefillAttention::Avx512Wide if quantized => PrefillAttention::Avx512WideStatic,
@@ -767,9 +773,9 @@ fn i16_misfit_keeps_fp32_projection_panels() {
                     #[cfg(target_arch = "x86_64")]
                     if projections == PrefillProjections::I16
                         && matches!(bits, Some(4 | 8))
-                        && panel_gemm::available(simd)
+                        && VectorIsa::for_simd(simd).is_some()
                     {
-                        let vnni = simd == Simd::Auto && panel_i16::Isa::Vnni.available();
+                        let vnni = simd == Simd::Auto && kernel_isa().avx512vnni;
                         let expected = if vnni {
                             PrefillProjection::PanelI16Vnni
                         } else {
@@ -819,7 +825,7 @@ fn host_runs_every_avx512_kernel() {
             ("bf16_available", bf16_available()),
             ("prefill_bf16_rows_available", prefill_bf16_rows_available()),
             // `panels::panel_i16` (`isas`).
-            ("panel_i16::Isa::Vnni", panel_i16::Isa::Vnni.available()),
+            ("panel_i16::Isa::Vnni", kernel_isa().avx512vnni),
             // The `auto` arms here and of `quant::kv`'s verification rows.
             ("wide_attention(auto)", wide_attention(Simd::Auto)),
             ("wide_rows(auto)", wide_rows(Simd::Auto)),

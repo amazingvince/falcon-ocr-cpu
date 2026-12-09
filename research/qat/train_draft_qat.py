@@ -29,9 +29,10 @@ sys.path.insert(0, str(ROOT / "research" / "draft-head" / "train"))
 sys.path.insert(0, str(ROOT))
 
 import research.qat.train_qat as tq  # noqa: E402
+from research.qat.eagle_head import export_draft_safetensors  # noqa: E402
 from research.qat.crop_views import paired_split  # noqa: E402
 from research.qat import paired_run  # noqa: E402
-from eagle3 import DIM, FFN, HEADS, HEAD_DIM, KV_HEADS, LAYERS, DraftHead, gated_speedups, unroll  # noqa: E402
+from eagle3 import DIM, LAYERS, DraftHead, gated_speedups, unroll  # noqa: E402
 
 FORMAT = "falcon-ocr-draft-head-v1"
 
@@ -171,12 +172,12 @@ class DraftQAT(torch.nn.Module):
     def forward(self, feats, tokens, start, width, steps):
         return unroll(self.draft, feats, tokens, None, start, width, steps, q8_prefix=True)
 
-    def quantized_forward(self, *args):
+    def quantized_forward(self, *args, **kwargs):
         if not self.grids:
             raise RuntimeError("refresh the deployment weight grids before unrolling")
         proxies = {name: StraightThroughWeight.apply(self.get_parameter(name), grid)
                    for name, grid in self.grids.items()}
-        return torch.func.functional_call(self, proxies, args)
+        return torch.func.functional_call(self, proxies, args, kwargs)
 
 
 @torch.no_grad()
@@ -241,39 +242,6 @@ def evaluate_draft(
     gated["confidence_0.45"] = dict(proposed_per_base=proposals.sum(1).float().mean().item(),
                                     verified_per_base=(proposals * verified).sum(1).float().mean().item())
     return acc, float(runs.mean().item()), gated
-
-
-def export_safetensors(draft: DraftHead, out_path: pathlib.Path, extra_meta: dict[str, str]):
-    state = {k: v.detach().cpu() for k, v in draft.state_dict().items() if k != "embedding.weight"}
-    tensors = {
-        name: state[name].float().contiguous()
-        for name in ["fc.weight", "qkv.weight", "o.weight", "w13.weight", "w2.weight", "norm.weight"]
-    }
-    if "head.0.weight" in state:
-        tensors["head_down.weight"] = state["head.0.weight"].float().contiguous()
-        tensors["head_up.weight"] = state["head.1.weight"].float().contiguous()
-    else:
-        tensors["head.weight"] = state["head.weight"].float().contiguous()
-    tensors["vocab_ids"] = state["vocab_ids"].to(torch.int32).contiguous()
-    meta = {
-        "format": FORMAT,
-        "layers": ",".join(map(str, LAYERS)),
-        "dim": str(DIM),
-        "heads": str(HEADS),
-        "kv_heads": str(KV_HEADS),
-        "head_dim": str(HEAD_DIM),
-        "ffn": str(FFN),
-        "rope_theta": "10000",
-        "norm_eps": "1e-5",
-        "draft_vocab": str(len(state["vocab_ids"])),
-        "image": "false",
-        "acceptance_metric": "verified_teacher_forced_prefix_full_vocab_w4_draft_q8_kv",
-        **extra_meta,
-    }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    temp = out_path.with_suffix(".partial")
-    save_file(tensors, str(temp), metadata=meta)
-    temp.replace(out_path)
 
 
 def restore_head(state, embedding, output_weight, final_norm):
@@ -488,7 +456,7 @@ def main():
     metadata = {"steps_trained": str(args.steps), "draft_qat": str(args.draft_qat).lower(),
                 "validation_dim": str(val_dim), "paired_views": str(args.paired_views).lower()}
     if not args.paired_views:
-        export_safetensors(draft, args.run / "best-draft-head.safetensors", {**metadata, "stage": "init"})
+        export_draft_safetensors(draft, args.run / "best-draft-head.safetensors", {**metadata, "stage": "init"}, pack_w4=False)
     qat = DraftQAT(draft) if args.draft_qat else None
     trainable = [p for p in draft.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
@@ -618,16 +586,18 @@ def main():
                     f"acc={acc[:4]} gated={gated}",
                     flush=True,
                 )
-                export_safetensors(
-                    draft, args.run / "last-draft-head.safetensors", {**metadata, "step": str(step)}
+                export_draft_safetensors(
+                    draft, args.run / "last-draft-head.safetensors", {**metadata, "step": str(step)},
+                    pack_w4=False,
                 )
                 if selected > best_mean:
                     best_mean = selected
-                    export_safetensors(
+                    export_draft_safetensors(
                         draft,
                         args.run / "best-draft-head.safetensors",
                         {**metadata, "step": str(step), "mean_accept": f"{mean:.4f}",
                          "verified_at_confidence_045": str(gated["confidence_0.45"]["verified_per_base"])},
+                        pack_w4=False,
                     )
                     print(f"[step {step:4d}] -> saved new BEST draft head (selection={best_mean:.3f})", flush=True)
                 if args.resume_paired:

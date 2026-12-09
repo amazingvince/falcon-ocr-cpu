@@ -262,4 +262,160 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             "multi-worker batched root-draft + plain decode allocated {bytes_strict} bytes across {calls_strict} calls ({steps_strict} steps)"
         );
     }
+
+    // Probed margin path (`routed-margin-floor` on adaptive small-page decode) must
+    // also perform zero warm heap allocations across both `Full` and `Screened` heads.
+    let small_image = image::imageops::resize(&image, 256, 256, image::imageops::FilterType::Triangle);
+    let adaptive_probed_opts = GenerationOptions {
+        route: true,
+        route_policy: falcon_ocr::RoutePolicy::Adaptive,
+        max_new_tokens: 16,
+        ..Default::default()
+    };
+    for head in [HeadMode::Full, HeadMode::Screened] {
+        let mut probed_runner = Runner::new(
+            model.clone(),
+            "artifacts/model",
+            RunnerConfig {
+                threads: 4,
+                head,
+                repetition_stop: true,
+                speculation: None,
+                tuning: falcon_ocr::config::Tuning::from_pairs(["routed-margin-floor=0.1"]).unwrap(),
+                ..RunnerConfig::reference()
+            },
+        )
+        .unwrap();
+        probed_runner.set_head_mode(head).unwrap();
+        probed_runner.recognize(&small_image, &adaptive_probed_opts).unwrap();
+        let res = probed_runner.recognize_with_trace(&small_image, &adaptive_probed_opts, &mut Probe);
+        ACTIVE.store(false, Ordering::SeqCst);
+        assert!(res.is_ok());
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            0,
+            "probed FP32 {head:?}: {} bytes allocated during margin-probed decode",
+            BYTES.load(Ordering::SeqCst)
+        );
+    }
+
+    // When the packed W4 QAT model (`falcon-ocr-v1.5-int4-qat-g32.safetensors`) is
+    // installed in `artifacts/packed`, verify zero warm heap allocations with
+    // `strict_digits` + `routed_margin_floor` margin probing enabled across both
+    // single-page/cohort decode (Screened + BF16 Full head) and batched speculative
+    // `DraftHead` streaming.
+    let w4_file = packed.join("falcon-ocr-v1.5-int4-qat-g32.safetensors");
+    if w4_file.is_file() {
+        let w4_model = Arc::new(Model::load_packed(&w4_file, false).unwrap());
+        let w4_tuning =
+            falcon_ocr::config::Tuning::from_pairs(["strict-digits=10", "routed-margin-floor=0.1"]).unwrap();
+        for head in [HeadMode::Screened, HeadMode::Full] {
+            let w4_runner = Runner::new(
+                w4_model.clone(),
+                packed,
+                RunnerConfig {
+                    threads: 4,
+                    head,
+                    repetition_stop: true,
+                    speculation: None,
+                    tuning: w4_tuning,
+                    ..RunnerConfig::reference()
+                },
+            )
+            .unwrap();
+            w4_runner.recognize(&image, &options).unwrap();
+            let single = w4_runner.recognize_with_trace(&image, &options, &mut Probe);
+            ACTIVE.store(false, Ordering::SeqCst);
+            assert!(single.unwrap().low_margin_digits.is_some());
+            assert_eq!(
+                CALLS.load(Ordering::SeqCst),
+                0,
+                "W4 {head:?} single decode allocated {} bytes with strict_digits probing",
+                BYTES.load(Ordering::SeqCst)
+            );
+
+            let w4_batch = Runner::new(
+                w4_model.clone(),
+                packed,
+                RunnerConfig {
+                    threads: 4,
+                    batch_size: 4,
+                    head,
+                    repetition_stop: true,
+                    speculation: None,
+                    tuning: w4_tuning,
+                    ..RunnerConfig::reference()
+                },
+            )
+            .unwrap();
+            let pages = [image.clone(), image.clone(), image.clone(), image.clone()];
+            w4_batch.recognize_batch(&pages, &options).unwrap();
+            let batch_res = w4_batch.recognize_batch_with_trace(&pages, &options, &mut Probe);
+            ACTIVE.store(false, Ordering::SeqCst);
+            assert_eq!(batch_res.unwrap().len(), 4);
+            assert_eq!(
+                CALLS.load(Ordering::SeqCst),
+                0,
+                "W4 {head:?} batch decode allocated {} bytes with strict_digits probing",
+                BYTES.load(Ordering::SeqCst)
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let w0 = dir.path().join("w0.png");
+        let w1 = dir.path().join("w1.png");
+        image.save(&w0).unwrap();
+        image.save(&w1).unwrap();
+        let w4_spec_cfg = falcon_ocr::auto::with_default_draft_head(
+            RunnerConfig {
+                threads: 4,
+                batch_size: 2,
+                decode_threads: falcon_ocr::DecodeThreads::Fixed(2),
+                draft_confidence: 0.45,
+                document_drafts: false,
+                tuning: w4_tuning,
+                ..RunnerConfig::default()
+            },
+            packed,
+            Some(falcon_ocr::Mode::W4),
+            false,
+        );
+        let w4_spec_runner = Runner::new(w4_model, packed, w4_spec_cfg).unwrap();
+        w4_spec_runner
+            .recognize_files_streaming(&[&w0, &w1], &options, |_, _| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+
+        #[derive(Default)]
+        struct W4StepProbe;
+        impl Trace for W4StepProbe {
+            fn enabled(&self) -> bool {
+                false
+            }
+            fn tensor(&mut self, _: &str, _: &[usize], _: &[f32]) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn decode_start(&mut self) {
+                ACTIVE.store(true, Ordering::SeqCst);
+            }
+            fn decode_end(&mut self) {
+                ACTIVE.store(false, Ordering::SeqCst);
+            }
+        }
+        let mut w4_probe = W4StepProbe;
+        CALLS.store(0, Ordering::SeqCst);
+        BYTES.store(0, Ordering::SeqCst);
+        let stream_res =
+            w4_spec_runner.recognize_files_streaming_step_trace(&[&w0, &w1], &options, &mut w4_probe, |_, res| {
+                assert!(res.unwrap().low_margin_digits.is_some());
+                std::ops::ControlFlow::Continue(())
+            });
+        ACTIVE.store(false, Ordering::SeqCst);
+        stream_res.unwrap();
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            0,
+            "W4 speculative batched decode allocated {} bytes with strict_digits probing",
+            BYTES.load(Ordering::SeqCst)
+        );
+    }
 }

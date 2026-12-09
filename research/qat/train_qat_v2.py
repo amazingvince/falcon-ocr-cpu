@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import collections
 import hashlib
-import io
 import json
 import math
 import pathlib
@@ -32,17 +31,18 @@ import einops as E
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image, ImageEnhance
 from safetensors import safe_open
 from safetensors.torch import load, load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, flex_attention
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from torch.utils.checkpoint import checkpoint
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
+from research.page_files import file_sha256  # noqa: E402
 import research.qat.train_qat as tq  # noqa: E402
-from research.qat.crop_views import paired_split, student_image
+from research.qat.crop_views import paired_split
 from research.qat import paired_run
 
 FEAT_LAYERS = (2, 11, 19, 21)
@@ -242,7 +242,6 @@ class QATFalconV2(nn.Module):
     ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         m = self.model
         c = m.config
-        h = m.tok_embeddings(tokens).to(torch.bfloat16)
         pv = pixel_values.to(torch.bfloat16)
         pm = pixel_mask.to(torch.bfloat16)
         patches = E.rearrange(
@@ -260,45 +259,10 @@ class QATFalconV2(nn.Module):
             pw=c.spatial_patch_size,
         ).any(dim=-1)
         valid_patches = E.rearrange(patches, "n p c -> (n p) c")[patch_mask]
-        valid_feats = F.linear(valid_patches, m.img_projector.weight.to(torch.bfloat16))
-        img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
-        h = torch.masked_scatter(h, img_mask_h, valid_feats)
-
-        feats: dict[int, torch.Tensor] = {}
-        for i in range(c.n_layers):
-            layer = m.layers[str(i)]
-            a, f = layer.attention, layer.feed_forward
-            if self.is_teacher:
-                h = tq._compiled_teacher_layer(
-                    h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
-                )
-            else:
-                kv_mode = 2 if i in self.kv_q8_layers else 1
-                if self.lsq is None:
-                    h = tq._compiled_student_layer_split(
-                        h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
-                        cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                        self.rot_mats_t, self.rot_mats, self.weight_modes[i], kv_mode,
-                    )
-                else:
-                    def params(short):
-                        key = f"L{i}_{short}"
-                        return (self.lsq.scales[key], self.lsq.zeros[key]) if key in self.lsq.scales else (None, None)
-                    h = _compiled_student_layer_w4_lsq(
-                        h,
-                        a.wqkv.weight, *params("wqkv"),
-                        a.wo.weight, *params("wo"),
-                        a.sinks,
-                        f.w13.weight, *params("w13"),
-                        f.w2.weight, *params("w2"),
-                        cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
-                        self.rot_mats_t, self.rot_mats, kv_mode,
-                    )
-            if i in capture_layers:
-                feats[i] = h
-
-        h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
-        return h_out, feats
+        return forward_sparse_hidden_and_feats(
+            self, tokens, cos_all, sin_all, valid_patches, prompt_len,
+            prefill_mask, decode_mask, full_mask, capture_layers,
+        )
 
     def head_logits(self, hidden: torch.Tensor) -> torch.Tensor:
         if getattr(self, "fp32_student_head", False):
@@ -306,168 +270,74 @@ class QATFalconV2(nn.Module):
         return F.linear(hidden, self.model.output.weight.to(hidden.dtype))
 
 
-# ---------------------------------------------------------------------------
-# Mild photoreal/camera augmentation (keeps text crisp while teaching shadows/JPEG/tilt)
-# ---------------------------------------------------------------------------
+def forward_sparse_hidden_and_feats(
+    wrapper: QATFalconV2,
+    tokens: torch.Tensor,
+    cos_all: torch.Tensor,
+    sin_all: torch.Tensor,
+    valid_patches: torch.Tensor,
+    prompt_len: int,
+    prefill_mask,
+    decode_mask,
+    full_mask,
+    capture_layers: tuple[int, ...],
+    *,
+    ckpt_seq_threshold: int = 0,
+) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+    """Same compiled layers as QATFalconV2, taking pre-filtered `valid_patches` (N_kept, 768) directly."""
+    m = wrapper.model
+    c = m.config
+    h = m.tok_embeddings(tokens).to(torch.bfloat16)
+    valid_feats = F.linear(valid_patches.to(torch.bfloat16), m.img_projector.weight.to(torch.bfloat16))
+    img_mask_h = E.repeat(tokens == c.img_id, "b s -> b s d", d=h.size(-1))
+    h = torch.masked_scatter(h, img_mask_h, valid_feats)
 
-def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
-    if prob <= 0.0 or random.random() >= prob:
-        return img
-    # 1. Slight brightness/contrast shift (camera lighting)
-    if random.random() < 0.7:
-        img = ImageEnhance.Brightness(img).enhance(random.uniform(0.75, 1.15))
-    if random.random() < 0.5:
-        img = ImageEnhance.Contrast(img).enhance(random.uniform(0.85, 1.20))
-    # 2. Slight rotation (+/- 1.5 degrees) on white/warm background
-    if random.random() < 0.4:
-        angle = random.uniform(-1.5, 1.5)
-        img = img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=(245, 243, 238))
-    # 3. JPEG compression artifact (phone photo / web scan)
-    if random.random() < 0.6:
-        buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=random.randint(60, 88))
-        buf.seek(0)
-        img = Image.open(buf).convert("RGB")
-    return img
-
-
-class AugmentedPageDataset(Dataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        max_dimension: int = 1536,
-        student_dims: tuple[int, ...] = (1536,),
-        student_dim_probs: tuple[float, ...] = (1.0,),
-        aug_prob: float = 0.0,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.max_dimension = max_dimension
-        self.student_dims = student_dims
-        self.student_dim_probs = student_dim_probs
-        self.aug_prob = aug_prob
-
-    def __len__(self):
-        return len(self.records)
-
-    def _pack_view(self, image: Image.Image, dim: int, y: list[int], extra_ids: list[int], *, prepared=False):
-        batch = self.mod.process_batch(
-            self.tokenizer,
-            self.config,
-            [(image, tq.PROMPT)],
-            max_length=self.config.max_seq_len,
-            min_dimension=1 if prepared else 64,
-            max_dimension=dim,
-        )
-        prompt_tokens = batch["tokens"]
-        prompt_len = prompt_tokens.shape[1]
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-        tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-        pos_t = batch["pos_t"]
-        pos_hw = batch["pos_hw"]
-        last_t = int(pos_t[0, -1])
-        pos_t_all = torch.cat(
-            [pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1
-        )
-        pos_hw_all = torch.cat(
-            [pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1
-        )
-        return {
-            "tokens": tokens_all,
-            "pos_t": pos_t_all,
-            "pos_hw": pos_hw_all,
-            "pixel_values": batch["pixel_values"],
-            "pixel_mask": batch["pixel_mask"],
-            "prompt_len": prompt_len,
-        }
-
-    def __getitem__(self, idx: int):
-        r = self.records[idx]
-        try:
-            with Image.open(r["path"]) as source:
-                image = source.copy() if "crop_view" in r else source.convert("RGB")
-            if self.aug_prob > 0.0:
-                image = maybe_augment_camera(image, self.aug_prob)
-            # Teacher ALWAYS sees full `self.max_dimension` (1536px)!
-            t_batch = self.mod.process_batch(
-                self.tokenizer,
-                self.config,
-                [(student_image(self.mod, image, self.max_dimension, False) if "crop_view" in r else image, tq.PROMPT)],
-                max_length=self.config.max_seq_len,
-                min_dimension=1 if "crop_view" in r else 64,
-                max_dimension=self.max_dimension,
+    use_ckpt = (
+        not wrapper.is_teacher
+        and torch.is_grad_enabled()
+        and ckpt_seq_threshold > 0
+        and tokens.shape[1] >= ckpt_seq_threshold
+    )
+    feats: dict[int, torch.Tensor] = {}
+    for i in range(c.n_layers):
+        layer = m.layers[str(i)]
+        a, f = layer.attention, layer.feed_forward
+        if wrapper.is_teacher:
+            h = tq._compiled_teacher_layer(
+                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight, cos_all, sin_all, full_mask
             )
-        except Exception as exc:
-            if "crop_view" in r:
-                raise ValueError(f"could not prepare teacher view for {r['id']} at {r['path']}") from exc
-            return None
-        t_prompt_tokens = t_batch["tokens"]
-        t_prompt_len = t_prompt_tokens.shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - t_prompt_len)
-        if max_gen < 8:
-            return None
-        y = r["token_ids"][:max_gen]
-        extra_ids = list(y[:-1])
-        min_decode = 256
-        if len(extra_ids) < min_decode:
-            extra_ids.extend([0] * (min_decode - len(extra_ids)))
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=t_prompt_tokens.dtype)
-        t_tokens_all = torch.cat([t_prompt_tokens, extra], dim=1)
-        t_pos_t = t_batch["pos_t"]
-        t_pos_hw = t_batch["pos_hw"]
-        last_t = int(t_pos_t[0, -1])
-        t_pos_t_all = torch.cat(
-            [t_pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=t_pos_t.dtype)[None]], dim=1
-        )
-        t_pos_hw_all = torch.cat(
-            [t_pos_hw, torch.full((1, extra_len, t_pos_hw.shape[2]), float("nan"), dtype=t_pos_hw.dtype)], dim=1
-        )
-        targets = torch.tensor(y, dtype=torch.long)
-
-        # Sample student resolution (cross-resolution distillation when s_dim < max_dimension)
-        if len(self.student_dims) == 1:
-            s_dim = self.student_dims[0]
+        elif wrapper.lsq is None:
+            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
+            w_mode = wrapper.weight_modes[i]
+            args = (
+                h, a.wqkv.weight, a.wo.weight, a.sinks, f.w13.weight, f.w2.weight,
+                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
+                wrapper.rot_mats_t, wrapper.rot_mats, w_mode, kv_mode,
+            )
+            if use_ckpt:
+                h = checkpoint(tq._compiled_student_layer_split, *args, use_reentrant=False)
+            else:
+                h = tq._compiled_student_layer_split(*args)
         else:
-            s_dim = random.choices(self.student_dims, weights=self.student_dim_probs, k=1)[0]
+            kv_mode = 2 if i in wrapper.kv_q8_layers else 1
+            def params(short):
+                key = f"L{i}_{short}"
+                return (wrapper.lsq.scales[key], wrapper.lsq.zeros[key]) if key in wrapper.lsq.scales else (None, None)
+            h = _compiled_student_layer_w4_lsq(
+                h,
+                a.wqkv.weight, *params("wqkv"),
+                a.wo.weight, *params("wo"),
+                a.sinks,
+                f.w13.weight, *params("w13"),
+                f.w2.weight, *params("w2"),
+                cos_all, sin_all, prompt_len, prefill_mask, decode_mask,
+                wrapper.rot_mats_t, wrapper.rot_mats, kv_mode,
+            )
+        if i in capture_layers:
+            feats[i] = h
 
-        same_view = not r.get("crop_view") and (s_dim >= self.max_dimension or
-                                                (min(image.size) >= 64 and max(image.size) <= s_dim))
-        if same_view:
-            s_view = None
-        else:
-            try:
-                if "crop_view" in r:
-                    image = student_image(self.mod, image, s_dim, r["crop_view"])
-                s_view = self._pack_view(image, s_dim, y, extra_ids, prepared="crop_view" in r)
-            except Exception as exc:
-                if "crop_view" in r:
-                    raise ValueError(f"could not prepare student view for {r['id']} at {r['path']}") from exc
-                return None
-
-        return {
-            "id": r["id"],
-            "tokens": t_tokens_all,
-            "pos_t": t_pos_t_all,
-            "pos_hw": t_pos_hw_all,
-            "pixel_values": t_batch["pixel_values"],
-            "pixel_mask": t_batch["pixel_mask"],
-            "prompt_len": t_prompt_len,
-            "targets": targets,
-            "s_dim": s_dim,
-            "same_view": same_view,
-            "s_view": s_view,
-        }
+    h_out = F.rms_norm(h, (h.size(-1),), m.norm.weight.to(h.dtype), eps=c.norm_eps)
+    return h_out, feats
 
 
 # ---------------------------------------------------------------------------
@@ -872,17 +742,9 @@ def main():
 
     # Frozen BF16 teacher
     # Recorded in every exported overlay (see `tq.overlay_provenance`).
-    source_sha256 = tq.file_sha256(args.model_dir / "model.safetensors")
+    source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
-    t_model = mod.FalconOCRForCausalLM(config)
-    t_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in t_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    t_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    t_model._weights_fused = False
-    t_model._ensure_device_buffers()
-    t_model.eval()
+    t_model = tq.load_frozen_bf16_teacher_model(mod, config, source, device)
     teacher = QATFalconV2(t_model, mod, set(), set(), rot_mats, lsq=None, is_teacher=True).eval()
 
     # Trainable FP32 master-weight student + LSQ+ bank
@@ -930,14 +792,7 @@ def main():
         param_groups.append({"params": lsq_params, "lr": args.lr * args.lsq_lr_mult})
     all_trainable = body_params + proj_params + lsq_params
     optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95), weight_decay=0.0, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = tq.cosine_scheduler(optimizer, args, floor=0.03)
 
     t0 = time.time()
     records = tq.load_stage3_records(pathlib.Path("."), pathlib.Path("."), args.index)
@@ -972,7 +827,7 @@ def main():
         for crop in ((False, True) if args.paired_views and d in student_dims else (False,)):
             val_rows = [dict(r, crop_view=crop) for r in val_records] if args.paired_views else val_records
             key = f"{d}-crop" if crop else d
-            vds = AugmentedPageDataset(val_rows, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
+            vds = tq.PageDataset(val_rows, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
                                        max_dimension=args.max_dimension, student_dims=(d,), student_dim_probs=(1.0,))
             val_items_by_dim[key] = [x for i in range(len(vds)) if (x := vds[i]) is not None]
             if args.paired_views and len(val_items_by_dim[key]) != len(val_rows):
@@ -1019,7 +874,7 @@ def main():
         if args.paired_views:
             best_kl = float("inf")  # retain step zero separately from the trained exports
     sample_weights = None if args.paired_views else build_sampling_weights(train_records, english_focus=args.english_focus)
-    train_ds = AugmentedPageDataset(
+    train_ds = tq.PageDataset(
         train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens,
         max_dimension=args.max_dimension,
         student_dims=student_dims,

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-11-30.
+Status: current as of 2026-12-09.
 
 ## Model contract
 
@@ -43,11 +43,11 @@ extraction ends at `OCR_PLAIN`.
 
 ```text
 image file -> decode, resize, patches, tokens and positions   (preprocess/)
-  (--max-dimension auto: the router picks the first resize's cap
-   from the page at 1536 before the resize                   (router/))
-  (--crop-margins: the first resize is cut to its content box
-   before the second resize                              (preprocess/crop.rs))
-  (--prune-patches: uniform blank 16x16 patches are dropped
+  (--max-dimension auto|adaptive: the router picks the first resize's cap
+   from the page at 1536, or after adaptive crop, before resize   (router/))
+  (--crop-margins: the first resize is cut to its content box, peeling
+   narrow dark scanner bezels under --adaptive before resize (preprocess/crop.rs))
+  (--prune-patches: uniform blank or flat-scan 16x16 patches are dropped
    after the second resize, keeping 2D coordinates            (preprocess/))
   -> image projection and full bidirectional prefill
      with the mode's weights and kernels                        (model/)
@@ -90,6 +90,23 @@ input and output, so exact and near-exact comparisons use a fixed
 resolution. [The router study](../research/resolution-router/README.md)
 reports Python parity, timing and quality results.
 
+`--max-dimension adaptive` and `run --adaptive` (`AdaptivePipeline`,
+`recognize_files_adaptive`) extend routing to four tiers (`{768, 1024, 1280,
+1536}`) with 30 layout statistics (`LAYOUT_FEATURES`, adding column-gutter
+valleys, horizontal/vertical rule ratios and row cell gaps). In `--mode w4`,
+an embedded cost-sensitive regret GBDT (`src/router/trees_w4.json`) pairs the
+chosen tier with per-page blank-patch pruning (`safe`, `scan-safe` or
+`aggressive`, keeping sparse slides unpruned and preserving contiguous grids in
+stock modes unless `--prune-patches` is set).
+
+Before allowing a 128-token loop stop or a low-confidence stop, the runner
+checks that a dense reread would change the input and that the aligned
+prompt leaves room for the explicit output cap or a fitted default budget.
+It still measures confidence when repetition stopping is disabled.
+Unclosed tables and low optical coverage can also trigger a dense reread.
+A dense multi-column page keeps the ordinary repetition window even when
+it qualifies for gutter tiling (`preprocess/gutter.rs`).
+
 ### Multi-page execution
 
 `Runner::recognize_files_streaming` delivers each page's result or error to
@@ -117,14 +134,23 @@ boundary into `Runner::prefill` and `Runner::decode_prefilled`. A prefetch
 thread reads and prepares pages; a second pool prefills the next page while
 the current page decodes.
 
-The prefill pool takes the threads the decode team leaves. On three or more
+The prefill pool takes the threads the decode team leaves. Under continuous
+batching (`batch_size > 1`), `tune::pipeline_decode_cap` caps active-overlap
+decode at `physical_cores` on SMT hosts (preventing sibling-thread spin-barrier
+convoy stalls) or reserves `(threads / (B + 1)).clamp(2, (threads / 3).max(2))`
+cores for prefill on non-SMT hosts, then dynamically reclaims the unconstrained
+decode team once the last page's prefill finishes. On single-page pipelines
+with three or more
 threads, an automatic decode team takes at most half; below three, the pool
 would have fewer than two threads, so prefill runs between decodes. When
 every candidate is larger than half, the tuner measures a half-size team,
 reported as `decode auto {6,8; 4 with --pipeline}`. Explicit
 `--prefill-threads` sizes the pool and leaves the team unlimited, so that
-reserve team goes unused. Prefill outputs are independent of the pool's
+reserve size goes unused. Prefill outputs are independent of the pool's
 thread count, so the pipeline keeps the sequential run's tokens.
+
+The `doctor` and per-page plans report the effective `batch_size`. Automatic
+sizing uses the resolved model and, for a run, the number of pages to read.
 
 ## Long runs
 
@@ -190,8 +216,9 @@ the prefill attention (BF16 or the FP32 tiles, each with the online or the
 static softmax; NEON; scalar), BF16 or INT16 projections (the AVX2 and
 AVX-512 forms of the FP32 tiles, and of the INT16 panels, count as one), a
 pinned `--tune decode-exp`, the `--tune kv-layers` set, the effective
-`--tune split-chunks` or the build's image decoder; a record without
-`options` counts as one that ran with different settings. Automatic
+`--tune split-chunks`, `--tune routed-margin-floor`, `--tune strict-digits` or
+the build's image decoder; a record without `options` counts as one that ran
+with different settings. Automatic
 chunking matches an explicit mode default, and compact caches ignore the
 split-cache knob. A near-exact record naming online attention
 (`avx512-wide` or `avx2`) therefore warns when resumed with the static
@@ -222,15 +249,51 @@ run without `--escalate` warns when the output contains escalated records:
 completed pages stay skipped, while later looping pages keep their fast
 result unless escalation is enabled.
 
-**Escalation.** `--escalate` (`runner/escalate.rs`) loads the near-exact
-model when a fast-mode page first ends on the repetition stop and keeps it
-beside the fast one. It selects the near-exact packed file next to
-`--model-file`, otherwise the packed file or FP32 checkpoint in the model
-directory, as `--mode near-exact` would. Pages are reread one at a time;
-other batch rows wait with their caches. A routed page uses the size its
-fast run ended at. The rerun keeps the run's backend and tuning and plans
-a 16-bit body's kernels: FP32 projection panels and the FP32 tiles with
-the static softmax, unless `--tune prefill-softmax-fp32=online` asks for
+For W4, resume also compares the packed tensor digest. Two files produced
+from the same checkpoint and overlay can have different packed tensors.
+Escalated records include the primary confidence floor and strict-digit
+threshold. Resume compares Fast availability for W4 rereads and checks a
+W4-to-NearExact record against that rung's KV layer mask.
+
+**Held pages.** Records are written in input order, and a page queued for
+escalation has no final record until the escalation pass, which runs after
+the last page. Every page that finishes behind it waits in memory until
+then. The runner appends these results to `FILE.held` beside a regular
+`--output FILE` as they finish. During continuous batching, results can
+finish out of order, so the runner saves them before the ordered callback.
+The recovery file starts with a header identifying its sibling output and
+stores pages in the record format above. A run that writes to stdout or a
+pipe keeps no held file.
+
+`--resume` takes over the held first attempts of the pages that still lack a
+record: a page that was queued is queued again, and the others are written
+in their place, without being read again. Only a held record that this run
+could have produced is used, by the comparison above; any other is counted
+in a warning and its page runs again, as does a page that failed under
+`--keep-going` while it was held back. A run interrupted during the
+escalation pass repeats that pass on resume. The held file is removed when a
+run ends with every held page's record in the output, and kept when the run
+stops before that or cannot write the output. If the held file itself cannot
+be read or written, the run warns once and goes on without it.
+
+**Escalation.** `--escalate` (`runner/escalate.rs`, `deferred_escalate.rs`)
+rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
+low optical coverage or low digit margins (`strict-digits`) can trigger a
+`fast` reread. A loop, low confidence, an unclosed table or substantial
+coverage loss on that reread can trigger `near-exact`. Reaching the token
+cap alone does not trigger another rung. Escalation runs after the primary
+pass drops its runner and loads one model at a time. Each reread uses the
+primary pass's pipeline setting and fixed batch size. With
+`--batch-size auto`, each rung chooses a batch size for its model and page
+count.
+Escalation reruns keep outer `crop_margins` (when not already uncropped by a
+safety-net fallback) with `prune_patches: None` so stock `fast` and
+`near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the
+run's backend and tuning and selects the stock draft head. It clears the W4
+overlay's Q8 layer mask, and a NearExact reread honors explicit
+`--tune kv-layers`. The rerun plans the target mode's kernels: INT16/BF16 or FP32
+panels for `fast`, and FP32 projection panels plus FP32 tiles with the static
+softmax for `near-exact`, unless `--tune prefill-softmax-fp32=online` asks for
 the online one.
 
 The near-exact result replaces the record, keeping the fast attempt in
@@ -250,17 +313,17 @@ explain the repetition-only policy and its measured effect.
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
 | `cli.rs` | `RunnerArgs` shared by both binaries and `print_doctor` |
 | `main.rs`, `bin/falcon-ocr-eval/` | The CLI; the research binary (profiles, bench, agree, trace, Gram capture) with its telemetry |
-| `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: the opt-in margin crop); the pinned tokenizer and stop ids |
-| `router/` | [Resolution routing](#resolution-routing): image statistics, embedded trees, resolution choice and safety net |
-| `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
-| `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit group-64 and asymmetric 4-bit group-32 codes, FP32 or BF16 scales, optional FP32 exception columns, panel prefill; `linear/dot.rs` its bitwise ISA-matched single- and multi-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the rotated Q8R and Q4R ones; `kv/codec.rs` its `BlockCodec` codes and scales, `kv/seal.rs` its vector/portable sealing and tail append, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |
-| `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `panel::Isa` `OnceLock` dispatch across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
-| `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_u4x32` and `dot_u4g32_rows`) |
-| `runner/` | `Runner` (prefill, decode), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching with joint speculative tree verification: the scheduler, the page feed, the rows), `pipeline.rs` (the page pipeline), `escalate.rs` (fast-mode loops reread in near-exact mode), `generate.rs` (`Generation`: the one stop ladder; results), `speculate.rs` (draft verification) |
-| `book/` | Long runs of `falcon-ocr run`: the input list, the input check before the model loads, the per-page JSON record, the output file `--resume` continues (`resume.rs`), the summary |
-| `team.rs`, `tune.rs`, `cpu.rs` | The decode spin team; the automatic team-size tuner and its report; host topology, performance cores, the bandwidth probe, and `return_large_frees_to_os`, which both binaries call first in `main` so that glibc returns large frees to the OS ([measurements](PERFORMANCE.md#peak-memory)) |
-| `head_screen.rs`, `draft.rs`, `repetition.rs` | The exact INT8 vocabulary screen; n-gram drafts, the adaptive draft policy and document history; the repetition stop |
-| `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`, `draft_head/attend.rs`, `draft_head/tree.rs`): 3- or N-layer feature fusion (`v1`/`v2`), INT8 group-64 projections for unpacked FP32 heads and `W4G32-Asym` for prepacked W4 heads, its own FP32 or INT8 key/value cache of verified positions, EAGLE-2 best-first speculative trees (`draft_trees_global_batch` with cross-page budget rollover in batches), an optional low-rank vocabulary head |
+| `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
+| `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
+| `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
+| `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit group-64 and asymmetric 4-bit group-32 codes, FP32 or BF16 scales, optional FP32 exception columns, `OnceLock`-cached INT16 prefill panels; `linear/dot.rs` its bitwise ISA-matched `1..=12`-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the rotated Q8R and Q4R ones; `kv/codec.rs` its `BlockCodec` codes and scales, `kv/seal.rs` its vector/portable sealing and tail append, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |
+| `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `VectorIsa` dispatch shared with vocabulary screening across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
+| `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_i4_32`, `load_u4x32` and `dot_u4g32_rows`) |
+| `runner/` | `Runner` (prefill, decode, `recognize_files_adaptive`), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching up to `MAX_ROWS = 12` with joint speculative tree verification: the scheduler, the page feed, the rows), `pipeline.rs` (`AdaptivePipeline` and the page pipeline), `escalate.rs` (single-rung `fast -> near-exact` and two-rung `w4 -> fast -> near-exact` escalation), `generate.rs` (`Generation`: the one stop ladder and `margin64` / digit-margin probes; results), `speculate.rs` (draft verification) |
+| `book/` | Long runs of `falcon-ocr run`: the input list, the input check before the model loads, the per-page JSON record, the output file `--resume` continues (`resume.rs`), the pages an escalating run holds back beside it (`held.rs`), the summary |
+| `team.rs`, `tune.rs`, `cpu.rs` | The decode spin team; the automatic team-size tuner (`pipeline_decode_cap`) and its report; host topology, performance cores, the bandwidth probe, and `return_large_frees_to_os`, which both binaries call first in `main` so that glibc returns large frees to the OS ([measurements](PERFORMANCE.md#peak-memory)) |
+| `head_screen.rs`, `draft.rs`, `repetition.rs` | The exact INT8 vocabulary screen (`1..=12` rows, FP32 or zero-copy BF16 full rows); n-gram drafts, the adaptive draft policy and document history; the repetition stop |
+| `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`, `draft_head/attend.rs`, `draft_head/tree.rs`): 3- or N-layer feature fusion (`v1`/`v2`), INT8 group-64 projections for unpacked FP32 heads and `W4G32-Asym` for prepacked W4 heads, its own FP32 or INT8 key/value cache of verified positions (optional `draft_window` sliding window with `draft_sink_tokens` pinned sinks), EAGLE-2 best-first speculative trees (`draft_trees_global_batch` with cross-page budget rollover up to `MAX_ROWS = 12`), an optional low-rank vocabulary head |
 | `trace.rs`, `packed_kernels.rs`, `buf.rs` | Tensor traces and callbacks; the opt-in phase-packed batch-decode weights; mapped or owned buffers |
 
 ## Kernels: one source per operation, instantiated per ISA
@@ -418,7 +481,9 @@ Decode is memory-bound: it streams the body weights, the head and the KV
 cache once per token. A spin team (`team.rs`) runs the roughly 110 short
 parallel loops of a step without Rayon's wake-up latency; `tune.rs` times a
 few team sizes on the first steps and keeps the smallest within 2% of the
-fastest (tokens never depend on it).
+fastest (tokens never depend on it). Automatic sizes share one pool, with
+enough workers for the largest candidate and only the selected workers
+participating in each parallel loop.
 
 The screened head selects the argmax through an INT8 copy with a proven
 error bound and recomputes only the rows that can win.

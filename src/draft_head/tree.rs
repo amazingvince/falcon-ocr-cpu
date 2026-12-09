@@ -5,11 +5,15 @@ use anyhow::{Result, ensure};
 use crate::kernels::Simd;
 
 use super::{
-    BatchDraftScratch, DIM, DraftHead, DraftOptions, DraftState, DraftTree, HEAD_DIM, HEADS, KV_HEADS, KV_WIDTH,
-    MAX_TREE, QKV, TREE_TOP_K,
+    BatchDraftScratch, DIM, DraftHead, DraftOptions, DraftState, DraftTree, EmbedRow, HEAD_DIM, HEADS, KV_HEADS,
+    KV_WIDTH, MAX_TREE, QKV, TREE_TOP_K,
     attend::{attend, top_k_probabilities},
     rms,
 };
+
+/// Minimum path probability required to expand global draft nodes beyond the
+/// first 8-row SIMD/KV chunk into batch rows 9..=12.
+const EXTRA_CHUNK_CONFIDENCE: f32 = 0.72;
 
 #[inline]
 fn floor_thresholds(options: DraftOptions) -> (f32, f32) {
@@ -102,7 +106,7 @@ impl DraftHead {
     /// verified positions plus `u`'s ancestor chain, runs the block + head, and
     /// records `u`'s hidden state into `tree_hidden[u * DIM..]`.
     #[allow(clippy::too_many_arguments)]
-    fn expand_single_node<'e>(
+    fn expand_single_node(
         &self,
         st: &mut DraftState,
         tree: &DraftTree,
@@ -111,7 +115,7 @@ impl DraftHead {
         tree_values: &mut [f32],
         u: usize,
         base: usize,
-        embed: &impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         simd: Simd,
     ) -> Result<()> {
         let k_off = HEADS * HEAD_DIM;
@@ -119,7 +123,7 @@ impl DraftHead {
         let depth = tree.depth[u] as usize;
         let token = tree.tokens[u];
         let parent_h = &tree_hidden[parent * DIM..(parent + 1) * DIM];
-        self.qkv(st, 1, parent_h, |_| embed(token), base + depth, simd)?;
+        self.qkv(st, 1, parent_h, |_| token, embed, base + depth, simd)?;
         let kv_at = u * KV_WIDTH..(u + 1) * KV_WIDTH;
         tree_keys[kv_at.clone()].copy_from_slice(&st.buf.qkv[k_off..k_off + KV_WIDTH]);
         tree_values[kv_at].copy_from_slice(&st.buf.qkv[k_off + KV_WIDTH..k_off + 2 * KV_WIDTH]);
@@ -142,12 +146,12 @@ impl DraftHead {
 
     /// EAGLE-2 best-first draft tree of up to `max_nodes` drafted tokens and
     /// depth at most `max_depth` after the newest verified position.
-    pub(crate) fn draft_tree<'e>(
+    pub(crate) fn draft_tree(
         &self,
         st: &mut DraftState,
         max_nodes: usize,
         max_depth: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut DraftTree,
         simd: Simd,
     ) -> Result<()> {
@@ -166,12 +170,12 @@ impl DraftHead {
         Ok(())
     }
 
-    fn draft_tree_inner<'e>(
+    fn draft_tree_inner(
         &self,
         st: &mut DraftState,
         max_nodes: usize,
         max_depth: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut DraftTree,
         simd: Simd,
     ) -> Result<()> {
@@ -244,7 +248,7 @@ impl DraftHead {
                 &mut tree_values,
                 u,
                 base,
-                &embed,
+                embed,
                 simd,
             ) {
                 step_res = Err(e);
@@ -276,27 +280,29 @@ impl DraftHead {
     }
 
     /// Global cross-page best-first EAGLE-2 tree expansion across `states`
-    /// (`1..=MAX_TREE` pages), allocating up to `global_budget` total draft
-    /// nodes across all pages from a prior [`DraftHead::draft_roots_batch`] call.
+    /// (`1..=crate::head_screen::MAX_ROWS` pages), allocating up to `global_budget`
+    /// total draft nodes across all pages from a prior [`DraftHead::draft_roots_batch`] call.
+    /// `occupied_rows` includes all base rows and any n-gram drafts.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn draft_trees_global_batch<'a, E>(
+    pub(crate) fn draft_trees_global_batch<E>(
         &self,
         states: &mut [DraftState],
         work: &mut BatchDraftScratch,
         max_nodes: &[usize],
         max_depth: &[usize],
+        occupied_rows: usize,
         global_budget: usize,
-        embed: E,
+        embed: &E,
         trees: &mut [DraftTree],
         simd: Simd,
     ) -> Result<()>
     where
-        E: Fn(u32) -> &'a [f32],
+        E: EmbedRow,
     {
         let pages = states.len();
         ensure!(
             pages > 0
-                && pages <= MAX_TREE
+                && pages <= crate::head_screen::MAX_ROWS
                 && trees.len() == pages
                 && max_nodes.len() == pages
                 && max_depth.len() == pages,
@@ -309,24 +315,24 @@ impl DraftHead {
             return Ok(());
         }
 
-        let mut attempted = [false; MAX_TREE];
-        let mut budget_starved = [false; MAX_TREE];
-        let mut bases = [0_usize; MAX_TREE];
-        let mut node_floors = [1.0_f32; MAX_TREE];
-        let mut expand_floors = [1.0_f32; MAX_TREE];
-        let mut confidences = [1.0_f32; MAX_TREE];
-        let mut page_max_len = [1_usize; MAX_TREE];
-        let mut page_max_depth = [0_usize; MAX_TREE];
-        let mut expected_accepted = [0.0_f32; MAX_TREE];
-        let mut tree_hidden: [Vec<f32>; MAX_TREE] = Default::default();
-        let mut tree_keys: [Vec<f32>; MAX_TREE] = Default::default();
-        let mut tree_values: [Vec<f32>; MAX_TREE] = Default::default();
+        let mut attempted = [false; crate::head_screen::MAX_ROWS];
+        let mut budget_starved = [false; crate::head_screen::MAX_ROWS];
+        let mut bases = [0_usize; crate::head_screen::MAX_ROWS];
+        let mut node_floors = [1.0_f32; crate::head_screen::MAX_ROWS];
+        let mut expand_floors = [1.0_f32; crate::head_screen::MAX_ROWS];
+        let mut confidences = [1.0_f32; crate::head_screen::MAX_ROWS];
+        let mut page_max_len = [1_usize; crate::head_screen::MAX_ROWS];
+        let mut page_max_depth = [0_usize; crate::head_screen::MAX_ROWS];
+        let mut expected_accepted = [0.0_f32; crate::head_screen::MAX_ROWS];
+        let mut tree_hidden: [Vec<f32>; crate::head_screen::MAX_ROWS] = Default::default();
+        let mut tree_keys: [Vec<f32>; crate::head_screen::MAX_ROWS] = Default::default();
+        let mut tree_values: [Vec<f32>; crate::head_screen::MAX_ROWS] = Default::default();
 
-        let mut frontier = [(0.0_f32, 0_u8, 0_u8, 0_u32, 0_u8); MAX_TREE * MAX_TREE * TREE_TOP_K];
+        let mut frontier = [(0.0_f32, 0_u8, 0_u8, 0_u32, 0_u8); crate::head_screen::MAX_ROWS * MAX_TREE * TREE_TOP_K];
         let mut frontier_len = 0_usize;
-        let mut root_top1 = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+        let mut root_top1 = [(0.0_f32, 0_u8, 0_u32); crate::head_screen::MAX_ROWS];
         let mut root_top1_len = 0_usize;
-        let mut root_extra = [(0.0_f32, 0_u8, 0_u32); MAX_TREE * TREE_TOP_K];
+        let mut root_extra = [(0.0_f32, 0_u8, 0_u32); crate::head_screen::MAX_ROWS * TREE_TOP_K];
         let mut root_extra_len = 0_usize;
 
         for p in 0..pages {
@@ -379,19 +385,23 @@ impl DraftHead {
             }
         }
 
+        let admit = |drafted, prob, page: usize| {
+            occupied_rows + drafted < 8 || prob >= confidences[page].max(EXTRA_CHUNK_CONFIDENCE)
+        };
+
         // Phase A: place depth-1 top-1 roots across pages in descending probability order.
         let k_off = HEADS * HEAD_DIM;
         let mut total_drafted = 0_usize;
         let mut expand_res: Result<()> = Ok(());
         root_top1[..root_top1_len].sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut placed_roots = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+        let mut placed_roots = [(0.0_f32, 0_u8, 0_u32); crate::head_screen::MAX_ROWS];
         let mut placed_roots_len = 0_usize;
         for &(prob, p_u8, token) in &root_top1[..root_top1_len] {
             let p = p_u8 as usize;
             if trees[p].len >= page_max_len[p] || page_max_depth[p] < 1 {
                 continue;
             }
-            if total_drafted >= global_budget {
+            if total_drafted >= global_budget || !admit(total_drafted, prob, p) {
                 budget_starved[p] = true;
                 continue;
             }
@@ -411,7 +421,7 @@ impl DraftHead {
             }
         }
         if total_drafted < global_budget {
-            let mut exp = [(0.0_f32, 0_u8, 0_u32); MAX_TREE];
+            let mut exp = [(0.0_f32, 0_u8, 0_u32); crate::head_screen::MAX_ROWS];
             let mut exp_len = 0_usize;
             for &(prob, p_u8, token) in &placed_roots[..placed_roots_len] {
                 let p = p_u8 as usize;
@@ -430,7 +440,7 @@ impl DraftHead {
                     &mut tree_hidden,
                     &mut tree_keys,
                     &mut tree_values,
-                    &embed,
+                    embed,
                     simd,
                     k_off,
                     &mut frontier,
@@ -450,6 +460,10 @@ impl DraftHead {
             let (path_prob, p_u8, parent, token, depth) = pop_best_frontier(&mut frontier, &mut frontier_len);
             let p = p_u8 as usize;
             if trees[p].len >= page_max_len[p] || (depth as usize) > page_max_depth[p] {
+                continue;
+            }
+            if !admit(total_drafted, path_prob, p) {
+                budget_starved[p] = true;
                 continue;
             }
             let u = append_tree_node(&mut trees[p], parent, token, depth);
@@ -474,7 +488,7 @@ impl DraftHead {
                 &mut tree_values[p],
                 u,
                 bases[p],
-                &embed,
+                embed,
                 simd,
             ) {
                 expand_res = Err(e);
@@ -522,16 +536,16 @@ impl DraftHead {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn batch_expand_depth1_roots<'a, E>(
+    fn batch_expand_depth1_roots<E>(
         &self,
         states: &mut [DraftState],
         work: &mut BatchDraftScratch,
         exp_slice: &[(f32, u8, u32)],
-        bases: &[usize; MAX_TREE],
-        node_floors: &[f32; MAX_TREE],
-        tree_hidden: &mut [Vec<f32>; MAX_TREE],
-        tree_keys: &mut [Vec<f32>; MAX_TREE],
-        tree_values: &mut [Vec<f32>; MAX_TREE],
+        bases: &[usize; crate::head_screen::MAX_ROWS],
+        node_floors: &[f32; crate::head_screen::MAX_ROWS],
+        tree_hidden: &mut [Vec<f32>; crate::head_screen::MAX_ROWS],
+        tree_keys: &mut [Vec<f32>; crate::head_screen::MAX_ROWS],
+        tree_values: &mut [Vec<f32>; crate::head_screen::MAX_ROWS],
         embed: &E,
         simd: Simd,
         k_off: usize,
@@ -539,15 +553,16 @@ impl DraftHead {
         frontier_len: &mut usize,
     ) -> Result<()>
     where
-        E: Fn(u32) -> &'a [f32],
+        E: EmbedRow,
     {
         let exp_len = exp_slice.len();
         let b = &mut work.buf;
         b.a.resize(exp_len * 2 * DIM, 0.0);
+        let mut emb_buf = [0.0_f32; DIM];
         for (r, &(_, p_u8, token)) in exp_slice.iter().enumerate() {
             let p = p_u8 as usize;
             let a_row = &mut b.a[r * 2 * DIM..(r + 1) * 2 * DIM];
-            rms(embed(token), &mut a_row[..DIM]);
+            rms(embed.embed_row(token, &mut emb_buf), &mut a_row[..DIM]);
             rms(&tree_hidden[p][..DIM], &mut a_row[DIM..]);
         }
         b.qkv.resize(exp_len * QKV, 0.0);

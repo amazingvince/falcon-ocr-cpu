@@ -239,7 +239,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
         let mut got = vec![f32::NAN; m * n];
         gemm::<NR>(isa, &a, m, k, &panels, n, Some(&row_scale), Epilogue::Store(&mut got));
         let mut fp32 = vec![f32::NAN; m * n];
-        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+        if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             panel_gemm::pack_panels(
                 n,
@@ -285,7 +285,7 @@ fn error_against_exact_and_fp32_panels_is_within_the_quantization_bound() {
                 let v = got[r * n + c] as f64;
                 assert!((v - exact).abs() <= bound, "({r},{c}) {v} vs {exact}, bound {bound}");
                 worst = worst.max((v - exact).abs() / bound);
-                if panel_gemm::available(Simd::Auto) {
+                if crate::kernels::VectorIsa::for_simd(Simd::Auto).is_some() {
                     let f = fp32[r * n + c] as f64;
                     let fp32_bound = k as f64 * f32::EPSILON as f64 * mag;
                     assert!((v - f).abs() <= bound + fp32_bound, "({r},{c}) {v} vs FP32 panels {f}");
@@ -532,6 +532,48 @@ fn pack_u4g32_rejects_nonfinite_bf16_scale_or_zero() {
     pack_u4g32::<32>(n, k, &packed, &sz, &mut panels);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn pack_u4g32_avx2_matches_scalar_panel_bitwise() {
+    if !crate::kernels::kernel_isa().avx2 {
+        return;
+    }
+    let (n, k) = (64usize, 256usize);
+    let groups32 = k / 32;
+    let groups64 = k / GROUP;
+    let packed: Vec<u8> = (0..n * (k / 2)).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+    let sz: Vec<u32> = (0..n * groups32)
+        .map(|g| {
+            let s = (((g * 31 % 97) as f32 + 1.0) / 512.0).to_bits() >> 16;
+            let z = ((((g * 19 % 83) as f32 - 41.0) / 128.0).to_bits()) & 0xFFFF_0000;
+            s | z
+        })
+        .collect();
+
+    let mut fast = Panels::default();
+    pack_u4g32::<NR>(n, k, &packed, &sz, &mut fast);
+
+    let mut scalar_codes = vec![0_i16; n * k];
+    let mut scalar_scales = vec![0.0_f32; n * groups64];
+    for panel in 0..(n / NR) {
+        pack_u4g32_panel::<NR>(
+            panel,
+            groups32,
+            groups64,
+            k / 2,
+            &packed,
+            &sz,
+            &mut scalar_codes[panel * NR * k..(panel + 1) * NR * k],
+            &mut scalar_scales[panel * NR * groups64..(panel + 1) * NR * groups64],
+        );
+    }
+    assert_eq!(fast.codes, scalar_codes);
+    assert_eq!(
+        fast.scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        scalar_scales.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
 /// The quantizer's codes and step against an f64 rounding of `x / step`.
 #[test]
 fn quantizer_rounds_to_nearest_even_within_the_step() {
@@ -667,7 +709,7 @@ fn i16_prefill_throughput_probe() {
                 *d = codes[r * k + i] as f32 * scales[r * groups + i / GROUP];
             }
         };
-        if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+        if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
             let mut dense = Vec::new();
             let t = timed(reps, || panel_gemm::pack_panels(n, k, dequantize, &mut dense));
             println!("{name} f32 pack: {:.2} ms", t.0 * 1e3);
@@ -685,7 +727,7 @@ fn i16_prefill_throughput_probe() {
             });
             report("f32 panels", t);
         }
-        for isa in [Isa::Vnni, Isa::Avx2].into_iter().filter(|isa| isa.available()) {
+        for isa in isas().filter(|&isa| isa != Isa::Scalar) {
             let mut panels = Panels::default();
             let t = timed(reps, || pack::<32>(n, k, &codes, &scales, &mut panels));
             println!("{name} i16 pack: {:.2} ms", t.0 * 1e3);
@@ -714,7 +756,7 @@ fn i16_prefill_throughput_probe() {
             macs / s / (mhz * 1e6),
         );
     };
-    if let Some(fp32_isa) = panel_gemm::Isa::for_simd(Simd::Auto) {
+    if let Some(fp32_isa) = crate::kernels::VectorIsa::for_simd(Simd::Auto) {
         let mut dense = Vec::new();
         panel_gemm::pack_panels(
             n,
@@ -742,7 +784,7 @@ fn i16_prefill_throughput_probe() {
         });
         report("f32 panels", t);
     }
-    for isa in [Isa::Vnni, Isa::Avx2].into_iter().filter(|isa| isa.available()) {
+    for isa in isas().filter(|&isa| isa != Isa::Scalar) {
         let mut panels = Panels::default();
         pack::<32>(n, k, &codes, &scales, &mut panels);
         let t = timed(reps, || {

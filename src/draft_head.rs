@@ -36,12 +36,19 @@ mod tree;
 
 use attend::{Kv, attend_roots_batch};
 
+/// Hidden dimension shared by the target model and draft decoder block.
 const DIM: usize = 768;
+/// Number of query attention heads in the draft decoder block.
 const HEADS: usize = 16;
+/// Number of grouped key/value attention heads in the draft decoder block.
 const KV_HEADS: usize = 8;
+/// Per-head attention dimension.
 const HEAD_DIM: usize = 64;
+/// Intermediate width of the squared-ReLU GLU feed-forward layer.
 const FFN: usize = 2304;
+/// Total width of one key or value vector across all `KV_HEADS`.
 const KV_WIDTH: usize = KV_HEADS * HEAD_DIM;
+/// Combined output width of the fused QKV projection.
 const QKV: usize = (HEADS + 2 * KV_HEADS) * HEAD_DIM;
 /// Safetensors metadata format string for unpacked v1 (3-layer concat) draft heads.
 pub(crate) const FORMAT: &str = "falcon-ocr-draft-head-v1";
@@ -51,11 +58,26 @@ pub(crate) const FORMAT_V2: &str = "falcon-ocr-draft-head-v2";
 pub(crate) const PACKED_FORMAT: &str = "falcon-ocr-draft-head-w4g32-v1";
 /// Safetensors metadata format string for prepacked `W4G32-Asym` v2 draft heads.
 pub(crate) const PACKED_FORMAT_V2: &str = "falcon-ocr-draft-head-w4g32-v2";
+/// Symmetric INT8 quantization group size for unpacked FP32 draft heads.
 const GROUP: usize = 64;
-/// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens).
-pub(crate) const MAX_TREE: usize = crate::head_screen::MAX_ROWS;
+/// Maximum nodes in a speculative draft tree (root + up to 7 drafted tokens, bounded by `u8` masks).
+pub(crate) const MAX_TREE: usize = 8;
 /// Candidate tokens considered per expanded node when building a draft tree.
 const TREE_TOP_K: usize = 3;
+
+/// Source of `DIM`-wide FP32 token embeddings for [`DraftHead`], returning
+/// either a zero-copy slice or unpacking into `scratch` without heap allocation.
+pub(crate) trait EmbedRow {
+    /// Returns the embedding row for `token`, optionally using `scratch`.
+    fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; DIM]) -> &'a [f32];
+}
+
+impl<F: Fn(u32, &mut [f32; DIM])> EmbedRow for F {
+    fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; DIM]) -> &'a [f32] {
+        self(token, scratch);
+        scratch
+    }
+}
 
 /// A speculative draft tree rooted at node 0 (the newest verified token).
 /// Drafted tokens occupy `1..len` in topological order (`parent[r] < r`).
@@ -86,17 +108,30 @@ impl DraftTree {
 
 /// The loaded head (shared by every page of a runner).
 pub(crate) struct DraftHead {
+    /// Zero-based indices of the target model layers fused by `fc`.
     layers: Vec<usize>,
+    /// Linear fusion projection mapping `layers.len() * DIM` to `DIM`.
     fc: QuantLinear,
+    /// Fused query/key/value projection from `[rms(emb), rms(hidden)]`.
     qkv: QuantLinear,
+    /// Attention output projection from `HEADS * HEAD_DIM` to `DIM`.
     o: QuantLinear,
+    /// Interleaved gate/up feed-forward projection from `DIM` to `2 * FFN`.
     w13: QuantLinear,
+    /// Feed-forward down-projection from `FFN` to `DIM`.
     w2: QuantLinear,
+    /// Output projection over the draft sub-vocabulary.
     head: Head,
+    /// Final RMSNorm scale vector before the draft vocabulary projection.
     norm: Vec<f32>,
+    /// Mapping from draft vocabulary row index to target token ID.
     vocab: Vec<u32>,
     /// Rotary inverse frequencies for the 32 rotated pairs of a 64-wide head.
     inv_freq: [f32; HEAD_DIM / 2],
+    /// Default verified-KV sliding-window size from metadata (`0` = unlimited).
+    draft_window: usize,
+    /// Default number of initial verified positions pinned under sliding-window attention (`0` = disabled).
+    draft_sink_tokens: usize,
 }
 
 /// How a page's head drafts (`RunnerConfig::draft_confidence`, `Tuning`).
@@ -107,7 +142,9 @@ pub(crate) struct DraftOptions {
     /// After consecutive attempts that drafted nothing, skip the next 1, 2,
     /// 4, ... (at most this many) tokens; 0 tries at every token.
     pub(crate) backoff: usize,
-    /// Attend to at most this many newest verified positions (0: all).
+    /// Sliding cap on verified base keys (`[0..sinks)` plus the latest
+    /// `window - sinks` base positions; `0` attends to all verified bases).
+    /// In-flight speculative tree branches add up to `MAX_TREE - 1` ephemeral keys.
     pub(crate) window: usize,
     /// Storage of the verified keys and values.
     pub(crate) kv: DraftKv,
@@ -116,16 +153,23 @@ pub(crate) struct DraftOptions {
     pub(crate) path_gate: bool,
 }
 
+/// Draft-vocabulary output projection, either full-rank or low-rank factored.
 enum Head {
+    /// Single dense `vocab.len() x DIM` quantized projection.
     Dense(QuantLinear),
+    /// Two-stage low-rank `down` (`rank x DIM`) then `up` (`vocab.len() x rank`) projection.
     Factored {
+        /// Down-projection from `DIM` into the `rank`-dimensional bottleneck.
         down: QuantLinear,
+        /// Up-projection from `rank` to the draft sub-vocabulary.
         up: QuantLinear,
+        /// Bottleneck width (`rank % GROUP == 0`).
         rank: usize,
     },
 }
 
 impl Head {
+    /// Project `rows` normalized hidden vectors `x` into draft-vocabulary `logits`.
     fn logits_rows(
         &self,
         x: &[f32],
@@ -150,16 +194,27 @@ impl Head {
 /// the fused hidden state, token and query of the newest one.
 #[derive(Default)]
 pub(crate) struct DraftState {
+    /// Confidence, backoff, window, and KV storage settings for this page.
     options: DraftOptions,
+    /// Number of initial verified positions pinned when sliding-window attention is active (`0` = disabled).
+    pub(crate) sink_tokens: usize,
+    /// Cached keys and values of all verified base positions on this page.
     kv: Kv,
+    /// Number of verified base positions recorded in `kv`.
     len: usize,
+    /// Fused `DIM`-wide hidden state of the newest verified position.
     hidden: Vec<f32>,
+    /// Target token ID of the newest verified position.
     token: u32,
+    /// RoPE-rotated query vector of the newest verified position (`HEADS * HEAD_DIM`).
     query: Vec<f32>,
-    /// Consecutive attempts that drafted nothing, and tokens left to skip.
+    /// Consecutive draft attempts that produced zero drafted tokens.
     failures: u32,
+    /// Remaining decode steps to skip before attempting another draft.
     skip: usize,
+    /// Per-page `QuantLinear` scratch buffer.
     scratch: Scratch,
+    /// Preallocated activation, score, and tree-expansion workspaces.
     buf: Buffers,
 }
 
@@ -169,6 +224,7 @@ impl DraftState {
     pub(crate) fn new(options: DraftOptions) -> Self {
         Self {
             options,
+            sink_tokens: 0,
             kv: Kv::new(options.kv),
             len: 0,
             hidden: vec![0.0; DIM],
@@ -179,6 +235,13 @@ impl DraftState {
             scratch: Scratch::default(),
             buf: Buffers::default(),
         }
+    }
+
+    /// Set the number of initial verified positions pinned under sliding-window attention.
+    #[cfg(test)]
+    pub(crate) fn with_sink_tokens(mut self, sink_tokens: usize) -> Self {
+        self.sink_tokens = sink_tokens;
+        self
     }
 
     /// Consumes one backoff skip when active and reports whether this state
@@ -195,29 +258,48 @@ impl DraftState {
     }
 }
 
+/// Preallocated activation, attention-score, and tree-branch buffers for [`DraftState`].
 #[derive(Default)]
 struct Buffers {
+    /// Concatenated RMS-normalized target layer features (`rows * n_feat * DIM`).
     fused_in: Vec<f32>,
+    /// Concatenated `[rms(emb), rms(hidden)]` QKV input (`rows * 2 * DIM`).
     a: Vec<f32>,
+    /// Fused query/key/value projection buffer (`rows * QKV`).
     qkv: Vec<f32>,
+    /// Attention output buffer (`rows * HEADS * HEAD_DIM`).
     attn: Vec<f32>,
+    /// Post-block hidden state buffer (`rows * DIM`).
     h: Vec<f32>,
+    /// Running hidden state for linear-chain drafting in tests.
     #[cfg(test)]
     chain_hidden: Vec<f32>,
+    /// Scratch buffer for `o` and `w2` linear projections (`rows * DIM`).
     projected: Vec<f32>,
+    /// RMS-normalized hidden state buffer (`rows * DIM`).
     normed: Vec<f32>,
+    /// Squared-ReLU GLU intermediate buffer (`rows * FFN`).
     gated: Vec<f32>,
+    /// Draft sub-vocabulary logits (`rows * vocab.len()`).
     logits: Vec<f32>,
+    /// Bottleneck intermediate buffer for [`Head::Factored`].
     low: Vec<f32>,
+    /// Ephemeral ancestor keys along the active speculative branch (`<= MAX_TREE * KV_WIDTH`).
     chain_keys: Vec<f32>,
+    /// Ephemeral ancestor values along the active speculative branch (`<= MAX_TREE * KV_WIDTH`).
     chain_values: Vec<f32>,
+    /// Per-node hidden states across the speculative draft tree (`<= MAX_TREE * DIM`).
     tree_hidden: Vec<f32>,
+    /// Per-node keys across the speculative draft tree (`<= MAX_TREE * KV_WIDTH`).
     tree_keys: Vec<f32>,
+    /// Per-node values across the speculative draft tree (`<= MAX_TREE * KV_WIDTH`).
     tree_values: Vec<f32>,
+    /// Attention score workspace (`HEADS * total_keys`).
     scores: Vec<f32>,
 }
 
 impl Buffers {
+    /// Reserve capacity for `rows` active rows, `max_scores` attention scores, and optional tree buffers.
     fn reserve(&mut self, rows: usize, n_feat: usize, vocab: usize, rank: usize, max_scores: usize, tree: bool) {
         self.fused_in.reserve(rows * n_feat * DIM);
         self.a.reserve(rows * 2 * DIM);
@@ -246,10 +328,21 @@ impl Buffers {
 /// root-step drafting across continuous-batching rows.
 #[derive(Default)]
 pub(crate) struct BatchDraftScratch {
+    /// Shared `QuantLinear` scratch space for batched weight passes.
     scratch: Scratch,
+    /// Shared activation and attention buffers across batched pages.
     buf: Buffers,
 }
 
+/// Page state, verified tokens, and scratch for a draft-head update.
+pub(crate) enum DraftRows<'a> {
+    /// One page uses the scratch kept in its state.
+    Single(&'a mut DraftState, &'a [u32]),
+    /// Several pages share scratch across weight passes.
+    Batch(&'a mut [DraftState], &'a [&'a [u32]], &'a mut BatchDraftScratch),
+}
+
+/// Read an exact-shape `F32` tensor from `tensors` as a native-endian `Vec<f32>`.
 fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
     let t = tensors
         .tensor(name)
@@ -266,15 +359,18 @@ fn tensor_f32(tensors: &SafeTensors<'_>, name: &str, shape: &[usize]) -> Result<
         .collect())
 }
 
+/// Read an `out_dim x in_dim` `F32` tensor and quantize it to INT8 group-`GROUP`.
 fn quantized(tensors: &SafeTensors<'_>, name: &str, out_dim: usize, in_dim: usize) -> Result<QuantLinear> {
     let w = tensor_f32(tensors, name, &[out_dim, in_dim])?;
     QuantLinear::quantize(&w, out_dim, in_dim, GROUP).map_err(|e| anyhow::anyhow!("draft head {name}: {e}"))
 }
 
+/// Apply unweighted RMS normalization (`eps = f32::EPSILON`) to one vector `src` into `dst`.
 fn rms(src: &[f32], dst: &mut [f32]) {
     kernels::rms_norm(src, dst, src.len(), f32::EPSILON, None);
 }
 
+/// Ensure `layers` contains no duplicate target-layer indices.
 fn ensure_distinct_layers(layers: &[usize]) -> Result<()> {
     for (i, &layer) in layers.iter().enumerate() {
         ensure!(
@@ -336,6 +432,22 @@ impl DraftHead {
             );
         }
         ensure_distinct_layers(&layers)?;
+        let draft_window = meta("draft_window")
+            .map(|s| s.parse::<usize>().context("invalid draft head draft_window"))
+            .transpose()?
+            .unwrap_or(0);
+        let draft_sink_tokens = meta("draft_sink_tokens")
+            .map(|s| s.parse::<usize>().context("invalid draft head draft_sink_tokens"))
+            .transpose()?
+            .unwrap_or(0);
+        if draft_window == 0 {
+            ensure!(draft_sink_tokens == 0, "draft_sink_tokens requires draft_window > 0");
+        } else {
+            ensure!(
+                draft_window >= 2 && draft_sink_tokens <= draft_window / 2,
+                "invalid draft_window / draft_sink_tokens"
+            );
+        }
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {
@@ -390,7 +502,7 @@ impl DraftHead {
                 Ok(down) => {
                     let rank = down.shape().first().copied().unwrap_or(0);
                     ensure!(
-                        rank > 0 && rank % GROUP == 0,
+                        rank > 0 && rank.is_multiple_of(GROUP),
                         "draft head rank {rank} is not a multiple of {GROUP}"
                     );
                     Head::Factored {
@@ -404,6 +516,8 @@ impl DraftHead {
             norm: tensor_f32(&tensors, "norm.weight", &[DIM])?,
             vocab,
             inv_freq: std::array::from_fn(|i| theta.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+            draft_window,
+            draft_sink_tokens,
         })
     }
 
@@ -439,11 +553,31 @@ impl DraftHead {
         &self.layers
     }
 
+    /// Default verified-KV sliding-window size from the head's metadata (`0` = unlimited).
+    #[cfg(test)]
+    pub(crate) fn draft_window(&self) -> usize {
+        self.draft_window
+    }
+
+    /// Default pinned sink-token count from the head's metadata (`0` = disabled).
+    #[cfg(test)]
+    pub(crate) fn draft_sink_tokens(&self) -> usize {
+        self.draft_sink_tokens
+    }
+
+    /// Resolve the effective verified-KV window: `--tune draft-window` overrides
+    /// the head's metadata (`Some(0)` disables windowing).
+    pub(crate) fn resolve_window(&self, override_window: Option<usize>) -> usize {
+        override_window.unwrap_or(self.draft_window)
+    }
+
+    /// Compute `(sin, cos)` rotary factors for all `HEAD_DIM / 2` pairs at `pos`.
     fn rope_factors(&self, pos: usize) -> [(f32, f32); HEAD_DIM / 2] {
         let p = pos as f32;
         std::array::from_fn(|i| (p * self.inv_freq[i]).sin_cos())
     }
 
+    /// Apply half-split rotary position embedding in place to one `HEAD_DIM` head slice.
     fn apply_rope(x: &mut [f32], factors: &[(f32, f32); HEAD_DIM / 2]) {
         let half = HEAD_DIM / 2;
         for (i, &(sin, cos)) in factors.iter().enumerate() {
@@ -453,20 +587,24 @@ impl DraftHead {
         }
     }
 
-    fn qkv<'e>(
+    /// Project `rows` `[rms(emb), rms(hidden)]` inputs through `qkv` and apply Q/K RMSNorm + RoPE.
+    #[allow(clippy::too_many_arguments)]
+    fn qkv(
         &self,
         st: &mut DraftState,
         rows: usize,
         hidden: &[f32],
-        embedding: impl Fn(usize) -> &'e [f32],
+        token_at: impl Fn(usize) -> u32,
+        embedding: &impl EmbedRow,
         pos: usize,
         simd: Simd,
     ) -> Result<()> {
         let b = &mut st.buf;
         b.a.resize(rows * 2 * DIM, 0.0);
+        let mut emb_buf = [0.0_f32; DIM];
         for r in 0..rows {
             let a = &mut b.a[r * 2 * DIM..(r + 1) * 2 * DIM];
-            rms(embedding(r), &mut a[..DIM]);
+            rms(embedding.embed_row(token_at(r), &mut emb_buf), &mut a[..DIM]);
             rms(&hidden[r * DIM..(r + 1) * DIM], &mut a[DIM..]);
         }
         b.qkv.resize(rows * QKV, 0.0);
@@ -525,57 +663,13 @@ impl DraftHead {
             .logits_rows(&b.normed, rows, &mut b.low, &mut b.logits, scratch, simd)
     }
 
-    /// Record verified positions in order (`features(r)` holds `layers.len() * 768`
-    /// floats for `tokens[r]`).
-    pub(crate) fn push_rows<'f, 'e>(
-        &self,
-        st: &mut DraftState,
-        tokens: &[u32],
-        features: impl Fn(usize) -> &'f [f32],
-        embedding: impl Fn(u32) -> &'e [f32],
-        simd: Simd,
-    ) -> Result<()> {
-        let rows = tokens.len();
-        if rows == 0 {
-            return Ok(());
-        }
-        let n_feat = self.layers.len();
-        st.buf.fused_in.resize(rows * n_feat * DIM, 0.0);
-        for r in 0..rows {
-            let f = features(r);
-            ensure!(f.len() == n_feat * DIM, "draft head feature shape");
-            for l in 0..n_feat {
-                let at = (r * n_feat + l) * DIM;
-                rms(&f[l * DIM..(l + 1) * DIM], &mut st.buf.fused_in[at..at + DIM]);
-            }
-        }
-        let mut hidden = std::mem::take(&mut st.buf.h);
-        hidden.resize(rows * DIM, 0.0);
-        self.fc
-            .linear(&st.buf.fused_in, rows, &mut hidden, &mut st.scratch, simd)?;
-        let pos = st.len;
-        self.qkv(st, rows, &hidden, |r| embedding(tokens[r]), pos, simd)?;
-        let k = HEADS * HEAD_DIM;
-        for r in 0..rows {
-            let row = &st.buf.qkv[r * QKV + k..][..2 * KV_WIDTH];
-            st.kv.push(&row[..KV_WIDTH], &row[KV_WIDTH..]);
-        }
-        let last = rows - 1;
-        st.query.copy_from_slice(&st.buf.qkv[last * QKV..last * QKV + k]);
-        st.hidden.copy_from_slice(&hidden[last * DIM..(last + 1) * DIM]);
-        st.buf.h = hidden;
-        st.token = tokens[last];
-        st.len += rows;
-        Ok(())
-    }
-
     /// Propose up to `limit` linear draft tokens from `st` into `out`.
     #[cfg(test)]
-    pub(crate) fn draft<'e>(
+    pub(crate) fn draft(
         &self,
         st: &mut DraftState,
         limit: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut Vec<u32>,
         simd: Simd,
     ) -> Result<()> {
@@ -600,12 +694,13 @@ impl DraftHead {
         Ok(())
     }
 
+    /// Propose up to `limit` linear chain tokens without updating backoff counters.
     #[cfg(test)]
-    fn draft_chain<'e>(
+    fn draft_chain(
         &self,
         st: &mut DraftState,
         limit: usize,
-        embed: impl Fn(u32) -> &'e [f32],
+        embed: &impl EmbedRow,
         out: &mut Vec<u32>,
         simd: Simd,
     ) -> Result<()> {
@@ -625,7 +720,7 @@ impl DraftHead {
                 st.buf.qkv.resize(QKV, 0.0);
                 st.buf.qkv[..k].copy_from_slice(&st.query);
             } else {
-                self.qkv(st, 1, &hidden, |_| embed(token), pos, simd)?;
+                self.qkv(st, 1, &hidden, |_| token, embed, pos, simd)?;
             }
             if j > 1 {
                 let (keys, values) = (&mut st.buf.chain_keys, &mut st.buf.chain_values);
@@ -652,56 +747,63 @@ impl DraftHead {
         Ok(())
     }
 
-    /// Record verified positions across several pages in one `fc` + `qkv`
-    /// weight pass.
-    pub(crate) fn push_rows_batch<'f, 'e>(
+    /// Record verified positions in order in one `fc` + `qkv` weight pass.
+    /// `features(p, r)` holds the target hidden states for `tokens_per_page[p][r]`.
+    pub(crate) fn push_rows<'f>(
         &self,
-        states: &mut [DraftState],
-        tokens_per_page: &[&[u32]],
+        rows: DraftRows<'_>,
         features: impl Fn(usize, usize) -> &'f [f32],
-        embedding: impl Fn(u32) -> &'e [f32],
-        work: &mut BatchDraftScratch,
+        embedding: &impl EmbedRow,
         simd: Simd,
     ) -> Result<()> {
-        let pages = states.len();
-        debug_assert_eq!(pages, tokens_per_page.len());
+        let single_tokens;
+        let (states, tokens_per_page, mut work) = match rows {
+            DraftRows::Single(state, tokens) => {
+                single_tokens = [tokens];
+                (std::slice::from_mut(state), single_tokens.as_slice(), None)
+            }
+            DraftRows::Batch(states, tokens, work) => {
+                let work = (states.len() > 1).then_some(work);
+                (states, tokens, work)
+            }
+        };
+        debug_assert_eq!(states.len(), tokens_per_page.len());
         let total_rows: usize = tokens_per_page.iter().map(|t| t.len()).sum();
         if total_rows == 0 {
             return Ok(());
         }
-        if pages == 1 {
-            return self.push_rows(&mut states[0], tokens_per_page[0], |r| features(0, r), embedding, simd);
-        }
-        let n_feat = self.layers.len();
-        let b = &mut work.buf;
-        b.fused_in.resize(total_rows * n_feat * DIM, 0.0);
+        let (b, scratch) = if let Some(work) = work.as_deref_mut() {
+            (&mut work.buf, &mut work.scratch)
+        } else {
+            let st = &mut states[0];
+            (&mut st.buf, &mut st.scratch)
+        };
+        let width = self.layers.len() * DIM;
+        b.fused_in.resize(total_rows * width, 0.0);
         let mut flat_row = 0;
         for (p, tokens) in tokens_per_page.iter().enumerate() {
             for r in 0..tokens.len() {
                 let f = features(p, r);
-                ensure!(f.len() == n_feat * DIM, "draft head feature shape");
-                for l in 0..n_feat {
-                    let at = (flat_row * n_feat + l) * DIM;
-                    rms(&f[l * DIM..(l + 1) * DIM], &mut b.fused_in[at..at + DIM]);
-                }
+                ensure!(f.len() == width, "draft head feature shape");
+                kernels::rms_norm(f, &mut b.fused_in[flat_row * width..][..width], DIM, f32::EPSILON, None);
                 flat_row += 1;
             }
         }
         b.h.resize(total_rows * DIM, 0.0);
-        self.fc
-            .linear(&b.fused_in, total_rows, &mut b.h, &mut work.scratch, simd)?;
+        self.fc.linear(&b.fused_in, total_rows, &mut b.h, scratch, simd)?;
         b.a.resize(total_rows * 2 * DIM, 0.0);
+        let mut emb_buf = [0.0_f32; DIM];
         flat_row = 0;
         for tokens in tokens_per_page {
             for &tok in *tokens {
                 let a = &mut b.a[flat_row * 2 * DIM..(flat_row + 1) * 2 * DIM];
-                rms(embedding(tok), &mut a[..DIM]);
+                rms(embedding.embed_row(tok, &mut emb_buf), &mut a[..DIM]);
                 rms(&b.h[flat_row * DIM..(flat_row + 1) * DIM], &mut a[DIM..]);
                 flat_row += 1;
             }
         }
         b.qkv.resize(total_rows * QKV, 0.0);
-        self.qkv.linear(&b.a, total_rows, &mut b.qkv, &mut work.scratch, simd)?;
+        self.qkv.linear(&b.a, total_rows, &mut b.qkv, scratch, simd)?;
         let k = HEADS * HEAD_DIM;
         let mut head = [0.0_f32; HEAD_DIM];
         flat_row = 0;
@@ -710,6 +812,11 @@ impl DraftHead {
                 continue;
             }
             let st = &mut states[p];
+            let b = if let Some(work) = work.as_deref_mut() {
+                &mut work.buf
+            } else {
+                &mut st.buf
+            };
             let base_pos = st.len;
             for r in 0..tokens.len() {
                 let factors = self.rope_factors(base_pos + r);
@@ -755,6 +862,7 @@ impl DraftHead {
         );
         DraftState {
             options,
+            sink_tokens: self.draft_sink_tokens,
             kv: Kv::with_capacity(options.kv, max_positions),
             len: 0,
             hidden: vec![0.0; DIM],
@@ -795,6 +903,7 @@ impl DraftHead {
         simd: Simd,
     ) -> Result<()> {
         let rows = states.len();
+        ensure!(rows <= crate::head_screen::MAX_ROWS, "batch draft exceeds MAX_ROWS");
         if rows == 0 {
             return Ok(());
         }

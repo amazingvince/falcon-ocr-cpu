@@ -30,6 +30,7 @@ FEATURES = ["width", "height", "aspect", "megapixels", "gray_mean", "gray_std", 
             "edge", "row_coverage", "lines", "line_height", "line_height_p10", "line_gap", "line_height_px",
             "col_gaps", "col_coverage", "ink_rows_std", "small_blobs",
             "loss_1024", "loss_768", "lossy_ink_1024", "lossy_ink_768", "ink_edge_ratio", "laplacian"]
+LAYOUT_FEATURES = FEATURES + ["col_gutter_valleys", "h_rule_ratio", "v_rule_ratio", "row_cell_gaps"]
 CAP = 1536
 ANALYSIS = 1024
 INK, DARK, LOSS_DIFF, EDGE = 160, 80, 60, 40
@@ -116,7 +117,7 @@ def resample_loss(g: np.ndarray, ink: np.ndarray, ink_count: int, size: int) -> 
     return total(diff) / ink_count, total(diff > LOSS_DIFF) / ink_count
 
 
-def features(rgb: np.ndarray) -> list[float]:
+def features(rgb: np.ndarray, *, with_layout: bool = False) -> list[float]:
     h, w = rgb.shape[:2]
     page = gray(rgb)
     scale = ANALYSIS / max(w, h)
@@ -170,7 +171,7 @@ def features(rgb: np.ndarray) -> list[float]:
     laplacian = total(lap[inner]) / inner_count if inner_count else 0.0
 
     line = median(runs)
-    return [
+    base = [
         float(w), float(h), w / h, w * h / 1e6,
         total(ai) / n, std(n, total(ai), total(ai * ai)), ink_count / n, total(a < DARK) / n, saturation,
         edge, sum(text_rows) / ah, float(len(runs)), line / ah, percentile10(runs) / ah,
@@ -179,3 +180,66 @@ def features(rgb: np.ndarray) -> list[float]:
         transitions / max(1, ink_count),
         l1024, l768, f1024, f768, page_ink_count / max(1, edges), laplacian,
     ]
+    if not with_layout:
+        return base
+
+    col_active = [c * 200 >= ah for c in col_ink]
+    active_cols = [i for i, on in enumerate(col_active) if on]
+    valleys = 0
+    if active_cols and active_cols[-1] > active_cols[0]:
+        min_valley = max(6, aw // 64)
+        run = 0
+        for on in col_active[active_cols[0] + 1:active_cols[-1]]:
+            if on:
+                run = 0
+            else:
+                run += 1
+                if run == min_valley:
+                    valleys += 1
+
+    min_h_rule = max(16, aw // 4)
+    if min_h_rule <= aw:
+        cs_h = np.concatenate(
+            [np.zeros((ah, 1), dtype=np.int32), np.cumsum(ink, axis=1, dtype=np.int32)],
+            axis=1,
+        )
+        h_rule_rows = int(((cs_h[:, min_h_rule:] - cs_h[:, :-min_h_rule]) == min_h_rule).any(axis=1).sum())
+    else:
+        h_rule_rows = 0
+
+    min_v_rule = max(16, ah // 6)
+    if min_v_rule <= ah:
+        cs_v = np.concatenate(
+            [np.zeros((1, aw), dtype=np.int32), np.cumsum(ink, axis=0, dtype=np.int32)],
+            axis=0,
+        )
+        v_rule_cols = int(((cs_v[min_v_rule:, :] - cs_v[:-min_v_rule, :]) == min_v_rule).any(axis=0).sum())
+    else:
+        v_rule_cols = 0
+
+    min_cell_gap = max(8, aw // 64)
+    total_cell_gaps = 0
+    text_row_count = 0
+    for y, is_text in enumerate(text_rows):
+        if not is_text:
+            continue
+        text_row_count += 1
+        xs = np.flatnonzero(ink[y])
+        if xs.size >= 2 and int(xs[-1]) > int(xs[0]):
+            total_cell_gaps += int(((np.diff(xs) - 1) >= min_cell_gap).sum())
+
+    return base + [
+        float(valleys),
+        h_rule_rows / ah,
+        v_rule_cols / aw,
+        total_cell_gaps / text_row_count if text_row_count > 0 else 0.0,
+    ]
+
+
+def extract_layout(page: Image.Image | np.ndarray) -> list[float]:
+    """Extract the 30 LAYOUT_FEATURES matching Rust statistics::<30> bit-for-bit."""
+    if isinstance(page, Image.Image):
+        rgb = np.asarray(page.convert("RGB") if page.mode != "RGB" else page, dtype=np.uint8)
+    else:
+        rgb = np.asarray(page, dtype=np.uint8)
+    return features(rgb, with_layout=True)

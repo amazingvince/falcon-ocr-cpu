@@ -39,15 +39,11 @@ import torch.nn.functional as F
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "research" / "phase4-hillclimb" / "attempt3"))
 from gpu_harness import Harness  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from research.page_files import wsl_path  # noqa: E402
 
 LAYERS = (2, 11, 19)
 DIM, HEADS, KV_HEADS, HEAD_DIM, FFN = 768, 16, 8, 64, 2304
-
-
-def wsl_path(p: str) -> str:
-    if len(p) > 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-    return p
 
 
 def rope(x: torch.Tensor, pos: torch.Tensor, theta: float = 10000.0) -> torch.Tensor:

@@ -18,6 +18,7 @@ use std::{
     time::Instant,
 };
 
+/// Command-line interface for the unqualified research evaluation binary.
 #[derive(Parser)]
 #[command(about = "Falcon-OCR v1.5 integrated CPU experiment (UNQUALIFIED)")]
 struct Cli {
@@ -49,9 +50,11 @@ struct Cli {
     /// head, exact exp, pool-sized decode team, no speculation).
     #[command(flatten)]
     runner: RunnerArgs,
+    /// Subcommand to execute.
     #[command(subcommand)]
     command: Command,
 }
+/// Research evaluation subcommands.
 #[derive(Subcommand)]
 enum Command {
     /// Report the host, model files and resolved research profile.
@@ -59,24 +62,31 @@ enum Command {
     /// The resolution router's choice for each image (no model): JSON lines
     /// with the route and, with --statistics, the 26 image statistics.
     Route {
+        /// Input page images to route.
         #[arg(required = true)]
         images: Vec<PathBuf>,
+        /// Include the 26 raw router image statistics in each JSON line.
         #[arg(long)]
         statistics: bool,
     },
     /// Time recognition on page images and write a telemetry report.
     Bench {
+        /// Input page images to benchmark.
         #[arg(required = true)]
         images: Vec<PathBuf>,
+        /// Maximum generated output tokens per page.
         #[arg(long, default_value_t = 4096)]
         max_new_tokens: usize,
         /// Resolution cap in pixels, or `auto` (the resolution router).
         #[arg(long, default_value = "1536")]
         max_dimension: MaxDimension,
+        /// Minimum shorter-side pixel bound.
         #[arg(long, default_value_t = 64)]
         min_dimension: u32,
+        /// Untimed warm-up iterations over `images`.
         #[arg(long, default_value_t = 1)]
         warmup: usize,
+        /// Timed sample iterations recorded in `report`.
         #[arg(long, default_value_t = 3)]
         samples: usize,
         /// Must not already exist; raw reports are never silently replaced.
@@ -85,20 +95,26 @@ enum Command {
     },
     /// Capture tensors from a GPU-exported fixture under this profile.
     Trace {
+        /// Canonical `.safetensors` input fixture path.
         #[arg(long)]
         fixture: PathBuf,
+        /// Output `.safetensors` trace path.
         #[arg(long)]
         output: PathBuf,
+        /// Number of output decode steps to trace.
         #[arg(long, default_value_t = 4)]
         max_new_tokens: usize,
     },
     /// Free-running pages with the FP32 reference profile, accumulating the
     /// mean `XᵀX` of every body projection input (GPTQ calibration).
     CaptureGram {
+        /// Calibration page images.
         #[arg(required = true)]
         images: Vec<PathBuf>,
+        /// Maximum generated output tokens per calibration page.
         #[arg(long, default_value_t = 512)]
         max_new_tokens: usize,
+        /// Maximum longer-side pixel bound.
         #[arg(long, default_value_t = 1536)]
         max_dimension: u32,
         /// Directory for `<tensor>.gram.npy`; must not already exist.
@@ -110,6 +126,7 @@ enum Command {
     /// differs: a per-step fidelity measure that one early divergence cannot
     /// inflate.
     Agree {
+        /// Evaluation page images.
         #[arg(required = true)]
         images: Vec<PathBuf>,
         /// `bench` report whose outputs supply the forced tokens.
@@ -118,8 +135,10 @@ enum Command {
         /// Forced steps per page (the reference output is truncated to this).
         #[arg(long, default_value_t = 1024)]
         max_steps: usize,
+        /// Maximum longer-side pixel bound.
         #[arg(long, default_value_t = 1536)]
         max_dimension: u32,
+        /// Minimum shorter-side pixel bound.
         #[arg(long, default_value_t = 64)]
         min_dimension: u32,
         /// Must not already exist.
@@ -171,14 +190,19 @@ fn kl_topk(reference: &[(u32, f32)], log_q: &[f64]) -> f64 {
 /// Accumulates `XᵀX` of every projection input over free-running pages (GPTQ
 /// calibration). Single decode rows are buffered and multiplied in blocks.
 struct GramCapture {
+    /// Projection site names and input widths per layer.
     widths: [(&'static str, usize); 4],
-    /// Per (layer, site): f64 sum of XᵀX, row count, pending rows.
+    /// Per `(layer, site)` `f64` sum of `XᵀX`.
     sums: Vec<Vec<f64>>,
+    /// Per `(layer, site)` accumulated row count.
     rows: Vec<usize>,
+    /// Per `(layer, site)` buffered decode rows awaiting batched GEMM flush.
     pending: Vec<Vec<f32>>,
 }
 impl GramCapture {
+    /// Pending decode-row count that triggers an `XᵀX` GEMM flush.
     const FLUSH_ROWS: usize = 256;
+    /// Allocate zeroed `XᵀX` accumulators across `layers` transformer blocks.
     fn new(layers: usize, dim: usize, query_dim: usize, ffn_dim: usize) -> Self {
         let widths = [("qkv", dim), ("wo", query_dim), ("w13", dim), ("w2", ffn_dim)];
         let mut sums = Vec::new();
@@ -195,6 +219,7 @@ impl GramCapture {
             pending: vec![Vec::new(); n],
         }
     }
+    /// Flat `(slot_index, input_width)` for `(layer, site)`.
     fn slot(&self, layer: usize, site: &str) -> (usize, usize) {
         let s = self
             .widths
@@ -203,6 +228,7 @@ impl GramCapture {
             .expect("known projection site");
         (layer * 4 + s, self.widths[s].1)
     }
+    /// Accumulate `XᵀX` over `x` (`[rows, width]`) into `slot`.
     fn accumulate(&mut self, slot: usize, width: usize, x: &[f32]) {
         let rows = x.len() / width;
         if rows == 0 {
@@ -222,6 +248,7 @@ impl GramCapture {
         }
         self.rows[slot] += rows;
     }
+    /// Flush all buffered single-row inputs into `sums`.
     fn flush(&mut self) {
         for slot in 0..self.pending.len() {
             let pending = std::mem::take(&mut self.pending[slot]);
@@ -287,10 +314,15 @@ impl falcon_ocr::trace::Trace for GramCapture {
 /// its top-K log-probabilities (dump) or KL against a reference (score).
 #[derive(Default)]
 struct Agreement {
+    /// Teacher-forced steps evaluated on the current page.
     steps: usize,
+    /// Steps `(step, forced, predicted)` where the greedy token differed.
     flips: Vec<(usize, u32, u32)>,
+    /// Recorded top-K `(token_id, log_prob)` vectors when `--dump-topk` is set.
     dump: Option<Vec<Vec<(u32, f32)>>>,
+    /// Reference top-K `(token_id, log_prob)` vectors when `--reference-topk` is set.
     reference: Option<Vec<Vec<(u32, f32)>>>,
+    /// Per-step truncated `KL(reference || current)` values.
     kl: Vec<f64>,
 }
 impl falcon_ocr::trace::Trace for Agreement {
@@ -339,6 +371,7 @@ fn page_id(path: &Path) -> String {
     parts.next();
     parts.next().unwrap_or_default().to_owned()
 }
+/// Compute the hex-encoded SHA-256 digest of `path`.
 fn digest(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut h = Sha256::new();
@@ -378,6 +411,7 @@ fn run_profile(model_file: Option<&Path>, requested: Option<Profile>) -> Result<
     );
     Ok(profile)
 }
+/// Serialize `value` as pretty JSON to a newly created file at `path`.
 fn write_new(path: &Path, value: &serde_json::Value) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -387,6 +421,7 @@ fn write_new(path: &Path, value: &serde_json::Value) -> Result<()> {
     f.write_all(b"\n")?;
     Ok(())
 }
+/// Entry point for the `falcon-ocr-eval` research CLI binary.
 fn main() -> Result<()> {
     falcon_ocr::cpu::return_large_frees_to_os();
     let args = Cli::parse();
@@ -415,14 +450,19 @@ fn main() -> Result<()> {
             let route = falcon_ocr::router::route(&capped);
             let mut line = serde_json::json!({"path":path,"decode_ms":decode_ms,"route":route});
             if *statistics {
-                line["statistics"] = falcon_ocr::router::statistics(&capped).to_vec().into();
+                let statistics: falcon_ocr::router::Statistics = falcon_ocr::router::statistics(&capped);
+                line["statistics"] = statistics.to_vec().into();
             }
             println!("{line}");
         }
         return Ok(());
     }
     let config = args.runner.apply(RunnerConfig::reference())?;
-    ensure!((1..=8).contains(&config.batch_size), "batch_size must be 1..=8");
+    ensure!(
+        (1..=falcon_ocr::BatchSize::MAX).contains(&config.batch_size),
+        "batch_size must be 1..={}",
+        falcon_ocr::BatchSize::MAX
+    );
     ensure!(config.threads > 0, "supply an explicit positive thread budget");
     // A kernel-ready file carries its own weights; the loader options of the
     // checkpoint would be ignored while the reports record them.
@@ -454,6 +494,17 @@ fn main() -> Result<()> {
         );
     }
     let profile = run_profile(args.model_file.as_deref(), args.profile)?;
+    let mut config = config;
+    if args.runner.batch_size == Some(falcon_ocr::BatchSize::Auto) {
+        config.batch_size = falcon_ocr::auto::recommend_batch_size(
+            falcon_ocr::HostInfo::detect(),
+            config.threads,
+            falcon_ocr::Mode::of_profile(profile),
+            config.speculation.is_some(),
+            falcon_ocr::cpu::available_memory_bytes(),
+            None,
+        );
+    }
     // Fail invalid output/options before model allocation and any recognition.
     match &args.command {
         Command::Bench {
@@ -611,10 +662,7 @@ fn main() -> Result<()> {
                 max_new_tokens,
                 max_dimension,
                 min_dimension: 64,
-                fit_budget: false,
-                route: false,
-                crop_margins: None,
-                prune_patches: None,
+                ..GenerationOptions::default()
             };
             for image in &images {
                 let t = Instant::now();
@@ -681,10 +729,7 @@ fn main() -> Result<()> {
                     max_new_tokens: teacher.len(),
                     max_dimension,
                     min_dimension,
-                    fit_budget: false,
-                    route: false,
-                    crop_margins: None,
-                    prune_patches: None,
+                    ..GenerationOptions::default()
                 };
                 let mut agreement = Agreement {
                     dump: dump_topk.as_ref().map(|_| Vec::new()),

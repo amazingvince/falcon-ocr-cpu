@@ -274,7 +274,9 @@ Keep the V2 target and advance the retrained drafter to repeated timing and cros
 
 ---
 
-## 6. Download Size Breakdown (Unpacked vs Standalone Packaged)
+## 6. Download Size Breakdown (Early Pre-Packing Estimates vs Final Standalone Sizes)
+
+> **Note:** The table below records the initial pre-packing size estimates from V2 planning (`vocab=65,536, dim=768`). Final packed standalone sizes (`322.56 MB` published lossless `BF16` slim `falcon-ocr-v1.5-int4-qat-g32.safetensors`, `376.04 MB` with pre-stored INT8 head screen, `273.81 MB` `INT8 G=64` embedding slim, and `14.82 MB` `falcon-ocr-v1.5-draft-head-w4.safetensors`) are documented in §10.4 and [docs/MODES.md](../../docs/MODES.md#packed-model-files).
 
 Stock `artifacts/model/model.safetensors` is full **FP32** (`1,029.8 MB`; `vocab=65,536, dim=768`):
 
@@ -374,3 +376,69 @@ All drafters were trained and evaluated on `step_6000_w4_mixed.safetensors` with
   - Target checkpoints: `E:\falcon-ocr-qat\v2-mixed-w4w8-1536\best_w4_mixed.safetensors` (`V2`), `E:\falcon-ocr-qat\v3-sparse-full-1ep\step_6000_w4_mixed.safetensors` (`Full-6000`)
   - Prepacked W4 drafters: `E:\falcon-ocr-qat\eagle-lab-combos\C1_v1_gentle\best-draft-head-w4.safetensors` (`3-layer`, `14.8 MB`), `E:\falcon-ocr-qat\eagle-champion-4feat-25k\best-draft-head-w4.safetensors` (`4-layer`, `15.1 MB`)
   - Benchmark summary JSON: `E:\falcon-ocr-qat\final-eval-v3sparse-eagle\summary.json`
+
+---
+
+## 9. V5 End-to-End Hillclimb: 88-Matrix Sweep, DAgger + Unlikelihood QAT v5, BF16 Packing & 150-Page Development Holdout (2026-12-01)
+
+Full end-to-end details and tables are recorded in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md). Key QAT, drafter, and packing outcomes (`E:\falcon-ocr-qat\v5-hillclimb\`):
+
+1. **88-Matrix Mixed-Precision Sensitivity Sweep ([sweep_matrix_sensitivity.py](sweep_matrix_sensitivity.py)):**
+   - Fixed per-matrix `weight_modes[i]` propagation in [train_qat_v3_sparse.py](train_qat_v3_sparse.py) and evaluated single-matrix W8 promotion across all `22 × 4 = 88` transformer projections on RTX 5090 (`E:\falcon-ocr-qat\v5-hillclimb\qat-v5\matrix_sensitivity.json`).
+   - **16 of the top 18 highest-efficiency W8 projections in the network belong to `layers 5, 6, 7, 8`**, confirming `w8_layers = 5,6,7,8` (`score = 5.771`) outperforms equal-budget output-projection swaps (`5.887`) and `+6.1 MiB` (`5.822`) / `+9.5 MiB` (`5.851`) expansions.
+2. **QAT v5 DAgger + Multi-Period Unlikelihood + Table/Numeric Polish ([train_qat_v5.py](train_qat_v5.py)):**
+   - Trained 2,500 steps (`20,000` multi-res views across all 7 adaptive tiers) on RTX 5090 from V4 Best with student-prefix scheduled sampling (`--dagger-prob 0.25 --dagger-mix 0.35`), periodic cycle unlikelihood (`--unlikelihood-w 0.15`), `2.5×` numeric/table token boost, and `0.05×` `img_projector` LR.
+   - Step 1500 (`best_w4_mixed.safetensors`) lowered validation `score` (`5.693 -> 5.610`) and cut multi-tier numeric/table flip rate by another **`-10.7%` relative (`1.605% -> 1.433%`)**.
+   - Packed with zero-copy `BF16` `tok_embeddings` + `output` (`E:\falcon-ocr-qat\v5-hillclimb\packed\falcon-ocr-v1.5-int4-qat-g32.safetensors`, **`376.0 MB`**, `-34.9%` vs V4's `577.4 MB`).
+3. **Multi-Resolution EAGLE-3 v5 Refresh ([train_eagle_v5.py](train_eagle_v5.py)):**
+   - Trained `12,000`-page (`self_feed=0.25`) and `4,000`-page (`self_feed=0.0`) 7-view drafters against QAT v5 Step 1500; live `b=4` CPU verification on `dev40` confirmed `100%` bit-exact output tokens across `C1_v1_gentle`, `eagle-v5-12k`, and `CHAMP_4feat_25k`, with `14.8 MB` `C1_v1_gentle` (`141.33 s`) fastest by `1.24 s`.
+4. **150-Page Out-of-Training Development Holdout (`v5_holdout_150`, evaluated once at V5 freeze and reused as a paired A/B split in V5.1/V5.2):**
+   - Under the identical frozen V5 adaptive pipeline, **QAT v5 + BF16 (`376.0 MB`) beat V4 weights (`577.4 MB`) by `-0.76 pt` GT CER (`21.43% -> 20.67%`)**, **`-1.86 pt` Median Page CER (`19.80% -> 17.94%`)**, and **`-4.52 pt` on Tables (`23.03% -> 18.51%`)** at `986.0 p/h`.
+   - With two-rung `--adaptive --escalate` (`w4 -> fast -> near-exact`), V5 achieved **`19.59%` GT CER** (`1` loop out of `150` pages, **`812.2 p/h`**), resolving `6/7` (`85.7%`) escalations at Rung 1 (`fast`) without loading `near-exact`.
+
+---
+
+## 10. V5.1 `8,192`-Token Teacher Corpus, Long-Context Process QAT, Sliding-Window EAGLE-3 (`W=1024`), and Slim W4 Packing (2026-12-01)
+
+Full end-to-end benchmark tables and diagnostics are in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md) (`§3`). Key QAT, drafter, and packing outcomes (`E:\falcon-ocr-qat\v5.1-longctx\`):
+
+1. **Decontaminated `8,192`-Token BF16+FP32 Teacher Corpus ([build_longctx_teacher_index.py](build_longctx_teacher_index.py)):**
+   - Verified `100.0%` greedy token parity (`B=1` and `B=2`) between KV-cached `FalconOCRForCausalLM` (BF16 body + FP32 `output.weight`) and uncached teacher forward passes.
+   - Re-transcribed `435` decontaminated `4,096`-ceiling pages up to `8,192` tokens on RTX 5090 (`retranscribed_8k.jsonl`): **`255` clean (`250` EOS-completed `4k–8k` pages) and `180` looping teacher pages purged**, yielding `v51_longctx_index.jsonl` (`48,913` clean pages) and `long_val_36.json` (`36` stratified `2,871..8,192`-token pages, `0%` overlap with all 7 protected splits).
+2. **Long-Context Process QAT v5.1 ([train_qat_v51_longctx.py](train_qat_v51_longctx.py)):**
+   - Trained `1,600` steps (`12,800` multi-res views, `--max-gen-tokens 8192 --max-total-tokens 16384`, `use_reentrant=False` per-layer activation checkpointing at `>= 7,680` tokens, `23.5 GiB` peak VRAM on RTX 5090) with `3.5×` (`2k..3k`), `8.0×` (`3k..4k`), and `16.0×` (`>4k`) upsampling (`21.7%` `>2k`, `11.9%` `>3k` sample share), tail student DAgger rollouts, `<|end_of_query|>` (`263`) protection, and period `(1,2,3,4,6,8,12,16)` row-cycle unlikelihood.
+   - **Validation curve (`val_32` 7-view + `long_val_36` `1536` / `1280-safe`):**
+     - Step `0` (V5 Champion): `score_std = 7.020` (`mean_df = 5.63%`, `mean_nf = 2.78%`, `kl = 0.18392`), `long_df = 4.07%`, **`tail_3k_df = 5.18%`**, `long_nf = 1.55%`, `combined = 6.648`.
+     - Step `1200` (`best_tail`): `score_std = 6.989`, `long_df = 3.76%`, **`tail_3k_df = 4.53%` (`-12.5%` relative)**, `long_nf = 1.47%`, `combined = 6.384`.
+     - Step `1600` (`best_combined`): **`score_std = 6.903`** (`mean_df = 5.54%`, `mean_nf = 2.73%`, `kl = 0.17725`), `long_df = 3.77%`, `tail_3k_df = 4.57%`, `long_nf = 1.48%`, `eos_flip = 0.00%`, **`combined = 6.345`**.
+3. **Sliding-Window `6,144`-Token EAGLE-3 v5.1 ([train_eagle_v5.py](train_eagle_v5.py), [pack_draft_head.py](pack_draft_head.py)):**
+   - Trained `eagle-v51-w1024` (`--draft-window 1024 --self-feed-prob 0.10`, `6,000` pages) vs `eagle-v51-fullkv` (`--draft-window 0 --self-feed-prob 0.0`, `6,000` pages) on RTX 5090: Step `750` (`last-draft-head-w4.safetensors`, `14.8 MB`) kept short-page `verified_045` flat (`1.2004` vs `1.1962`) while boosting `long_ver_045` by **`+4.3%` (`1.4059 -> 1.4658`)** and `>2,048`-token `tail_2k_ver_045` by **`+8.4%` (`1.2856 -> 1.3931`)**, and ran faster on CPU (`37.44 s` vs `38.45 s` on 3 long `--batch-size 1` pages, `100%` bit-exact tokens).
+4. **Slim Packed W4 Variants ([pack_w4_v51.py](pack_w4_v51.py)):**
+   - `376.04 MB` cached-screen build (`bf16` emb + `bf16` head + pre-stored INT8 screen; won `dev40` at `35.56%` CER vs `40.19%` for `i8g64` emb).
+   - **`322.56 MB` (`322,564,128` B) published `falcon-ocr-v1.5-int4-qat-g32.safetensors`** (`bf16emb-slim323m`, `--omit-screen-cache`, **100% decode-lossless** vs `376.04 MB` via `~8 ms` `rayon`-parallel `ScreenedHead::build_bf16`, `20.6 ms` total load).
+   - `273.81 MB` `falcon-ocr-v1.5-int4-qat-g32-slim274m.safetensors` (`i8g64` emb + `--omit-screen-cache` for RAM-constrained deployments).
+
+---
+
+## 11. V5.2 22-Layer `kv_q8_layers` Sensitivity Sweep, Anti-EOS `qat-v52` Ablation, and Sink-Pinned Refreshed-Vocab EAGLE-3 v5.2 (2026-12-02)
+
+Full end-to-end benchmark tables (`dev40`, `tune86`, `english-gate-118`, `v3_stress_30`, `v5_holdout_150`, `long_val_36`, plus `--backend avx2` portability runs) are recorded in [research/adaptive-pipeline/RESULTS.md](../adaptive-pipeline/RESULTS.md) (`§4`). Key quantization, QAT, and speculative-drafter outcomes (`E:\falcon-ocr-qat\v5.2-cpu-agnostic\`):
+
+1. **22-Layer `Q4Rot -> Q8` KV Cache Sensitivity Sweep ([train_qat_v52.py](train_qat_v52.py), `E:\falcon-ocr-qat\v5.2-cpu-agnostic\qat-v52\kv_q8_sensitivity.json`):**
+   - Evaluated promoting each of the 22 transformer layers' KV cache from `Q4Rot` to `Q8` across `16` long (`4k–8k` token) pages (`68,194` decode tokens, `19,058` `>3,072` tail tokens at `1536px` on RTX 5090), followed by joint 3-layer combination probes:
+     - All-`Q4Rot` baseline: `long_kl = 0.126454`, `long_df = 4.445%`, `tail_3k_df = 5.074%`.
+     - Single-layer `[16]` alone: `long_kl = 0.123320`, `long_df = 4.289%`, `tail_3k_df = 4.990%`.
+     - **`kv_q8_layers = "13,14,16"` (`selected_top3`):** **`long_kl = 0.122271`**, **`long_df = 4.270%`**, **`tail_3k_df = 4.959%`** (lowest KL and lowest decode flip rate across all tested triples, adding `< 6%` KV bytes — `3 / 22` layers — with zero weight-size increase).
+   - Added `--kv-q8-layers` override support to [pack_w4_v51.py](pack_w4_v51.py) so standalone packed W4 files record `kv_q8_layers = "13,14,16"`. On `v5_holdout_150`, promoting layers `13, 14, 16` to `Q8` KV eliminated V5.1's premature column-break EOS on `1a726164d4edd20f` (`1,589 -> 4,621` tokens, `9,360 -> 1,161` edits, `-8,199` character edits).
+2. **Controlled Negative Result — Anti-Premature-EOS Unlikelihood (`qat-v52`, `--prem-stop-w 0.15`):**
+   - Trained `qat-v52` (`800` steps on RTX 5090 with `ScanSafe` v2 + adaptive bezel-crop views, `kv_q8_layers = "13,14,16"`, and `--prem-stop-w 0.15` penalizing `P_S(<|end_of_query|>)` on non-final positions).
+   - While teacher-forced `score_std` dipped (`5.691 -> 5.650`), head-to-head free-running Rust calibration on `dev40` and `tune86` showed penalizing `<|end_of_query|>` (`263`) across every interior token globally depressed page-end stopping on 2 clean `dev40` pages (`ecef28ac`, `2c27e77d`), regressing `dev40` by `+2,113` edits (`+14.5 s`) and `tune86` by `+5,841` edits (`+10.3 s`) relative to **`qat-v51 + kv_q8_layers="13,14,16"`**.
+   - **Decision:** Kept `qat-v51` weights + `kv_q8_layers="13,14,16"` (which beat V5.1 on `tune86` by `-1,505` edits / `30.46%` vs `31.02%` CER before router re-sweep) and handled premature multi-column truncation cleanly in Rust via optical `expected_min_chars` + 3-zone gutter tiling.
+3. **Attention-Sink-Pinned (`[0..4]`) Refreshed-Vocab EAGLE-3 v5.2 ([train_eagle_v52.py](train_eagle_v52.py), [pack_draft_head.py](pack_draft_head.py), `src/draft_head.rs`):**
+   - Extended the `W = 1,024` sliding-window draft KV cache to permanently pin the first `draft_sink_tokens = 4` verified prefix positions alongside the trailing `W - S` window (`total <= 1,024` scanned KV positions) across Python training and Rust `DraftHead` (`prepacked_head_matches_w4_quantization_of_fp32_head` verified bit-exact).
+   - Refreshed the `16,383`-token draft shortlist (`+ <unk> = 16,384` draft vocab; target embeddings are read directly via `EmbedRow` without duplication) over `v51_longctx_index.jsonl` (raising `val_32` token coverage from `97.18% -> 97.87%`, warm-starting shared draft `head` rows and initializing newly added table/LaTeX/punctuation `head` rows from target `output.weight`) and trained `600` steps (`4,800` pages) against `qat-v51 + kv_q8_layers="13,14,16"` on RTX 5090:
+     - `long_ver@0.45 = 1.4649`, `tail_2k_ver@0.45 = 1.3979` (`+6.0%` over Step 0), `14.82 MB` packed (`falcon-ocr-v1.5-draft-head-w4.safetensors`), `100%` lossless target token parity.
+4. **Stock Escalation Contiguous-Grid Invariant (`src/runner/escalate.rs`):**
+   - Verified on `cba00f9f87e3bd18` that stock `Mode::Fast` (`W8`) and `Mode::NearExact` (`W16`) tolerate outer border cropping (`--crop-margins=24`, `-25%` input tokens, `0` loops, `23,206` edits) because the remaining 2D patch grid stays contiguous, whereas passing interior `ScanSafe` holes zero-shot to un-retrained stock `NearExact` induced a repetition loop at `3,034` tokens (`29,519` edits). Setting `crop_margins: options.crop_margins, prune_patches: None` in `escalate::rerun_options` cut `dev40 --escalate` CER from `30.70% -> 28.91%` (`0` loops) and `v5_holdout_150 --escalate` CER from `20.91% -> 18.61%`.
+
+

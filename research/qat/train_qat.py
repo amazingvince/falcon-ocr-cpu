@@ -45,7 +45,8 @@ Example (Stage 2B: Full-1536px W4G32-Asym + Q4Rot polish):
 from __future__ import annotations
 
 import argparse
-import hashlib
+import io
+from dataclasses import dataclass
 import importlib
 import json
 import math
@@ -59,13 +60,16 @@ import einops as E
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageEnhance
 from safetensors.torch import load_file, save_file
 from torch.nn.attention.flex_attention import AuxRequest, create_block_mask, flex_attention
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoTokenizer
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from research.qat.crop_views import student_image  # noqa: E402
+from research.page_files import file_sha256, wsl_path  # noqa: E402
 PROMPT = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>"
 BODY_SUFFIXES = (
     ".attention.wqkv.weight",
@@ -458,12 +462,6 @@ class QATFalconWrapper(nn.Module):
 # Dataset (reads fast Stage-3 JSONL index)
 # ---------------------------------------------------------------------------
 
-def wsl_path(p: str) -> str:
-    if len(p) > 2 and p[1] == ":":
-        return "/mnt/" + p[0].lower() + p[2:].replace("\\", "/")
-    return p
-
-
 def is_looping(y: list[int]) -> bool:
     tail = y[-192:]
     return any(len(tail) >= 3 * p and tail[-p:] == tail[-2 * p:-p] == tail[-3 * p:-2 * p] for p in range(1, 65))
@@ -503,82 +501,156 @@ def load_stage3_records(
     return records
 
 
-class PageDataset(Dataset):
-    def __init__(
-        self,
-        records: list[dict],
-        mod,
-        config,
-        tokenizer,
-        max_total_tokens: int,
-        max_gen_tokens: int,
-        max_dimension: int = 1536,
-    ):
-        self.records = records
-        self.mod = mod
-        self.config = config
-        self.tokenizer = tokenizer
-        self.max_total_tokens = max_total_tokens
-        self.max_gen_tokens = max_gen_tokens
-        self.max_dimension = max_dimension
+def prepare_transcript(record, prompt_len, max_total_tokens, max_gen_tokens):
+    max_gen = min(max_gen_tokens, max_total_tokens - prompt_len)
+    if max_gen < 8:
+        return None
+    targets = record["token_ids"][:max_gen]
+    extra_ids = list(targets[:-1])
+    # Keep flex_attention's decode Q block count >1. The loss only indexes targets.
+    if len(extra_ids) < 256:
+        extra_ids.extend([0] * (256 - len(extra_ids)))
+    return targets, extra_ids
+
+
+def append_decode_history(prompt_tokens, pos_t, pos_hw, extra_ids):
+    extra_len = len(extra_ids)
+    extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
+    tokens = torch.cat([prompt_tokens, extra], dim=1)
+    last_t = int(pos_t[0, -1])
+    time_coords = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
+    spatial_coords = torch.cat(
+        [pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1
+    )
+    return tokens, time_coords, spatial_coords
+
+
+@dataclass(eq=False, repr=False)
+class TranscriptDataset(Dataset):
+    records: list[dict]
+    mod: object
+    config: object
+    tokenizer: object
+    max_total_tokens: int
+    max_gen_tokens: int
 
     def __len__(self):
         return len(self.records)
+
+
+def maybe_augment_camera(img: Image.Image, prob: float) -> Image.Image:
+    if prob <= 0.0 or random.random() >= prob:
+        return img
+    # 1. Slight brightness/contrast shift (camera lighting)
+    if random.random() < 0.7:
+        img = ImageEnhance.Brightness(img).enhance(random.uniform(0.75, 1.15))
+    if random.random() < 0.5:
+        img = ImageEnhance.Contrast(img).enhance(random.uniform(0.85, 1.20))
+    # 2. Slight rotation (+/- 1.5 degrees) on white/warm background
+    if random.random() < 0.4:
+        angle = random.uniform(-1.5, 1.5)
+        img = img.rotate(angle, resample=Image.BICUBIC, expand=False, fillcolor=(245, 243, 238))
+    # 3. JPEG compression artifact (phone photo / web scan)
+    if random.random() < 0.6:
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=random.randint(60, 88))
+        buf.seek(0)
+        img = Image.open(buf).convert("RGB")
+    return img
+
+
+@dataclass(eq=False, repr=False)
+class PageDataset(TranscriptDataset):
+    max_dimension: int = 1536
+    student_dims: tuple[int, ...] = ()
+    student_dim_probs: tuple[float, ...] = (1.0,)
+    aug_prob: float = 0.0
 
     def __getitem__(self, idx: int):
         r = self.records[idx]
         try:
             with Image.open(r["path"]) as source:
-                if "crop_view" in r:
-                    from research.qat.crop_views import student_image
-                    image = student_image(self.mod, source, self.max_dimension, r["crop_view"])
-                else:
-                    image = source.convert("RGB")
-            batch = self.mod.process_batch(
+                image = source.copy() if "crop_view" in r else source.convert("RGB")
+            if self.aug_prob > 0.0:
+                image = maybe_augment_camera(image, self.aug_prob)
+            if "crop_view" in r:
+                crop = not self.student_dims and r["crop_view"]
+                teacher_image = student_image(self.mod, image, self.max_dimension, crop)
+            else:
+                teacher_image = image
+            t_batch = self.mod.process_batch(
                 self.tokenizer,
                 self.config,
-                [(image, PROMPT)],
+                [(teacher_image, PROMPT)],
                 max_length=self.config.max_seq_len,
                 min_dimension=1 if "crop_view" in r else 64,
                 max_dimension=self.max_dimension,
             )
         except Exception as exc:
             if "crop_view" in r:
-                raise ValueError(f"could not prepare {r['id']} at {r['path']}") from exc
+                raise ValueError(f"could not prepare teacher view for {r['id']} at {r['path']}") from exc
             return None
-        prompt_tokens = batch["tokens"]  # (1, P)
-        prompt_len = prompt_tokens.shape[1]
-        max_gen = min(self.max_gen_tokens, self.max_total_tokens - prompt_len)
-        if max_gen < 8:
+        t_prompt_tokens = t_batch["tokens"]
+        t_prompt_len = t_prompt_tokens.shape[1]
+        transcript = prepare_transcript(r, t_prompt_len, self.max_total_tokens, self.max_gen_tokens)
+        if transcript is None:
             return None
-        y = r["token_ids"][:max_gen]
-        n = len(y)
-        extra_ids = list(y[:-1])
-        # Pad decode sequence to >= 256 tokens so flex_attention's Q block count
-        # never collapses to 1 (avoids PyTorch 2.11 dynamic=True stride bug for G < 128).
-        # Loss only indexes `targets` (unpadded length `n`), so pad tokens never affect loss.
-        min_decode = 256
-        if len(extra_ids) < min_decode:
-            extra_ids.extend([0] * (min_decode - len(extra_ids)))
-        extra_len = len(extra_ids)
-        extra = torch.tensor([extra_ids], dtype=prompt_tokens.dtype)
-        tokens_all = torch.cat([prompt_tokens, extra], dim=1)
-        pos_t = batch["pos_t"]
-        pos_hw = batch["pos_hw"]
-        last_t = int(pos_t[0, -1])
-        pos_t_all = torch.cat([pos_t, torch.arange(last_t + 1, last_t + 1 + extra_len, dtype=pos_t.dtype)[None]], dim=1)
-        pos_hw_all = torch.cat([pos_hw, torch.full((1, extra_len, pos_hw.shape[2]), float("nan"), dtype=pos_hw.dtype)], dim=1)
+        y, extra_ids = transcript
+        t_tokens_all, t_pos_t_all, t_pos_hw_all = append_decode_history(
+            t_prompt_tokens, t_batch["pos_t"], t_batch["pos_hw"], extra_ids,
+        )
         targets = torch.tensor(y, dtype=torch.long)
-        return {
+
+        item = {
             "id": r["id"],
-            "tokens": tokens_all,
-            "pos_t": pos_t_all,
-            "pos_hw": pos_hw_all,
-            "pixel_values": batch["pixel_values"],
-            "pixel_mask": batch["pixel_mask"],
-            "prompt_len": prompt_len,
+            "tokens": t_tokens_all,
+            "pos_t": t_pos_t_all,
+            "pos_hw": t_pos_hw_all,
+            "pixel_values": t_batch["pixel_values"],
+            "pixel_mask": t_batch["pixel_mask"],
+            "prompt_len": t_prompt_len,
             "targets": targets,
         }
+        if not self.student_dims:
+            return item
+
+        # Sample student resolution (cross-resolution distillation when s_dim < max_dimension)
+        if len(self.student_dims) == 1:
+            s_dim = self.student_dims[0]
+        else:
+            s_dim = random.choices(self.student_dims, weights=self.student_dim_probs, k=1)[0]
+
+        same_view = not r.get("crop_view") and (s_dim >= self.max_dimension or
+                                                (min(image.size) >= 64 and max(image.size) <= s_dim))
+        if same_view:
+            s_view = None
+        else:
+            try:
+                if "crop_view" in r:
+                    image = student_image(self.mod, image, s_dim, r["crop_view"])
+                s_batch = self.mod.process_batch(
+                    self.tokenizer, self.config, [(image, PROMPT)],
+                    max_length=self.config.max_seq_len,
+                    min_dimension=1 if "crop_view" in r else 64, max_dimension=s_dim,
+                )
+                s_tokens, s_pos_t, s_pos_hw = append_decode_history(
+                    s_batch["tokens"], s_batch["pos_t"], s_batch["pos_hw"], extra_ids,
+                )
+                s_view = {
+                    "pixel_values": s_batch["pixel_values"],
+                    "pixel_mask": s_batch["pixel_mask"],
+                    "tokens": s_tokens,
+                    "pos_t": s_pos_t,
+                    "pos_hw": s_pos_hw,
+                    "prompt_len": s_batch["tokens"].shape[1],
+                }
+            except Exception as exc:
+                if "crop_view" in r:
+                    raise ValueError(f"could not prepare student view for {r['id']} at {r['path']}") from exc
+                return None
+
+        item.update(s_dim=s_dim, same_view=same_view, s_view=s_view)
+        return item
 
 
 def collate_single(batch):
@@ -733,15 +805,6 @@ def w4g32_asym_tensors(base, weight):
             base + ".zeros": zero.squeeze(-1).bfloat16().cpu().contiguous()}
 
 
-def file_sha256(path: pathlib.Path) -> str:
-    """SHA-256 of a file, streamed (the FP32 checkpoint is over a gigabyte)."""
-    digest = hashlib.sha256()
-    with open(path, "rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def overlay_provenance(source_sha256: str | None) -> dict[str, str]:
     """Overlay metadata naming the base checkpoint the overlay was trained on.
 
@@ -815,6 +878,28 @@ def _save_overlay_if_w4(
         save_w4g64_overlay(student, run_dir / f"{prefix}_w4g64.safetensors")
 
 
+def cosine_scheduler(optimizer, args, *, floor: float):
+    def lr_lambda(step: int) -> float:
+        if step < args.warmup:
+            return max(step, 1) / max(args.warmup, 1)
+        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
+        return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def load_frozen_bf16_teacher_model(mod, config, source, device):
+    model = mod.FalconOCRForCausalLM(config)
+    model.load_state_dict(source, strict=True, assign=True)
+    for _, param in model.named_parameters():
+        param.data = param.data.to(device=device, dtype=torch.bfloat16)
+        param.requires_grad_(False)
+    model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
+    model._weights_fused = False
+    model._ensure_device_buffers()
+    return model.eval()
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", type=pathlib.Path, default=ROOT / "artifacts" / "model")
@@ -876,16 +961,8 @@ def main():
     # base checkpoint (embeddings, LM head) the overlay belongs to.
     source_sha256 = file_sha256(args.model_dir / "model.safetensors")
     source = load_file(str(args.model_dir / "model.safetensors"))
-    teacher_model = mod.FalconOCRForCausalLM(config)
-    teacher_model.load_state_dict(source, strict=True, assign=True)
-    for _, param in teacher_model.named_parameters():
-        param.data = param.data.to(device=device, dtype=torch.bfloat16)
-        param.requires_grad_(False)
-    teacher_model.freqs_cis_golden = source["freqs_cis_golden"].float().to(device)
-    teacher_model._weights_fused = False
-    teacher_model._ensure_device_buffers()
+    teacher_model = load_frozen_bf16_teacher_model(mod, config, source, device)
     assert teacher_model.freqs_cis.is_complex(), "teacher freqs_cis must be complex64"
-    teacher_model.eval()
     teacher = QATFalconWrapper(teacher_model, mod, "none", "none", set(), rot_mats, is_teacher=True).eval()
 
     # Load trainable FP32 master-weight student
@@ -908,14 +985,7 @@ def main():
     trainable = [p for p in student.parameters() if p.requires_grad]
     print(f"[qat] trainable params: {sum(p.numel() for p in trainable):,}")
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, betas=(0.9, 0.95), weight_decay=args.weight_decay, fused=True)
-
-    def lr_lambda(step: int) -> float:
-        if step < args.warmup:
-            return max(step, 1) / max(args.warmup, 1)
-        prog = (step - args.warmup) / max(args.max_steps - args.warmup, 1)
-        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(prog, 1.0)))
-
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    scheduler = cosine_scheduler(optimizer, args, floor=0.05)
 
     # Load Stage 3 pages + deterministic 1536px validation split
     t0 = time.time()

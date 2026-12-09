@@ -1,0 +1,530 @@
+//! Inference modes, published draft-head discovery, and model weight resolution.
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::{Drafter, RunnerConfig},
+    model::{Model, WeightsSource},
+    quant::{Kv, Profile, Weights},
+};
+
+/// What the runner optimizes for. `near-exact` is the default: 16-bit body
+/// weights and a 16-bit KV cache changed 1 token in 24,262 against FP32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// FP32 weights and caches: matches the FP32 reference's measured tokens.
+    Exact,
+    /// 16-bit body weights and 16-bit KV cache (absmax scale per 64 weights
+    /// or 32 cache values), and the static softmax in the FP32 prefill tiles
+    /// on x86: about 1.8x faster than exact, 1 changed token in 24,262
+    /// teacher-forced steps (KL 9e-8, with the online softmax; the static
+    /// one flips the same single step on the 7700X anchor).
+    NearExact,
+    /// 8-bit GPTQ body weights and an 8-bit KV cache, INT16-activation
+    /// prefill projections on x86 CPUs with AVX2 and BF16 prefill attention
+    /// with a static softmax on AVX512-BF16 CPUs: about 3x faster than exact,
+    /// 63 changed tokens in 24,262 (with FP32 projections and the online
+    /// softmax); failed its held-out budget on handwriting loops and degraded
+    /// scans.
+    Fast,
+    /// Experimental QAT-retrained 4-bit model: mixed W4G32 asymmetric body
+    /// weights (W8G64 on layers 5-8), BF16 embeddings and LM head (INT8
+    /// head screen built at load), and a 4-bit rotated KV cache (Q8 on
+    /// layers 13, 14 and 16), 323 MB packed. Retrained weights produce
+    /// different text from the other three modes and have no registered
+    /// held-out quality gate yet (docs/MODES.md, research/qat/EXPERIMENT_LOG.md).
+    W4,
+}
+
+/// The GPTQ overlay `Mode::Fast` reads from the model directory by default.
+pub const DEFAULT_OVERLAY: &str = "w8-gptq.safetensors";
+/// The published FP32 draft head (quantized to INT8 group-64 at load), used
+/// automatically for `exact`, `near-exact`, and `fast` when it sits next to the
+/// model files ([`with_default_draft_head`]).
+pub const DRAFT_HEAD_FILE: &str = "falcon-ocr-v1.5-draft-head.safetensors";
+/// The published prepacked W4G32 draft head (14.8 MB, ~8 ms load), trained
+/// against the W4 QAT target and preferred over [`DRAFT_HEAD_FILE`] in
+/// [`Mode::W4`].
+pub const DRAFT_HEAD_W4_FILE: &str = "falcon-ocr-v1.5-draft-head-w4.safetensors";
+
+/// The folder that holds the model files of `request`: the model file's
+/// folder, else the model directory.
+pub fn model_files_dir(request: &ModelRequest<'_>) -> PathBuf {
+    request
+        .model_file
+        .and_then(Path::parent)
+        .map(|dir| {
+            if dir.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                dir
+            }
+        })
+        .unwrap_or(request.model_dir)
+        .to_path_buf()
+}
+
+/// Whether `request` targets 4-bit QAT weights (`--mode w4`, `--w4-artifact`,
+/// a 4-bit research profile, or a packed W4 model file).
+pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
+    request.mode == Some(Mode::W4)
+        || request.w4_artifact.is_some()
+        || request.profile.is_some_and(|p| p.weights == Weights::Int4)
+        || request
+            .model_file
+            .is_some_and(|path| Model::packed_profile(path).is_ok_and(|p| p.weights == Weights::Int4))
+}
+
+/// Default published draft head in `dir`: [`DRAFT_HEAD_W4_FILE`] when `w4` is
+/// true, else [`DRAFT_HEAD_FILE`], without falling back across modes.
+pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
+    let path = dir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
+    path.is_file().then_some(path)
+}
+
+/// `config` drafting with the mode's published draft head ([`DRAFT_HEAD_W4_FILE`]
+/// for [`Mode::W4`], [`DRAFT_HEAD_FILE`] otherwise) when `dir` holds it,
+/// speculation is on and the caller chose no drafter (`!explicit`).
+pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, mode: Option<Mode>, explicit: bool) -> RunnerConfig {
+    if explicit || config.speculation.is_none() || config.draft_head.is_some() {
+        return config;
+    }
+    let Some(path) = default_draft_head_path(dir, mode == Some(Mode::W4)) else {
+        return config;
+    };
+    RunnerConfig {
+        drafter: Drafter::Head,
+        draft_head: Some(path),
+        ..config
+    }
+}
+
+impl Mode {
+    /// Stable mode name used by the CLI and serialized plans.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::NearExact => "near-exact",
+            Self::Fast => "fast",
+            Self::W4 => "w4",
+        }
+    }
+
+    /// The weight/cache profile: `split_exact` picks the split FP32 cache for
+    /// exact runs (bitwise equal to the compact reference cache, about 7%
+    /// faster decode).
+    pub fn profile(self, split_exact: bool) -> Profile {
+        match self {
+            Self::Exact if split_exact => Profile::SPLIT_F32,
+            Self::Exact => Profile::REFERENCE,
+            Self::NearExact => Profile::W16_BODY_KV_Q16,
+            Self::Fast => Profile::W8_BODY_KV_Q8,
+            Self::W4 => Profile::new(Weights::Int4, Kv::Q4Rot),
+        }
+    }
+
+    /// The mode a profile belongs to, if it is one of the shipped ones.
+    pub fn of_profile(profile: Profile) -> Option<Self> {
+        match (profile.weights, profile.kv) {
+            (Weights::F32, Kv::Compact | Kv::F32Split) => Some(Self::Exact),
+            (Weights::Int16, Kv::Q16) => Some(Self::NearExact),
+            (Weights::Int8, Kv::Q8) => Some(Self::Fast),
+            (Weights::Int4, Kv::Q4Rot) => Some(Self::W4),
+            _ => None,
+        }
+    }
+
+    /// File name of the published kernel-ready model file for this mode.
+    pub fn packed_file_name(self) -> Option<&'static str> {
+        match self {
+            Self::Exact => Some("falcon-ocr-v1.5-fp32.safetensors"),
+            Self::NearExact => Some("falcon-ocr-v1.5-int16-g64.safetensors"),
+            Self::Fast => Some("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+            Self::W4 => Some("falcon-ocr-v1.5-int4-qat-g32.safetensors"),
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Which weights a run loads: the source, and the mode and profile it yields.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightsPlan {
+    /// Whether unverified checkpoint digests are permitted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unverified_weights: bool,
+    /// Packed file or checkpoint directory + optional quantization overlay.
+    pub source: WeightsSource,
+    /// `None` for a research profile (`ModelRequest::profile`, or a
+    /// `ModelRequest::kv_cache` other than the mode's).
+    pub mode: Option<Mode>,
+    /// Resolved weight and KV quantization profile.
+    pub profile: Profile,
+}
+
+/// What the caller asked for; everything else is looked up.
+#[derive(Clone, Debug)]
+pub struct ModelRequest<'a> {
+    /// W4 or mixed W4/W8 QAT overlay on the checkpoint.
+    pub w4_artifact: Option<&'a Path>,
+    /// Permit a local research checkpoint with a different digest.
+    pub allow_unverified_weights: bool,
+    /// Directory holding the checkpoint (`model.safetensors`, `config.json`,
+    /// tokenizer files) and, optionally, the published packed files.
+    pub model_dir: &'a Path,
+    /// An explicit kernel-ready file; it decides the mode.
+    pub model_file: Option<&'a Path>,
+    /// `None` means near-exact.
+    pub mode: Option<Mode>,
+    /// An explicit W8 overlay for fast mode, applied to the checkpoint (a
+    /// packed fast file in `model_dir` is then not used).
+    pub w8_artifact: Option<&'a Path>,
+    /// Let fast mode quantize round-to-nearest at load when no overlay exists
+    /// (about three times the changed tokens of GPTQ).
+    pub allow_rtn: bool,
+    /// Product exact mode uses the split FP32 cache with compact layout and
+    /// unpacked weights, including kernel-ready files.
+    pub split_exact: bool,
+    /// Skip the packed files and read the checkpoint (`pack` writes them).
+    pub from_checkpoint: bool,
+    /// Research: load this profile from the checkpoint whatever the mode
+    /// (8-bit profiles take the overlay when present, else round-to-nearest).
+    /// With `model_file` it must name the file's weights (`kv_cache` picks the
+    /// cache).
+    pub profile: Option<Profile>,
+    /// Research: accept a kernel-ready file of any profile and preserve its
+    /// cache unless `kv_cache` overrides it.
+    pub allow_research: bool,
+    /// Research: replace the KV half of the profile the rest of the request
+    /// resolves to (`falcon-ocr --kv-cache`). The cache is built at run time,
+    /// so this works with kernel-ready files too; the plan (and so `doctor`
+    /// and every result) then names the profile that runs, a research
+    /// profile unless it is a mode's own.
+    pub kv_cache: Option<Kv>,
+}
+
+impl Default for ModelRequest<'_> {
+    /// Near-exact from `artifacts/model`, the reference cache for exact.
+    fn default() -> Self {
+        Self {
+            model_dir: Path::new("artifacts/model"),
+            w4_artifact: None,
+            allow_unverified_weights: false,
+            model_file: None,
+            mode: None,
+            w8_artifact: None,
+            allow_rtn: false,
+            split_exact: false,
+            from_checkpoint: false,
+            profile: None,
+            allow_research: false,
+            kv_cache: None,
+        }
+    }
+}
+
+/// Decide where the weights come from. Without `model_file`: the published
+/// packed file for the mode in `model_dir`, then the FP32 checkpoint (fast
+/// mode also needs the GPTQ overlay unless `allow_rtn`). An explicit
+/// `w8_artifact` always reads the checkpoint, so the overlay asked for is
+/// the one used. `kv_cache` then replaces the KV half of the profile.
+pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
+    let plan = recorded_plan(request)?;
+    Ok(match request.kv_cache {
+        Some(kv) => {
+            let profile = Profile::new(plan.profile.weights, kv);
+            WeightsPlan {
+                mode: Mode::of_profile(profile),
+                profile,
+                ..plan
+            }
+        }
+        None => plan,
+    })
+}
+
+/// [`resolve_weights`] without the KV override: the profile the model file
+/// records (product exact uses the requested FP32 cache), or the mode or
+/// research profile names.
+fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
+    let dir = request.model_dir;
+    if let Some(path) = request.w4_artifact {
+        ensure!(
+            request.model_file.is_none() && request.w8_artifact.is_none(),
+            "choose one weight artifact"
+        );
+        ensure!(
+            request.mode.is_none_or(|m| m == Mode::W4),
+            "--w4-artifact applies to --mode w4"
+        );
+        ensure!(
+            request.profile.is_none_or(|p| p.weights == Weights::Int4),
+            "--w4-artifact applies to 4-bit profiles"
+        );
+        ensure!(
+            !request.allow_rtn,
+            "--allow-rtn applies to --mode fast, not --w4-artifact"
+        );
+        if !dir.join("model.safetensors").is_file() {
+            bail!(
+                "--w4-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
+                 python scripts/fetch_reference.py --output {}, or drop --w4-artifact to use a packed w4 file",
+                path.display(),
+                dir.display(),
+                dir.display()
+            );
+        }
+        ensure!(path.is_file(), "W4 overlay missing: {}", path.display());
+        let profile = request.profile.unwrap_or_else(|| Mode::W4.profile(false));
+        return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
+            source: WeightsSource::Checkpoint {
+                dir: dir.into(),
+                overlay: Some(path.into()),
+                rtn: false,
+            },
+            mode: Mode::of_profile(profile),
+            profile,
+        });
+    }
+    if let Some(path) = request.model_file {
+        let profile = Model::packed_profile(path)?;
+        if let Some(requested) = request.profile {
+            ensure!(
+                requested.weights == profile.weights,
+                "{} holds {} weights, not those of {}",
+                path.display(),
+                profile.label(),
+                requested.label()
+            );
+        }
+        let mode = Mode::of_profile(profile);
+        ensure!(
+            mode.is_some() || request.allow_research,
+            "{} holds the research profile {}",
+            path.display(),
+            profile.label()
+        );
+        if let Some(requested) = request.mode {
+            ensure!(
+                mode == Some(requested),
+                "{} is a {} model file, but --mode {requested} was requested",
+                path.display(),
+                mode.map_or("research", Mode::label),
+            );
+        }
+        ensure!(
+            !(mode == Some(Mode::W4) && request.allow_rtn),
+            "--allow-rtn applies to --mode fast; w4 mode requires QAT weights"
+        );
+        ensure!(
+            request.w8_artifact.is_none(),
+            "--w8-artifact applies to the checkpoint loader, not to a kernel-ready model file"
+        );
+        return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
+            source: WeightsSource::Packed {
+                path: path.to_path_buf(),
+            },
+            mode,
+            profile: if mode == Some(Mode::Exact) && !request.allow_research {
+                Mode::Exact.profile(request.split_exact)
+            } else {
+                profile
+            },
+        });
+    }
+    if let Some(profile) = request.profile {
+        // Research: a named profile from the checkpoint.
+        ensure!(
+            profile.weights != Weights::Int4,
+            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4> or --w4-artifact <overlay>",
+            profile.label()
+        );
+        if let Some(requested) = request.mode {
+            ensure!(
+                Mode::of_profile(profile) == Some(requested),
+                "profile {} is not the {requested} mode's",
+                profile.label()
+            );
+        }
+        require_checkpoint(dir, None)?;
+        let eight_bit = profile.quantizes_body() && profile.weight_bits() == 8;
+        let overlay = if eight_bit {
+            request
+                .w8_artifact
+                .map(Path::to_path_buf)
+                .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()))
+        } else {
+            ensure!(request.w8_artifact.is_none(), "--w8-artifact applies to 8-bit profiles");
+            None
+        };
+        return Ok(WeightsPlan {
+            allow_unverified_weights: request.allow_unverified_weights,
+            source: WeightsSource::Checkpoint {
+                dir: dir.to_path_buf(),
+                rtn: eight_bit && overlay.is_none(),
+                overlay,
+            },
+            mode: Mode::of_profile(profile),
+            profile,
+        });
+    }
+    let mode = request.mode.unwrap_or(Mode::NearExact);
+    ensure!(
+        request.w8_artifact.is_none() || mode == Mode::Fast,
+        "--w8-artifact applies to --mode fast"
+    );
+    ensure!(
+        !(mode == Mode::W4 && request.allow_rtn),
+        "--allow-rtn applies to --mode fast; w4 mode requires QAT weights (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
+    );
+    if let Some(name) = mode.packed_file_name()
+        && !request.from_checkpoint
+        && request.w8_artifact.is_none()
+    {
+        let packed = dir.join(name);
+        if packed.is_file() {
+            let profile = Model::packed_profile(&packed)?;
+            ensure!(
+                Mode::of_profile(profile) == Some(mode),
+                "{} holds the {} profile, not a {mode} model",
+                packed.display(),
+                profile.label(),
+            );
+            return Ok(WeightsPlan {
+                allow_unverified_weights: request.allow_unverified_weights,
+                source: WeightsSource::Packed { path: packed },
+                mode: Some(mode),
+                profile: if mode == Mode::Exact && !request.allow_research {
+                    mode.profile(request.split_exact)
+                } else {
+                    profile
+                },
+            });
+        }
+    }
+    if let Some(overlay) = request.w8_artifact
+        && !dir.join("model.safetensors").is_file()
+    {
+        bail!(
+            "--w8-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
+             python scripts/fetch_reference.py --output {}, or drop --w8-artifact to use a packed fast file",
+            overlay.display(),
+            dir.display(),
+            dir.display()
+        );
+    }
+    require_checkpoint(dir, Some(mode))?;
+    let profile = mode.profile(request.split_exact);
+    let mut overlay = None;
+    if mode == Mode::Fast {
+        overlay = request
+            .w8_artifact
+            .map(Path::to_path_buf)
+            .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()));
+        ensure!(
+            overlay.is_some() || request.allow_rtn,
+            "fast mode needs the GPTQ overlay {} (round-to-nearest quantization triples the changed tokens): \
+             download falcon-ocr-v1.5-int8-gptq-g64.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into the model \
+             directory, build the overlay with tools/make_gptq_overlay.sh, or pass --allow-rtn",
+            dir.join(DEFAULT_OVERLAY).display()
+        );
+    }
+    if mode == Mode::W4 {
+        bail!(
+            "w4 mode needs QAT weights (4-bit round-to-nearest is not supported): download \
+             falcon-ocr-v1.5-int4-qat-g32.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into {}, \
+             or pass --w4-artifact <overlay> with the FP32 checkpoint",
+            dir.display()
+        );
+    }
+    Ok(WeightsPlan {
+        allow_unverified_weights: request.allow_unverified_weights,
+        source: WeightsSource::Checkpoint {
+            dir: dir.to_path_buf(),
+            rtn: mode == Mode::Fast && overlay.is_none(),
+            overlay,
+        },
+        mode: Some(mode),
+        profile,
+    })
+}
+
+/// Fail with the download remedies when `dir` holds no FP32 checkpoint.
+fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
+    if dir.join("model.safetensors").is_file() {
+        return Ok(());
+    }
+    let mut remedies = vec![format!(
+        "download the FP32 checkpoint: python scripts/fetch_reference.py --output {}",
+        dir.display()
+    )];
+    if let Some(name) = mode.and_then(Mode::packed_file_name) {
+        remedies.insert(
+            0,
+            format!(
+                "download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {name} \
+                 --local-dir {} (or pass --model-file)",
+                dir.display()
+            ),
+        );
+    }
+    bail!(
+        "no {} model in {}: {}",
+        mode.map_or("checkpoint".to_owned(), |m| m.label().to_owned()),
+        dir.display(),
+        remedies.join("; or ")
+    )
+}
+
+/// Load the weights a plan names. `verify` checks every tensor digest of a
+/// kernel-ready file.
+pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
+    match &plan.source {
+        WeightsSource::Packed { path } => {
+            // The file records its mode's profile; the plan may name another
+            // KV cache for the same weights (`ModelRequest::kv_cache`).
+            let model = Model::load_packed_checked(path, verify, !plan.allow_unverified_weights)?;
+            ensure!(
+                model.profile().weights == plan.profile.weights,
+                "{} holds {} weights, not those of the planned {}",
+                path.display(),
+                model.profile().label(),
+                plan.profile.label()
+            );
+            Ok(model.with_kv_cache(plan.profile.kv))
+        }
+        WeightsSource::Checkpoint { dir, overlay, .. } => {
+            if plan.allow_unverified_weights || plan.profile.weights == Weights::Int4 {
+                Model::load_qat_profile(dir, plan.profile, overlay.as_deref(), plan.allow_unverified_weights)
+            } else if plan.profile == Profile::REFERENCE {
+                Model::load(dir)
+            } else {
+                Model::load_profile(dir, plan.profile, overlay.as_deref())
+            }
+        }
+    }
+}
+
+impl Model {
+    /// Load `mode` from `dir`: the published packed file when present, else
+    /// the FP32 checkpoint (fast mode then needs the GPTQ overlay). Exact mode
+    /// uses the split FP32 cache, as `falcon-ocr run` does.
+    pub fn load_mode(dir: impl AsRef<Path>, mode: Mode) -> Result<Self> {
+        let plan = resolve_weights(&ModelRequest {
+            model_dir: dir.as_ref(),
+            mode: Some(mode),
+            split_exact: true,
+            ..ModelRequest::default()
+        })?;
+        load_model(&plan, false)
+    }
+}

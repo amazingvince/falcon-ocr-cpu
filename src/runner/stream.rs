@@ -57,8 +57,11 @@ impl<T> InOrder<T> {
 pub(crate) struct Emitter<'f, T> {
     order: InOrder<T>,
     on_page: &'f mut dyn FnMut(usize, T) -> ControlFlow<()>,
+    waiting: Option<&'f mut Waiting<'f, T>>,
     stopped: bool,
 }
+
+type Waiting<'f, T> = dyn FnMut(usize, &T) + 'f;
 
 impl<'f, T> Emitter<'f, T> {
     /// Hand pages to `on_page`, starting with page 0.
@@ -66,8 +69,15 @@ impl<'f, T> Emitter<'f, T> {
         Self {
             order: InOrder::new(),
             on_page,
+            waiting: None,
             stopped: false,
         }
+    }
+
+    /// Observe items that finish before an earlier item is ready to emit.
+    pub(crate) fn observe_waiting(mut self, waiting: &'f mut Waiting<'f, T>) -> Self {
+        self.waiting = Some(waiting);
+        self
     }
 
     /// Page `index` is finished: hand it over with every later page it held
@@ -76,6 +86,11 @@ impl<'f, T> Emitter<'f, T> {
     pub(crate) fn finish(&mut self, index: usize, item: T) -> ControlFlow<()> {
         if self.stopped {
             return ControlFlow::Break(());
+        }
+        if index > self.order.next
+            && let Some(waiting) = &mut self.waiting
+        {
+            waiting(index, &item);
         }
         self.order.push(index, item);
         while let Some((index, item)) = self.order.pop() {
@@ -168,6 +183,21 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_out_of_order_result_is_observed_before_the_ordered_callback() {
+        let observed = std::cell::RefCell::new(Vec::new());
+        let mut waiting = |i, item: &&'static str| observed.borrow_mut().push((i, *item));
+        let mut emit = |i, item| {
+            assert_eq!(&*observed.borrow(), &[(1, "second")]);
+            assert_eq!((i, item), (0, "first"));
+            ControlFlow::Break(())
+        };
+        let mut emitter = Emitter::new(&mut emit).observe_waiting(&mut waiting);
+        assert!(emitter.finish(1, "second").is_continue());
+        assert_eq!(&*observed.borrow(), &[(1, "second")]);
+        assert!(emitter.finish(0, "first").is_break());
+    }
 
     #[test]
     fn in_order_hands_out_items_by_index_once_every_earlier_one_arrived() {

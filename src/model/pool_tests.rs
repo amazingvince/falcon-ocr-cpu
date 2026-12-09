@@ -37,8 +37,8 @@ fn bits(x: &[f32]) -> Vec<u32> {
 fn weight(matrix: Option<QuantLinear>) -> Weight {
     Weight {
         range: 0..0,
-        owned: None,
         quantized: matrix.map(Arc::new),
+        bf16: false,
     }
 }
 
@@ -60,7 +60,7 @@ fn layer(c: &ModelConfig, bits: u32) -> Layer {
 
 #[test]
 fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
-    if !kernels::panel_gemm::available(Simd::Auto) {
+    if kernels::VectorIsa::for_simd(Simd::Auto).is_none() {
         return;
     }
     let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
@@ -387,8 +387,8 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         stored.extend(data.iter().map(|x| x.to_bits()));
         Weight {
             range: start..4 * stored.len(),
-            owned: None,
             quantized: None,
+            bf16: false,
         }
     };
     let golden = store(values(c.n_heads * c.head_dim / 2, 3));
@@ -401,7 +401,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
     let mut model = Model {
         config: c.clone(),
         map: Store::Owned(stored),
-        embedding: weight(None),
+        embedding: super::EmbeddingWeight::Dense(weight(None)),
         projector: weight(None),
         norm: weight(None),
         output: weight(None),
@@ -451,6 +451,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut partial,
                 &positions[..rows - 1],
                 &spatial[..rows - 1],
+                None,
                 &mut handed,
                 &mut NoTrace,
                 "partial",
@@ -470,13 +471,14 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         let mut h = values(rows * c.dim, 5);
         let mut expected = h.clone();
         model
-            .forward_layers(&mut h, &positions, &spatial, &mut handed, &mut NoTrace, "prefill")
+            .forward_layers(&mut h, &positions, &spatial, None, &mut handed, &mut NoTrace, "prefill")
             .unwrap();
         model
             .forward_layers(
                 &mut expected,
                 &positions,
                 &spatial,
+                None,
                 &mut independent,
                 &mut NoTrace,
                 "prefill",
@@ -517,6 +519,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut decode,
                 &[rows],
                 &[[f32::NAN; 2]],
+                None,
                 &mut handed,
                 &mut NoTrace,
                 "decode",
@@ -527,6 +530,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 &mut expected,
                 &[rows],
                 &[[f32::NAN; 2]],
+                None,
                 &mut independent,
                 &mut NoTrace,
                 "decode",
@@ -536,12 +540,217 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
     }
 }
 
+/// Zero-copy `embed_row` (`EmbedRow` trait and inherent method) and `embed`
+/// match exact reference values across `F32`, `BF16`, and `INT8 G=64` (both
+/// `BF16` and `F32` scales) backed directly by `Store::Mapped`.
+#[test]
+fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
+    use super::{EmbeddingWeight, Model, Store, WeightsSource};
+    use crate::{draft_head::EmbedRow, quant::Profile};
+
+    let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+    c.vocab_size = 16;
+    c.dim = 128;
+    c.ffn_dim = 128;
+    c.n_heads = 2;
+    c.n_kv_heads = 1;
+    c.n_layers = 1;
+    c.img_id = 15;
+    let d = c.dim;
+    let groups = d / 64;
+    let v = c.vocab_size;
+
+    let emb_f32 = values(v * d, 31);
+    let proj_f32 = values(d * c.patch_dim(), 37);
+    let patch_f32 = values(2 * c.patch_dim(), 41);
+
+    let make_model = |embedding: EmbeddingWeight, payload: Vec<u8>, proj_range: std::ops::Range<usize>| {
+        let mut mmap = memmap2::MmapMut::map_anon(payload.len()).unwrap();
+        mmap.copy_from_slice(&payload);
+        let map = Arc::new(mmap.make_read_only().unwrap());
+        Model {
+            config: c.clone(),
+            map: Store::Mapped(map),
+            embedding,
+            projector: Weight {
+                range: proj_range,
+                quantized: None,
+                bf16: false,
+            },
+            norm: weight(None),
+            output: weight(None),
+            golden: weight(None),
+            temporal: temporal_factors(&c),
+            layers: Vec::new(),
+            packed: Default::default(),
+            screened: Default::default(),
+            profile: Profile::new(crate::quant::Weights::Int4, Kv::Q4Rot),
+            quantize_ms: 0.0,
+            qat_overlay: None,
+            overlay_sha256: None,
+            source: WeightsSource::Checkpoint {
+                dir: "unused".into(),
+                overlay: None,
+                rtn: false,
+            },
+            weights_sha256: String::new(),
+            unverified_weights: false,
+        }
+    };
+
+    let proj_bytes: &[u8] = bytemuck::cast_slice(&proj_f32);
+    let mut expected_proj = vec![0.0_f32; 2 * d];
+    kernels::linear_with_simd(
+        &patch_f32,
+        2,
+        c.patch_dim(),
+        &proj_f32,
+        d,
+        &mut expected_proj,
+        Simd::Auto,
+    );
+
+    let tokens = [0_u32, 3, c.img_id, 11, c.img_id, 7];
+
+    // 1. FP32 dense embedding (zero-copy borrow on embed_row).
+    {
+        let mut payload = bytemuck::cast_slice::<f32, u8>(&emb_f32).to_vec();
+        let emb_range = 0..payload.len();
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+        let model = make_model(
+            EmbeddingWeight::Dense(Weight {
+                range: emb_range,
+                quantized: None,
+                bf16: false,
+            }),
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for &tok in &[0_u32, 3, 7, 11] {
+            let expected_row = &emb_f32[tok as usize * d..(tok as usize + 1) * d];
+            assert_eq!(<Model as EmbedRow>::embed_row(&model, tok, &mut scratch), expected_row);
+        }
+        assert_eq!(&h[0..d], &emb_f32[0..d]);
+        assert_eq!(&h[2 * d..3 * d], &expected_proj[0..d]);
+        assert_eq!(&h[4 * d..5 * d], &expected_proj[d..2 * d]);
+    }
+
+    // 2. BF16 dense embedding.
+    {
+        let emb_bf16: Vec<u16> = emb_f32
+            .iter()
+            .map(|&x| (super::load::round_bf16_bits(x.to_bits()) >> 16) as u16)
+            .collect();
+        let mut payload = bytemuck::cast_slice::<u16, u8>(&emb_bf16).to_vec();
+        let emb_range = 0..payload.len();
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+        let model = make_model(
+            EmbeddingWeight::Dense(Weight {
+                range: emb_range,
+                quantized: None,
+                bf16: true,
+            }),
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == c.img_id {
+                continue;
+            }
+            let expected_row: Vec<f32> = emb_bf16[tok as usize * d..(tok as usize + 1) * d]
+                .iter()
+                .map(|&u| f32::from_bits((u as u32) << 16))
+                .collect();
+            assert_eq!(
+                <Model as EmbedRow>::embed_row(&model, tok, &mut scratch),
+                &expected_row[..]
+            );
+            assert_eq!(&h[idx * d..(idx + 1) * d], &expected_row[..]);
+        }
+    }
+
+    // 3 & 4. INT8 G=64 with BF16 scales and F32 scales.
+    let q_i8: Vec<i8> = (0..v * d).map(|i| ((i * 19 % 251) as i32 - 125) as i8).collect();
+    let q_u8: Vec<u8> = q_i8.iter().map(|&q| q as u8).collect();
+    let scales_f32: Vec<f32> = (0..v * groups).map(|i| 0.003 * ((i % 13) as f32 + 1.0)).collect();
+    let scales_bf16: Vec<u16> = scales_f32
+        .iter()
+        .map(|&s| (super::load::round_bf16_bits(s.to_bits()) >> 16) as u16)
+        .collect();
+
+    for scale_bf16 in [true, false] {
+        let mut payload = q_u8.clone();
+        let q_range = 0..payload.len();
+        let scale_bytes: &[u8] = if scale_bf16 {
+            bytemuck::cast_slice(&scales_bf16)
+        } else {
+            bytemuck::cast_slice(&scales_f32)
+        };
+        let scale_start = payload.len();
+        payload.extend_from_slice(scale_bytes);
+        let scale_range = scale_start..payload.len();
+        while !payload.len().is_multiple_of(4) {
+            payload.push(0);
+        }
+        let proj_start = payload.len();
+        payload.extend_from_slice(proj_bytes);
+
+        let model = make_model(
+            EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16,
+            },
+            payload,
+            proj_start..proj_start + proj_bytes.len(),
+        );
+        let mut scratch = [0.0_f32; 768];
+        let mut h = Vec::new();
+        model.embed(&tokens, Some(&patch_f32), Simd::Auto, &mut h).unwrap();
+        for (idx, &tok) in tokens.iter().enumerate() {
+            if tok == c.img_id {
+                continue;
+            }
+            let mut expected_row = vec![0.0_f32; d];
+            for g in 0..groups {
+                let s = if scale_bf16 {
+                    f32::from_bits((scales_bf16[tok as usize * groups + g] as u32) << 16)
+                } else {
+                    scales_f32[tok as usize * groups + g]
+                };
+                for j in 0..64 {
+                    expected_row[g * 64 + j] = q_i8[tok as usize * d + g * 64 + j] as f32 * s;
+                }
+            }
+            assert_eq!(
+                <Model as EmbedRow>::embed_row(&model, tok, &mut scratch),
+                &expected_row[..]
+            );
+            assert_eq!(&h[idx * d..(idx + 1) * d], &expected_row[..]);
+        }
+        assert_eq!(&h[2 * d..3 * d], &expected_proj[0..d]);
+        assert_eq!(&h[4 * d..5 * d], &expected_proj[d..2 * d]);
+    }
+}
+
 /// W4 checkpoint loading rounds `tok_embeddings.weight` and `output.weight` to
-/// BF16 precision (matching `write_packed` + `load_packed`), and `memory_report`
-/// counts the widened FP32 slice size for `logical_decode_weight_scan_bytes`
-/// while keeping `source_mapping_bytes` at the on-disk mapping size.
+/// BF16 precision (matching zero-copy BF16 `write_packed` + `load_packed`), and
+/// `memory_report` reports exact BF16 scan bytes when `output.bf16` is set.
 #[test]
 fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
+    use super::EmbeddingWeight;
+
     let mut c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
     c.n_layers = 1;
     c.vocab_size = 64;
@@ -552,13 +761,11 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
     c.ffn_dim = 128;
 
     let n = c.vocab_size * c.dim;
-    // Pick FP32 values with non-zero lower-16-bit mantissa bits, ties, and -0.0
-    // so unrounded FP32 differs bitwise from BF16-rounded values.
     let raw_emb: Vec<f32> = (0..n)
         .map(|i| match i {
             0 => -0.0,
-            1 => f32::from_bits(0x3F80_8000), // halfway tie -> 1.0
-            2 => f32::from_bits(0x3F80_8001), // above tie -> 1.0 + 2^-7
+            1 => f32::from_bits(0x3F80_8000),
+            2 => f32::from_bits(0x3F80_8001),
             _ => f32::from_bits(0x3E80_0000 + ((i as u32 * 7919 + 0x1234) & 0x0007_FFFF)),
         })
         .collect();
@@ -590,17 +797,17 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
     let mut direct = super::Model {
         config: c.clone(),
         map: super::Store::Owned(words),
-        embedding: Weight {
+        embedding: EmbeddingWeight::Dense(Weight {
             range: 0..n * 4,
-            owned: None,
             quantized: None,
-        },
+            bf16: false,
+        }),
         projector: weight(None),
         norm: weight(None),
         output: Weight {
             range: n * 4..2 * n * 4,
-            owned: None,
             quantized: None,
+            bf16: false,
         },
         golden: weight(None),
         temporal: vec![[1.0, 0.0]; 8],
@@ -619,14 +826,15 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
         weights_sha256: String::new(),
         unverified_weights: false,
     };
+    let EmbeddingWeight::Dense(emb_w) = &direct.embedding else {
+        unreachable!()
+    };
     assert_ne!(
-        bits(direct.w(&direct.embedding))[2],
+        bits(direct.w(emb_w))[2],
         super::load::round_bf16_bits(raw_emb[2].to_bits())
     );
     direct.round_w4_embedding_and_head_to_bf16();
 
-    // Simulate `write_packed` (BF16 on disk) -> `load_packed` (widened FP32 in `owned`
-    // while `range` keeps the 2-byte-per-element BF16 byte span).
     let pack_and_widen = |src: &[f32]| -> Vec<f32> {
         src.iter()
             .map(|&x| {
@@ -635,24 +843,27 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
             })
             .collect()
     };
-    assert_eq!(bits(direct.w(&direct.embedding)), bits(&pack_and_widen(&raw_emb)));
+    let EmbeddingWeight::Dense(emb_w) = &direct.embedding else {
+        unreachable!()
+    };
+    assert_eq!(bits(direct.w(emb_w)), bits(&pack_and_widen(&raw_emb)));
     assert_eq!(bits(direct.w(&direct.output)), bits(&pack_and_widen(&raw_out)));
 
-    let bf16_disk_words = vec![0u32; n]; // 2 * n BF16 elements == n * 4 bytes on disk
+    let bf16_disk_words = vec![0u32; n];
     let packed_sim = super::Model {
         config: c.clone(),
         map: super::Store::Owned(bf16_disk_words),
-        embedding: Weight {
+        embedding: EmbeddingWeight::Dense(Weight {
             range: 0..n * 2,
-            owned: direct.embedding.owned.clone(),
             quantized: None,
-        },
+            bf16: true,
+        }),
         projector: weight(None),
         norm: weight(None),
         output: Weight {
             range: n * 2..n * 4,
-            owned: direct.output.owned.clone(),
             quantized: None,
+            bf16: true,
         },
         golden: weight(None),
         temporal: vec![[1.0, 0.0]; 8],
@@ -671,19 +882,56 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
     };
     let rep_direct = direct.memory_report();
     let rep_packed = packed_sim.memory_report();
-    assert_eq!(
-        rep_packed.source_mapping_bytes,
-        n * 4,
-        "on-disk BF16 mapping size stays separate"
-    );
+    assert_eq!(rep_packed.source_mapping_bytes, n * 4);
     assert_eq!(rep_packed.quantized_weight_payload_bytes, body_bytes);
-    assert_eq!(
-        rep_packed.logical_decode_weight_scan_bytes,
-        body_bytes + n * std::mem::size_of::<f32>(),
-        "logical decode scan counts widened FP32 head slice"
-    );
-    assert_eq!(
-        rep_direct.logical_decode_weight_scan_bytes,
-        rep_packed.logical_decode_weight_scan_bytes
-    );
+    assert_eq!(rep_packed.logical_decode_weight_scan_bytes, body_bytes + n * 2);
+    assert_eq!(rep_direct.logical_decode_weight_scan_bytes, body_bytes + n * 4);
+}
+
+/// Replacing a tensor of a mapped checkpoint copies that tensor alone: the
+/// mapping is left as it is and the tensor's range moves past its end, while
+/// an owned copy is changed in place.
+#[test]
+fn a_tensor_replaced_in_a_mapped_store_is_kept_beside_the_mapping() {
+    use super::Store;
+
+    // 14 bytes: three words and a tail that pads to a fourth.
+    let file_words = [1u32, 2, 3];
+    let mut bytes = bytemuck::cast_slice::<u32, u8>(&file_words).to_vec();
+    bytes.extend_from_slice(&[0xAA, 0xBB]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("weights.bin");
+    std::fs::write(&path, &bytes).unwrap();
+    let map = Arc::new(unsafe { memmap2::Mmap::map(&std::fs::File::open(&path).unwrap()).unwrap() });
+    let words = |store: &Store, range: std::ops::Range<usize>| -> Vec<u32> {
+        bytemuck::cast_slice::<u8, u32>(store.slice(range)).to_vec()
+    };
+
+    let mut store = Store::Mapped(map.clone());
+    assert_eq!(store.len(), 14);
+    let mut second = 4..12;
+    store.put(&mut second, &[20, 30]);
+    assert_eq!(second, 16..24);
+    assert_eq!(words(&store, second.clone()), [20, 30]);
+    let mut first = 0..4;
+    store.put(&mut first, &[10]);
+    assert_eq!(first, 24..28);
+    assert_eq!(words(&store, first.clone()), [10]);
+    // The mapping still holds the file's own tensors.
+    assert_eq!(words(&store, 0..12), file_words);
+    assert_eq!(store.slice(12..14), [0xAA, 0xBB]);
+    assert_eq!(&map[..], &bytes[..]);
+    assert_eq!(store.len(), 28);
+    // A whole copy keeps every range on its tensor.
+    let copy = Store::Owned(store.to_words());
+    assert_eq!(copy.len(), 28);
+    assert_eq!(words(&copy, second.clone()), [20, 30]);
+    assert_eq!(words(&copy, first), [10]);
+    assert_eq!(words(&copy, 0..12), file_words);
+
+    let mut owned = Store::Owned(file_words.to_vec());
+    let mut range = 4..12;
+    owned.put(&mut range, &[20, 30]);
+    assert_eq!(range, 4..12);
+    assert_eq!(words(&owned, 0..12), [1, 20, 30]);
 }

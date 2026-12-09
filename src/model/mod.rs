@@ -39,12 +39,18 @@ pub use packed::{PACKED_FORMAT, PACKED_FORMAT_EXCEPTIONS, PACKED_FORMAT_FP32, PA
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum WeightsSource {
     /// A kernel-ready file written by `pack`.
-    Packed { path: std::path::PathBuf },
+    Packed {
+        /// Path to the packed safetensors file.
+        path: std::path::PathBuf,
+    },
     /// The FP32 checkpoint directory; quantized profiles are built at load
     /// from the GPTQ `overlay`, or round-to-nearest (`rtn`).
     Checkpoint {
+        /// Checkpoint directory containing `config.json` and `model.safetensors`.
         dir: std::path::PathBuf,
+        /// Optional quantized weight overlay safetensors path.
         overlay: Option<std::path::PathBuf>,
+        /// Whether body weights were quantized round-to-nearest at load without an overlay.
         rtn: bool,
     },
 }
@@ -69,67 +75,191 @@ use fused::fused_prefix_rows;
 use profile::{HeadClock, PhaseClock};
 use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
 
+/// Tensor slice or quantized projection handle within [`Model`].
 #[derive(Clone)]
 struct Weight {
+    /// Byte range within [`Model::map`] when stored unquantized (`0..0` for quantized-only matrices).
     range: Range<usize>,
-    owned: Option<Arc<[f32]>>,
+    /// Optional quantized linear matrix replacing the dense slice.
     quantized: Option<Arc<crate::quant::linear::QuantLinear>>,
+    /// Whether the dense slice in [`Model::map`] stores `BF16` words (`true`) rather than `F32` (`false`).
+    bf16: bool,
 }
+/// Storage representation of `tok_embeddings` inside [`Model`].
+#[derive(Clone)]
+enum EmbeddingWeight {
+    /// Unquantized row-major `[vocab_size, dim]` weights (`F32` when `!bf16`, `BF16` when `bf16`).
+    Dense(Weight),
+    /// Zero-copy symmetric group-64 INT8 embeddings backed directly by [`Model::map`].
+    Int8G64 {
+        /// Byte range of `tok_embeddings.qweight` (`I8`, `[vocab_size, dim]`).
+        q_range: Range<usize>,
+        /// Byte range of `tok_embeddings.scales` (`BF16` or `F32`, `[vocab_size, dim / 64]`).
+        scale_range: Range<usize>,
+        /// Whether `tok_embeddings.scales` stores `BF16` (`true`) or `F32` (`false`) scalars.
+        scale_bf16: bool,
+    },
+}
+/// Per-layer transformer weights.
 struct Layer {
+    /// Fused query/key/value projection (`[q_dim + 2 * kv_dim, dim]`).
     qkv: Weight,
+    /// Attention output projection (`[dim, q_dim]`).
     wo: Weight,
+    /// Fused gate/up FFN projection (`[2 * ffn_dim, dim]`).
     w13: Weight,
+    /// Down FFN projection (`[dim, ffn_dim]`).
     w2: Weight,
+    /// Per-head attention sink logits (`[n_heads]`).
     sinks: Weight,
 }
+/// Phase-packed FP32 copies of one transformer layer's matrices for AVX2 batch decode.
 struct PackedLayer {
+    /// Phase-packed fused QKV projection.
     qkv: PhasePackedLinear,
+    /// Phase-packed attention output projection.
     wo: PhasePackedLinear,
+    /// Phase-packed FFN gate/up projection.
     w13: PhasePackedLinear,
+    /// Phase-packed FFN down projection.
     w2: PhasePackedLinear,
 }
+/// Lazily constructed phase-packed FP32 copies shared across sessions on a [`Model`].
 struct PackedWeights {
+    /// Per-layer phase-packed projections.
     layers: Vec<PackedLayer>,
-    output: PhasePackedLinear,
+    /// Optional phase-packed vocabulary head (`None` when `output.weight` is BF16).
+    output: Option<PhasePackedLinear>,
+    /// Total additional resident bytes occupied by the packed copies.
     tensor_bytes: usize,
+    /// Wall-clock milliseconds spent packing weights.
     packing_ms: f64,
 }
 
-/// Checkpoint bytes: the read-only file mapping, or an owned copy whose
-/// tensors were rounded (`Model::round_weights_to_bf16`).
+/// Checkpoint bytes: the read-only file mapping, an owned copy whose
+/// tensors were rounded (`Model::round_weights_to_bf16`), or the mapping
+/// with the few tensors that replace its own kept beside it.
 enum Store {
+    /// Read-only memory-mapped checkpoint or packed safetensors file.
     Mapped(Arc<Mmap>),
     /// 4-byte aligned copy of the whole file.
     Owned(Vec<u32>),
+    /// The mapping, untouched, and the tensors that replace some of its own
+    /// ([`Store::put`]). A byte range at or past the mapping's length rounded
+    /// up to 4 is in `tail`, so the tensors nothing reads are never copied
+    /// and their pages never loaded.
+    Patched {
+        /// The read-only file mapping.
+        map: Arc<Mmap>,
+        /// The replacing tensors, one after another.
+        tail: Vec<u32>,
+    },
 }
 impl Store {
-    fn bytes(&self) -> &[u8] {
+    /// The bytes of `range`, a tensor's range or part of one.
+    fn slice(&self, range: Range<usize>) -> &[u8] {
         match self {
-            Store::Mapped(map) => &map[..],
-            Store::Owned(words) => bytemuck::cast_slice(words),
+            Store::Mapped(map) => &map[range],
+            Store::Owned(words) => &bytemuck::cast_slice(words)[range],
+            Store::Patched { map, tail } => {
+                let base = map.len().next_multiple_of(4);
+                if range.start >= base {
+                    &bytemuck::cast_slice(tail)[range.start - base..range.end - base]
+                } else {
+                    &map[range]
+                }
+            }
+        }
+    }
+
+    /// Bytes the ranges address: the file's, and those of replaced tensors.
+    fn len(&self) -> usize {
+        match self {
+            Store::Mapped(map) => map.len(),
+            Store::Owned(words) => words.len() * 4,
+            Store::Patched { map, tail } => map.len().next_multiple_of(4) + tail.len() * 4,
+        }
+    }
+
+    /// A 4-byte aligned copy of everything, in which every range still
+    /// addresses its tensor. It makes the whole file resident.
+    fn to_words(&self) -> Vec<u32> {
+        let widen = |bytes: &[u8]| {
+            let mut words = vec![0u32; bytes.len().div_ceil(4)];
+            bytemuck::cast_slice_mut::<u32, u8>(&mut words)[..bytes.len()].copy_from_slice(bytes);
+            words
+        };
+        match self {
+            Store::Mapped(map) => widen(map),
+            Store::Owned(words) => words.clone(),
+            Store::Patched { map, tail } => {
+                let mut words = widen(map);
+                words.extend_from_slice(tail);
+                words
+            }
+        }
+    }
+
+    /// Replace the 4-byte-word tensor at `range` with `words`, of the same
+    /// length. An owned copy is changed in place; a mapping is left as it is
+    /// and `range` moved to the copy kept beside it.
+    fn put(&mut self, range: &mut Range<usize>, words: &[u32]) {
+        debug_assert_eq!(range.len(), words.len() * 4, "replacement tensor length mismatch");
+        if let Store::Mapped(map) = self {
+            *self = Store::Patched {
+                map: map.clone(),
+                tail: Vec::new(),
+            };
+        }
+        match self {
+            Store::Owned(owned) => owned[range.start / 4..range.end / 4].copy_from_slice(words),
+            Store::Patched { map, tail } => {
+                let start = map.len().next_multiple_of(4) + tail.len() * 4;
+                tail.extend_from_slice(words);
+                *range = start..start + words.len() * 4;
+            }
+            Store::Mapped(_) => unreachable!("a mapping was made patched above"),
         }
     }
 }
 
 /// An immutable checkpoint. Keep its backing file unchanged while the model is loaded.
 pub struct Model {
+    /// Validated model architecture and tokenizer/image token IDs.
     pub(crate) config: ModelConfig,
+    /// Backing mapped or owned byte store for dense tensors.
     map: Store,
-    embedding: Weight,
+    /// Token embedding table (`F32`, `BF16`, or zero-copy `Int8G64`).
+    embedding: EmbeddingWeight,
+    /// Vision patch linear projector (`[dim, patch_dim]`).
     projector: Weight,
+    /// Final RMS normalization scale vector (`[dim]`).
     norm: Weight,
+    /// Vocabulary output head (`[vocab_size, dim]`).
     output: Weight,
+    /// Spatial 2D RoPE golden frequency table.
     golden: Weight,
+    /// Precomputed 1D temporal RoPE `(cos, sin)` factors up to `max_seq_len`.
     temporal: Vec<[f32; 2]>,
+    /// Transformer body layers.
     layers: Vec<Layer>,
+    /// Lazily initialized phase-packed FP32 weights for AVX2 batch decode.
     packed: OnceLock<PackedWeights>,
+    /// Lazily initialized exact INT8 screened vocabulary head.
     screened: OnceLock<crate::head_screen::ScreenedHead>,
+    /// Active weight and KV quantization profile.
     profile: crate::quant::Profile,
+    /// Milliseconds spent quantizing or mapping body weights at load.
     quantize_ms: f64,
+    /// SHA-256 of the imported weight overlay, if any.
     overlay_sha256: Option<String>,
+    /// Mixed QAT overlay deployment facts (`kv_q8_layers`, byte counts), when applicable.
     pub(crate) qat_overlay: Option<QatOverlayFacts>,
+    /// Provenance of the loaded weights.
     source: WeightsSource,
+    /// SHA-256 digest of the source checkpoint.
     pub(crate) weights_sha256: String,
+    /// Whether pinned checkpoint SHA-256 verification was bypassed (`--allow-unverified-weights`).
     pub(crate) unverified_weights: bool,
 }
 
@@ -155,15 +285,23 @@ impl Model {
     pub fn packed_weight_bytes(&self) -> usize {
         self.packed.get().map_or(0, |p| p.tensor_bytes)
     }
-    /// Build and verify the INT8 screen of the FP32 vocabulary head once per
-    /// model. Greedy selection through it is exact; see `head_screen`.
+    /// Build and verify the INT8 screen of the vocabulary head once per model.
+    /// Greedy selection through it is exact; see `head_screen`.
     pub fn prepare_screened_head(&self) -> Result<()> {
         if self.screened.get().is_none() {
             let c = &self.config;
-            let head = crate::head_screen::ScreenedHead::build(self.w(&self.output), c.vocab_size, c.dim)?;
+            let head = if self.output.bf16 {
+                crate::head_screen::ScreenedHead::build_bf16(self.w16(&self.output), c.vocab_size, c.dim)?
+            } else {
+                crate::head_screen::ScreenedHead::build(self.w(&self.output), c.vocab_size, c.dim)?
+            };
             let _ = self.screened.set(head);
         }
         Ok(())
+    }
+    /// Whether `output.weight` is stored as `Dtype::BF16`.
+    pub(crate) fn output_bf16(&self) -> bool {
+        self.output.bf16
     }
     /// Payload of the INT8 head screen, or zero if it was never prepared.
     pub fn screened_head_bytes(&self) -> usize {
@@ -188,8 +326,8 @@ impl Model {
                     w2: PhasePackedLinear::new(self.w(&layer.w2), c.ffn_dim, c.dim),
                 })
                 .collect();
-            let output = PhasePackedLinear::new(self.w(&self.output), c.dim, c.vocab_size);
-            let tensor_bytes = output.packed_weight_bytes()
+            let output = (!self.output.bf16).then(|| PhasePackedLinear::new(self.w(&self.output), c.dim, c.vocab_size));
+            let tensor_bytes = output.as_ref().map_or(0, PhasePackedLinear::packed_weight_bytes)
                 + layers
                     .iter()
                     .map(|layer| {
@@ -208,6 +346,7 @@ impl Model {
         });
     }
 
+    /// Project `rows` activation rows through `w` (`QuantLinear`, `BF16`, or `F32` / phase-packed).
     #[allow(clippy::too_many_arguments)]
     fn linear(
         &self,
@@ -227,6 +366,13 @@ impl Model {
                 "phase-packed FP32 weights cannot override W8 numerical weights"
             );
             q.linear(input, rows, output, scratch, simd)
+        } else if w.bf16 {
+            ensure!(
+                packed.is_none(),
+                "phase-packed FP32 weights cannot override BF16 weights"
+            );
+            kernels::linear_bf16(input, rows, input_dim, self.w16(w), output_dim, output, simd);
+            Ok(())
         } else {
             decode_linear(input, rows, input_dim, self.w(w), packed, output_dim, output, simd);
             Ok(())
@@ -234,7 +380,7 @@ impl Model {
     }
 
     /// W13 projection followed by the squared-ReLU gate. FP32 weights with
-    /// 1..=8 rows and no phase-packed copy use the fused kernel; every other
+    /// 1..=12 rows and no phase-packed copy use the fused kernel; every other
     /// case keeps the two original operations. Results are bit-identical.
     #[allow(clippy::too_many_arguments)]
     fn linear_glu(
@@ -276,17 +422,102 @@ impl Model {
         Ok(())
     }
 
-    fn w<'a>(&'a self, weight: &'a Weight) -> &'a [f32] {
-        weight
-            .owned
-            .as_deref()
-            .unwrap_or_else(|| bytemuck::cast_slice(&self.map.bytes()[weight.range.clone()]))
+    /// Borrow an FP32 dense weight slice from [`Model::map`].
+    fn w(&self, weight: &Weight) -> &[f32] {
+        debug_assert!(!weight.bf16, "FP32 view requested for BF16 weight");
+        bytemuck::cast_slice(self.map.slice(weight.range.clone()))
     }
 
-    /// The input embedding of `token`.
-    pub(crate) fn embedding_row(&self, token: u32) -> &[f32] {
+    /// Borrow a BF16 dense weight slice (`u16` words) from [`Model::map`].
+    fn w16(&self, weight: &Weight) -> &[u16] {
+        debug_assert!(weight.bf16, "BF16 view requested for FP32 weight");
+        bytemuck::cast_slice(self.map.slice(weight.range.clone()))
+    }
+
+    /// Wrap `weight` as [`crate::head_screen::HeadWeights`] (`F32` or `Bf16`).
+    fn head_weights(&self, weight: &Weight) -> crate::head_screen::HeadWeights<'_> {
+        if weight.bf16 {
+            crate::head_screen::HeadWeights::Bf16(self.w16(weight))
+        } else {
+            crate::head_screen::HeadWeights::F32(self.w(weight))
+        }
+    }
+
+    /// Dequantize or copy one embedding row for `token` directly into `dst` with zero heap allocations.
+    fn unpack_embedding_row(&self, token: u32, dst: &mut [f32]) {
         let d = self.config.dim;
-        &self.w(&self.embedding)[token as usize * d..(token as usize + 1) * d]
+        debug_assert_eq!(dst.len(), d, "embedding destination width mismatch");
+        debug_assert!((token as usize) < self.config.vocab_size, "token outside vocabulary");
+        match &self.embedding {
+            EmbeddingWeight::Dense(w) => {
+                let start = token as usize * d;
+                if w.bf16 {
+                    let row = &self.w16(w)[start..start + d];
+                    for (out, &u) in dst.iter_mut().zip(row) {
+                        *out = f32::from_bits((u as u32) << 16);
+                    }
+                } else {
+                    dst.copy_from_slice(&self.w(w)[start..start + d]);
+                }
+            }
+            EmbeddingWeight::Int8G64 {
+                q_range,
+                scale_range,
+                scale_bf16,
+            } => {
+                debug_assert!(
+                    d.is_multiple_of(64),
+                    "INT8 G=64 embedding width must be a multiple of 64"
+                );
+                let tok = token as usize;
+                let q_row = self.map.slice(q_range.start + tok * d..q_range.start + (tok + 1) * d);
+                let groups = d / 64;
+                let scale_stride = if *scale_bf16 { 2 } else { 4 };
+                let s_start = scale_range.start + tok * groups * scale_stride;
+                let s_bytes = self.map.slice(s_start..s_start + groups * scale_stride);
+                if *scale_bf16 {
+                    for ((q_grp, s_raw), out_grp) in q_row
+                        .chunks_exact(64)
+                        .zip(s_bytes.chunks_exact(2))
+                        .zip(dst.chunks_exact_mut(64))
+                    {
+                        let s_bits = (u16::from_le_bytes([s_raw[0], s_raw[1]]) as u32) << 16;
+                        let scale = f32::from_bits(s_bits);
+                        for (out, &q_byte) in out_grp.iter_mut().zip(q_grp) {
+                            *out = (q_byte as i8) as f32 * scale;
+                        }
+                    }
+                } else {
+                    for ((q_grp, s_raw), out_grp) in q_row
+                        .chunks_exact(64)
+                        .zip(s_bytes.chunks_exact(4))
+                        .zip(dst.chunks_exact_mut(64))
+                    {
+                        let scale = f32::from_le_bytes([s_raw[0], s_raw[1], s_raw[2], s_raw[3]]);
+                        for (out, &q_byte) in out_grp.iter_mut().zip(q_grp) {
+                            *out = (q_byte as i8) as f32 * scale;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The input embedding of `token`, borrowed zero-copy when FP32 or unpacked into `scratch` when BF16 or INT8 G=64.
+    pub(crate) fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; 768]) -> &'a [f32] {
+        let d = self.config.dim;
+        debug_assert!(d <= scratch.len(), "embedding width exceeds 768 scratch");
+        assert!((token as usize) < self.config.vocab_size, "token outside vocabulary");
+        match &self.embedding {
+            EmbeddingWeight::Dense(w) if !w.bf16 => {
+                let start = token as usize * d;
+                &self.w(w)[start..start + d]
+            }
+            _ => {
+                self.unpack_embedding_row(token, &mut scratch[..d]);
+                &scratch[..d]
+            }
+        }
     }
 
     /// Fill `h` with token embeddings, substituting projected image patches
@@ -331,7 +562,6 @@ impl Model {
             );
             image_projection_ms = projection_started.elapsed().as_secs_f64() * 1000.0;
         }
-        let embedding = self.w(&self.embedding);
         h.resize(tokens.len() * c.dim, 0.);
         let mut image_index = 0;
         for (token, row) in tokens.iter().zip(h.chunks_exact_mut(c.dim)) {
@@ -339,32 +569,15 @@ impl Model {
                 row.copy_from_slice(&features[image_index * c.dim..(image_index + 1) * c.dim]);
                 image_index += 1;
             } else {
-                row.copy_from_slice(&embedding[*token as usize * c.dim..(*token as usize + 1) * c.dim]);
+                self.unpack_embedding_row(*token, row);
             }
         }
         Ok(image_projection_ms)
     }
 
-    /// Run the supplied hidden rows and positions through the model, updating
-    /// the session cache and returning full logits borrowed from its workspace.
-    /// Forward and trace errors propagate to the caller.
-    pub(crate) fn forward<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        positions_hw: &[[f32; 2]],
-        session: &'s mut Session,
-        trace: &mut dyn Trace,
-        phase: &str,
-    ) -> Result<&'s [f32]> {
-        match self.forward_next(h, positions, positions_hw, session, trace, phase, false)? {
-            Next::Logits(logits) => Ok(logits),
-            Next::Tokens(_) => unreachable!("full head requested"),
-        }
-    }
-
-    /// `forward`, optionally selecting the greedy token through the exact
-    /// screened head. Tracing always evaluates and records the full logits.
+    /// Update the session and return the final row's logits or screened token.
+    /// Probe the exact top-two logit margin when `probe_margin` is set.
+    /// Tracing always evaluates and records the full logits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_next<'s>(
         &self,
@@ -375,8 +588,9 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
         screen: bool,
+        probe_margin: bool,
     ) -> Result<Next<'s>> {
-        self.forward_layers(h, positions, positions_hw, session, trace, phase)?;
+        self.forward_layers(h, positions, positions_hw, None, session, trace, phase)?;
         let c = &self.config;
         let rows = positions.len();
         // Decode steps only (prefill reports its own phases).
@@ -396,34 +610,69 @@ impl Model {
             && let Some(head) = self.screened.get()
         {
             let dot = kernels::dot_kernel(simd.resolved());
-            match head.select(norm, self.w(&self.output), simd, dot, &mut work.head) {
-                Screened::Token { token, candidates } => {
-                    trace.head_screen(candidates, false);
+            let screened = head.select(
+                norm,
+                self.head_weights(&self.output),
+                simd,
+                dot,
+                &mut work.head,
+                probe_margin,
+            );
+            match screened {
+                Screened::Token {
+                    token,
+                    verified,
+                    margin,
+                } => {
+                    trace.head_screen(verified, false);
                     if work.selected.is_empty() {
                         work.selected.resize(1, 0);
                     }
                     work.selected[0] = token;
+                    if probe_margin {
+                        if work.margins.is_empty() {
+                            work.margins.resize(1, f32::NAN);
+                        }
+                        work.margins[0] = margin.unwrap_or(f32::NAN);
+                        return Ok(Next::ProbedTokens {
+                            tokens: &work.selected[..1],
+                            margins: &work.margins[..1],
+                        });
+                    }
                     return Ok(Next::Tokens(&work.selected[..1]));
                 }
-                Screened::Fallback { candidates } => trace.head_screen(candidates, true),
+                Screened::Fallback { verified } => trace.head_screen(verified, true),
             }
         }
-        work.logits.resize(c.vocab_size, 0.);
-        self.linear(
-            norm,
-            1,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
+        self.project_logits(work, 0..1, None, simd)?;
         if trace.enabled() {
             trace.tensor(&format!("{phase}.logits"), &[c.vocab_size], &work.logits)?;
         }
         Ok(Next::Logits(&work.logits))
+    }
+
+    /// Project the specified normalized hidden rows into `work.logits`.
+    fn project_logits(
+        &self,
+        work: &mut cache::Workspace,
+        rows: Range<usize>,
+        packed: Option<&PhasePackedLinear>,
+        simd: kernels::Simd,
+    ) -> Result<()> {
+        let c = &self.config;
+        let count = rows.len();
+        work.logits.resize(count * c.vocab_size, 0.);
+        self.linear(
+            &work.normalized[rows.start * c.dim..rows.end * c.dim],
+            count,
+            c.dim,
+            &self.output,
+            packed,
+            c.vocab_size,
+            &mut work.logits,
+            &mut work.quant_scratch,
+            simd,
+        )
     }
 
     /// RMS norm of `h` and the fused QKV projection into `work.qkv`.
@@ -517,22 +766,9 @@ impl Model {
         Ok(())
     }
 
-    /// The transformer layers of `forward_next`: appends the rows' keys and
-    /// values to the session and leaves the final hidden states in `h`.
-    fn forward_layers(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        positions_hw: &[[f32; 2]],
-        session: &mut Session,
-        trace: &mut dyn Trace,
-        phase: &str,
-    ) -> Result<()> {
-        self.forward_layers_inner(h, positions, positions_hw, None, session, trace, phase)
-    }
-
+    /// Execute all transformer layers for `h` (`rows` rows, optionally masked by `tree_masks`).
     #[allow(clippy::too_many_arguments)]
-    fn forward_layers_inner(
+    fn forward_layers(
         &self,
         h: &mut [f32],
         positions: &[usize],
@@ -592,7 +828,11 @@ impl Model {
         // operations as the separate passes.
         // `kernels::prefill_plan` alone picks the prefill kernels (`auto::Resolved` reports it).
         let plan = kernels::prefill_plan(self.body_bits(), self.i16_misfit(), simd, &tuning);
-        let panel = rows > 8 && !capture && !trace.enabled() && plan.projection != kernels::PrefillProjection::GemmF32;
+        let panel = offset == 0
+            && rows > crate::head_screen::MAX_ROWS
+            && !capture
+            && !trace.enabled()
+            && plan.projection != kernels::PrefillProjection::GemmF32;
         let (bf16_attention, fp32_softmax) = plan.softmaxes(panel);
         let mut stored_bf16;
         for (i, layer) in self.layers.iter().enumerate() {
@@ -724,60 +964,41 @@ impl Model {
         }
         session.len += rows;
         session.next_position = positions[rows - 1] + 1;
-        if rows > 8 {
+        if offset == 0 && rows > crate::head_screen::MAX_ROWS {
             kernels::report_prefill_stage_cycles(tuning.prefill_profile);
         }
         Ok(())
     }
 
-    /// Verify drafted tokens: `h` holds the embeddings of the last accepted
-    /// token followed by drafts at consecutive text `positions` (at most
-    /// `head_screen::MAX_ROWS`). Runs the layers once for all rows and returns
-    /// the greedy next token of every row: `Tokens` through the exact screened
-    /// head, or full per-row `Logits` when any row falls outside the screen.
-    /// Per row this is bitwise the single-row `forward_next` step.
+    /// Verify a chain or tree of drafts after the last accepted token.
+    /// Tree rows use per-node RoPE positions and ancestor masks. Each row
+    /// matches single-row decode along its path. If any screen falls back,
+    /// return full logits for the entire verification step.
     pub(crate) fn verify_next<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        session: &'s mut Session,
-        screen: bool,
-    ) -> Result<Next<'s>> {
-        self.verify_with_masks(h, positions, None, session, screen)
-    }
-
-    /// Verify a speculative draft tree: `h` holds the embeddings of the root
-    /// verified token followed by up to `MAX_ROWS - 1` drafted tree nodes,
-    /// `positions[r]` is each node's RoPE text position (`base_pos + depth[r]`),
-    /// and `masks[r]` is its ancestor bitmask within `0..rows`. Per node, the
-    /// output is bitwise identical to single-row decode along its ancestor path.
-    pub(crate) fn verify_tree_next<'s>(
-        &self,
-        h: &mut [f32],
-        positions: &[usize],
-        masks: &[u8],
-        session: &'s mut Session,
-        screen: bool,
-    ) -> Result<Next<'s>> {
-        ensure!(masks.len() == positions.len(), "tree mask count mismatch");
-        self.verify_with_masks(h, positions, Some(masks), session, screen)
-    }
-
-    fn verify_with_masks<'s>(
         &self,
         h: &mut [f32],
         positions: &[usize],
         tree_masks: Option<&[u8]>,
         session: &'s mut Session,
         screen: bool,
+        probe_mask: u16,
+        trace: &mut dyn Trace,
     ) -> Result<Next<'s>> {
         let rows = positions.len();
         ensure!(
             (2..=crate::head_screen::MAX_ROWS).contains(&rows),
-            "verification needs 2..=8 rows"
+            "verification needs 2..=12 rows"
         );
+        if let Some(masks) = tree_masks {
+            ensure!(masks.len() == rows, "tree mask count mismatch");
+            ensure!(
+                rows <= crate::draft_head::MAX_TREE,
+                "tree verification needs at most {} rows",
+                crate::draft_head::MAX_TREE
+            );
+        }
         let text = [[f32::NAN; 2]; crate::head_screen::MAX_ROWS];
-        self.forward_layers_inner(
+        self.forward_layers(
             h,
             positions,
             &text[..rows],
@@ -797,42 +1018,51 @@ impl Model {
                 work.head_rows
                     .resize_with(crate::head_screen::MAX_ROWS, Default::default);
             }
-            let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+            let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
             let dot = kernels::dot_kernel(simd.resolved());
             head.select_rows(
                 norm,
                 rows,
-                self.w(&self.output),
+                probe_mask,
+                self.head_weights(&self.output),
                 simd,
                 dot,
                 &mut work.head_rows,
                 &mut results,
             );
+            for result in &results[..rows] {
+                match *result {
+                    Screened::Token { verified, .. } => trace.head_screen(verified, false),
+                    Screened::Fallback { verified } => trace.head_screen(verified, true),
+                }
+            }
             if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
                 if work.selected.len() < rows {
                     work.selected.resize(rows, 0);
                 }
-                for (slot, result) in work.selected.iter_mut().zip(&results[..rows]) {
-                    if let Screened::Token { token, .. } = result {
-                        *slot = *token;
+                if probe_mask != 0 && work.margins.len() < rows {
+                    work.margins.resize(rows, f32::NAN);
+                }
+                for (r, result) in results[..rows].iter().enumerate() {
+                    if let Screened::Token { token, margin, .. } = result {
+                        work.selected[r] = *token;
+                        if probe_mask != 0 {
+                            work.margins[r] = margin.unwrap_or(f32::NAN);
+                        }
                     }
                 }
-                return Ok(Next::Tokens(&work.selected[..rows]));
+                return Ok(if probe_mask != 0 {
+                    Next::ProbedTokens {
+                        tokens: &work.selected[..rows],
+                        margins: &work.margins[..rows],
+                    }
+                } else {
+                    Next::Tokens(&work.selected[..rows])
+                });
             }
         }
-        work.logits.resize(rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized[..rows * c.dim],
-            rows,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
-        Ok(Next::Logits(&work.logits[..rows * c.vocab_size]))
+        self.project_logits(work, 0..rows, None, simd)?;
+        Ok(Next::Logits(&work.logits))
     }
 
     /// Advance one generated token per active request. Linear projections share
@@ -851,9 +1081,11 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
         screen: bool,
+        probe_rows: &[bool],
     ) -> Result<Next<'w>> {
         let c = &self.config;
         let rows = tokens.len();
+        debug_assert!(probe_rows.is_empty() || probe_rows.len() == rows);
         let packed = if weight_layout == WeightLayout::PhasePacked && rows > 1 {
             Some(
                 self.packed
@@ -1003,21 +1235,34 @@ impl Model {
             if work.selected.len() < rows {
                 work.selected.resize(rows, 0);
             }
+            let probing = !probe_rows.is_empty();
+            if probing && work.margins.len() < rows {
+                work.margins.resize(rows, f32::NAN);
+            }
             let slots = rows.min(crate::head_screen::MAX_ROWS);
             if work.head_rows.len() < slots {
                 work.head_rows.resize_with(slots, Default::default);
             }
             let dot = kernels::dot_kernel(simd.resolved());
-            let fp32 = self.w(&self.output);
+            let head_weights = self.head_weights(&self.output);
             let mut complete = true;
             let mut offset = 0;
             while offset < rows {
                 let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
-                let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+                let mut chunk_mask = 0_u16;
+                if probing {
+                    for r in 0..chunk {
+                        if probe_rows[offset + r] {
+                            chunk_mask |= 1_u16 << r;
+                        }
+                    }
+                }
+                let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
                 head.select_rows(
                     &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
                     chunk,
-                    fp32,
+                    chunk_mask,
+                    head_weights,
                     simd,
                     dot,
                     &mut work.head_rows,
@@ -1025,12 +1270,19 @@ impl Model {
                 );
                 for (r, &result) in results[..chunk].iter().enumerate() {
                     match result {
-                        Screened::Token { token, candidates } => {
-                            trace.head_screen(candidates, false);
+                        Screened::Token {
+                            token,
+                            verified,
+                            margin,
+                        } => {
+                            trace.head_screen(verified, false);
                             work.selected[offset + r] = token;
+                            if probing {
+                                work.margins[offset + r] = margin.unwrap_or(f32::NAN);
+                            }
                         }
-                        Screened::Fallback { candidates } => {
-                            trace.head_screen(candidates, true);
+                        Screened::Fallback { verified } => {
+                            trace.head_screen(verified, true);
                             complete = false;
                         }
                     }
@@ -1041,21 +1293,17 @@ impl Model {
                 offset += chunk;
             }
             if complete {
-                return Ok(Next::Tokens(&work.selected[..rows]));
+                return Ok(if probing {
+                    Next::ProbedTokens {
+                        tokens: &work.selected[..rows],
+                        margins: &work.margins[..rows],
+                    }
+                } else {
+                    Next::Tokens(&work.selected[..rows])
+                });
             }
         }
-        work.logits.resize(rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized,
-            rows,
-            c.dim,
-            &self.output,
-            packed.map(|p| &p.output),
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
+        self.project_logits(work, 0..rows, packed.and_then(|p| p.output.as_ref()), simd)?;
         if trace.enabled() {
             trace.tensor(&format!("{phase}.logits"), &[rows, c.vocab_size], &work.logits)?;
         }
@@ -1080,6 +1328,7 @@ impl Model {
         batch: &'w mut BatchWorkspace,
         weight_layout: WeightLayout,
         screen: bool,
+        probe_mask: u16,
     ) -> Result<Next<'w>> {
         let c = &self.config;
         let pages = active.len();
@@ -1107,6 +1356,11 @@ impl Model {
         let mut off = 0;
         for (p, &index) in active.iter().enumerate() {
             let n = row_counts[p];
+            ensure!(
+                (1..=crate::draft_head::MAX_TREE).contains(&n),
+                "per-page tree rows {n} must be in 1..={}",
+                crate::draft_head::MAX_TREE
+            );
             row_off[p] = off;
             let session = &mut sessions[index];
             ensure!(session.simd == simd, "batched sessions must share one SIMD backend");
@@ -1202,48 +1456,47 @@ impl Model {
             if work.selected.len() < total_rows {
                 work.selected.resize(total_rows, 0);
             }
+            if probe_mask != 0 && work.margins.len() < total_rows {
+                work.margins.resize(total_rows, f32::NAN);
+            }
             if work.head_rows.len() < crate::head_screen::MAX_ROWS {
                 work.head_rows
                     .resize_with(crate::head_screen::MAX_ROWS, Default::default);
             }
             let dot = kernels::dot_kernel(simd.resolved());
-            let fp32 = self.w(&self.output);
-            let mut results = [Screened::Fallback { candidates: 0 }; crate::head_screen::MAX_ROWS];
+            let head_weights = self.head_weights(&self.output);
+            let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
             head.select_rows(
                 &work.normalized[..total_rows * c.dim],
                 total_rows,
-                fp32,
+                probe_mask,
+                head_weights,
                 simd,
                 dot,
                 &mut work.head_rows,
                 &mut results,
             );
-            // If only a subset of rows fell back (e.g., 1 ambiguous row out of 8),
+            // If only a subset of rows fell back (e.g., 1 ambiguous row out of 12),
             // evaluate full FP32 logits only for those fallback rows instead of
             // discarding the other screened tokens.
             let mut all_ok = true;
             for (r, &result) in results[..total_rows].iter().enumerate() {
                 match result {
-                    Screened::Token { token, .. } => work.selected[r] = token,
+                    Screened::Token { token, margin, .. } => {
+                        work.selected[r] = token;
+                        if probe_mask != 0 {
+                            work.margins[r] = margin.unwrap_or(f32::NAN);
+                        }
+                    }
                     Screened::Fallback { .. } => {
                         let x_row = &work.normalized[r * c.dim..(r + 1) * c.dim];
                         if !x_row.iter().all(|v| v.is_finite()) {
                             all_ok = false;
                             break;
                         }
-                        work.logits.resize(c.vocab_size, 0.);
-                        self.linear(
-                            x_row,
-                            1,
-                            c.dim,
-                            &self.output,
-                            None,
-                            c.vocab_size,
-                            &mut work.logits[..c.vocab_size],
-                            &mut work.quant_scratch,
-                            simd,
-                        )?;
+                        self.project_logits(work, r..r + 1, None, simd)?;
                         let mut best = (0usize, f32::NEG_INFINITY);
+                        let mut second_val = f32::NEG_INFINITY;
                         let mut finite = true;
                         for (idx, &v) in work.logits[..c.vocab_size].iter().enumerate() {
                             if !v.is_finite() {
@@ -1251,7 +1504,10 @@ impl Model {
                                 break;
                             }
                             if v > best.1 {
+                                second_val = best.1;
                                 best = (idx, v);
+                            } else if v > second_val {
+                                second_val = v;
                             }
                         }
                         if !finite {
@@ -1259,26 +1515,33 @@ impl Model {
                             break;
                         }
                         work.selected[r] = best.0 as u32;
+                        if probe_mask != 0 {
+                            work.margins[r] = if (probe_mask >> r) & 1 != 0 {
+                                if c.vocab_size > 1 {
+                                    (best.1 - second_val).max(0.0)
+                                } else {
+                                    0.0
+                                }
+                            } else {
+                                f32::NAN
+                            };
+                        }
                     }
                 }
             }
             if all_ok {
-                return Ok(Next::Tokens(&work.selected[..total_rows]));
+                return Ok(if probe_mask != 0 {
+                    Next::ProbedTokens {
+                        tokens: &work.selected[..total_rows],
+                        margins: &work.margins[..total_rows],
+                    }
+                } else {
+                    Next::Tokens(&work.selected[..total_rows])
+                });
             }
         }
-        work.logits.resize(total_rows * c.vocab_size, 0.);
-        self.linear(
-            &work.normalized[..total_rows * c.dim],
-            total_rows,
-            c.dim,
-            &self.output,
-            None,
-            c.vocab_size,
-            &mut work.logits,
-            &mut work.quant_scratch,
-            simd,
-        )?;
-        Ok(Next::Logits(&work.logits[..total_rows * c.vocab_size]))
+        self.project_logits(work, 0..total_rows, None, simd)?;
+        Ok(Next::Logits(&work.logits))
     }
 }
 
@@ -1288,8 +1551,16 @@ pub(crate) enum Next<'a> {
     Logits(&'a [f32]),
     /// Exact FP32 argmax per row, selected through the screened head.
     Tokens(&'a [u32]),
+    /// Exact FP32 argmax per row and `L_top1 - L_top2` margin (`NaN` when unprobed).
+    ProbedTokens {
+        /// Selected greedy token per row.
+        tokens: &'a [u32],
+        /// Exact or conservative lower-bound margin per row (`f32::NAN` if not probed).
+        margins: &'a [f32],
+    },
 }
 
+/// Dispatch an FP32 linear projection through phase-packed AVX2 (for `2..=8` rows) or `kernels::linear_with_simd`.
 #[allow(clippy::too_many_arguments)]
 fn decode_linear(
     input: &[f32],
@@ -1311,14 +1582,17 @@ fn decode_linear(
 
 /// Per-layer context of the projection helpers.
 struct LayerStep<'a> {
+    /// Zero-based transformer layer index.
     index: usize,
     /// Phase-packed FP32 copies for AVX2 batch decode, when prepared.
     packed: Option<&'a PackedLayer>,
+    /// Requested SIMD backend for this forward step.
     simd: kernels::Simd,
     /// Record the linear inputs (`Trace::captures_linear_inputs`).
     capture: bool,
 }
 
+/// Borrow a body matrix's [`crate::quant::linear::QuantLinear`].
 fn quantized(w: &Weight) -> &crate::quant::linear::QuantLinear {
     w.quantized.as_deref().expect("body_bits checked every body matrix")
 }
@@ -1380,5 +1654,12 @@ fn panel_out_ffn(
 }
 
 /// Row count from which per-row elementwise prefill work uses the pool.
-/// Decode (one to eight rows) stays serial; arithmetic is identical either way.
+/// Decode (one to twelve rows) stays serial; arithmetic is identical either way.
 const PARALLEL_ROWS: usize = 64;
+
+impl crate::draft_head::EmbedRow for Model {
+    /// Borrow or unpack the input embedding row of `token`.
+    fn embed_row<'a>(&'a self, token: u32, scratch: &'a mut [f32; 768]) -> &'a [f32] {
+        Model::embed_row(self, token, scratch)
+    }
+}

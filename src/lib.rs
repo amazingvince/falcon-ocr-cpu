@@ -29,6 +29,7 @@ mod draft_head;
 mod head_screen;
 /// CPU projection, normalization and attention dispatch.
 pub mod kernels;
+mod median;
 /// Checkpoint loading, packed files and forward execution.
 pub mod model;
 /// Experimental AVX2 weight packing for joint decode projections.
@@ -50,11 +51,13 @@ mod tune;
 
 pub use auto::{HostInfo, Mode, Resolved};
 pub use config::{
-    Backend, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode, MaxDimension,
-    ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning, WeightLayout,
+    Backend, BatchSize, CacheLayout, DecodeThreads, DraftKv, Drafter, ExpMode, GenerationOptions, HeadMode,
+    MaxDimension, ModelConfig, PrefillBf16, PrefillProjections, PrefillSoftmax, RunnerConfig, Speculation, Tuning,
+    WeightLayout,
 };
-pub use model::{Model, WeightsSource};
-pub use runner::{FinishReason, OcrResult, Pipeline, Runner, Timings};
+pub use model::{Model, PACKED_FORMAT, PACKED_FORMAT_W4, WeightsSource};
+pub use router::RoutePolicy;
+pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Runner, Timings};
 pub use tune::TuneReport;
 
 /// Weight and KV-cache storage profiles and integer codecs.

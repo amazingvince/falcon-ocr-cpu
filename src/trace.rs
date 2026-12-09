@@ -22,9 +22,9 @@ pub trait Trace: Send {
     fn prefix_sealed(&mut self, _before: usize, _after: usize, _ms: f64) {}
     /// Report the bytes released when a session's cache is retired.
     fn cache_retired(&mut self, _bytes: usize) {}
-    /// One screened vocabulary-head selection: rows recomputed exactly, and
-    /// whether the step fell back to the full FP32 head.
-    fn head_screen(&mut self, _candidates: usize, _fallback: bool) {}
+    /// One screened vocabulary-head selection, reporting the exact dots
+    /// evaluated by the screen and whether it fell back to the full head.
+    fn head_screen(&mut self, _verified: usize, _fallback: bool) {}
     /// Whether teacher-forced runs should also compute the model's own greedy
     /// choice at every step and report it through [`Trace::teacher_step`].
     fn scores_teacher(&self) -> bool {
@@ -91,8 +91,8 @@ impl Trace for PrefixedTrace<'_> {
     fn cache_retired(&mut self, bytes: usize) {
         self.inner.cache_retired(bytes);
     }
-    fn head_screen(&mut self, candidates: usize, fallback: bool) {
-        self.inner.head_screen(candidates, fallback);
+    fn head_screen(&mut self, verified: usize, fallback: bool) {
+        self.inner.head_screen(verified, fallback);
     }
     fn scores_teacher(&self) -> bool {
         self.inner.scores_teacher()
