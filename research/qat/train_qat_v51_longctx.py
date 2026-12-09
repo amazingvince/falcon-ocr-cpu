@@ -865,6 +865,8 @@ def main():
 
     best_score, _, _, _, lm0 = _run_dual_eval(0)
     best_tail_3k_df = lm0["tail_3k_df"] if lm0 is not None else float("inf")
+    v2.save_student_fp32(student, args.run / "best_model.safetensors", {**meta, "step": "0"})
+    v2.save_mixed_overlay(student, args.run / "best_w4_mixed.safetensors", source_sha256)
 
     train_ds = v4.AdaptiveMultiViewDataset(
         train_records, mod, config, tokenizer, args.max_total_tokens, args.max_gen_tokens, fixed_view=None, aug_prob=args.aug_prob
