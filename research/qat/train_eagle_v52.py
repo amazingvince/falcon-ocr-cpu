@@ -574,8 +574,10 @@ def main():
     need_img_feats = args.vis_mode != "none"
     tokenizer = AutoTokenizer.from_pretrained(str(args.model_dir.resolve()), local_files_only=True, trust_remote_code=True)
     mod, config, student = ev5.load_frozen_student_overlay(args.model_dir, args.overlay, device, master_path=args.master)
-    # Use BF16-rounded output weight matching packed `--head-dtype bf16`
+    # Match the token embeddings and output head of the packed BF16 pairing.
     output_weight = student.model.output.weight.detach().bfloat16().float()
+    draft_embedding = student.model.tok_embeddings.weight.detach()
+    draft_embedding.copy_(draft_embedding.bfloat16())
 
     with safe_open(str(args.init_safetensors), framework="pt") as f:
         init_state = {k: f.get_tensor(k) for k in f.keys()}
@@ -617,7 +619,7 @@ def main():
 
     draft = EagleV52Head(
         vocab_ids_gpu,
-        student.model.tok_embeddings.weight.detach(),
+        draft_embedding,
         output_weight,
         student.model.norm.weight.detach(),
         feature_layers=feature_layers,
@@ -632,7 +634,7 @@ def main():
         init_state,
         old_vocab_ids,
         new_vocab_ids_cpu,
-        student.model.tok_embeddings.weight.detach(),
+        draft_embedding,
         target_layers=student.model.layers,
     )
     del init_state
