@@ -577,13 +577,7 @@ def main():
             flush=True,
         )
 
-    v4_score = candidates_out["v4_base"]["score"]
-    recommended_arm = "v4_base"
-    best_extra_score = v4_score
-    for arm_name in ("v5_plus6mb", "v5_plus10mb"):
-        if candidates_out[arm_name]["score"] < best_extra_score:
-            best_extra_score = candidates_out[arm_name]["score"]
-            recommended_arm = arm_name
+    recommended_arm = min(candidates_out, key=lambda arm: candidates_out[arm]["score"])
 
     report = {
         "student": str(args.student),
