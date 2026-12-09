@@ -1,6 +1,6 @@
 # Modes
 
-Status: current as of 2026-11-30. Measurements: Ryzen 9 7950X (16 cores,
+Status: current as of 2026-12-09. Measurements: Ryzen 9 7950X (16 cores,
 32 threads, DDR5), Windows 11, the journal benchmark page (6,544 input tokens),
 unless a section names the Ryzen 7 7700X (8 cores, 16 threads), Linux.
 
@@ -806,12 +806,13 @@ when `--prune-patches` is explicitly set) with per-page
   chosen tier so wide borders do not consume the target pixel budget. If
   downscaling a narrow cropped strip would shrink its shorter side below 16
   pixels, the tier is promoted automatically so patch alignment never fails.
-- **Early routed loop abort, structural/optical safety net & gutter rescue:**
-  adaptive attempts carrying a dense `1536` fallback use a 128-token
-  exact-cycle repetition window (periods `<= 64`) plus unclosed-table and
-  optical premature-`Eos` checks uniformly across single-page, pipelined,
-  cohort and batched runs, retrying at `1536` dense (and 3-zone multi-column
-  gutter tiling when needed) without blocking remaining batch slots. Under
+- **Dense retries and gutter rescue.** When a dense `1536` retry fits and
+  would change the input, Adaptive can stop an exact cycle early after
+  128 tokens (periods `<= 64`). Unclosed tables or unusually short output
+  can also trigger a retry. If a dense multi-column page still loops or
+  ends early, the runner looks for gutters clear of spanning text.
+  Continuous batching prefills each retry or tile between joint steps,
+  then decodes it alongside the other active pages. Under
   `run --adaptive --escalate`, queued pages escalate in two auto-batched phases
   (`Mode::Fast` -> `Mode::NearExact`) after the primary `w4` pass.
 - **Experimental provenance:** in `--mode w4`, `route_adaptive` evaluates the
