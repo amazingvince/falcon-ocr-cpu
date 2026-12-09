@@ -23,6 +23,7 @@ from research.qat import eagle_head
 from research.qat import train_eagle_v5 as ev5
 from research.qat import train_eagle_v52 as ev52
 from research.qat import train_qat_v2 as v2
+from research.qat import train_qat_v3_sparse as v3
 from research.qat import train_qat_v51_longctx as v51
 
 
@@ -161,15 +162,16 @@ class V51LongCtxTests(unittest.TestCase):
         num_mask = torch.zeros(vocab, dtype=torch.bool)
         term_mask = torch.zeros(vocab, dtype=torch.bool)
         term_mask[11] = True
-        loss, fkl_s, ul_val, flips, n, _, _ = v51.v51_mode_seeking_loss(
+        loss, fkl_s, ul_val, _, flips, n, _, _ = v3.mode_seeking_loss(
             student,
             teacher,
             sh,
             th,
             num_mask=num_mask,
             term_mask=term_mask,
-            eos_id=11,
-            eoq_id=12,
+            stop_ids=(11, 12),
+            stop_boost=2.0,
+            cycle_periods=v51.CYCLE_PERIODS,
             dec_prefix=dec_prefix,
             unlikelihood_w=0.20,
             chunk=16,

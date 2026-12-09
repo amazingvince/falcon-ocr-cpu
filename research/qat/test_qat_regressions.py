@@ -318,7 +318,7 @@ class QatRegressions(unittest.TestCase):
         student = SimpleNamespace(model=SimpleNamespace(output=SimpleNamespace(weight=fp32_w)))
         sh = torch.randn(5, 4, dtype=torch.bfloat16, requires_grad=True)
         th = torch.randn(5, 4, dtype=torch.bfloat16)
-        loss, fkl_s, flips, n = sp.mode_seeking_chunked_loss(
+        loss, fkl_s, _, _, flips, n, _, _ = sp.mode_seeking_loss(
             student, teacher, sh, th, fkl_w=0.5, rkl_w=0.3, hard_ce_w=0.2, chunk=2
         )
         t_lg = th.float() @ fp32_w.T
@@ -378,7 +378,7 @@ class QatRegressions(unittest.TestCase):
         sh = torch.randn(4, 4, dtype=torch.bfloat16, requires_grad=True)
         th = torch.randn(4, 4, dtype=torch.bfloat16)
         num_mask = torch.tensor([True, False, True, False, False, False, False, False, False])
-        loss, _, flips, n, _, _ = v4_mod.weighted_mode_seeking_loss(
+        loss, _, _, _, flips, n, _, _ = sp.mode_seeking_loss(
             student, teacher, sh, th, num_mask, digit_boost=2.0, chunk=2
         )
         self.assertTrue(torch.isfinite(loss).item())

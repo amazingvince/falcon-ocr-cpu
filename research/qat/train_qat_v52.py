@@ -111,145 +111,6 @@ class AdaptiveMultiViewV52Dataset(v4.AdaptiveMultiViewDataset):
     augment_image = staticmethod(maybe_augment_scan_and_camera)
 
 
-def v52_mode_seeking_loss(
-    student: v2.QATFalconV2,
-    teacher: v2.QATFalconV2,
-    s_hidden: torch.Tensor,
-    t_hidden: torch.Tensor,
-    num_mask: torch.Tensor,
-    eos_id: int = -1,
-    eoq_id: int = -1,
-    dec_prefix: torch.Tensor | None = None,
-    digit_boost: float = 2.5,
-    final_eos_boost: float = 3.0,
-    premature_stop_w: float = 0.15,
-    fkl_w: float = 0.50,
-    rkl_w: float = 0.30,
-    hard_ce_w: float = 0.20,
-    unlikelihood_w: float = 0.15,
-    chunk: int = 128,
-) -> tuple[torch.Tensor, float, float, float, int, int, int, int]:
-    """V5.2 mode-seeking loss:
-    - Exact `fp32_output_weight` for teacher logits; BF16-rounded `bf16_output_weight`
-      for student logits (matching packed `--head-dtype bf16`).
-    - NO unconditional `2.0x` boost on `eos_id`/`eoq_id` at `idx < n - 1` and NO `</tr>` boost.
-    - `final_eos_boost = 3.0` ONLY at `idx == n - 1` when `t_arg in {eos_id, eoq_id}`.
-    - Premature-stop unlikelihood (`-0.15 * log(1 - clamp(p_eos + p_eoq, max=0.99))`)
-      at all non-stop positions (`t_arg not in {eos_id, eoq_id}`), plus cycle
-      unlikelihood over `(1, 2, 3, 4, 6, 8, 12, 16)`.
-    """
-    n = s_hidden.shape[0]
-    t_w_out = getattr(teacher, "fp32_output_weight", None)
-    if t_w_out is None:
-        t_w_out = teacher.model.output.weight.float()
-    s_w_out = getattr(student, "bf16_output_weight", None)
-    if s_w_out is None:
-        s_w_out = t_w_out.bfloat16().float()
-
-    use_ul = unlikelihood_w > 0.0 and dec_prefix is not None and dec_prefix.numel() >= 2
-    use_prem_stop = premature_stop_w > 0.0 and (eos_id >= 0 or eoq_id >= 0)
-    total_loss = None
-    total_ul = None
-    total_prem_ul = None
-    weight_sum = 0.0
-    fkl_sum = 0.0
-    flips = 0
-    num_flips = 0
-    num_toks = 0
-
-    for s in range(0, n, chunk):
-        e = min(s + chunk, n)
-        sh = s_hidden[s:e]
-        th = t_hidden[s:e]
-        idx = torch.arange(s, e, device=s_hidden.device)
-        with torch.no_grad():
-            t_lg = F.linear(th.float(), t_w_out).float()
-            t_logp = F.log_softmax(t_lg, dim=-1)
-            t_p = t_logp.exp()
-            t_arg = t_lg.argmax(dim=-1)
-            is_num = num_mask[t_arg]
-            tok_w = torch.where(is_num, digit_boost, 1.0)
-            is_stop = torch.zeros_like(t_arg, dtype=torch.bool)
-            if eos_id >= 0:
-                is_stop |= t_arg == eos_id
-            if eoq_id >= 0:
-                is_stop |= t_arg == eoq_id
-            if final_eos_boost > 1.0:
-                is_final_stop = (idx == (n - 1)) & is_stop
-                tok_w = torch.where(is_final_stop, torch.clamp(tok_w, min=final_eos_boost), tok_w)
-            non_stop = ~is_stop
-
-        s_lg = F.linear(sh.float(), s_w_out).float()
-        s_logp = F.log_softmax(s_lg, dim=-1)
-        s_p = s_logp.exp()
-
-        fkl_tok = (t_p * (t_logp - s_logp)).sum(dim=-1)
-        rkl_tok = (s_p * (s_logp - t_logp)).sum(dim=-1)
-        hce_tok = F.cross_entropy(s_lg, t_arg, reduction="none")
-
-        comb = (fkl_w * fkl_tok + rkl_w * rkl_tok + hard_ce_w * hce_tok) * tok_w
-        chunk_sum = comb.sum()
-        total_loss = chunk_sum if total_loss is None else total_loss + chunk_sum
-        weight_sum += float(tok_w.sum().item())
-
-        if use_prem_stop and non_stop.any():
-            stop_p = torch.zeros_like(s_p[:, 0])
-            if eos_id >= 0:
-                stop_p = stop_p + s_p[:, eos_id]
-            if eoq_id >= 0:
-                stop_p = stop_p + s_p[:, eoq_id]
-            prem_chunk = ((-torch.log(1.0 - stop_p.clamp(max=0.99))) * non_stop.float()).sum()
-            total_prem_ul = prem_chunk if total_prem_ul is None else total_prem_ul + prem_chunk
-
-        if use_ul:
-            with torch.no_grad():
-                cand_toks = []
-                cand_valid = []
-                max_pref = dec_prefix.numel() - 1
-                for p in CYCLE_PERIODS:
-                    valid_t = idx >= (2 * p)
-                    is_cyc = valid_t.clone()
-                    for r in range(p):
-                        a_idx = (idx - p + r).clamp(min=0, max=max_pref)
-                        b_idx = (idx - 2 * p + r).clamp(min=0, max=max_pref)
-                        is_cyc &= dec_prefix[a_idx] == dec_prefix[b_idx]
-                    tok_1p = dec_prefix[(idx - p).clamp(min=0, max=max_pref)]
-                    is_cyc &= t_arg != tok_1p
-                    cand_toks.append(tok_1p)
-                    cand_valid.append(is_cyc)
-                ct = torch.stack(cand_toks, dim=-1)
-                cv = torch.stack(cand_valid, dim=-1)
-                for k in range(1, len(CYCLE_PERIODS)):
-                    dup = (cv[:, :k] & (ct[:, :k] == ct[:, k : k + 1])).any(dim=1)
-                    cv[:, k] &= ~dup
-            if cv.any():
-                bad_p = s_p.gather(-1, ct).clamp(max=0.999)
-                ul_chunk = ((-torch.log(1.0 - bad_p)) * cv.float()).sum()
-                total_ul = ul_chunk if total_ul is None else total_ul + ul_chunk
-
-        with torch.no_grad():
-            fkl_sum += float(fkl_tok.sum().item())
-            diff = s_lg.argmax(dim=-1) != t_arg
-            flips += int(diff.sum().item())
-            num_flips += int((diff & is_num).sum().item())
-            num_toks += int(is_num.sum().item())
-
-    distill_loss = total_loss / max(weight_sum, 1.0)
-    if total_ul is not None:
-        ul_loss = total_ul / max(n, 1)
-        distill_loss = distill_loss + unlikelihood_w * ul_loss
-        ul_val = float(ul_loss.detach().item())
-    else:
-        ul_val = 0.0
-    if total_prem_ul is not None:
-        prem_loss = total_prem_ul / max(n, 1)
-        distill_loss = distill_loss + premature_stop_w * prem_loss
-        prem_val = float(prem_loss.detach().item())
-    else:
-        prem_val = 0.0
-    return distill_loss, fkl_sum, ul_val, prem_val, flips, n, num_flips, num_toks
-
-
 @torch.no_grad()
 def eval_v52_views(
     student: v2.QATFalconV2,
@@ -302,16 +163,16 @@ def eval_v52_views(
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            _, fkl_s, _, _, _, nt_all, _, _ = v52_mode_seeking_loss(
+            _, fkl_s, _, _, _, nt_all, _, _ = v3.mode_seeking_loss(
                 student, teacher, s_sel, t_sel, num_mask,
-                digit_boost=1.0, final_eos_boost=1.0, premature_stop_w=0.0, unlikelihood_w=0.0,
+                bf16_student_head=True,
             )
             fkl_tot += fkl_s
             all_toks += nt_all
             if n_y > 1:
-                _, _, _, _, dfl, dn, nfl, ntn = v52_mode_seeking_loss(
+                _, _, _, _, dfl, dn, nfl, ntn = v3.mode_seeking_loss(
                     student, teacher, s_sel[1:], t_sel[1:], num_mask,
-                    digit_boost=1.0, final_eos_boost=1.0, premature_stop_w=0.0, unlikelihood_w=0.0,
+                    bf16_student_head=True,
                 )
                 dec_flips += dfl
                 dec_toks += dn
@@ -1041,22 +902,23 @@ def main():
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
             dec_prefix = s_tok[0, s_pl : s_pl + n_y - 1]
-            distill_loss, fkl_s, ul_v, prem_v, fl, n, nfl, nt = v52_mode_seeking_loss(
+            distill_loss, fkl_s, ul_v, prem_v, fl, n, nfl, nt = v3.mode_seeking_loss(
                 student,
                 teacher,
                 s_sel,
                 t_sel,
                 num_mask,
-                eos_id=eos_id,
-                eoq_id=eoq_id,
+                bf16_student_head=True,
+                stop_ids=(eos_id, eoq_id),
                 dec_prefix=dec_prefix,
                 digit_boost=args.digit_boost,
-                final_eos_boost=args.final_eos_boost,
+                final_stop_boost=args.final_eos_boost,
                 premature_stop_w=args.premature_stop_w,
                 fkl_w=args.fkl_w,
                 rkl_w=args.rkl_w,
                 hard_ce_w=args.hard_ce_w,
                 unlikelihood_w=args.unlikelihood_w,
+                cycle_periods=CYCLE_PERIODS,
             )
             if args.feat_weight > 0.0:
                 if same_view:

@@ -89,65 +89,6 @@ def crop_first_student_image(
     return first
 
 
-def weighted_mode_seeking_loss(
-    student: v2.QATFalconV2,
-    teacher: v2.QATFalconV2,
-    s_hidden: torch.Tensor,
-    t_hidden: torch.Tensor,
-    num_mask: torch.Tensor,
-    digit_boost: float = 2.0,
-    fkl_w: float = 0.50,
-    rkl_w: float = 0.30,
-    hard_ce_w: float = 0.20,
-    chunk: int = 128,
-) -> tuple[torch.Tensor, float, int, int, int, int]:
-    """Chunked 65,536-vocab mode-seeking distillation loss with normalized numeric/table weighting.
-    Returns `(loss, fkl_sum, flips, n_tokens, num_flips, num_tokens)`."""
-    n = s_hidden.shape[0]
-    w_out = getattr(teacher, "fp32_output_weight", None)
-    if w_out is None:
-        w_out = teacher.model.output.weight.float()
-    total_loss = None
-    weight_sum = 0.0
-    fkl_sum = 0.0
-    flips = 0
-    num_flips = 0
-    num_toks = 0
-
-    for s in range(0, n, chunk):
-        e = min(s + chunk, n)
-        sh = s_hidden[s:e]
-        th = t_hidden[s:e]
-        with torch.no_grad():
-            t_lg = F.linear(th.float(), w_out).float()
-            t_logp = F.log_softmax(t_lg, dim=-1)
-            t_p = t_logp.exp()
-            t_arg = t_lg.argmax(dim=-1)
-            is_num = num_mask[t_arg]
-            tok_w = torch.where(is_num, digit_boost, 1.0)
-        s_lg = F.linear(sh.float(), w_out).float()
-        s_logp = F.log_softmax(s_lg, dim=-1)
-        s_p = s_logp.exp()
-
-        fkl_tok = (t_p * (t_logp - s_logp)).sum(dim=-1)
-        rkl_tok = (s_p * (s_logp - t_logp)).sum(dim=-1)
-        hce_tok = F.cross_entropy(s_lg, t_arg, reduction="none")
-
-        comb = (fkl_w * fkl_tok + rkl_w * rkl_tok + hard_ce_w * hce_tok) * tok_w
-        chunk_sum = comb.sum()
-        total_loss = chunk_sum if total_loss is None else total_loss + chunk_sum
-        weight_sum += float(tok_w.sum().item())
-
-        with torch.no_grad():
-            fkl_sum += float(fkl_tok.sum().item())
-            diff = s_lg.argmax(dim=-1) != t_arg
-            flips += int(diff.sum().item())
-            num_flips += int((diff & is_num).sum().item())
-            num_toks += int(is_num.sum().item())
-
-    return total_loss / max(weight_sum, 1.0), fkl_sum, flips, n, num_flips, num_toks
-
-
 class AdaptiveMultiViewDataset(v3.SparseMultiViewDataset):
     views = V4_NAMES
     view_probs = V4_PROBS
@@ -200,10 +141,10 @@ def eval_v4_views(student, teacher, mod, val_by_view, num_mask, img_cls_id, img_
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            _, fkl_s, _, _, _, _ = weighted_mode_seeking_loss(student, teacher, s_sel, t_sel, num_mask, digit_boost=1.0)
+            _, fkl_s, _, _, _, _, _, _ = v3.mode_seeking_loss(student, teacher, s_sel, t_sel, num_mask, digit_boost=1.0)
             fkl_tot += fkl_s
             if n_y > 1:
-                _, _, dfl, dn, nfl, ntn = weighted_mode_seeking_loss(student, teacher, s_sel[1:], t_sel[1:], num_mask, digit_boost=1.0)
+                _, _, _, _, dfl, dn, nfl, ntn = v3.mode_seeking_loss(student, teacher, s_sel[1:], t_sel[1:], num_mask, digit_boost=1.0)
                 dec_flips += dfl
                 dec_toks += dn
                 num_flips += nfl
@@ -409,7 +350,7 @@ def main():
 
             t_sel = t_h[0, t_pl - 1 : t_pl - 1 + n_y]
             s_sel = s_h[0, s_pl - 1 : s_pl - 1 + n_y]
-            distill_loss, fkl_s, fl, n, nfl, nt = weighted_mode_seeking_loss(
+            distill_loss, fkl_s, _, _, fl, n, nfl, nt = v3.mode_seeking_loss(
                 student, teacher, s_sel, t_sel, num_mask,
                 digit_boost=args.digit_boost, fkl_w=args.fkl_w, rkl_w=args.rkl_w, hard_ce_w=args.hard_ce_w,
             )
