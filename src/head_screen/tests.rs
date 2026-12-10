@@ -53,6 +53,7 @@ fn unique_certified_candidate_needs_no_reference_dot() {
     let outcome = head.finish(
         &[0.0; 64],
         HeadWeights::F32(&[0.0; 128]),
+        None,
         |_, _| panic!("unnecessary reference dot"),
         &mut scratch,
         false,
@@ -199,14 +200,22 @@ fn bound_covers_adversarial_rounding_direction() {
             && std::is_x86_feature_detected!("avx512f")
         {
             let mut upper = [0.0_f32; 1];
-            let mut up = [&mut upper[..]];
-            // SAFETY: `avx2`, `fma`, and `avx512f` were detected above, and the single-row
-            // slices have exact lengths `dim`, `groups`, `dim`, `groups`, and `1`.
-            let lower =
-                unsafe { screen_block_avx512_n::<1>(&[&x], &[&norms], codes, scales, screened.kappa, &mut up)[0] };
+            let mut lower = [0.0_f32; 1];
+            score_i8_candidates_dispatch(
+                Some(VectorIsa::Avx512),
+                &x,
+                &norms,
+                codes,
+                scales,
+                screened.kappa,
+                &[0],
+                &mut upper,
+                &mut lower,
+            );
             assert!(
-                f64::from(lower) <= exact && exact <= f64::from(upper[0]),
-                "avx512 row {row}: lower={lower} exact={exact} upper={}",
+                f64::from(lower[0]) <= exact && exact <= f64::from(upper[0]),
+                "avx512 row {row}: lower={} exact={exact} upper={}",
+                lower[0],
                 upper[0]
             );
         }
@@ -589,6 +598,17 @@ fn parallel_build_and_build_bf16_are_bitwise_identical_across_thread_pools() {
         assert_eq!(asc, bsc);
         assert_eq!(aw.to_bits(), bw.to_bits());
         assert_eq!(ak.to_bits(), bk.to_bits());
+        assert_eq!(a.perm, b.perm);
+        let ca = a.compact.get().expect("compact initialized");
+        let cb = b.compact.get().expect("compact initialized");
+        assert_eq!(ca.data, cb.data);
+        assert_eq!(ca.meta.len(), cb.meta.len());
+        for (ma, mb) in ca.meta.iter().zip(&cb.meta) {
+            for k in 0..3 {
+                assert_eq!(ma[k].to_bits(), mb[k].to_bits());
+            }
+        }
+        assert_eq!(ca.max_zero_abs.to_bits(), cb.max_zero_abs.to_bits());
     };
 
     let seq_f32 = single_pool
@@ -652,7 +672,7 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         let r = &mut head[row * dim..(row + 1) * dim];
         r[0] = 20.0;
         r[1] = -20.0;
-        r[2..dim].fill(if row == 100 { 233.5 / 254.0 } else { 229.0 / 254.0 });
+        r[2..dim].fill(if row == 100 { 233.5 / 254.0 } else { 231.5 / 254.0 });
     }
     head[200 * dim..201 * dim].fill(232.0 / 256.0);
     head[200 * dim] = 24.0;
@@ -671,23 +691,23 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         scratch.reserve(&screened);
         assert!(screened.prepare(&x, &mut scratch));
         let isa = VectorIsa::for_simd(simd);
-        let lower = screen_block_rows_dispatch(
-            isa,
-            &[&x],
-            &[&scratch.norms],
-            &screened.codes,
-            &screened.scales,
-            screened.kappa,
-            &mut [&mut scratch.upper],
-        )[0];
-        scratch.lower_max[0] = lower;
-        // Confirm this fixture triggers >64 non-candidate margin probes above L_200.
-        let tau = lower;
-        let cand_count = scratch.upper.iter().filter(|&&hi| hi >= tau).count();
-        assert_eq!(cand_count, 1, "expected unique candidate for {simd:?}");
+        let inputs = CompactInputs {
+            xs: &[scratch.x_perm.as_slice()],
+            group_sums: &[scratch.x_group_sums.as_slice()],
+            hi_l2: &[scratch.x_hi_l2],
+            lo_l2: &[scratch.x_lo_l2],
+            eta: &[scratch.x_eta],
+        };
+        let compact = screened.compact.get().unwrap();
+        let (lower, _) =
+            screen_compact_block_dispatch(isa, &inputs, &compact.data, &compact.meta, 0, &mut [&mut scratch.upper]);
+        scratch.lower_max[0] = lower[0];
         let u_val = dot(&x, &head[200 * dim..201 * dim]);
         let excess = scratch.upper.iter().skip(1).filter(|&&hi| hi > u_val).count();
-        assert!(excess > 64, "expected >64 excess rows, got {excess}");
+        assert!(
+            excess > STAGE2_THRESHOLD,
+            "expected >{STAGE2_THRESHOLD} stage-1 margin rows, got {excess}"
+        );
 
         match screened.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut scratch, true) {
             Screened::Token {
@@ -696,7 +716,7 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
                 margin,
             } => {
                 assert_eq!(token, 0);
-                assert!(verified > 64, "only {verified} exact dots recorded");
+                assert!(verified > 0);
                 assert_eq!(
                     margin.expect("probed margin").to_bits(),
                     exp_margin.to_bits(),
@@ -732,4 +752,280 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
             }
         }
     }
+}
+
+/// Reconstruct the exact dequantized FP64 weights of one compact row for adversarial tests.
+fn unpack_compact_row(head: &ScreenedHead, row: usize) -> Vec<f64> {
+    let dim = head.dim;
+    let groups = head.groups;
+    let stride = compact_row_stride(dim);
+    let sz_off = compact_sz_offset(dim);
+    let compact = head.compact.get().expect("compact initialized");
+    let bytes = &compact.data[row * stride..(row + 1) * stride];
+    let hi_scale = compact.meta[row][0];
+    let mut out = vec![0.0_f64; dim];
+    for j in 0..HI_K {
+        out[head.perm[j] as usize] = f64::from(bytes[j] as i8) * f64::from(hi_scale);
+    }
+    let lo_bytes = &bytes[HI_K..sz_off];
+    let sz_bytes = &bytes[sz_off..];
+    for g in 0..groups {
+        let sz = u32::from_le_bytes(sz_bytes[g * 4..g * 4 + 4].try_into().unwrap());
+        let scale = f32::from_bits(sz << 16);
+        let zero = f32::from_bits(sz & 0xFFFF_0000);
+        let start = HI_K + g * LO_GROUP;
+        let len = (start + LO_GROUP).min(dim) - start;
+        for half in 0..len / 32 {
+            let chunk = &lo_bytes[g * 32 + half * 16..g * 32 + half * 16 + 16];
+            let base = start + half * 32;
+            for k in 0..16 {
+                let q0 = chunk[k] & 0x0f;
+                let q1 = chunk[k] >> 4;
+                out[head.perm[base + k] as usize] = f64::from(q0) * f64::from(scale) + f64::from(zero);
+                out[head.perm[base + k + 16] as usize] = f64::from(q1) * f64::from(scale) + f64::from(zero);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn compact_bound_covers_cauchy_schwarz_extremal_and_sign_directions() {
+    let (vocab, dim) = (48, 768);
+    let mut rng = Lcg(31337);
+    let head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.5).collect();
+    let norm: Vec<f32> = (0..dim)
+        .map(|i| if i % 23 == 5 { 30.0 } else { rng.next() * 2.0 })
+        .collect();
+    let screened = ScreenedHead::build_with_norm(&head, vocab, dim, &norm).unwrap();
+    let stride = compact_row_stride(dim);
+    assert_eq!(stride, 448);
+    assert_eq!(screened.payload_bytes(), vocab * 460);
+
+    let mut scratch = HeadScratch::default();
+    for simd in backends() {
+        let isa = VectorIsa::for_simd(simd);
+        for row in 0..vocab {
+            let w_hat = unpack_compact_row(&screened, row);
+            let w_row = &head[row * dim..(row + 1) * dim];
+            for extremal_l2 in [true, false] {
+                let x: Vec<f32> = w_row
+                    .iter()
+                    .zip(&w_hat)
+                    .map(|(&w, &wh)| {
+                        let d = f64::from(w) - wh;
+                        if extremal_l2 {
+                            (d * 1000.0) as f32
+                        } else if d >= 0.0 {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    })
+                    .collect();
+                assert!(screened.prepare(&x, &mut scratch));
+                let exact: f64 = w_row.iter().zip(&x).map(|(&w, &xi)| f64::from(w) * f64::from(xi)).sum();
+                let mut upper = [0.0_f32; 1];
+                let inputs = CompactInputs {
+                    xs: &[scratch.x_perm.as_slice()],
+                    group_sums: &[scratch.x_group_sums.as_slice()],
+                    hi_l2: &[scratch.x_hi_l2],
+                    lo_l2: &[scratch.x_lo_l2],
+                    eta: &[scratch.x_eta],
+                };
+                let compact = screened.compact.get().unwrap();
+                let (lower, _) = screen_compact_block_dispatch(
+                    isa,
+                    &inputs,
+                    &compact.data[row * stride..(row + 1) * stride],
+                    &compact.meta[row..row + 1],
+                    row,
+                    &mut [&mut upper],
+                );
+                assert!(
+                    f64::from(lower[0]) <= exact && exact <= f64::from(upper[0]),
+                    "{simd:?} row {row} l2={extremal_l2}: lower={} exact={exact} upper={}",
+                    lower[0],
+                    upper[0]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn norm_permuted_screen_matches_full_argmax_and_margin_across_batch() {
+    let (vocab, dim) = (1600, 768);
+    let mut rng = Lcg(9001);
+    let mut head_bf16: Vec<u16> = (0..vocab * dim)
+        .map(|_| half::bf16::from_f32(rng.next() * 0.08).to_bits())
+        .collect();
+    for (dst, src) in [(1200, 11), (400, 11), (7, 999)] {
+        let row = head_bf16[src * dim..(src + 1) * dim].to_vec();
+        head_bf16[dst * dim..(dst + 1) * dim].copy_from_slice(&row);
+    }
+    let head_f32: Vec<f32> = head_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+    let mut norm = vec![1.0_f32; dim];
+    for (k, slot) in norm.iter_mut().step_by(24).enumerate() {
+        *slot = 20.0 + k as f32 * 0.5;
+    }
+    let screened_f32 = ScreenedHead::build_with_norm(&head_f32, vocab, dim, &norm).unwrap();
+    let screened_bf16 = ScreenedHead::build_bf16_with_norm(&head_bf16, vocab, dim, &norm).unwrap();
+    assert_eq!(screened_f32.raw_parts(), screened_bf16.raw_parts());
+    assert_eq!(screened_f32.perm, screened_bf16.perm);
+    assert_eq!(
+        screened_f32.compact.get().unwrap().data,
+        screened_bf16.compact.get().unwrap().data
+    );
+
+    let mut xs: Vec<f32> = (0..MAX_ROWS * dim).map(|i| rng.next() * norm[i % dim]).collect();
+    for (xi, &w) in xs[..dim].iter_mut().zip(&head_f32[11 * dim..12 * dim]) {
+        *xi = w * 80.0;
+    }
+    xs[5 * dim + 17] = f32::NAN;
+    let probe_mask = 0b1101_0010_1101_u16;
+    for simd in backends() {
+        let dot = dot_kernel(simd.resolved());
+        let isa = VectorIsa::for_simd(simd);
+        let mut batch_scratch: Vec<HeadScratch> = (0..MAX_ROWS).map(|_| HeadScratch::default()).collect();
+        let mut single_scratch = HeadScratch::default();
+        let mut out = [Screened::Fallback { verified: 0 }; MAX_ROWS];
+        screened_bf16.select_rows_isa(
+            &xs,
+            MAX_ROWS,
+            probe_mask,
+            HeadWeights::Bf16(&head_bf16),
+            isa,
+            dot,
+            &mut batch_scratch,
+            &mut out,
+        );
+        for (r, &res) in out.iter().enumerate() {
+            let x = &xs[r * dim..(r + 1) * dim];
+            let probe = (probe_mask >> r) & 1 != 0;
+            let single =
+                screened_bf16.select_isa(x, HeadWeights::Bf16(&head_bf16), isa, dot, &mut single_scratch, probe);
+            assert_eq!(res, single, "{simd:?} row {r} batch/single mismatch");
+            if r == 5 {
+                assert!(matches!(res, Screened::Fallback { verified: 0 }));
+                continue;
+            }
+            let (exp_tok, exp_margin) = full_top2_margin(x, &head_f32, dim, dot);
+            match res {
+                Screened::Token { token, margin, .. } => {
+                    assert_eq!(token, exp_tok, "{simd:?} row {r}");
+                    if probe {
+                        assert_eq!(margin.unwrap().to_bits(), exp_margin.to_bits(), "{simd:?} row {r}");
+                    } else {
+                        assert!(margin.is_none());
+                    }
+                }
+                Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?} row {r}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn stage2_parallel_refinement_preserves_exact_argmax_ties_and_margin() {
+    // Near-equal noisy rows force > STAGE2_PAR_THRESHOLD (512) stage-1 compact survivors
+    // while stage-2 legacy I8G64 prunes tightly back down to exact argmax and margin.
+    let (vocab, dim) = (700, 128);
+    let mut rng = Lcg(4242);
+    let mut head = vec![0.0_f32; vocab * dim];
+    for row in 0..vocab {
+        let dst = &mut head[row * dim..(row + 1) * dim];
+        for v in dst.iter_mut() {
+            *v = rng.next() * 0.4;
+        }
+        // Keep column sums across the trailing group clustered around ~0, biased only slightly.
+        let mean = dst.iter().sum::<f32>() / dim as f32;
+        let target = if row == 17 || row == 519 {
+            0.005
+        } else if row == 333 {
+            0.003
+        } else {
+            0.0
+        };
+        for v in dst.iter_mut() {
+            *v = *v - mean + target;
+        }
+    }
+    let dup = head[17 * dim..18 * dim].to_vec();
+    head[519 * dim..520 * dim].copy_from_slice(&dup);
+    let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
+    let x = vec![1.0_f32; dim];
+
+    for simd in backends() {
+        let dot = dot_kernel(simd.resolved());
+        let isa = VectorIsa::for_simd(simd);
+        let (exp_tok, exp_margin) = full_top2_margin(&x, &head, dim, dot);
+        assert_eq!(exp_tok, 17);
+        assert_eq!(exp_margin, 0.0);
+
+        let mut scratch = HeadScratch::default();
+        match screened.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut scratch, true) {
+            Screened::Token { token, margin, .. } => {
+                assert_eq!(token, 17, "{simd:?}");
+                assert_eq!(margin.unwrap().to_bits(), 0.0_f32.to_bits(), "{simd:?}");
+                assert!(scratch.norms_ready, "expected stage-2 I8G64 refinement for {simd:?}");
+                let top_val = dot(&x, &head[17 * dim..18 * dim]);
+                let s1_count = scratch.upper.iter().filter(|&&hi| hi >= top_val).count();
+                assert!(
+                    s1_count > STAGE2_PAR_THRESHOLD,
+                    "expected >{STAGE2_PAR_THRESHOLD} stage-1 rows for {simd:?}, got {s1_count}"
+                );
+            }
+            Screened::Fallback { .. } => panic!("unexpected fallback for {simd:?}"),
+        }
+    }
+}
+
+#[test]
+fn mapped_screen_defers_compact_allocation_until_prepared_or_selected() {
+    use std::{fs::OpenOptions, io::Write, sync::Arc};
+
+    let (vocab, dim) = (128, 768);
+    let mut rng = Lcg(8080);
+    let head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.1).collect();
+    let norm: Vec<f32> = (0..dim).map(|i| 1.0 + (i % 19) as f32 * 0.25).collect();
+    let built = ScreenedHead::build_with_norm(&head, vocab, dim, &norm).unwrap();
+    let (codes, scales, abs_max, kappa) = built.raw_parts();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.bin");
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(codes).unwrap();
+        let pad = (4 - (codes.len() % 4)) % 4;
+        f.write_all(&vec![0_u8; pad]).unwrap();
+        f.write_all(scales).unwrap();
+    }
+    let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: temporary file is read-only for the duration of this test.
+    let map = Arc::new(unsafe { memmap2::Mmap::map(&file).unwrap() });
+    let pad = (4 - (codes.len() % 4)) % 4;
+    let codes_range = 0..codes.len();
+    let scales_range = (codes.len() + pad)..(codes.len() + pad + scales.len());
+
+    let mapped = ScreenedHead::from_mapped(vocab, dim, &map, codes_range, scales_range, abs_max, kappa, &norm).unwrap();
+    // Zero compact-screen bytes allocated at map time; raw_parts() works immediately.
+    assert_eq!(mapped.payload_bytes(), 0);
+    assert_eq!(mapped.raw_parts(), built.raw_parts());
+
+    let x: Vec<f32> = (0..dim).map(|_| rng.next() * 2.0).collect();
+    let dot = dot_kernel(Simd::Auto.resolved());
+    let isa = VectorIsa::for_simd(Simd::Auto);
+    let mut s1 = HeadScratch::default();
+    let mut s2 = HeadScratch::default();
+    // Direct select lazily initializes the compact screen identically to `build_with_norm`.
+    let got = mapped.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut s1, true);
+    let exp = built.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut s2, true);
+    assert_eq!(got, exp);
+    assert_eq!(mapped.payload_bytes(), built.payload_bytes());
 }

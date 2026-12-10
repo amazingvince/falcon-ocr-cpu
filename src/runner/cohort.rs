@@ -258,6 +258,17 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
+        self.run_page_with_prior(page, options, None, trace)
+    }
+
+    /// [`Self::run_page`] seeded with an optional prior-rung transcript drafter.
+    pub(super) fn run_page_with_prior(
+        &self,
+        page: PreparedPage,
+        options: &GenerationOptions,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+    ) -> Result<OcrResult> {
         let page_options = page.options(options);
         let early_routed = page.routed_stop(options);
         let BatchInput {
@@ -266,12 +277,13 @@ impl Runner {
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let (mut result, margin64) = self.run_attempt(
+        let (mut result, margin64) = self.run_attempt_with_prior(
             prepared,
             tokens,
             &page_options,
             preprocessing_ms,
             early_routed,
+            transcript,
             trace,
             &[],
         )?;

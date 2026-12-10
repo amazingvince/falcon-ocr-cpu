@@ -71,7 +71,7 @@ impl WeightsSource {
 pub(crate) use profile::{report_decode_phases, report_memory};
 pub(crate) use rope::{image_range, positions};
 
-use fused::fused_prefix_rows;
+use fused::{fused_prefix_rows, fused_prefix_rows_sealed};
 use profile::{HeadClock, PhaseClock};
 use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
 
@@ -285,18 +285,26 @@ impl Model {
     pub fn packed_weight_bytes(&self) -> usize {
         self.packed.get().map_or(0, |p| p.tensor_bytes)
     }
-    /// Build and verify the INT8 screen of the vocabulary head once per model.
-    /// Greedy selection through it is exact; see `head_screen`.
+    /// Build and verify the compact hybrid screen of the vocabulary head once
+    /// per model on the active Rayon pool. Greedy selection through it is exact;
+    /// see `head_screen`.
     pub fn prepare_screened_head(&self) -> Result<()> {
-        if self.screened.get().is_none() {
-            let c = &self.config;
-            let head = if self.output.bf16 {
-                crate::head_screen::ScreenedHead::build_bf16(self.w16(&self.output), c.vocab_size, c.dim)?
+        if let Some(head) = self.screened.get() {
+            let weights = if self.output.bf16 {
+                crate::head_screen::HeadWeights::Bf16(self.w16(&self.output))
             } else {
-                crate::head_screen::ScreenedHead::build(self.w(&self.output), c.vocab_size, c.dim)?
+                crate::head_screen::HeadWeights::F32(self.w(&self.output))
             };
-            let _ = self.screened.set(head);
+            return head.prepare_compact(weights);
         }
+        let c = &self.config;
+        let norm = self.w(&self.norm);
+        let head = if self.output.bf16 {
+            crate::head_screen::ScreenedHead::build_bf16_with_norm(self.w16(&self.output), c.vocab_size, c.dim, norm)?
+        } else {
+            crate::head_screen::ScreenedHead::build_with_norm(self.w(&self.output), c.vocab_size, c.dim, norm)?
+        };
+        let _ = self.screened.set(head);
         Ok(())
     }
     /// Whether `output.weight` is stored as `Dtype::BF16`.
@@ -834,6 +842,24 @@ impl Model {
             && !trace.enabled()
             && plan.projection != kernels::PrefillProjection::GemmF32;
         let (bf16_attention, fp32_softmax) = plan.softmaxes(panel);
+        let geometry = kernels::Geometry::new(offset, session.image_start, session.image_end);
+        let prefill_options = kernels::PrefillOptions {
+            exp,
+            profile: tuning.prefill_profile,
+            softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
+            fp32_softmax,
+        };
+        let bf16_only_attention = bf16_attention.is_some()
+            && tree_masks.is_none()
+            && kernels::prefill_bf16_only_available(
+                rows,
+                c.n_heads,
+                c.n_kv_heads,
+                c.head_dim,
+                geometry,
+                prefill_options.softmax,
+            );
+        let fast_exp = cache::layer_fast_exp(self.profile.kv, exp, &tuning);
         let mut stored_bf16;
         for (i, layer) in self.layers.iter().enumerate() {
             let step = LayerStep {
@@ -861,7 +887,35 @@ impl Model {
                 && offset == 0
                 && session.layers[i].compact_prefix_len() == Some(rows)
                 && kernels::prefill_bf16_rows_available();
-            if fused {
+            let layer_format = cache::layer_kv_format(i, self.profile.kv, &tuning);
+            // When BF16 attention is guaranteed to handle every tile strictly from
+            // the pre-converted buffers, seal straight into `LayerCache::Split`
+            // from stack-local row scratch and skip FP32 `prefix_k`/`v` entirely.
+            let direct_seal = seal
+                && stored_bf16
+                && bf16_only_attention
+                && self.profile.kv != crate::quant::Kv::Compact
+                && session.layers[i].is_empty_compact_prefix(rows)
+                && crate::quant::kv::can_seal_shape(c, layer_format);
+            if direct_seal {
+                let bytes = fused_prefix_rows_sealed(
+                    c,
+                    rows,
+                    session.capacity,
+                    &work.qkv,
+                    &work.rope,
+                    &mut work.q,
+                    &mut session.layers[i],
+                    Some((&mut work.bf16_keys, &mut work.bf16_values)),
+                    layer_format,
+                    tuning.split_chunks,
+                    fast_exp,
+                    simd,
+                )?;
+                before = before.max(after + bytes.0);
+                after += bytes.1;
+                clock.mark(2);
+            } else if fused {
                 let bf16 = stored_bf16.then_some((&mut work.bf16_keys, &mut work.bf16_values));
                 fused_prefix_rows(
                     c,
@@ -886,44 +940,53 @@ impl Model {
             }
             clock.mark(3);
             let cache = &mut session.layers[i];
-            let bf16_kv = if bf16_attention.is_none() {
-                None
-            } else if stored_bf16 {
-                Some(Bf16Kv::Converted(&work.bf16_keys, &work.bf16_values))
-            } else {
-                Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
-            };
-            if let Some(masks) = tree_masks {
+            if direct_seal {
+                kernels::attention_prefill_bf16_converted(
+                    &work.q,
+                    &work.bf16_keys,
+                    &work.bf16_values,
+                    rows,
+                    c.n_heads,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    geometry,
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    prefill_options,
+                );
+            } else if let Some(masks) = tree_masks {
                 cache.attention_tree(
                     &work.q,
                     rows,
                     masks,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    geometry,
                     self.w(&layer.sinks),
                     &mut work.attn,
                     simd,
                 );
             } else {
+                let bf16_kv = if bf16_attention.is_none() {
+                    None
+                } else if stored_bf16 {
+                    Some(Bf16Kv::Converted(&work.bf16_keys, &work.bf16_values))
+                } else {
+                    Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
+                };
                 cache.attention(
                     &work.q,
                     rows,
                     offset + rows,
                     c,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    geometry,
                     self.w(&layer.sinks),
                     &mut work.attn,
                     simd,
                     bf16_kv,
-                    kernels::PrefillOptions {
-                        exp,
-                        profile: tuning.prefill_profile,
-                        softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
-                        fp32_softmax,
-                    },
+                    prefill_options,
                 );
             }
             clock.mark(4);
-            if seal {
+            if seal && !direct_seal {
                 let started = Instant::now();
                 let bytes = cache::seal_layer(
                     &mut session.layers,

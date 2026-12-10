@@ -1,9 +1,10 @@
 //! Prefix sealing and generated-tail encoding over [`BlockCodec`] and
 //! [`SealIsa`], dispatched once per call from cached CPU feature flags and
 //! obeying `Simd`.
-use std::sync::OnceLock;
+use std::{marker::PhantomData, mem::MaybeUninit, sync::OnceLock};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use bytemuck::Zeroable;
 use rayon::prelude::*;
 
 #[cfg(target_arch = "x86_64")]
@@ -13,7 +14,7 @@ use super::{
     codec::{BlockCodec, Q4Codec, Q8Codec, Q16Codec, ScalarSeal, SealIsa, each_block},
     rotation,
 };
-use crate::kernels::Simd;
+use crate::{kernels::Simd, team::SharedMut};
 
 const SEAL_CHUNK: usize = 256;
 
@@ -81,12 +82,48 @@ impl KvIsa {
     }
 }
 
+/// Gathers KV group `g` from a single row's expanded keys (`[2 * groups][64]`)
+/// and unique values (`[groups][64]`) into `dst`, validating shared temporal
+/// GQA keys and finiteness and optionally rotating every 32-element block.
+///
+/// # Safety
+/// The caller must enable the target features required by `S`.
+#[inline(always)]
+unsafe fn gather_group_row<S: SealIsa>(
+    k_row: &[f32],
+    v_row: &[f32],
+    g: usize,
+    rotated: bool,
+    dst: &mut [f32; RECORD],
+) -> Result<()> {
+    let a = 2 * g * 64;
+    let b = a + 64;
+    ensure!(
+        bytemuck::cast_slice::<f32, u32>(&k_row[a..a + 32]) == bytemuck::cast_slice::<f32, u32>(&k_row[b..b + 32]),
+        "temporal keys differ inside GQA pair; refusing illegal sharing"
+    );
+    let value = g * 64;
+    dst[TEMPORAL..TEMPORAL + 32].copy_from_slice(&k_row[a..a + 32]);
+    dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k_row[a + 32..a + 64]);
+    dst[SPATIAL[1]..SPATIAL[1] + 32].copy_from_slice(&k_row[b + 32..b + 64]);
+    dst[VALUE..VALUE + 64].copy_from_slice(&v_row[value..value + 64]);
+    // SAFETY: the caller enabled `S`'s target features.
+    ensure!(unsafe { S::all_finite(dst) }, "nonfinite or incomplete KV group");
+    if rotated {
+        // SAFETY: the caller enabled `S`'s target features.
+        unsafe { S::rotate_blocks(dst, &RECORD_BLOCKS) };
+        ensure!(unsafe { S::all_finite(dst) }, "rotated KV group overflows");
+    }
+    Ok(())
+}
+
 /// Gathers one `(group, position)` prefix record into `dst`, validating shared
 /// temporal GQA keys and finiteness and optionally rotating every 32-element block.
 ///
 /// # Safety
 /// The caller must enable the target features required by `S`.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn gather_record<S: SealIsa>(
     k: &[f32],
     v: &[f32],
@@ -98,25 +135,401 @@ unsafe fn gather_record<S: SealIsa>(
     dst: &mut [f32; RECORD],
 ) -> Result<()> {
     let (g, t) = (record / prefix_len, record % prefix_len);
-    let a = (t * heads + 2 * g) * 64;
-    let b = a + 64;
-    ensure!(
-        bytemuck::cast_slice::<f32, u32>(&k[a..a + 32]) == bytemuck::cast_slice::<f32, u32>(&k[b..b + 32]),
-        "temporal keys differ inside GQA pair; refusing illegal sharing"
-    );
-    let value = (t * groups + g) * 64;
-    dst[TEMPORAL..TEMPORAL + 32].copy_from_slice(&k[a..a + 32]);
-    dst[SPATIAL[0]..SPATIAL[0] + 32].copy_from_slice(&k[a + 32..a + 64]);
-    dst[SPATIAL[1]..SPATIAL[1] + 32].copy_from_slice(&k[b + 32..b + 64]);
-    dst[VALUE..VALUE + 64].copy_from_slice(&v[value..value + 64]);
+    let k_row = &k[t * heads * 64..(t + 1) * heads * 64];
+    let v_row = &v[t * groups * 64..(t + 1) * groups * 64];
     // SAFETY: the caller enabled `S`'s target features.
-    ensure!(unsafe { S::all_finite(dst) }, "nonfinite or incomplete KV group");
-    if rotated {
-        // SAFETY: the caller enabled `S`'s target features.
-        unsafe { S::rotate_blocks(dst, &RECORD_BLOCKS) };
-        ensure!(unsafe { S::all_finite(dst) }, "rotated KV group overflows");
+    unsafe { gather_group_row::<S>(k_row, v_row, g, rotated, dst) }
+}
+
+/// Reserve exact uninitialized storage of `len` elements without zeroing.
+fn uninit_vec<T>(len: usize) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .context("cannot allocate split KV prefix")?;
+    Ok(values)
+}
+
+/// Allocate empty prefix [`Records`] with exact reserved capacity for `groups * prefix_len` rows.
+pub(super) fn alloc_uninit_records(groups: usize, prefix_len: usize, format: Format) -> Result<Records> {
+    let count = groups.checked_mul(prefix_len).context("split prefix size overflow")?;
+    let elements = count.checked_mul(RECORD).context("split prefix size overflow")?;
+    let scales = count.checked_mul(Q8_SCALES).context("split prefix size overflow")?;
+    Ok(match format {
+        Format::F32 => Records::F32(uninit_vec(elements)?),
+        Format::Q8 => Records::Q8 {
+            codes: uninit_vec(elements)?,
+            scales: uninit_vec(scales)?,
+        },
+        Format::Q16 => Records::Q16 {
+            codes: uninit_vec(elements)?,
+            scales: uninit_vec(scales)?,
+        },
+        Format::Q4 => Records::Q4 {
+            codes: uninit_vec(elements / 2)?,
+            scales: uninit_vec(scales)?,
+        },
+    })
+}
+
+/// Set the vector lengths of `records` returned by [`alloc_uninit_records`] once
+/// every slot across `groups * prefix_len` records has been written.
+///
+/// # Safety
+/// Every element of every record in `0..groups * prefix_len` must be initialized.
+pub(super) unsafe fn assume_records_init(records: &mut Records, groups: usize, prefix_len: usize) {
+    let count = groups * prefix_len;
+    // SAFETY: caller guarantees all reserved prefix slots were written above.
+    unsafe {
+        match records {
+            Records::F32(data) => data.set_len(count * RECORD),
+            Records::Q8 { codes, scales } => {
+                codes.set_len(count * RECORD);
+                scales.set_len(count * Q8_SCALES);
+            }
+            Records::Q16 { codes, scales } => {
+                codes.set_len(count * RECORD);
+                scales.set_len(count * Q8_SCALES);
+            }
+            Records::Q4 { codes, scales } => {
+                codes.set_len(count * (RECORD / 2));
+                scales.set_len(count * Q8_SCALES);
+            }
+        }
+    }
+}
+
+/// Raw disjoint-write handles into the spare capacity of preallocated prefix [`Records`].
+enum WriterRecords {
+    /// Uncompressed split-FP32 prefix record buffer.
+    F32(SharedMut<MaybeUninit<f32>>),
+    /// Symmetric INT8 code and BF16 scale prefix buffers.
+    Q8 {
+        /// INT8 code slots (`groups * prefix_len * RECORD`).
+        codes: SharedMut<MaybeUninit<i8>>,
+        /// BF16 block scale slots (`groups * prefix_len * Q8_SCALES`).
+        scales: SharedMut<MaybeUninit<u16>>,
+    },
+    /// Symmetric INT16 code and BF16 scale prefix buffers.
+    Q16 {
+        /// INT16 code slots (`groups * prefix_len * RECORD`).
+        codes: SharedMut<MaybeUninit<i16>>,
+        /// BF16 block scale slots (`groups * prefix_len * Q8_SCALES`).
+        scales: SharedMut<MaybeUninit<u16>>,
+    },
+    /// Packed 4-bit code and BF16 scale prefix buffers.
+    Q4 {
+        /// Packed nibble slots (`groups * prefix_len * (RECORD / 2)`).
+        codes: SharedMut<MaybeUninit<u8>>,
+        /// BF16 block scale slots (`groups * prefix_len * Q8_SCALES`).
+        scales: SharedMut<MaybeUninit<u16>>,
+    },
+}
+
+/// Concurrent writer sealing disjoint pairs of fused prefill rows straight into
+/// a preallocated [`super::SplitPrefix`] backing store.
+pub(crate) struct PrefixWriter<'a> {
+    /// Disjoint-write pointers into the backing [`Records`] spare capacity.
+    dst: WriterRecords,
+    /// Number of prefix positions in each KV group.
+    prefix_len: usize,
+    /// Number of GQA KV groups.
+    groups: usize,
+    /// Whether Walsh-Hadamard block rotation is active.
+    rotated: bool,
+    /// Resolved sealing vector ISA.
+    isa: KvIsa,
+    /// Borrows the owning [`Records`] exclusively for `'a`.
+    _marker: PhantomData<&'a mut Records>,
+}
+
+impl<'a> PrefixWriter<'a> {
+    /// Wrap the spare capacity of `records` (allocated by [`alloc_uninit_records`]).
+    pub(super) fn new(records: &'a mut Records, prefix_len: usize, groups: usize, rotated: bool, isa: KvIsa) -> Self {
+        let dst = match records {
+            Records::F32(data) => WriterRecords::F32(SharedMut::new(data.spare_capacity_mut())),
+            Records::Q8 { codes, scales } => WriterRecords::Q8 {
+                codes: SharedMut::new(codes.spare_capacity_mut()),
+                scales: SharedMut::new(scales.spare_capacity_mut()),
+            },
+            Records::Q16 { codes, scales } => WriterRecords::Q16 {
+                codes: SharedMut::new(codes.spare_capacity_mut()),
+                scales: SharedMut::new(scales.spare_capacity_mut()),
+            },
+            Records::Q4 { codes, scales } => WriterRecords::Q4 {
+                codes: SharedMut::new(codes.spare_capacity_mut()),
+                scales: SharedMut::new(scales.spare_capacity_mut()),
+            },
+        };
+        Self {
+            dst,
+            prefix_len,
+            groups,
+            rotated,
+            isa,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Quantize and write prefix row `row0` (and `row0 + 1` when `odd` is `Some`)
+    /// across all KV groups into the preallocated records.
+    ///
+    /// # Safety
+    /// `row0 < prefix_len`, and `row0 + 1 < prefix_len` when `odd` is `Some`.
+    /// Concurrent callers must operate on strictly disjoint row indices.
+    pub(crate) unsafe fn seal_row_pair(
+        &self,
+        row0: usize,
+        k0: &[f32],
+        v0: &[f32],
+        odd: Option<(&[f32], &[f32])>,
+    ) -> Result<()> {
+        debug_assert!(row0 < self.prefix_len && (odd.is_none() || row0 + 1 < self.prefix_len));
+        debug_assert!(k0.len() == self.groups * 128 && v0.len() == self.groups * 64);
+        if let Some((k1, v1)) = odd {
+            debug_assert!(k1.len() == self.groups * 128 && v1.len() == self.groups * 64);
+        }
+        // SAFETY: row bounds and disjointness are guaranteed by the caller.
+        unsafe {
+            match self.dst {
+                WriterRecords::F32(data) => {
+                    seal_row_pair_f32(row0, k0, v0, odd, self.prefix_len, self.groups, self.rotated, data)
+                }
+                WriterRecords::Q8 { codes, scales } => seal_row_pair_coded::<Q8Codec>(
+                    self.isa,
+                    row0,
+                    k0,
+                    v0,
+                    odd,
+                    self.prefix_len,
+                    self.groups,
+                    self.rotated,
+                    codes,
+                    scales,
+                ),
+                WriterRecords::Q16 { codes, scales } => seal_row_pair_coded::<Q16Codec>(
+                    self.isa,
+                    row0,
+                    k0,
+                    v0,
+                    odd,
+                    self.prefix_len,
+                    self.groups,
+                    self.rotated,
+                    codes,
+                    scales,
+                ),
+                WriterRecords::Q4 { codes, scales } => seal_row_pair_coded::<Q4Codec>(
+                    self.isa,
+                    row0,
+                    k0,
+                    v0,
+                    odd,
+                    self.prefix_len,
+                    self.groups,
+                    self.rotated,
+                    codes,
+                    scales,
+                ),
+            }
+        }
+    }
+}
+
+/// Write one row pair of uncompressed split-FP32 records across all `groups`.
+///
+/// # Safety
+/// Row indices must lie within `0..prefix_len` and be disjoint across concurrent calls.
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_row_pair_f32(
+    row0: usize,
+    k0: &[f32],
+    v0: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    prefix_len: usize,
+    groups: usize,
+    rotated: bool,
+    data: SharedMut<MaybeUninit<f32>>,
+) -> Result<()> {
+    let mut values = [0.0_f32; RECORD];
+    for g in 0..groups {
+        let r0 = g * prefix_len + row0;
+        // SAFETY: `ScalarSeal` needs no target features; caller guarantees disjoint record slot `r0`.
+        unsafe {
+            gather_group_row::<ScalarSeal>(k0, v0, g, rotated, &mut values)?;
+            let dst = data.slice(r0 * RECORD, RECORD);
+            std::ptr::copy_nonoverlapping(values.as_ptr(), dst.as_mut_ptr().cast::<f32>(), RECORD);
+        }
+        if let Some((k1, v1)) = odd {
+            let r1 = r0 + 1;
+            // SAFETY: `ScalarSeal` needs no target features; caller guarantees disjoint record slot `r1`.
+            unsafe {
+                gather_group_row::<ScalarSeal>(k1, v1, g, rotated, &mut values)?;
+                let dst = data.slice(r1 * RECORD, RECORD);
+                std::ptr::copy_nonoverlapping(values.as_ptr(), dst.as_mut_ptr().cast::<f32>(), RECORD);
+            }
+        }
     }
     Ok(())
+}
+
+/// Encode KV group `g` of one row into uninitialized code and scale record slices.
+///
+/// # Safety
+/// The caller must enable `S`'s target features; `codes_dst.len() == Q8_SCALES * C::CODE_STRIDE`
+/// and `scales_dst.len() == Q8_SCALES`.
+#[inline(always)]
+unsafe fn encode_group_row<S: SealIsa, C: BlockCodec>(
+    k_row: &[f32],
+    v_row: &[f32],
+    g: usize,
+    rotated: bool,
+    codes_dst: &mut [MaybeUninit<C::Code>],
+    scales_dst: &mut [MaybeUninit<u16>],
+) -> Result<()> {
+    let mut values = [0.0_f32; RECORD];
+    // SAFETY: the caller enabled `S`'s target features.
+    unsafe { gather_group_row::<S>(k_row, v_row, g, rotated, &mut values)? };
+    let mut scales_buf = [0_u16; Q8_SCALES];
+    let (val_blocks, _) = values.as_chunks::<32>();
+    for (block, vals) in val_blocks.iter().enumerate() {
+        let mut block_codes = [C::Code::zeroed(); 32];
+        let code_slice = &mut block_codes[..C::CODE_STRIDE];
+        // SAFETY: the caller enabled `S`'s target features and `code_slice.len() == C::CODE_STRIDE`.
+        scales_buf[block] = unsafe { C::seal_block::<S>(vals, code_slice)? };
+        // SAFETY: `codes_dst` covers all `Q8_SCALES * C::CODE_STRIDE` slots and does not alias `block_codes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                code_slice.as_ptr(),
+                codes_dst.as_mut_ptr().add(block * C::CODE_STRIDE).cast::<C::Code>(),
+                C::CODE_STRIDE,
+            );
+        }
+    }
+    // SAFETY: `scales_dst` covers all `Q8_SCALES` slots and does not alias `scales_buf`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(scales_buf.as_ptr(), scales_dst.as_mut_ptr().cast::<u16>(), Q8_SCALES);
+    }
+    Ok(())
+}
+
+/// Quantize one row pair across all `groups` using `S` and `C`.
+///
+/// # Safety
+/// The caller must enable `S`'s target features, and row indices must be in
+/// bounds of `0..prefix_len` and disjoint across concurrent calls.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_row_pair_with<S: SealIsa, C: BlockCodec>(
+    row0: usize,
+    k0: &[f32],
+    v0: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    prefix_len: usize,
+    groups: usize,
+    rotated: bool,
+    codes: SharedMut<MaybeUninit<C::Code>>,
+    scales: SharedMut<MaybeUninit<u16>>,
+) -> Result<()> {
+    let rec_stride = Q8_SCALES * C::CODE_STRIDE;
+    for g in 0..groups {
+        let r0 = g * prefix_len + row0;
+        // SAFETY: caller guarantees `r0` is in bounds and uniquely owned, and `S` is enabled.
+        unsafe {
+            let c0 = codes.slice(r0 * rec_stride, rec_stride);
+            let s0 = scales.slice(r0 * Q8_SCALES, Q8_SCALES);
+            encode_group_row::<S, C>(k0, v0, g, rotated, c0, s0)?;
+        }
+        if let Some((k1, v1)) = odd {
+            let r1 = r0 + 1;
+            // SAFETY: caller guarantees `r1` is in bounds and uniquely owned, and `S` is enabled.
+            unsafe {
+                let c1 = codes.slice(r1 * rec_stride, rec_stride);
+                let s1 = scales.slice(r1 * Q8_SCALES, Q8_SCALES);
+                encode_group_row::<S, C>(k1, v1, g, rotated, c1, s1)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// AVX2 entry point for [`seal_row_pair_with`].
+///
+/// # Safety
+/// The CPU must support `avx2`, and row indices must be in bounds and disjoint.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_row_pair_avx2<C: BlockCodec>(
+    row0: usize,
+    k0: &[f32],
+    v0: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    prefix_len: usize,
+    groups: usize,
+    rotated: bool,
+    codes: SharedMut<MaybeUninit<C::Code>>,
+    scales: SharedMut<MaybeUninit<u16>>,
+) -> Result<()> {
+    // SAFETY: `avx2` is enabled on this function; caller guarantees bounds and disjointness.
+    unsafe { seal_row_pair_with::<Avx2Seal, C>(row0, k0, v0, odd, prefix_len, groups, rotated, codes, scales) }
+}
+
+/// AVX-512F entry point for [`seal_row_pair_with`].
+///
+/// # Safety
+/// The CPU must support `avx2` and `avx512f`, and row indices must be in bounds and disjoint.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avx512f")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_row_pair_avx512<C: BlockCodec>(
+    row0: usize,
+    k0: &[f32],
+    v0: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    prefix_len: usize,
+    groups: usize,
+    rotated: bool,
+    codes: SharedMut<MaybeUninit<C::Code>>,
+    scales: SharedMut<MaybeUninit<u16>>,
+) -> Result<()> {
+    // SAFETY: `avx2` and `avx512f` are enabled on this function; caller guarantees bounds and disjointness.
+    unsafe { seal_row_pair_with::<Avx512Seal, C>(row0, k0, v0, odd, prefix_len, groups, rotated, codes, scales) }
+}
+
+/// Dispatch [`seal_row_pair_with`] over `isa` for codec `C`.
+///
+/// # Safety
+/// Row indices must lie within `0..prefix_len` and be disjoint across concurrent calls.
+#[allow(clippy::too_many_arguments)]
+unsafe fn seal_row_pair_coded<C: BlockCodec>(
+    isa: KvIsa,
+    row0: usize,
+    k0: &[f32],
+    v0: &[f32],
+    odd: Option<(&[f32], &[f32])>,
+    prefix_len: usize,
+    groups: usize,
+    rotated: bool,
+    codes: SharedMut<MaybeUninit<C::Code>>,
+    scales: SharedMut<MaybeUninit<u16>>,
+) -> Result<()> {
+    match isa {
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `KvIsa::Avx512` guarantees AVX2 + AVX-512F; caller guarantees bounds and disjointness.
+        KvIsa::Avx512 => unsafe {
+            seal_row_pair_avx512::<C>(row0, k0, v0, odd, prefix_len, groups, rotated, codes, scales)
+        },
+        #[cfg(target_arch = "x86_64")]
+        // SAFETY: `KvIsa::Avx2` guarantees AVX2; caller guarantees bounds and disjointness.
+        KvIsa::Avx2 => unsafe {
+            seal_row_pair_avx2::<C>(row0, k0, v0, odd, prefix_len, groups, rotated, codes, scales)
+        },
+        // SAFETY: `ScalarSeal` requires no target features; caller guarantees bounds and disjointness.
+        _ => unsafe {
+            seal_row_pair_with::<ScalarSeal, C>(row0, k0, v0, odd, prefix_len, groups, rotated, codes, scales)
+        },
+    }
 }
 
 /// Quantizes one parallel chunk of prefix records starting at `base_record`.

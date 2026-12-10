@@ -446,6 +446,7 @@ impl Model {
         }
         let screened = OnceLock::new();
         if has_screen_codes {
+            let norm_buf = crate::buf::Buf::<f32>::mapped(&map, norm.range.clone(), c.dim)?;
             let screen = crate::head_screen::ScreenedHead::from_mapped(
                 c.vocab_size,
                 c.dim,
@@ -454,6 +455,7 @@ impl Model {
                 find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
                 constant("screen_weight_abs_max")?,
                 constant("screen_kappa")?,
+                &norm_buf,
             )?;
             let _ = screened.set(screen);
         }

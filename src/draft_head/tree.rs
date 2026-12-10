@@ -13,7 +13,7 @@ use super::{
 
 /// Minimum path probability required to expand global draft nodes beyond the
 /// first 8-row SIMD/KV chunk into batch rows 9..=12.
-const EXTRA_CHUNK_CONFIDENCE: f32 = 0.72;
+pub(crate) const EXTRA_CHUNK_CONFIDENCE: f32 = 0.72;
 
 #[inline]
 fn floor_thresholds(options: DraftOptions) -> (f32, f32) {
@@ -292,6 +292,7 @@ impl DraftHead {
         max_depth: &[usize],
         occupied_rows: usize,
         global_budget: usize,
+        extra_chunk_confidence: f32,
         embed: &E,
         trees: &mut [DraftTree],
         simd: Simd,
@@ -386,7 +387,7 @@ impl DraftHead {
         }
 
         let admit = |drafted, prob, page: usize| {
-            occupied_rows + drafted < 8 || prob >= confidences[page].max(EXTRA_CHUNK_CONFIDENCE)
+            occupied_rows + drafted < 8 || prob >= confidences[page].max(extra_chunk_confidence)
         };
 
         // Phase A: place depth-1 top-1 roots across pages in descending probability order.

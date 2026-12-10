@@ -35,6 +35,7 @@ mod tests;
 mod tree;
 
 use attend::{Kv, attend_roots_batch};
+pub(crate) use tree::EXTRA_CHUNK_CONFIDENCE;
 
 /// Hidden dimension shared by the target model and draft decoder block.
 const DIM: usize = 768;
@@ -195,7 +196,7 @@ impl Head {
 #[derive(Default)]
 pub(crate) struct DraftState {
     /// Confidence, backoff, window, and KV storage settings for this page.
-    options: DraftOptions,
+    pub(crate) options: DraftOptions,
     /// Number of initial verified positions pinned when sliding-window attention is active (`0` = disabled).
     pub(crate) sink_tokens: usize,
     /// Cached keys and values of all verified base positions on this page.
@@ -852,12 +853,13 @@ impl DraftHead {
             max_positions
         };
         let mut buf = Buffers::default();
+        let max_single_rows = crate::head_screen::MAX_ROWS.max(MAX_TREE);
         buf.reserve(
-            MAX_TREE,
+            max_single_rows,
             self.layers.len(),
             self.vocab.len(),
             rank,
-            HEADS * (window + MAX_TREE),
+            HEADS * (window + max_single_rows),
             true,
         );
         DraftState {

@@ -23,20 +23,38 @@ impl Runner {
         d: &mut DecodeLoop<'_, '_>,
         max_draft: usize,
         min_match: usize,
+        mut transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        input_tokens: usize,
+        prefill_overlapping: bool,
     ) -> Result<()> {
         let c = &self.model.config;
         let mut ngram = crate::draft::NgramDrafter::new(min_match);
         let history = self.document_history();
-        let mut draft = Vec::with_capacity(max_draft);
+        let row_cap = if transcript.is_some() {
+            crate::head_screen::MAX_ROWS
+        } else {
+            max_draft + 1
+        };
+        let mut draft = Vec::with_capacity(row_cap - 1);
         let mut tree = crate::draft_head::DraftTree::default();
-        let mut inputs = Vec::with_capacity(max_draft + 1);
-        let mut positions = Vec::with_capacity(max_draft + 1);
+        let mut inputs = Vec::with_capacity(row_cap);
+        let mut positions = Vec::with_capacity(row_cap);
         // (single steps, their ms, verify steps, their ms, drafted, accepted)
         let mut stats = (0_usize, 0.0_f64, 0_usize, 0.0_f64, 0_usize, 0_usize);
         let mut policy = crate::draft::DraftPolicy::new();
         let drafter = self.config.drafter;
         // The trained head, when the session captured the features it reads.
         let head = self.draft_head.as_deref().filter(|_| d.session.features().is_some());
+        let mut controller = (max_draft > 0 && head.is_some() && drafter != crate::config::Drafter::Ngram).then(|| {
+            let key = crate::spec_controller::ProfileKey::new(input_tokens, 1, prefill_overlapping, true, drafter);
+            crate::spec_controller::SpecController::single_page(
+                key,
+                drafter,
+                self.config.draft_confidence,
+                min_match,
+                &self.spec_profiles,
+            )
+        });
         let mut head_state = head.map(|h| {
             let options = crate::draft_head::DraftOptions {
                 confidence: self.config.draft_confidence,
@@ -50,8 +68,8 @@ impl Runner {
         // Tokens whose features the latest forward left for the head: the
         // accepted drafts of a verify step, then the next token (row
         // `fed_rows[r]`'s output is `fed[r]`).
-        let mut fed = Vec::with_capacity(max_draft + 1);
-        let mut fed_rows = Vec::with_capacity(max_draft + 1);
+        let mut fed = Vec::with_capacity(row_cap);
+        let mut fed_rows = Vec::with_capacity(row_cap);
         let mut last_feature_row = 0_usize;
         'decode: loop {
             let token = d.next_token;
@@ -60,6 +78,7 @@ impl Runner {
             }
             d.team.select();
             let probe = d.generation.probes_margin();
+            let ctrl_started = Instant::now();
             if let (Some(h), Some(state)) = (head, head_state.as_mut()) {
                 fed.push(token);
                 fed_rows.push(last_feature_row);
@@ -81,7 +100,35 @@ impl Runner {
             let step_started = Instant::now();
             draft.clear();
             tree.clear();
-            if policy.should_draft() {
+            let mut from_transcript = false;
+            if max_draft > 0
+                && let Some(td) = transcript.as_mut()
+            {
+                let transcript_limit = (crate::head_screen::MAX_ROWS - 1).min(rem_budget).min(rem_cache);
+                td.propose(&d.generation.tokens, transcript_limit, &mut draft);
+                from_transcript = !draft.is_empty();
+            }
+            if !from_transcript && let Some(ctrl) = controller.as_ref() {
+                let arm = ctrl.current_arm();
+                if arm.enabled {
+                    if let Some(arm_min_match) = arm.ngram_min_match {
+                        ngram.propose_with_min_match(
+                            &d.generation.tokens,
+                            limit,
+                            arm_min_match,
+                            history.as_deref(),
+                            &mut draft,
+                        );
+                    }
+                    if draft.is_empty()
+                        && let (Some(h), Some(state)) = (head, head_state.as_mut())
+                    {
+                        state.options.confidence = arm.confidence;
+                        let model = &*self.model;
+                        h.draft_tree(state, tree_nodes, tree_depth, model, &mut tree, d.simd)?;
+                    }
+                }
+            } else if !from_transcript && policy.should_draft() {
                 use crate::config::Drafter;
                 if drafter != Drafter::Head || head.is_none() {
                     ngram.propose(&d.generation.tokens, limit, history.as_deref(), &mut draft);
@@ -109,10 +156,15 @@ impl Runner {
                 )?;
                 let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                let ctrl_ms = ctrl_started.elapsed().as_secs_f64() * 1000.0;
                 d.team.record(target_ms, 1);
                 stats.0 += 1;
                 stats.1 += step_ms;
-                policy.single_step(step_ms);
+                if let Some(ctrl) = controller.as_mut() {
+                    ctrl.observe(1, ctrl_ms, &self.spec_profiles);
+                } else {
+                    policy.single_step(step_ms);
+                }
                 last_feature_row = 0;
                 (d.next_token, d.next_margin) = select_with_margin(&next, 0, c.vocab_size, probe)?;
                 d.trace.decode_step(1, step_ms, d.session.cache_bytes());
@@ -166,12 +218,17 @@ impl Runner {
                 let drafted = tree.drafted();
                 let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                let ctrl_ms = ctrl_started.elapsed().as_secs_f64() * 1000.0;
                 d.team.record_verify(target_ms, rows);
                 stats.2 += 1;
                 stats.3 += step_ms;
                 stats.4 += drafted;
                 stats.5 += accepted;
-                policy.verify_step(step_ms, drafted, accepted);
+                if let Some(ctrl) = controller.as_mut() {
+                    ctrl.observe(1 + accepted, ctrl_ms, &self.spec_profiles);
+                } else {
+                    policy.verify_step(step_ms, drafted, accepted);
+                }
                 d.trace.decode_step(rows, step_ms, d.session.cache_bytes());
                 for (&tok, &margin) in accepted_tokens[..accepted].iter().zip(&accepted_margins[..accepted]) {
                     if d.generation.push_with_margin(tok, margin, d.stops) {
@@ -215,12 +272,19 @@ impl Runner {
             d.session.truncate(kept + 1 + accepted)?;
             let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
             let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+            let ctrl_ms = ctrl_started.elapsed().as_secs_f64() * 1000.0;
             d.team.record_verify(target_ms, rows);
             stats.2 += 1;
             stats.3 += step_ms;
             stats.4 += draft.len();
             stats.5 += accepted;
-            policy.verify_step(step_ms, draft.len(), accepted);
+            if !from_transcript {
+                if let Some(ctrl) = controller.as_mut() {
+                    ctrl.observe(1 + accepted, ctrl_ms, &self.spec_profiles);
+                } else {
+                    policy.verify_step(step_ms, draft.len(), accepted);
+                }
+            }
             d.trace.decode_step(rows, step_ms, d.session.cache_bytes());
             // Accepted drafts never reach the budget: `limit` left room for
             // them and the next token.

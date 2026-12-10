@@ -240,12 +240,33 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
+        self.recognize_routed_with_prior(first_at, decode_ms, options, None, trace, start)
+    }
+
+    /// [`Self::recognize_routed`] seeded with an optional prior-rung transcript drafter.
+    pub(super) fn recognize_routed_with_prior(
+        &self,
+        first_at: &dyn Fn(u32) -> Result<RgbImage>,
+        decode_ms: f64,
+        options: &GenerationOptions,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+        start: Instant,
+    ) -> Result<OcrResult> {
         let (first, plan, pre_crop) = self.plan_route(first_at, options)?;
         let page_options = options.at_route(&plan.0);
         let early_routed = RoutedStop::for_page(options, Some(&plan), pre_crop.is_some());
         let (mut route, capped) = plan;
-        let (routed, margin64) =
-            self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, early_routed, trace, start)?;
+        let (routed, margin64) = self.recognize_first_with_crop_and_prior(
+            first,
+            pre_crop,
+            decode_ms,
+            &page_options,
+            early_routed,
+            transcript,
+            trace,
+            start,
+        )?;
         route.margin64 = margin64;
         let mut result = self.safety_net(routed, &mut route, capped, options, trace)?;
         result.route = Some(route);
@@ -358,13 +379,17 @@ impl Runner {
         });
         let mut scoped = PrefixedTrace::new(trace, "rerun");
         let rerun_options = safety_net_rerun_options(options);
+        let transcript = (!scoped.enabled())
+            .then(|| self.build_transcript_drafter(Some(super::PriorTranscript::from_result(&routed))))
+            .flatten();
         let mut rerun = self
-            .recognize_first_with_crop(
+            .recognize_first_with_crop_and_prior(
                 capped,
                 None,
                 0.,
                 &rerun_options,
                 RoutedStop::Off,
+                transcript,
                 &mut scoped,
                 Instant::now(),
             )?

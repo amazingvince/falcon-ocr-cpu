@@ -118,6 +118,37 @@ pub(crate) unsafe fn store_row_pair(
     }
 }
 
+/// Whether `compact_prefill` executes every `(query tile, key tile)` strictly
+/// from the BF16 buffers without entering the FP32 `reference_key_tile` fallback.
+pub(in crate::kernels::attention) fn uses_only_bf16(
+    query_len: usize,
+    geometry: Geometry,
+    softmax: PrefillSoftmax,
+) -> bool {
+    if softmax == PrefillSoftmax::Static && crate::kernels::bf16_static_available() {
+        return true;
+    }
+    let shape = Shape {
+        query_width: 0,
+        kv_width: 0,
+        query_offset: geometry.query_offset,
+        image_start: geometry.image_start,
+        image_end: geometry.image_end,
+        scale: 0.0,
+        profile: false,
+    };
+    let tiles = query_len.div_ceil(QUERY_TILE);
+    (0..tiles).all(|tile| {
+        let first_query = tile * QUERY_TILE;
+        let queries = (query_len - first_query).min(QUERY_TILE);
+        let (_, visible_end, _) = tile_span(&shape, first_query, queries);
+        (0..visible_end).step_by(KEY_TILE).all(|key_start| {
+            let keys = (visible_end - key_start).min(KEY_TILE);
+            qk_uses_main_path(queries, keys) && pv_uses_main_path(queries, keys)
+        })
+    })
+}
+
 /// Pure prefill of `cache` (`head_dim == 64`, `prefix_len == total_len`).
 /// `kv` supplies the BF16 key/value copies or the scratch to convert them
 /// into; `options` select the softmax (online, or static where the CPU has
@@ -154,7 +185,7 @@ pub(in crate::kernels) unsafe fn compact_prefill(
         scale: (HEAD_DIM as f32).sqrt().recip(),
         profile,
     };
-    let total = k.len() / shape.query_width;
+    let total = cache.total_len;
     let pairs = total.div_ceil(2);
     let convert_start = std::time::Instant::now();
     let (keys_bf16, value_pairs): (&[u32], &[u32]) = match kv {
@@ -197,7 +228,7 @@ pub(in crate::kernels) unsafe fn compact_prefill(
         );
     }
     let fast = exp == ExpMode::Fast;
-    let static_shift = softmax == PrefillSoftmax::Static && std::is_x86_feature_detected!("avx512bw");
+    let static_shift = softmax == PrefillSoftmax::Static && crate::kernels::bf16_static_available();
     let repeat = n_heads / n_kv_heads;
     let tiles = query_len.div_ceil(QUERY_TILE);
     let out = OutputPtr(output.as_mut_ptr());
@@ -434,6 +465,10 @@ unsafe fn tile_head<S: crate::simd::Simd, const FUSED: bool>(
             }
         } else {
             // Short tiles: the parent's FP32 reference path.
+            assert!(
+                !operands.k.is_empty() && !operands.v.is_empty(),
+                "online BF16 short tile requires FP32 K/V"
+            );
             unsafe {
                 reference_key_tile(
                     shape,
