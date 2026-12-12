@@ -485,13 +485,17 @@ fastest (tokens never depend on it). Automatic sizes share one pool, with
 enough workers for the largest candidate and only the selected workers
 participating in each parallel loop.
 
-The screened head selects the argmax through an INT8 copy with a proven
-error bound and recomputes only the rows that can win.
+The screened head scans a compact INT8/4-bit copy with conservative error
+bounds. The primary scan reads 30,146,560 bytes for Falcon OCR v1.5, shared
+across the rows of a decode step. An additional INT8 copy with FP32 scales
+occupies 53,477,376 bytes and can be memory-mapped. Only surviving candidates
+need refinement or exact logits. The bandwidth floor counts the primary
+scan and excludes variable candidate traffic.
 
-By default speculative decoding drafts up to four tokens and verifies them
-in one multi-row step whose rows are bitwise the single-row steps;
-`draft::DraftPolicy` turns drafting off while it does not
-pay. Each split-cache group decodes a 32-key sub-tile once for all rows.
+By default speculative decoding drafts up to four tokens per page and
+verifies them in one multi-row step. The same cap applies to a prior
+transcript on a retry or escalation. Verification preserves the single-row
+results. Each split-cache group decodes a 32-key sub-tile once for all rows.
 Under the `auto` backend on CPUs with AVX-512F and AVX-512VL besides the
 8-lane kernels' AVX2, FMA and F16C (`kernels::wide_rows`, the one predicate
 behind the dispatch and the plan's `wide_rows`), `quant/kv/wide.rs` runs
@@ -500,7 +504,19 @@ the 8-lane kernels' FMA chains and `Simd::sum` reduction tree, so the rows
 stay bitwise the same. Drafts come from n-gram matches in the output so far
 or, with `--draft-head`, from a trained head that reads the outputs of
 target layers 2, 11 and 19 at every verified position (captured during the
-forward) and drafts while its top token's probability is at least 0.35.
+forward). The recognition CLI tunes draft-head confidence online starting at
+0.35 (0.45 for W4). An explicit `--draft-confidence` fixes the threshold
+across retries and mode switches. Library callers opt in to online threshold
+selection with `RunnerConfig::auto_draft_confidence`. The controller scores
+steps by emitted tokens per millisecond, including a bonus only when the
+page reaches it. Steps using a prior transcript do not train the controller.
+
+The CLI load timer for recognition includes runner initialization, the
+screen and any draft head. `doctor --load` measures model and screen
+preparation alone. With `--tune phases=1`, direct BF16 cache sealing is
+reported in `split+qk_norm+rope+seal`. The standalone `seal` phase measures
+only separate conversions. The trace callback includes the entire fused
+operation when those stages run together.
 
 The [repetition stop](MODES.md#loops-and-the-repetition-stop) can end a
 page before EOS or the output budget.

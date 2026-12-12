@@ -138,10 +138,18 @@ struct BankEntry {
 
 /// Thread-safe bounded LRU cache storing proven [`SpecArm`] selections across
 /// pages on the same [`crate::Runner`].
-#[derive(Default)]
 pub(crate) struct ProfileBank {
     /// Entries ordered from least-recently used (front) to most-recently used (back).
     entries: Mutex<Vec<(ProfileKey, BankEntry)>>,
+}
+
+impl Default for ProfileBank {
+    /// Reserve every slot before any decode step can publish a profile.
+    fn default() -> Self {
+        Self {
+            entries: Mutex::new(Vec::with_capacity(PROFILE_BANK_CAP)),
+        }
+    }
 }
 
 impl ProfileBank {
@@ -217,12 +225,12 @@ enum Phase {
     },
 }
 
-/// Scale `base_conf` within `lo..=hi`, leaving `base_conf >= 1.0` untouched.
-fn scaled_conf(base_conf: f32, factor: f32, lo: f32, hi: f32) -> f32 {
-    if !base_conf.is_finite() || base_conf >= 1.0 {
+/// Scale only automatically chosen thresholds. Identical arms deduplicate.
+fn scaled_conf(base_conf: f32, auto: bool, factor: f32, lo: f32) -> f32 {
+    if !auto || !base_conf.is_finite() || base_conf >= 1.0 {
         base_conf
     } else {
-        (base_conf * factor).clamp(lo, hi)
+        (base_conf * factor).clamp(lo, 0.85)
     }
 }
 
@@ -265,6 +273,7 @@ impl SpecController {
         key: ProfileKey,
         drafter: Drafter,
         base_conf: f32,
+        auto_confidence: bool,
         min_match: usize,
         bank: &ProfileBank,
     ) -> Self {
@@ -305,7 +314,7 @@ impl SpecController {
                     &mut count,
                     SpecArm {
                         enabled: true,
-                        confidence: scaled_conf(base_conf, 0.60, 0.15, 0.85),
+                        confidence: scaled_conf(base_conf, auto_confidence, 0.60, 0.15),
                         extra_chunk_confidence: EXTRA_CHUNK_CONFIDENCE,
                         ngram_min_match: Some(strict_match),
                     },
@@ -339,7 +348,7 @@ impl SpecController {
                     &mut count,
                     SpecArm {
                         enabled: true,
-                        confidence: scaled_conf(base_conf, 0.60, 0.15, 0.85),
+                        confidence: scaled_conf(base_conf, auto_confidence, 0.60, 0.15),
                         extra_chunk_confidence: EXTRA_CHUNK_CONFIDENCE,
                         ngram_min_match: None,
                     },
@@ -349,7 +358,7 @@ impl SpecController {
                     &mut count,
                     SpecArm {
                         enabled: true,
-                        confidence: scaled_conf(base_conf, 1.50, 0.20, 0.85),
+                        confidence: scaled_conf(base_conf, auto_confidence, 1.50, 0.20),
                         extra_chunk_confidence: EXTRA_CHUNK_CONFIDENCE,
                         ngram_min_match: None,
                     },
@@ -366,6 +375,7 @@ impl SpecController {
         key: ProfileKey,
         drafter: Drafter,
         base_conf: f32,
+        auto_confidence: bool,
         min_match: usize,
         bank: &ProfileBank,
     ) -> Self {
@@ -379,7 +389,7 @@ impl SpecController {
         let mut arms = [placeholder; MAX_ARMS];
         let mut count = 0;
         let ngram_min_match = (drafter == Drafter::Both).then_some(min_match.max(4));
-        let keep_fixed = !base_conf.is_finite() || base_conf >= 1.0;
+        let keep_fixed = !auto_confidence || !base_conf.is_finite() || base_conf >= 1.0;
         let extra = |value: f32| if keep_fixed { EXTRA_CHUNK_CONFIDENCE } else { value };
         push_unique(
             &mut arms,
@@ -396,7 +406,7 @@ impl SpecController {
             &mut count,
             SpecArm {
                 enabled: true,
-                confidence: scaled_conf(base_conf, 0.65, 0.15, 0.85),
+                confidence: scaled_conf(base_conf, auto_confidence, 0.65, 0.15),
                 extra_chunk_confidence: extra(0.50),
                 ngram_min_match,
             },
@@ -406,7 +416,7 @@ impl SpecController {
             &mut count,
             SpecArm {
                 enabled: true,
-                confidence: scaled_conf(base_conf, 1.45, 0.20, 0.85),
+                confidence: scaled_conf(base_conf, auto_confidence, 1.45, 0.20),
                 extra_chunk_confidence: extra(0.85),
                 ngram_min_match,
             },
@@ -820,7 +830,7 @@ mod tests {
     #[test]
     fn picks_highest_realized_throughput_and_skips_off_when_acceptance_is_healthy() {
         let bank = ProfileBank::default();
-        let mut ctrl = SpecController::single_page(head_key(1200), Drafter::Head, 0.35, 2, &bank);
+        let mut ctrl = SpecController::single_page(head_key(1200), Drafter::Head, 0.35, true, 2, &bank);
         let arms = ctrl.arms().to_vec();
         assert_eq!(arms.len(), 4);
 
@@ -845,7 +855,7 @@ mod tests {
     #[test]
     fn detects_sustained_two_window_drop_and_reexplores() {
         let bank = ProfileBank::default();
-        let mut ctrl = SpecController::single_page(head_key(1500), Drafter::Head, 0.35, 2, &bank);
+        let mut ctrl = SpecController::single_page(head_key(1500), Drafter::Head, 0.35, true, 2, &bank);
         let arms = ctrl.arms().to_vec();
 
         // Lock onto arm 1 at 200 tok/s (arm 1 commits 2 tok/step -> Off skipped).
@@ -891,7 +901,7 @@ mod tests {
     fn recalls_profile_bank_entry_and_handles_probe_pass_and_fail() {
         let bank = ProfileBank::default();
         let key = head_key(3000);
-        let mut first = SpecController::single_page(key, Drafter::Head, 0.35, 2, &bank);
+        let mut first = SpecController::single_page(key, Drafter::Head, 0.35, true, 2, &bank);
         let arms = first.arms().to_vec();
 
         // Seed arm 2 at 250 tok/s (5 tok/step -> Off skipped).
@@ -901,7 +911,7 @@ mod tests {
         assert_eq!(first.current_arm(), arms[2]);
 
         // Confirming probe (>= 0.88 * 250 = 220 tok/s) locks immediately and EWMA-updates.
-        let mut confirming = SpecController::single_page(key, Drafter::Head, 0.35, 2, &bank);
+        let mut confirming = SpecController::single_page(key, Drafter::Head, 0.35, true, 2, &bank);
         assert!(matches!(confirming.phase, Phase::Probing { arm_idx: 2, .. }));
         assert_eq!(confirming.current_arm(), arms[2]);
         feed_window(&mut confirming, WINDOW_STEPS, 2, 8.5, &bank); // ~235.3 tok/s
@@ -912,7 +922,7 @@ mod tests {
 
         // Failing probe (< 0.88 * stored) retains arm 2's just-measured 180 tok/s (2 tok/step)
         // and explores only the remaining unmeasured enabled arms (0 and 1), skipping arm 2 and Off.
-        let mut shifted = SpecController::single_page(key, Drafter::Head, 0.35, 2, &bank);
+        let mut shifted = SpecController::single_page(key, Drafter::Head, 0.35, true, 2, &bank);
         assert!(matches!(shifted.phase, Phase::Probing { arm_idx: 2, .. }));
         feed_window(&mut shifted, WINDOW_STEPS, 2, 100.0 / 9.0, &bank); // 180 tok/s, 2 tok/step
         assert!(matches!(shifted.phase, Phase::Exploring { arm_idx: 0 }));
@@ -927,6 +937,7 @@ mod tests {
     #[test]
     fn profile_bank_stays_bounded_at_sixty_four_entries() {
         let bank = ProfileBank::default();
+        assert!(bank.entries.lock().unwrap().capacity() >= PROFILE_BANK_CAP);
         let arm = SpecArm {
             enabled: true,
             confidence: 0.35,
@@ -974,7 +985,7 @@ mod tests {
     fn zero_tiny_and_non_finite_durations_never_corrupt_state() {
         let bank = ProfileBank::default();
         let key = head_key(500);
-        let mut ctrl = SpecController::single_page(key, Drafter::Head, 0.35, 2, &bank);
+        let mut ctrl = SpecController::single_page(key, Drafter::Head, 0.35, true, 2, &bank);
 
         for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             ctrl.observe(3, bad, &bank);
@@ -1008,10 +1019,42 @@ mod tests {
     }
 
     #[test]
+    fn explicit_thresholds_survive_every_controller_arm() {
+        let bank = ProfileBank::default();
+        for confidence in [0.0, 0.35, 0.45, 0.90, 0.99, 1.0] {
+            for drafter in [Drafter::Head, Drafter::Both] {
+                for ctrl in [
+                    SpecController::single_page(
+                        ProfileKey::new(1200, 1, false, true, drafter),
+                        drafter,
+                        confidence,
+                        false,
+                        2,
+                        &bank,
+                    ),
+                    SpecController::batched(
+                        ProfileKey::new(1200, 4, false, true, drafter),
+                        drafter,
+                        confidence,
+                        false,
+                        2,
+                        &bank,
+                    ),
+                ] {
+                    for arm in ctrl.arms() {
+                        assert_eq!(arm.confidence, confidence);
+                        assert_eq!(arm.extra_chunk_confidence, EXTRA_CHUNK_CONFIDENCE);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn both_mode_anchor_uses_min_match_four_and_retains_raw_arm() {
         let bank = ProfileBank::default();
         let key = ProfileKey::new(2000, 1, false, true, Drafter::Both);
-        let ctrl = SpecController::single_page(key, Drafter::Both, 0.35, 2, &bank);
+        let ctrl = SpecController::single_page(key, Drafter::Both, 0.35, true, 2, &bank);
         let arms = ctrl.arms();
         assert_eq!(arms.len(), 5);
         assert!(arms[0].enabled);
@@ -1030,12 +1073,12 @@ mod tests {
         assert_eq!(arms[4].ngram_min_match, None);
 
         // When user min_match is already >= 4, the duplicate raw arm is omitted.
-        let ctrl_four = SpecController::single_page(key, Drafter::Both, 0.35, 4, &bank);
+        let ctrl_four = SpecController::single_page(key, Drafter::Both, 0.35, true, 4, &bank);
         assert_eq!(ctrl_four.arms().len(), 4);
 
         // Batched Both mode also anchors at min_match >= 4 and retains the raw arm when min_match < 4.
         let bkey = ProfileKey::new(2000, 4, false, true, Drafter::Both);
-        let bctrl = SpecController::batched(bkey, Drafter::Both, 0.35, 2, &bank);
+        let bctrl = SpecController::batched(bkey, Drafter::Both, 0.35, true, 2, &bank);
         let barms = bctrl.arms();
         assert_eq!(barms.len(), 5);
         assert_eq!(barms[0].ngram_min_match, Some(4));
@@ -1049,7 +1092,7 @@ mod tests {
     fn off_arm_recovers_through_periodic_probe() {
         let bank = ProfileBank::default();
         let key = head_key(4600);
-        let mut ctrl = SpecController::single_page(key, Drafter::Head, 0.35, 2, &bank);
+        let mut ctrl = SpecController::single_page(key, Drafter::Head, 0.35, true, 2, &bank);
         let arms = ctrl.arms().to_vec();
 
         // Enabled arms have low acceptance (1 tok/step < 2.0), so Off is explored and wins at 110 tok/s;
@@ -1100,7 +1143,7 @@ mod tests {
         let k4_overlap = ProfileKey::new(2000, 4, true, true, Drafter::Head);
         let k4_steady = ProfileKey::new(2000, 4, false, true, Drafter::Head);
         let k2 = ProfileKey::new(2000, 2, false, true, Drafter::Head);
-        let mut ctrl = SpecController::batched(k4_overlap, Drafter::Head, 0.35, 2, &bank);
+        let mut ctrl = SpecController::batched(k4_overlap, Drafter::Head, 0.35, true, 2, &bank);
         let arms = ctrl.arms().to_vec();
         assert_eq!(arms.len(), 4);
         assert_eq!((arms[0].confidence, arms[0].extra_chunk_confidence), (0.35, 0.72));
@@ -1146,9 +1189,9 @@ mod tests {
         assert!(matches!(ctrl.phase, Phase::Probing { arm_idx: 2, .. }));
 
         // base_conf >= 1.0 keeps confidence unchanged on every arm.
-        let fixed = SpecController::single_page(head_key(1200), Drafter::Head, 1.0, 2, &bank);
+        let fixed = SpecController::single_page(head_key(1200), Drafter::Head, 1.0, true, 2, &bank);
         assert!(fixed.arms().iter().all(|a| a.confidence == 1.0));
-        let fixed_batch = SpecController::batched(k4_steady, Drafter::Head, 1.0, 2, &bank);
+        let fixed_batch = SpecController::batched(k4_steady, Drafter::Head, 1.0, true, 2, &bank);
         assert!(fixed_batch.arms().iter().all(|a| a.confidence == 1.0));
     }
 }

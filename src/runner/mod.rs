@@ -531,6 +531,8 @@ impl Runner {
         }
         self.head = mode;
         self.resolved.head = mode;
+        self.resolved.bytes.head_per_token =
+            crate::auto::ByteBudget::head_bytes(&self.model.config, mode, self.model.output_bf16());
         Ok(())
     }
     /// The vocabulary-head mode currently used for greedy decoding.
@@ -1143,7 +1145,7 @@ struct Prefilled {
     budget_clamped: bool,
     /// Confidence probing and early stops for the adaptive attempt.
     early_routed_stop: RoutedStop,
-    /// True when decoding uses the exact INT8 screened vocabulary head.
+    /// True when decoding uses the compact screened vocabulary head.
     screen: bool,
     /// Resolved kernel SIMD dispatch policy.
     simd: crate::kernels::Simd,

@@ -1028,4 +1028,5 @@ fn mapped_screen_defers_compact_allocation_until_prepared_or_selected() {
     let exp = built.select_isa(&x, HeadWeights::F32(&head), isa, dot, &mut s2, true);
     assert_eq!(got, exp);
     assert_eq!(mapped.payload_bytes(), built.payload_bytes());
+    assert_eq!(mapped.payload_bytes(), scan_bytes(vocab, dim));
 }

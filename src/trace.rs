@@ -17,7 +17,8 @@ pub trait Trace: Send {
     /// Report rows processed, elapsed milliseconds and current KV cache bytes.
     fn decode_step(&mut self, _rows: usize, _ms: f64, _kv_bytes: usize) {}
     /// Report the peak cache bytes just before any layer seals, the total
-    /// after all layers seal, and elapsed milliseconds. These measurements
+    /// after all layers seal, and elapsed milliseconds. Direct sealing includes
+    /// the fused split, QK normalization, RoPE and BF16 preparation. Byte counts
     /// exclude allocations transiently held inside a layer's conversion.
     fn prefix_sealed(&mut self, _before: usize, _after: usize, _ms: f64) {}
     /// Report the bytes released when a session's cache is retired.

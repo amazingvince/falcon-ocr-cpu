@@ -228,6 +228,7 @@ fn w4_mode_defaults_draft_confidence_to_point_four_five() {
     let mut cfg_w4 = runner_config(&cli_w4).unwrap();
     apply_mode_defaults(&mut cfg_w4, Some(Mode::W4), cli_w4.runner.draft_confidence.is_none());
     assert!((cfg_w4.draft_confidence - 0.45).abs() < 1e-6);
+    assert!(cfg_w4.auto_draft_confidence);
 
     let cli_explicit = parse(&["--mode", "w4", "--draft-confidence", "0.30", "run", "page.png"]);
     let mut cfg_explicit = runner_config(&cli_explicit).unwrap();
@@ -237,6 +238,7 @@ fn w4_mode_defaults_draft_confidence_to_point_four_five() {
         cli_explicit.runner.draft_confidence.is_none(),
     );
     assert!((cfg_explicit.draft_confidence - 0.30).abs() < 1e-6);
+    assert!(!cfg_explicit.auto_draft_confidence);
 
     let cli_fast = parse(&["--mode", "fast", "run", "page.png"]);
     let mut cfg_fast = runner_config(&cli_fast).unwrap();
@@ -309,6 +311,7 @@ fn deferred_escalation_isolates_draft_head_and_kv_layers_across_rungs() {
             "{label} rung must NEVER receive DRAFT_HEAD_W4_FILE"
         );
         assert!((cfg.draft_confidence - 0.35).abs() < 1e-6, "{label}");
+        assert!(cfg.auto_draft_confidence, "{label}");
         assert_eq!(cfg.tuning.kv_q8_layers, 0, "{label}");
         assert_eq!(cfg.tuning.strict_digits, None, "{label}");
     }

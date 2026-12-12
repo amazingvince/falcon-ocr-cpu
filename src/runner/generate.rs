@@ -153,6 +153,25 @@ impl Generation {
         }
         self.tokens.len() == self.max_new_tokens
     }
+    /// Commit a verified path up to the first stop, including its bonus only
+    /// when we reach it. The controller measures tokens actually generated.
+    pub(super) fn push_verified(
+        &mut self,
+        tokens: &[u32],
+        margins: &[Option<f32>],
+        bonus: (u32, Option<f32>),
+        stops: &[u32],
+    ) -> (usize, bool) {
+        debug_assert_eq!(tokens.len(), margins.len());
+        let before = self.len();
+        let done = tokens
+            .iter()
+            .copied()
+            .zip(margins.iter().copied())
+            .chain(std::iter::once(bonus))
+            .any(|(token, margin)| self.push_with_margin(token, margin, stops));
+        (self.len() - before, done)
+    }
     /// Number of tokens generated so far, including any stop token.
     pub(super) fn len(&self) -> usize {
         self.tokens.len()
@@ -284,6 +303,31 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::tokenizer::DIGIT_ZERO;
+
+    #[test]
+    fn verified_step_credits_only_tokens_through_the_first_stop() {
+        let mut page = Generation::new(128, false);
+        let accepted = [20, 21, 22];
+        let bonus = (23, None);
+        assert_eq!(page.push_verified(&accepted, &[None; 3], bonus, &[21]), (2, true));
+        assert_eq!(page.tokens, [20, 21]);
+        assert_eq!(page.reason, FinishReason::Eos);
+
+        let mut page = Generation::new(128, false);
+        page.set_early_routed_stop(RoutedStop::Retry);
+        page.set_low_confidence_floor(1.5);
+        for _ in 0..62 {
+            assert!(!page.push_with_margin(10, Some(0.8), &[]));
+        }
+        assert_eq!(page.push_verified(&accepted, &[Some(0.8); 3], bonus, &[]), (2, true));
+        assert_eq!(page.len(), 64);
+        assert_eq!(page.reason, FinishReason::LowConfidence);
+
+        let mut page = Generation::new(128, false);
+        assert_eq!(page.push_verified(&accepted, &[None; 3], bonus, &[]), (4, false));
+        assert_eq!(page.push_verified(&[], &[], bonus, &[23]), (1, true));
+        assert_eq!(page.tokens, [20, 21, 22, 23, 23]);
+    }
 
     /// A page that falls into a counting loop ends with reason `Repetition`
     /// and keeps exactly the tokens a page without the stop records first.

@@ -441,10 +441,10 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
 fn byte_budget_matches_the_documented_figures() {
     let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
     let fast = byte_budget(&c, Profile::W8_BODY_KV_Q8, HeadMode::Screened, false);
-    // 168.7M body parameters as INT8 plus FP32 scales per 64; the INT8
-    // screen of the 50.3M-parameter head plus its scales.
+    // 168.7M body parameters as INT8 plus FP32 scales per 64.
+    // The compact screen reads 448 packed bytes and 12 metadata bytes per row.
     assert_eq!(fast.weights_per_token, 179_232_768);
-    assert_eq!(fast.head_per_token, 53_477_376);
+    assert_eq!(fast.head_per_token, 30_146_560);
     // 22 layers x 8 groups x 170 bytes: 196 MB at the 6,544-token journal page.
     assert_eq!(fast.kv_per_position, 29_920);
     let near = byte_budget(&c, Profile::W16_BODY_KV_Q16, HeadMode::Screened, false);
@@ -470,11 +470,11 @@ fn byte_budget_matches_the_documented_figures() {
         22 * 8 * 90
     );
     // Near-exact with the rotated 8-bit cache at the 6,544-position journal
-    // page: 23% fewer bytes per decode step.
+    // page: 24% fewer bytes per decode step.
     let cheaper = byte_budget(&c, Profile::W16_BODY_KV_Q8R, HeadMode::Screened, false);
     let step = |b: &ByteBudget| b.weights_per_token + b.head_per_token + 6544 * b.kv_per_position;
     let saved = 1.0 - step(&cheaper) as f64 / step(&near) as f64;
-    assert!((0.23..0.24).contains(&saved), "{saved}");
+    assert!((0.24..0.25).contains(&saved), "{saved}");
 }
 
 #[test]
@@ -1208,7 +1208,7 @@ fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
     .unwrap();
     let resolved = report.plan.unwrap();
     assert_eq!(resolved.bytes.embedding_bytes, Some(51_904_512));
-    assert_eq!(resolved.bytes.head_per_token, 53_477_376);
+    assert_eq!(resolved.bytes.head_per_token, 30_146_560);
 
     // 2. INT8 G=64 with F32 scales (50,331,648 + 3,145,728 = 53,477,376 bytes).
     let i8_f32 = write_header(

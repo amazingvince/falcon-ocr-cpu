@@ -30,11 +30,7 @@ impl Runner {
         let c = &self.model.config;
         let mut ngram = crate::draft::NgramDrafter::new(min_match);
         let history = self.document_history();
-        let row_cap = if transcript.is_some() {
-            crate::head_screen::MAX_ROWS
-        } else {
-            max_draft + 1
-        };
+        let row_cap = max_draft + 1;
         let mut draft = Vec::with_capacity(row_cap - 1);
         let mut tree = crate::draft_head::DraftTree::default();
         let mut inputs = Vec::with_capacity(row_cap);
@@ -51,6 +47,7 @@ impl Runner {
                 key,
                 drafter,
                 self.config.draft_confidence,
+                self.config.auto_draft_confidence,
                 min_match,
                 &self.spec_profiles,
             )
@@ -71,11 +68,9 @@ impl Runner {
         let mut fed = Vec::with_capacity(row_cap);
         let mut fed_rows = Vec::with_capacity(row_cap);
         let mut last_feature_row = 0_usize;
-        'decode: loop {
-            let token = d.next_token;
-            if d.generation.push_with_margin(token, d.next_margin, d.stops) {
-                break;
-            }
+        let mut done = d.generation.push_with_margin(d.next_token, d.next_margin, d.stops);
+        while !done {
+            let token = d.generation.last();
             d.team.select();
             let probe = d.generation.probes_margin();
             let ctrl_started = Instant::now();
@@ -104,8 +99,7 @@ impl Runner {
             if max_draft > 0
                 && let Some(td) = transcript.as_mut()
             {
-                let transcript_limit = (crate::head_screen::MAX_ROWS - 1).min(rem_budget).min(rem_cache);
-                td.propose(&d.generation.tokens, transcript_limit, &mut draft);
+                td.propose(&d.generation.tokens, limit, &mut draft);
                 from_transcript = !draft.is_empty();
             }
             if !from_transcript && let Some(ctrl) = controller.as_ref() {
@@ -166,7 +160,8 @@ impl Runner {
                     policy.single_step(step_ms);
                 }
                 last_feature_row = 0;
-                (d.next_token, d.next_margin) = select_with_margin(&next, 0, c.vocab_size, probe)?;
+                let (next_token, margin) = select_with_margin(&next, 0, c.vocab_size, probe)?;
+                done = d.generation.push_with_margin(next_token, margin, d.stops);
                 d.trace.decode_step(1, step_ms, d.session.cache_bytes());
                 continue;
             }
@@ -224,19 +219,19 @@ impl Runner {
                 stats.3 += step_ms;
                 stats.4 += drafted;
                 stats.5 += accepted;
+                let (committed, stopped) = d.generation.push_verified(
+                    &accepted_tokens[..accepted],
+                    &accepted_margins[..accepted],
+                    (predicted[cur], predicted_margins[cur]),
+                    d.stops,
+                );
+                done = stopped;
                 if let Some(ctrl) = controller.as_mut() {
-                    ctrl.observe(1 + accepted, ctrl_ms, &self.spec_profiles);
+                    ctrl.observe(committed, ctrl_ms, &self.spec_profiles);
                 } else {
                     policy.verify_step(step_ms, drafted, accepted);
                 }
                 d.trace.decode_step(rows, step_ms, d.session.cache_bytes());
-                for (&tok, &margin) in accepted_tokens[..accepted].iter().zip(&accepted_margins[..accepted]) {
-                    if d.generation.push_with_margin(tok, margin, d.stops) {
-                        break 'decode;
-                    }
-                }
-                d.next_token = predicted[cur];
-                d.next_margin = predicted_margins[cur];
                 continue;
             }
             inputs.clear();
@@ -278,23 +273,21 @@ impl Runner {
             stats.3 += step_ms;
             stats.4 += draft.len();
             stats.5 += accepted;
+            let (committed, stopped) = d.generation.push_verified(
+                &draft[..accepted],
+                &predicted_margins[..accepted],
+                (predicted[accepted], predicted_margins[accepted]),
+                d.stops,
+            );
+            done = stopped;
             if !from_transcript {
                 if let Some(ctrl) = controller.as_mut() {
-                    ctrl.observe(1 + accepted, ctrl_ms, &self.spec_profiles);
+                    ctrl.observe(committed, ctrl_ms, &self.spec_profiles);
                 } else {
                     policy.verify_step(step_ms, draft.len(), accepted);
                 }
             }
             d.trace.decode_step(rows, step_ms, d.session.cache_bytes());
-            // Accepted drafts never reach the budget: `limit` left room for
-            // them and the next token.
-            for (&token, &margin) in draft[..accepted].iter().zip(&predicted_margins[..accepted]) {
-                if d.generation.push_with_margin(token, margin, d.stops) {
-                    break 'decode;
-                }
-            }
-            d.next_token = predicted[accepted];
-            d.next_margin = predicted_margins[accepted];
         }
         if self.config.tuning.phases {
             let (singles, single_ms, verifies, verify_ms, drafted, accepted) = stats;

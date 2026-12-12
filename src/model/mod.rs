@@ -245,7 +245,7 @@ pub struct Model {
     layers: Vec<Layer>,
     /// Lazily initialized phase-packed FP32 weights for AVX2 batch decode.
     packed: OnceLock<PackedWeights>,
-    /// Lazily initialized exact INT8 screened vocabulary head.
+    /// Lazily initialized compact vocabulary screen and INT8 refinement data.
     screened: OnceLock<crate::head_screen::ScreenedHead>,
     /// Active weight and KV quantization profile.
     profile: crate::quant::Profile,
@@ -311,9 +311,16 @@ impl Model {
     pub(crate) fn output_bf16(&self) -> bool {
         self.output.bf16
     }
-    /// Payload of the INT8 head screen, or zero if it was never prepared.
+    /// Payload scanned by the compact head, or zero if it was never prepared.
     pub fn screened_head_bytes(&self) -> usize {
         self.screened.get().map_or(0, |h| h.payload_bytes())
+    }
+    /// Retained INT8 codes and scales for candidate refinement. May be file-mapped.
+    pub fn refinement_head_bytes(&self) -> usize {
+        self.screened.get().map_or(0, |head| {
+            let (codes, scales, _, _) = head.raw_parts();
+            codes.len() + scales.len()
+        })
     }
     /// Time spent constructing the one shared packed copy, or zero if absent.
     pub fn weight_packing_ms(&self) -> f64 {
@@ -898,6 +905,7 @@ impl Model {
                 && session.layers[i].is_empty_compact_prefix(rows)
                 && crate::quant::kv::can_seal_shape(c, layer_format);
             if direct_seal {
+                let started = Instant::now();
                 let bytes = fused_prefix_rows_sealed(
                     c,
                     rows,
@@ -914,7 +922,8 @@ impl Model {
                 )?;
                 before = before.max(after + bytes.0);
                 after += bytes.1;
-                clock.mark(2);
+                seal_ms += started.elapsed().as_secs_f64() * 1000.0;
+                clock.mark(9);
             } else if fused {
                 let bf16 = stored_bf16.then_some((&mut work.bf16_keys, &mut work.bf16_values));
                 fused_prefix_rows(

@@ -68,6 +68,15 @@ const ETA: f32 = 7.888_609e-31; // 2^-100
 /// Inputs per [`ScreenedHead::select_rows`] call.
 pub(crate) const MAX_ROWS: usize = 12;
 
+/// Primary scan traffic, including the high-channel scale and two error bounds.
+/// A model too narrow for the compact format cannot use this screen.
+pub(crate) fn scan_bytes(vocab: usize, dim: usize) -> usize {
+    if dim < GROUP {
+        return 0;
+    }
+    vocab * (compact_row_stride(dim) + size_of::<[f32; 3]>())
+}
+
 /// Compact permuted `I8(32) + U4G64(dim - 32)` screen built in parallel in RAM.
 struct CompactScreen {
     /// Row-major packed rows (`vocab * compact_row_stride(dim)` bytes).

@@ -382,7 +382,6 @@ fn main() -> Result<()> {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
     let model = Arc::new(load_model(&plan, cli.verify_model_file)?);
-    let load_ms = start.elapsed().as_secs_f64() * 1000.;
     if let Command::Pack { output } = &cli.command {
         model.prepare_screened_head()?;
         model.write_packed(output)?;
@@ -395,6 +394,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if matches!(cli.command, Command::Inspect) {
+        let load_ms = start.elapsed().as_secs_f64() * 1000.;
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({"config":model.config(),
@@ -420,6 +420,8 @@ fn main() -> Result<()> {
             cli.runner.draft_confidence.is_none(),
         )
     });
+    // Include the runner's thread pools, compact screen and draft head.
+    let load_ms = start.elapsed().as_secs_f64() * 1000.;
     note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     if let Some(job) = job {
         return job.run(runner, escalation, auto_batch);
@@ -481,6 +483,7 @@ pub(crate) fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
 /// Apply mode-specific defaults after the default draft head has been chosen:
 /// `Mode::W4` uses `draft_confidence = 0.45` unless `--draft-confidence` was passed.
 pub(crate) fn apply_mode_defaults(config: &mut RunnerConfig, mode: Option<Mode>, default_confidence: bool) {
+    config.auto_draft_confidence = default_confidence;
     if mode == Some(Mode::W4) && default_confidence {
         config.draft_confidence = 0.45;
     }

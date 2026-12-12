@@ -61,7 +61,7 @@ pub enum HeadMode {
     /// Every FP32 logit, then argmax.
     #[default]
     Full,
-    /// INT8 screen with a proven error bound, then exact FP32 logits for the
+    /// Hybrid INT8/4-bit screen with a proven error bound, then exact FP32 logits for the
     /// few rows that can still win. Selects the same token as `Full`.
     Screened,
 }
@@ -464,11 +464,9 @@ impl std::fmt::Display for MaxDimension {
     }
 }
 
-/// Speculative decoding: up to `max_draft` tokens (1..=7) drafted from the
-/// output so far by an n-gram match of at least `min_match` tokens are
-/// verified in one step. Every accepted token is the model's own greedy
-/// choice, so outputs never change; drafting pauses itself while it does not
-/// pay. Single pages with a split KV cache only.
+/// Verify up to `max_draft` tokens per page and step on split KV caches.
+/// This limit applies to every draft source, including reread transcripts.
+/// Every accepted token is the model's own greedy choice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Speculation {
     /// Maximum drafted tokens verified per step (`1..=7`).
@@ -531,9 +529,11 @@ pub struct RunnerConfig {
     /// A trained draft head file (`research/draft-head`), for `Drafter::Head`
     /// and `Drafter::Both`.
     pub draft_head: Option<std::path::PathBuf>,
-    /// The draft head keeps drafting while its top token's probability is at
-    /// least this.
+    /// Draft-head acceptance threshold, fixed unless `auto_draft_confidence` is enabled.
     pub draft_confidence: f32,
+    /// Let the controller try other thresholds around `draft_confidence`.
+    /// The recognition CLI enables this only when the flag is omitted.
+    pub auto_draft_confidence: bool,
     /// Stop a page once it repeats a cycle of at most 128 tokens for at least
     /// `max(256, 4 * cycle)` tokens, or counts in one (only numbers change,
     /// each by a fixed step) 128 times over at least 256 tokens
@@ -561,6 +561,7 @@ impl Default for RunnerConfig {
             drafter: Drafter::Ngram,
             draft_head: None,
             draft_confidence: 0.35,
+            auto_draft_confidence: false,
             repetition_stop: true,
             decode_threads: DecodeThreads::Auto,
         }
