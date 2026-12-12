@@ -49,6 +49,14 @@ pub(crate) struct TranscriptDrafter {
     last_committed_len: usize,
     /// Whether `cursor` is currently locked onto `committed[..last_committed_len]`.
     synced: bool,
+    /// Current proposal ceiling, independent of the caller's hard budget.
+    depth: usize,
+    /// Consecutive expensive or poorly aligned verifications.
+    misses: u8,
+    /// Two good steps let a conservative ceiling recover.
+    hits: u8,
+    /// Recent inclusive milliseconds per emitted token on this page.
+    cost: Option<f64>,
 }
 
 impl TranscriptDrafter {
@@ -66,6 +74,41 @@ impl TranscriptDrafter {
             cursor: 0,
             last_committed_len: 0,
             synced: false,
+            depth: usize::MAX,
+            misses: 0,
+            hits: 0,
+            cost: None,
+        }
+    }
+
+    /// Update the next proposal length from useful tokens and measured cost.
+    /// A batch passes the same per-page share of joint time to each participant.
+    pub(crate) fn observe(&mut self, drafted: usize, accepted: usize, committed: usize, ms: f64) {
+        if drafted == 0 || committed == 0 || !ms.is_finite() || ms <= 0.0 || !crate::optimizations::options().transcript
+        {
+            return;
+        }
+        let cost = ms / committed as f64;
+        let recent = self.cost.unwrap_or(cost);
+        self.cost = Some(recent + 0.25 * (cost - recent));
+        if accepted * 2 < drafted || (accepted < drafted && cost > recent * 1.25) {
+            self.hits = 0;
+            self.misses += 1;
+            if self.misses >= 2 {
+                self.depth = drafted.div_ceil(2).max(1);
+                self.misses = 0;
+            }
+        } else {
+            self.misses = 0;
+            if accepted == drafted {
+                self.hits += 1;
+                if self.hits >= 2 {
+                    self.depth = self.depth.saturating_mul(2);
+                    self.hits = 0;
+                }
+            } else {
+                self.hits = 0;
+            }
         }
     }
 
@@ -94,7 +137,7 @@ impl TranscriptDrafter {
         self.cursor = next_cursor;
         self.last_committed_len = committed_len;
         self.synced = true;
-        let end = next_cursor.saturating_add(limit).min(self.prior.len());
+        let end = next_cursor.saturating_add(limit.min(self.depth)).min(self.prior.len());
         out.extend_from_slice(&self.prior[next_cursor..end]);
     }
 
@@ -171,6 +214,33 @@ impl TranscriptDrafter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_backs_off_and_recovers_without_exceeding_the_callers_cap() {
+        let tokens: Vec<_> = (0..40).collect();
+        for cap in [2, 4, 7, 11] {
+            let mut td = TranscriptDrafter::new(&tokens, false);
+            let mut out = Vec::new();
+            td.observe(cap, 0, 1, 10.);
+            td.observe(cap, 0, 1, 10.);
+            td.propose(&tokens[..1], cap, &mut out);
+            assert_eq!(
+                out.len(),
+                if crate::optimizations::options().transcript {
+                    cap.div_ceil(2)
+                } else {
+                    cap
+                }
+            );
+            for _ in 0..2 {
+                td.observe(out.len(), out.len(), out.len() + 1, 5.);
+            }
+            td.propose(&tokens[..2], cap, &mut out);
+            assert_eq!(out.len(), cap);
+            td.propose(&tokens[..3], 1, &mut out);
+            assert_eq!(out, [3]);
+        }
+    }
 
     #[test]
     fn step_zero_match_and_mismatch() {

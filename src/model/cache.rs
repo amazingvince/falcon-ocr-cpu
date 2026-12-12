@@ -517,6 +517,10 @@ impl Session {
             data: Vec::with_capacity(crate::head_screen::MAX_ROWS * layers.len() * dim),
         });
     }
+    /// Stop capture only after discarding the draft state for the rest of the page.
+    pub(crate) fn retire_features(&mut self) {
+        self.features = None;
+    }
     /// Captured layer outputs, if feature capture has been enabled.
     pub(crate) fn features(&self) -> Option<&FeatureCapture> {
         self.features.as_ref()
@@ -585,14 +589,25 @@ impl Workspace {
     /// Size the layer intermediates for `rows`; head and RoPE buffers are
     /// managed separately.
     pub(super) fn resize(&mut self, rows: usize, c: &ModelConfig) {
-        sized(&mut self.normalized, rows * c.dim);
+        self.resize_for_kernel(rows, c, false);
+    }
+
+    /// Fused panel prefill bypasses five intermediates. Keep a small decode
+    /// reserve, including the final normalization row needed after prefill.
+    pub(super) fn resize_for_kernel(&mut self, rows: usize, c: &ModelConfig, fused_panel: bool) {
+        let scratch = if fused_panel {
+            rows.min(crate::head_screen::MAX_ROWS)
+        } else {
+            rows
+        };
+        sized(&mut self.normalized, scratch * c.dim);
         sized(&mut self.qkv, rows * (c.query_dim() + 2 * c.kv_dim()));
         sized(&mut self.q, rows * c.query_dim());
-        sized(&mut self.k, rows * c.query_dim());
-        sized(&mut self.v, rows * c.query_dim());
+        sized(&mut self.k, scratch * c.query_dim());
+        sized(&mut self.v, scratch * c.query_dim());
         sized(&mut self.attn, rows * c.query_dim());
-        sized(&mut self.projected, rows * c.dim);
-        sized(&mut self.ffn_packed, rows * 2 * c.ffn_dim);
+        sized(&mut self.projected, scratch * c.dim);
+        sized(&mut self.ffn_packed, scratch * 2 * c.ffn_dim);
         sized(&mut self.gated, rows * c.ffn_dim);
     }
 }
@@ -601,6 +616,22 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::quant::{Kv, kv::SplitPrefix};
+
+    #[test]
+    fn panel_workspace_can_return_to_full_and_small_decode_shapes() {
+        let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        let mut w = Workspace::default();
+        w.resize_for_kernel(128, &c, true);
+        let scratch =
+            |w: &Workspace| w.normalized.len() + w.k.len() + w.v.len() + w.projected.len() + w.ffn_packed.len();
+        assert_eq!(scratch(&w), crate::head_screen::MAX_ROWS * 8192);
+        assert_eq!(w.q.len(), 128 * c.query_dim());
+        assert_eq!(w.gated.len(), 128 * c.ffn_dim);
+        w.resize(128, &c);
+        assert_eq!(scratch(&w), 128 * 8192);
+        w.resize(3, &c);
+        assert_eq!(scratch(&w), 3 * 8192);
+    }
 
     #[test]
     fn compact_validates_every_layer_before_mutating_any() {

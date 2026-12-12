@@ -383,8 +383,7 @@ fn main() -> Result<()> {
     }
     let model = Arc::new(load_model(&plan, cli.verify_model_file)?);
     if let Command::Pack { output } = &cli.command {
-        model.prepare_screened_head()?;
-        model.write_packed(output)?;
+        model.pack_with_screen(output)?;
         note!(
             "wrote {} ({:.0} MB, {})",
             output.display(),

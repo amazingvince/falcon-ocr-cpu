@@ -900,6 +900,11 @@ impl QuantLinear {
         } else {
             DotRows::None
         };
+        let paired = if let Codes::U4G32Asym { packed, sz } = &self.codes {
+            dot::select_gate_up(simd, rows).map(|kernel| (kernel, packed, sz))
+        } else {
+            None
+        };
         let tasks = balanced_tasks(ffn);
         let block = ffn.div_ceil(tasks);
         crate::team::for_each(ffn.div_ceil(block), |b| {
@@ -911,8 +916,30 @@ impl QuantLinear {
                 while row0 < rows {
                     let chunk = (rows - row0).min(MAX_SMALL_M_CHUNK);
                     let x_chunk = &input[row0 * in_dim..(row0 + chunk) * in_dim];
-                    if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates, simd) {
+                    let shared = if let Some((kernel, packed, sz)) = paired {
+                        let group = in_dim / 16;
+                        kernel(
+                            x_chunk,
+                            in_dim,
+                            &packed[i * in_dim..(i + 1) * in_dim],
+                            &sz[i * group..(i + 1) * group],
+                            &mut gates,
+                            &mut ups,
+                        );
+                        if let Some(exceptions) = &self.exceptions {
+                            for (r, x) in x_chunk.chunks_exact(in_dim).enumerate() {
+                                gates[r] = exceptions.accumulate(x, gate_row, gates[r], simd);
+                                ups[r] = exceptions.accumulate(x, up_row, ups[r], simd);
+                            }
+                        }
+                        true
+                    } else if chunk > 1 && self.rows_dot(dot_rows, x_chunk, chunk, gate_row, &mut gates, simd) {
                         self.rows_dot(dot_rows, x_chunk, chunk, up_row, &mut ups, simd);
+                        true
+                    } else {
+                        false
+                    };
+                    if shared {
                         for r in 0..chunk {
                             // SAFETY: (row0 + r, i) lies inside `rows * ffn`; disjoint tasks.
                             unsafe {

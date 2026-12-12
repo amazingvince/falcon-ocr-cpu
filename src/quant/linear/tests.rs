@@ -225,7 +225,7 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
     // Check 1..=8 rows bitwise across Auto (AVX-512F), Avx2, Neon, Scalar,
     // Portable, and `kernels::linear_with_simd` on the dequantized matrix.
     let mut scratch = Scratch::default();
-    for rows in [1usize, 2, 3, 4, 5, 7, 8] {
+    for rows in 1usize..=8 {
         let x: Vec<f32> = (0..rows * in_dim)
             .map(|i| (((i * 41 + 7) % 199) as f32 - 99.0) / 53.0)
             .collect();
@@ -250,6 +250,17 @@ fn w4g32_asym_backends_match_reference_for_single_and_batch_decode() {
                 crate::kernels::Simd::Auto,
             )
             .unwrap();
+        }
+        let mut gated = vec![0.; rows * out_dim / 2];
+        assert!(
+            q.linear_glu(&x, rows, &mut gated, &mut scratch, crate::kernels::Simd::Auto)
+                .unwrap()
+        );
+        for (&actual, pair) in gated.iter().zip(y_auto_1.chunks_exact(2)) {
+            assert_eq!(
+                actual.to_bits(),
+                crate::kernels::squared_relu_glu(pair[0], pair[1]).to_bits()
+            );
         }
         // Multi-row decode is bitwise identical to single-row decode.
         for (a, b) in y_auto.iter().zip(&y_auto_1) {

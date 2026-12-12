@@ -247,7 +247,7 @@ impl Model {
             temporal,
             layers,
             packed: OnceLock::new(),
-            screened: OnceLock::new(),
+            screened: Default::default(),
             profile: crate::quant::Profile::REFERENCE,
             quantize_ms: 0.0,
             qat_overlay: None,

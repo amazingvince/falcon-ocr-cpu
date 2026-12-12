@@ -32,6 +32,7 @@ pub mod kernels;
 mod median;
 /// Checkpoint loading, packed files and forward execution.
 pub mod model;
+mod optimizations;
 /// Experimental AVX2 weight packing for joint decode projections.
 pub mod packed_kernels;
 /// Page decoding, resizing, cropping and patch construction.

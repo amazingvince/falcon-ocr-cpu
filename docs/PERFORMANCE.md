@@ -718,3 +718,113 @@ What each comparison shows:
 ## Measuring
 
 See [measurement commands and protocol](DEVELOPMENT.md#measuring-performance-and-input-changes).
+
+### Comparing lossless decode changes
+
+Run a pair of release builds on the same ordered, deduplicated image list.
+Choose an output directory that does not yet exist. The report contains the input paths, recognized
+text and token IDs, so keep it with the source data.
+
+```sh
+python tools/bench_lossless.py --baseline ./old/falcon-ocr \
+  --candidate ./target/release/falcon-ocr --rounds 2 --out artifacts/compare \
+  -- --model artifacts/packed --mode w4 --adaptive --escalate --batch-size 4 \
+  --threads 16 --decode-threads 8 --tune phases=1 page1.png page2.png
+```
+
+Each round runs both executables, reversing order on alternate rounds. The
+helper checks token IDs, text, finish reasons, digit counts, route decisions
+and escalation history. It records binary, page and draft-head hashes. Each
+JSONL row includes the resolved model digests, thread policy and backend.
+Use a separate output directory and add `--backend avx2` for the AVX2 control.
+The optional Python package `psutil` adds sampled CPU time and peak RSS, plus
+peak commit on Windows. A sample can miss the final milliseconds of a process.
+Page p50 and p95 values describe overlapping page slots. First-token time
+comes from the runner and excludes process startup. Compare wall time for
+the full job. Prior attempts and safety-net retries can overlap in the
+recorded totals, so do not add them to page time.
+
+To change just one feature, give both arguments the same executable and
+pass `--enable attention` or `--disable digits` **before** the argument
+separator. The helper clears inherited optimization and screen cache settings.
+For direct invocations, `FALCON_OCR_ENABLE` and `FALCON_OCR_DISABLE` take
+comma-separated names, read once per process. Disable takes precedence.
+
+| Feature | Default | Scope |
+| --- | --- | --- |
+| `panel-scratch` | On | Whole-prefix panel projections with fused compact KV writes reserve at most 12 rows of five bypassed buffers. Trace, short and unfused passes retain full scratch. |
+| `digits` | On | Keep full margins through the 64-token route window. Afterwards prove only whether a digit margin is below 1.25, preserving the exact subtraction near that boundary. |
+| `transcript` | On | Reduce the next transcript depth after repeated misses or expensive partial matches. Two fully aligned steps restore depth within the caller's budget. |
+| `plain-probe` | On | Compare four plain steps against recent speculative throughput after 96 steps on a winning enabled arm. Require a 5% advantage to switch to plain. |
+| `retire` | Off | After a plain win, discard the trained head and its feature capture for the rest of an eligible head-only page with at least 32 tokens and no prior transcript. |
+| `attention` | Off | Stream shared values into three or four AVX-512 verification queries on equal live prefix tiles. Tree tails and uneven tiles use the existing path. |
+| `gate-up` | Off | Reuse activation loads for adjacent W4 group-32 gate and up channels on AVX-512 for one to six rows. |
+
+With `--tune phases=1`, `verify` groups speculative steps by source and
+verification rows per page, including the root. Matched children can extend
+past a stop. Emitted tokens stop at the first stop condition. A bonus is
+counted only if the target prediction was emitted after a verified draft.
+Feed time measures state maintenance, including plain controls. Proposal and
+target times are separate. Each participating page gets an equal share of
+joint timings. These are accounting shares, not isolated kernel latencies.
+The `screen` counters group rows by requested probe, reporting refinement
+input, survivors, authoritative dots and fallback counts.
+
+### Local checks on a Ryzen 9 7950X
+
+These are small Windows release-build checks against `dd70ed9`. They
+cover four W4 pages, including one safety-net retry. They do not estimate
+throughput for the full corpus. With `--adaptive --escalate --batch-size 4`
+and phase timing, both runs of each binary agreed on all 4,173 output
+tokens, stop reasons, digit counts, routes and escalation decisions. Page
+IDs in order were `417692fb6e2a625b`, `8cdcdeb583b40cd4`, `3f294b5e60a0c2d4`
+and `4381398dedba080e`.
+
+| Comparison in alternating order | First setting, median wall | Second setting, median wall |
+| --- | ---: | ---: |
+| PR baseline vs updated defaults, automatic team | 16.569 s | 16.348 s |
+| Full vs digit-only probes after routing, 16 prefill and 8 decode threads | 18.428 s | 18.105 s |
+| Keep vs retire an unproductive head, forced confidence 1, 1,024 output tokens | 5.833 s | 5.739 s |
+
+With digit probing, the two runs required 25,561 and 24,894 exact dots.
+Full-margin runs required 86,381 and 89,335. No screened row fell back.
+The retirement comparison intentionally suppressed all proposals. It
+does not show whether retiring a head helps on mixed or changing content.
+A twelve-run comparison of both AVX-512 specializations separately and
+together gave overlapping wall times, so both remain experimental.
+
+For a single 6,544-position input at dimension 1,536, 64 output tokens and
+16/8 threads, peak process commit fell by about 205 MiB in each of W4,
+Fast and Near Exact. Windows peak working set changed little. The five
+bypassed buffers account for (6,544 − 12) × 32 KiB of logical capacity.
+
+An offline replay of the 1,458-token W4 transcript against its 1,416-token
+Fast reread illustrates the cost of guessing too far. With fixed caps of
+2, 4, 7 and 11, the numbers of unmatched proposals were 82, 171, 333 and
+514. A fully aligned replay needed 486, 292, 183 and 122 target steps,
+respectively. This counts proposals and matches only. The live verifier
+keeps the existing seven-draft maximum.
+
+### Reusing a vocabulary screen
+
+For repeated jobs, construct one `Runner` and call `recognize_file` or
+`recognize` for each input. Multiple runners can share the same `Arc<Model>`.
+Screen preparation runs once per model. The CLI `pack` command constructs
+only the refinement data needed in the packed file.
+
+To experiment with cold processes, set `FALCON_OCR_SCREEN_CACHE` to a
+trusted private directory. This is optional and off by default. A sidecar
+uses about 29 MiB for the current model. Its key includes the output tensor
+digest, precision, shape, norm permutation, layout and bound version. Length,
+checksum and bound checks precede use. Missing, incompatible or damaged files
+are rebuilt. An unwritable directory still permits in-memory inference.
+Writes publish by atomic rename. As with model files, a checksum cannot
+authenticate content supplied by an untrusted writer. Delete unused
+`.screen` files to reclaim space. Compare `doctor --load` across fresh
+processes before adopting the cache, since validating the weights and
+reading the sidecar may cost as much as a parallel rebuild.
+
+On the same host, median `doctor --load` times with six fresh processes
+per setting were 120.6 ms rebuilt and 119.0 ms cached for W4, 153.2 and
+153.4 ms for Fast, and 154.8 and 154.2 ms for Near Exact. The cache was
+populated before these runs, with the OS file cache warm.

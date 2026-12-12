@@ -1030,3 +1030,45 @@ fn mapped_screen_defers_compact_allocation_until_prepared_or_selected() {
     assert_eq!(mapped.payload_bytes(), built.payload_bytes());
     assert_eq!(mapped.payload_bytes(), scan_bytes(vocab, dim));
 }
+
+#[test]
+fn mixed_probes_keep_digit_decisions_at_adjacent_f32_thresholds() {
+    let digit = crate::tokenizer::DIGIT_ZERO as usize;
+    let (dim, vocab) = (64, digit + 20);
+    let threshold = crate::runner::LOW_DIGIT_MARGIN;
+    let dot = dot_kernel(Simd::Scalar);
+    for gap in [threshold.next_down(), threshold, threshold.next_up(), 2.5] {
+        let mut w = vec![0.; vocab * dim];
+        w[digit * dim] = gap;
+        w[1] = 3.;
+        let mut x = vec![0.; 4 * dim];
+        x[0] = 1.;
+        x[dim] = 1.;
+        x[2 * dim + 1] = 1.;
+        x[3 * dim] = 1.;
+        let head = ScreenedHead::build(&w, vocab, dim).unwrap();
+        let mut scratch: Vec<_> = (0..4).map(|_| HeadScratch::default()).collect();
+        let mut probes = Probes::default();
+        probes.add(0, 1, Probe::Exact);
+        probes.add(1, 2, Probe::Digits);
+        let mut out = [Screened::Fallback { verified: 0 }; 4];
+        head.select_rows_isa(&x, 4, probes, HeadWeights::F32(&w), None, dot, &mut scratch, &mut out);
+        for (r, (token, margin)) in [
+            (digit, Some(gap)),
+            (digit, Some(gap.min(threshold))),
+            (0, None),
+            (digit, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Screened::Token {
+                token: got, margin: m, ..
+            } = out[r]
+            else {
+                panic!("unexpected fallback")
+            };
+            assert_eq!((got, m), (token as u32, margin));
+        }
+    }
+}

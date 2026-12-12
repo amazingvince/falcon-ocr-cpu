@@ -485,7 +485,7 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
         temporal: temporal_factors(&c),
         layers: vec![layer],
         packed: OnceLock::new(),
-        screened: OnceLock::new(),
+        screened: Default::default(),
         profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
         quantize_ms: 0.0,
         qat_overlay: Some(super::super::QatOverlayFacts {
@@ -503,10 +503,18 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
         weights_sha256: WEIGHTS_SHA256.to_owned(),
         unverified_weights: false,
     };
-    model.prepare_screened_head().unwrap();
     let dir = tempfile::tempdir().unwrap();
+    let serialized = dir.path().join("refinement-only.safetensors");
+    model.pack_with_screen(&serialized).unwrap();
+    assert_eq!(model.screened_head_bytes(), 0);
+    model.prepare_screened_head().unwrap();
     let bf16_path = dir.path().join("packed-w4-bf16.safetensors");
     model.write_packed(&bf16_path).unwrap();
+    let a = std::fs::read(&serialized).unwrap();
+    let b = std::fs::read(&bf16_path).unwrap();
+    // The metadata map has no fixed key order. Compare tensor payloads.
+    let tensors = |bytes: &[u8]| 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    assert_eq!(&a[tensors(&a)..], &b[tensors(&b)..]);
 
     let bf16_hdr = safetensors_header(&bf16_path).unwrap();
     assert_eq!(bf16_hdr["output.weight"]["dtype"], "BF16");
@@ -665,7 +673,7 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
             sinks: mapped_sinks,
         }],
         packed: OnceLock::new(),
-        screened: OnceLock::new(),
+        screened: Default::default(),
         profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
         quantize_ms: 0.0,
         qat_overlay: None,
@@ -960,7 +968,7 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
                 sinks: sinks_w,
             }],
             packed: OnceLock::new(),
-            screened: OnceLock::new(),
+            screened: Default::default(),
             profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
             quantize_ms: 0.0,
             qat_overlay: Some(super::super::QatOverlayFacts {
@@ -1091,7 +1099,7 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
                 sinks: mapped_sinks,
             }],
             packed: OnceLock::new(),
-            screened: OnceLock::new(),
+            screened: Default::default(),
             profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
             quantize_ms: 0.0,
             qat_overlay: Some(super::super::QatOverlayFacts {
@@ -1218,7 +1226,7 @@ fn mixed_w4_optional_screen_cache_loads_verifies_and_rebuilds_bitwise_identical(
             sinks: sinks_w,
         }],
         packed: OnceLock::new(),
-        screened: OnceLock::new(),
+        screened: Default::default(),
         profile: Profile::new(Weights::Int4, crate::quant::Kv::Q4Rot),
         quantize_ms: 0.0,
         qat_overlay: Some(super::super::QatOverlayFacts {

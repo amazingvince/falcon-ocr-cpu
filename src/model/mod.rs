@@ -246,7 +246,7 @@ pub struct Model {
     /// Lazily initialized phase-packed FP32 weights for AVX2 batch decode.
     packed: OnceLock<PackedWeights>,
     /// Lazily initialized compact vocabulary screen and INT8 refinement data.
-    screened: OnceLock<crate::head_screen::ScreenedHead>,
+    screened: once_cell::sync::OnceCell<crate::head_screen::ScreenedHead>,
     /// Active weight and KV quantization profile.
     profile: crate::quant::Profile,
     /// Milliseconds spent quantizing or mapping body weights at load.
@@ -289,23 +289,24 @@ impl Model {
     /// per model on the active Rayon pool. Greedy selection through it is exact;
     /// see `head_screen`.
     pub fn prepare_screened_head(&self) -> Result<()> {
-        if let Some(head) = self.screened.get() {
-            let weights = if self.output.bf16 {
-                crate::head_screen::HeadWeights::Bf16(self.w16(&self.output))
-            } else {
-                crate::head_screen::HeadWeights::F32(self.w(&self.output))
-            };
-            return head.prepare_compact(weights);
-        }
-        let c = &self.config;
-        let norm = self.w(&self.norm);
-        let head = if self.output.bf16 {
-            crate::head_screen::ScreenedHead::build_bf16_with_norm(self.w16(&self.output), c.vocab_size, c.dim, norm)?
+        let directory = std::env::var_os("FALCON_OCR_SCREEN_CACHE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from);
+        let weights = if self.output.bf16 {
+            crate::head_screen::HeadWeights::Bf16(self.w16(&self.output))
         } else {
-            crate::head_screen::ScreenedHead::build_with_norm(self.w(&self.output), c.vocab_size, c.dim, norm)?
+            crate::head_screen::HeadWeights::F32(self.w(&self.output))
         };
-        let _ = self.screened.set(head);
-        Ok(())
+        let head = self.screened.get_or_try_init(|| {
+            crate::head_screen::ScreenedHead::build_impl(
+                weights,
+                self.config.vocab_size,
+                self.config.dim,
+                Some(self.w(&self.norm)),
+                directory.is_none(),
+            )
+        })?;
+        head.prepare_compact(weights, directory.as_deref())
     }
     /// Whether `output.weight` is stored as `Dtype::BF16`.
     pub(crate) fn output_bf16(&self) -> bool {
@@ -603,7 +604,7 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
         screen: bool,
-        probe_margin: bool,
+        probe_margin: impl Into<crate::head_screen::Probe>,
     ) -> Result<Next<'s>> {
         self.forward_layers(h, positions, positions_hw, None, session, trace, phase)?;
         let c = &self.config;
@@ -625,6 +626,7 @@ impl Model {
             && let Some(head) = self.screened.get()
         {
             let dot = kernels::dot_kernel(simd.resolved());
+            let probe_margin = probe_margin.into();
             let screened = head.select(
                 norm,
                 self.head_weights(&self.output),
@@ -633,6 +635,13 @@ impl Model {
                 &mut work.head,
                 probe_margin,
             );
+            if rows == 1 && session.tuning.phases {
+                profile::screens(
+                    crate::head_screen::Probes::uniform(1, probe_margin),
+                    &[screened],
+                    std::slice::from_ref(&work.head),
+                );
+            }
             match screened {
                 Screened::Token {
                     token,
@@ -644,7 +653,7 @@ impl Model {
                         work.selected.resize(1, 0);
                     }
                     work.selected[0] = token;
-                    if probe_margin {
+                    if probe_margin.active() {
                         if work.margins.is_empty() {
                             work.margins.resize(1, f32::NAN);
                         }
@@ -819,7 +828,6 @@ impl Model {
         );
         let (mut before, mut after, mut seal_ms) = (0, 0, 0.0);
         let work = &mut session.workspace;
-        work.resize(rows, c);
         if let Some(capture) = session.features.as_mut() {
             capture.begin(rows, c.dim, offset == 0 && rows > 1);
         }
@@ -848,6 +856,16 @@ impl Model {
             && !capture
             && !trace.enabled()
             && plan.projection != kernels::PrefillProjection::GemmF32;
+        // Exactly the whole-prefix fused path below. Other layouts need
+        // materialized K/V or unfused projection intermediates.
+        let fused_panel = panel
+            && rows >= PARALLEL_ROWS
+            && session
+                .layers
+                .iter()
+                .all(|layer| layer.compact_prefix_len() == Some(rows))
+            && crate::optimizations::options().panel_scratch;
+        work.resize_for_kernel(rows, c, fused_panel);
         let (bf16_attention, fp32_softmax) = plan.softmaxes(panel);
         let geometry = kernels::Geometry::new(offset, session.image_start, session.image_end);
         let prefill_options = kernels::PrefillOptions {
@@ -1053,7 +1071,7 @@ impl Model {
         tree_masks: Option<&[u8]>,
         session: &'s mut Session,
         screen: bool,
-        probe_mask: u16,
+        probe_mask: crate::head_screen::Probes,
         trace: &mut dyn Trace,
     ) -> Result<Next<'s>> {
         let rows = positions.len();
@@ -1102,6 +1120,9 @@ impl Model {
                 &mut work.head_rows,
                 &mut results,
             );
+            if session.tuning.phases {
+                profile::screens(probe_mask, &results[..rows], &work.head_rows);
+            }
             for result in &results[..rows] {
                 match *result {
                     Screened::Token { verified, .. } => trace.head_screen(verified, false),
@@ -1112,18 +1133,18 @@ impl Model {
                 if work.selected.len() < rows {
                     work.selected.resize(rows, 0);
                 }
-                if probe_mask != 0 && work.margins.len() < rows {
+                if probe_mask.active != 0 && work.margins.len() < rows {
                     work.margins.resize(rows, f32::NAN);
                 }
                 for (r, result) in results[..rows].iter().enumerate() {
                     if let Screened::Token { token, margin, .. } = result {
                         work.selected[r] = *token;
-                        if probe_mask != 0 {
+                        if probe_mask.active != 0 {
                             work.margins[r] = margin.unwrap_or(f32::NAN);
                         }
                     }
                 }
-                return Ok(if probe_mask != 0 {
+                return Ok(if probe_mask.active != 0 {
                     Next::ProbedTokens {
                         tokens: &work.selected[..rows],
                         margins: &work.margins[..rows],
@@ -1153,7 +1174,7 @@ impl Model {
         trace: &mut dyn Trace,
         phase: &str,
         screen: bool,
-        probe_rows: &[bool],
+        probe_rows: &[crate::head_screen::Probe],
     ) -> Result<Next<'w>> {
         let c = &self.config;
         let rows = tokens.len();
@@ -1321,12 +1342,10 @@ impl Model {
             let mut offset = 0;
             while offset < rows {
                 let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
-                let mut chunk_mask = 0_u16;
+                let mut chunk_mask = crate::head_screen::Probes::default();
                 if probing {
                     for r in 0..chunk {
-                        if probe_rows[offset + r] {
-                            chunk_mask |= 1_u16 << r;
-                        }
+                        chunk_mask.add(r, 1, probe_rows[offset + r]);
                     }
                 }
                 let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
@@ -1340,6 +1359,9 @@ impl Model {
                     &mut work.head_rows,
                     &mut results,
                 );
+                if sessions[active[0]].tuning.phases {
+                    profile::screens(chunk_mask, &results[..chunk], &work.head_rows);
+                }
                 for (r, &result) in results[..chunk].iter().enumerate() {
                     match result {
                         Screened::Token {
@@ -1400,7 +1422,7 @@ impl Model {
         batch: &'w mut BatchWorkspace,
         weight_layout: WeightLayout,
         screen: bool,
-        probe_mask: u16,
+        probe_mask: crate::head_screen::Probes,
     ) -> Result<Next<'w>> {
         let c = &self.config;
         let pages = active.len();
@@ -1528,7 +1550,7 @@ impl Model {
             if work.selected.len() < total_rows {
                 work.selected.resize(total_rows, 0);
             }
-            if probe_mask != 0 && work.margins.len() < total_rows {
+            if probe_mask.active != 0 && work.margins.len() < total_rows {
                 work.margins.resize(total_rows, f32::NAN);
             }
             if work.head_rows.len() < crate::head_screen::MAX_ROWS {
@@ -1548,6 +1570,9 @@ impl Model {
                 &mut work.head_rows,
                 &mut results,
             );
+            if sessions[active[0]].tuning.phases {
+                profile::screens(probe_mask, &results[..total_rows], &work.head_rows);
+            }
             // If only a subset of rows fell back (e.g., 1 ambiguous row out of 12),
             // evaluate full FP32 logits only for those fallback rows instead of
             // discarding the other screened tokens.
@@ -1556,7 +1581,7 @@ impl Model {
                 match result {
                     Screened::Token { token, margin, .. } => {
                         work.selected[r] = token;
-                        if probe_mask != 0 {
+                        if probe_mask.active != 0 {
                             work.margins[r] = margin.unwrap_or(f32::NAN);
                         }
                     }
@@ -1587,8 +1612,8 @@ impl Model {
                             break;
                         }
                         work.selected[r] = best.0 as u32;
-                        if probe_mask != 0 {
-                            work.margins[r] = if (probe_mask >> r) & 1 != 0 {
+                        if probe_mask.active != 0 {
+                            work.margins[r] = if (probe_mask.active >> r) & 1 != 0 {
                                 if c.vocab_size > 1 {
                                     (best.1 - second_val).max(0.0)
                                 } else {
@@ -1602,7 +1627,7 @@ impl Model {
                 }
             }
             if all_ok {
-                return Ok(if probe_mask != 0 {
+                return Ok(if probe_mask.active != 0 {
                     Next::ProbedTokens {
                         tokens: &work.selected[..total_rows],
                         margins: &work.margins[..total_rows],
@@ -1623,7 +1648,7 @@ pub(crate) enum Next<'a> {
     Logits(&'a [f32]),
     /// Exact FP32 argmax per row, selected through the screened head.
     Tokens(&'a [u32]),
-    /// Exact FP32 argmax per row and `L_top1 - L_top2` margin (`NaN` when unprobed).
+    /// Exact argmax per row with exact or digit-capped margins (`NaN` when unprobed).
     ProbedTokens {
         /// Selected greedy token per row.
         tokens: &'a [u32],

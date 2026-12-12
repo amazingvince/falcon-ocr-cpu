@@ -505,9 +505,9 @@ impl Runner {
             let mut any_probe = false;
             for &index in &active {
                 tokens.push(states[index].generation.last());
-                let probe = states[index].generation.probes_margin();
+                let probe = states[index].generation.margin_probe();
                 probe_rows.push(probe);
-                any_probe |= probe;
+                any_probe |= probe.active();
             }
             let probe_slice = if any_probe { probe_rows.as_slice() } else { &[] };
             let phase = if trace.enabled() {
@@ -536,7 +536,7 @@ impl Runner {
             team.record(step_ms, active.len());
             trace.decode_step(active.len(), step_ms, sessions.iter().map(Session::cache_bytes).sum());
             for (row, &index) in active.iter().enumerate() {
-                let need_margin = probe_rows[row];
+                let need_margin = probe_rows[row].active();
                 let (token, margin) = select_with_margin(&next, row, c.vocab_size, need_margin)?;
                 let state = &mut states[index];
                 state.finished = state.generation.push_with_margin(token, margin, &stops);

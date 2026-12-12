@@ -26,12 +26,13 @@
 //! legacy symmetric `I8G64` screen before calling the authoritative dot kernel.
 //! Existing packed `.safetensors` files and `raw_parts()` remain byte-identical.
 
-use std::sync::OnceLock;
+use once_cell::sync::OnceCell;
 
 use crate::kernels::{Dot, VectorIsa};
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
 
+mod cache;
 mod kernels;
 #[cfg(test)]
 mod tests;
@@ -166,7 +167,7 @@ pub(crate) struct ScreenedHead {
     perm: Vec<u32>,
     /// Compact `I8(32) + U4G64(dim - 32)` primary screen streamed on stage 1,
     /// populated lazily on the caller's Rayon pool for mapped packed models.
-    compact: OnceLock<CompactScreen>,
+    compact: OnceCell<CompactScreen>,
 }
 
 /// Authoritative vocabulary head weights evaluated on surviving screen candidates.
@@ -191,6 +192,10 @@ impl HeadWeights<'_> {
 /// Per-session scratch, allocated before decode so warm steps never allocate.
 #[derive(Default)]
 pub(crate) struct HeadScratch {
+    /// Rows refined by the second screen in this selection.
+    pub(crate) refined: usize,
+    /// Refined rows requiring exact verification.
+    pub(crate) survivors: usize,
     /// Per-vocabulary-row certified upper bound `q_v + bound_v`.
     upper: Vec<f32>,
     /// Per-[`BLOCK`] maximum lower bound `max (q_u - bound_u)`.
@@ -250,6 +255,77 @@ fn reserve_exact_min<T>(buf: &mut Vec<T>, min_cap: usize) {
     }
 }
 
+/// Margin required by a decode row. Only the digit counter consumes capped margins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// Argmax only.
+    #[default]
+    Off,
+    /// Exact runner-up, including non-digits.
+    Exact,
+    /// After the routing window, only digit margins below the threshold matter.
+    Digits,
+}
+
+impl From<bool> for Probe {
+    fn from(exact: bool) -> Self {
+        if exact { Self::Exact } else { Self::Off }
+    }
+}
+
+impl Probe {
+    /// Whether full-logit fallback must select the runner-up too.
+    pub(crate) fn active(self) -> bool {
+        self != Self::Off
+    }
+}
+
+/// Two bitsets keep mixed routed and digit-only rows independent within a batch.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Probes {
+    /// Rows requesting either kind of margin.
+    pub(crate) active: u16,
+    /// Subset requiring only a digit decision.
+    digits: u16,
+}
+
+impl From<u16> for Probes {
+    fn from(active: u16) -> Self {
+        Self { active, digits: 0 }
+    }
+}
+
+impl Probes {
+    /// Set the same request for a contiguous run of verification rows.
+    pub(crate) fn add(&mut self, first: usize, rows: usize, probe: Probe) {
+        debug_assert!(first + rows <= MAX_ROWS);
+        let bits = ((1_u16 << rows) - 1) << first;
+        if probe.active() {
+            self.active |= bits;
+        }
+        if probe == Probe::Digits {
+            self.digits |= bits;
+        }
+    }
+
+    /// A single-page speculative tree requests one probe mode for the whole step.
+    pub(crate) fn uniform(rows: usize, probe: Probe) -> Self {
+        let mut probes = Self::default();
+        probes.add(0, rows, probe);
+        probes
+    }
+
+    /// Recover the request belonging to the original, unfiltered row.
+    pub(crate) fn get(self, row: usize) -> Probe {
+        let bit = 1_u16 << row;
+        if self.digits & bit != 0 {
+            Probe::Digits
+        } else {
+            (self.active & bit != 0).into()
+        }
+    }
+}
+
 /// Outcome of one screened selection.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Screened {
@@ -260,7 +336,7 @@ pub(crate) enum Screened {
         token: u32,
         /// Number of exact dots evaluated by the screen.
         verified: usize,
-        /// Exact `L_top1 - L_top2` margin, `None` when margin probing was not requested.
+        /// Exact top-two gap, capped at the threshold for digit-only probes. Absent for unprobed tokens.
         margin: Option<f32>,
     },
     /// Outside the proof's assumptions; evaluate the full head instead.
@@ -314,27 +390,36 @@ impl ScreenedHead {
     /// Quantize and verify FP32 `weights` (`[vocab][dim]`, row-major) with identity channel order.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn build(weights: &[f32], vocab: usize, dim: usize) -> Result<Self> {
-        Self::build_impl(HeadWeights::F32(weights), vocab, dim, None)
+        Self::build_impl(HeadWeights::F32(weights), vocab, dim, None, true)
     }
 
     /// Quantize and verify FP32 `weights` ordered by descending `|norm[i]|`.
+    #[cfg(test)]
     pub(crate) fn build_with_norm(weights: &[f32], vocab: usize, dim: usize, norm: &[f32]) -> Result<Self> {
-        Self::build_impl(HeadWeights::F32(weights), vocab, dim, Some(norm))
+        Self::build_impl(HeadWeights::F32(weights), vocab, dim, Some(norm), true)
     }
 
     /// Quantize and verify BF16 `weights` (`[vocab][dim]`, raw `u16` bits) with identity channel order.
+    #[cfg(test)]
     pub(crate) fn build_bf16(weights: &[u16], vocab: usize, dim: usize) -> Result<Self> {
-        Self::build_impl(HeadWeights::Bf16(weights), vocab, dim, None)
+        Self::build_impl(HeadWeights::Bf16(weights), vocab, dim, None, true)
     }
 
     /// Quantize and verify BF16 `weights` ordered by descending `|norm[i]|`.
+    #[cfg(test)]
     pub(crate) fn build_bf16_with_norm(weights: &[u16], vocab: usize, dim: usize, norm: &[f32]) -> Result<Self> {
-        Self::build_impl(HeadWeights::Bf16(weights), vocab, dim, Some(norm))
+        Self::build_impl(HeadWeights::Bf16(weights), vocab, dim, Some(norm), true)
     }
 
     /// Quantize `[vocab][dim]` weights in one parallel pass into both the legacy `I8G64`
-    /// representation and the compact `I8(32) + U4G64(dim - 32)` primary screen.
-    fn build_impl(weights: HeadWeights<'_>, vocab: usize, dim: usize, norm: Option<&[f32]>) -> Result<Self> {
+    /// representation and optionally the compact primary screen. Packing needs only the former.
+    pub(crate) fn build_impl(
+        weights: HeadWeights<'_>,
+        vocab: usize,
+        dim: usize,
+        norm: Option<&[f32]>,
+        with_compact: bool,
+    ) -> Result<Self> {
         ensure!(
             vocab > 0 && dim > 0 && dim <= MAX_DIM && dim.is_multiple_of(GROUP),
             "screened head needs a nonempty head with 64-channel groups"
@@ -349,57 +434,57 @@ impl ScreenedHead {
         let block_rows = ROW_BLOCK.min(vocab);
         let mut codes = vec![0_i8; weights.len()];
         let mut scales = vec![0.0_f32; vocab * groups];
-        let mut compact_data = vec![0_u8; vocab * stride];
-        let mut compact_meta = vec![[0.0_f32; 3]; vocab];
-
-        let (weight_abs_max, max_zero_abs) = match weights {
-            HeadWeights::F32(w) => codes
-                .par_chunks_mut(block_rows * dim)
-                .zip(scales.par_chunks_mut(block_rows * groups))
-                .zip(compact_data.par_chunks_mut(block_rows * stride))
-                .zip(compact_meta.par_chunks_mut(block_rows))
-                .zip(w.par_chunks(block_rows * dim))
-                .map(|((((c_blk, s_blk), d_blk), m_blk), w_blk)| {
-                    let (mut w_max, mut z_max) = (0.0_f32, 0.0_f32);
-                    for ((((c_row, s_row), d_row), m_row), w_row) in c_blk
-                        .chunks_exact_mut(dim)
-                        .zip(s_blk.chunks_exact_mut(groups))
-                        .zip(d_blk.chunks_exact_mut(stride))
-                        .zip(m_blk.iter_mut())
-                        .zip(w_blk.chunks_exact(dim))
-                    {
-                        w_max = w_max.max(quantize_row(w_row, c_row, s_row)?);
-                        z_max = z_max.max(quantize_compact_row(w_row, &perm, d_row, m_row)?);
-                    }
-                    Ok::<_, anyhow::Error>((w_max, z_max))
-                })
-                .try_reduce(|| (0.0_f32, 0.0_f32), |a, b| Ok((a.0.max(b.0), a.1.max(b.1))))?,
-            HeadWeights::Bf16(w16) => codes
-                .par_chunks_mut(block_rows * dim)
-                .zip(scales.par_chunks_mut(block_rows * groups))
-                .zip(compact_data.par_chunks_mut(block_rows * stride))
-                .zip(compact_meta.par_chunks_mut(block_rows))
-                .zip(w16.par_chunks(block_rows * dim))
-                .map(|((((c_blk, s_blk), d_blk), m_blk), w_blk)| {
-                    let mut buf = vec![0.0_f32; dim];
-                    let (mut w_max, mut z_max) = (0.0_f32, 0.0_f32);
-                    for ((((c_row, s_row), d_row), m_row), w_row) in c_blk
-                        .chunks_exact_mut(dim)
-                        .zip(s_blk.chunks_exact_mut(groups))
-                        .zip(d_blk.chunks_exact_mut(stride))
-                        .zip(m_blk.iter_mut())
-                        .zip(w_blk.chunks_exact(dim))
-                    {
-                        for (dst, &u) in buf.iter_mut().zip(w_row) {
-                            *dst = f32::from_bits((u as u32) << 16);
-                        }
-                        w_max = w_max.max(quantize_row(&buf, c_row, s_row)?);
-                        z_max = z_max.max(quantize_compact_row(&buf, &perm, d_row, m_row)?);
-                    }
-                    Ok::<_, anyhow::Error>((w_max, z_max))
-                })
-                .try_reduce(|| (0.0_f32, 0.0_f32), |a, b| Ok((a.0.max(b.0), a.1.max(b.1))))?,
+        let mut compact_data = vec![0_u8; if with_compact { vocab * stride } else { 0 }];
+        let mut compact_meta = vec![[0.0_f32; 3]; if with_compact { vocab } else { 0 }];
+        let compact_blocks = if with_compact {
+            rayon::iter::Either::Left(
+                compact_data
+                    .par_chunks_mut(block_rows * stride)
+                    .zip(compact_meta.par_chunks_mut(block_rows))
+                    .map(Some),
+            )
+        } else {
+            rayon::iter::Either::Right((0..vocab.div_ceil(block_rows)).into_par_iter().map(|_| None))
         };
+        let (weight_abs_max, max_zero_abs) = codes
+            .par_chunks_mut(block_rows * dim)
+            .zip(scales.par_chunks_mut(block_rows * groups))
+            .zip(compact_blocks)
+            .enumerate()
+            .map(|(block, ((codes, scales), mut compact))| {
+                let mut buf = match weights {
+                    HeadWeights::F32(_) => Vec::new(),
+                    HeadWeights::Bf16(_) => vec![0.0_f32; dim],
+                };
+                let (mut w_max, mut z_max) = (0.0_f32, 0.0_f32);
+                for (i, (c, s)) in codes
+                    .chunks_exact_mut(dim)
+                    .zip(scales.chunks_exact_mut(groups))
+                    .enumerate()
+                {
+                    let start = (block * block_rows + i) * dim;
+                    let row = match weights {
+                        HeadWeights::F32(w) => &w[start..start + dim],
+                        HeadWeights::Bf16(w) => {
+                            for (dst, &u) in buf.iter_mut().zip(&w[start..start + dim]) {
+                                *dst = f32::from_bits((u as u32) << 16);
+                            }
+                            &buf[..]
+                        }
+                    };
+                    w_max = w_max.max(quantize_row(row, c, s)?);
+                    if let Some((data, meta)) = &mut compact {
+                        z_max = z_max.max(quantize_compact_row(
+                            row,
+                            &perm,
+                            &mut data[i * stride..(i + 1) * stride],
+                            &mut meta[i],
+                        )?);
+                    }
+                }
+                Ok::<_, anyhow::Error>((w_max, z_max))
+            })
+            .try_reduce(|| (0.0_f32, 0.0_f32), |a, b| Ok((a.0.max(b.0), a.1.max(b.1))))?;
         ensure!(weight_abs_max.is_finite(), "screened head weights must be finite");
         let kappa = expected_kappa(dim);
         ensure!(kappa < 0.53, "screened head bound is unexpectedly loose");
@@ -412,11 +497,15 @@ impl ScreenedHead {
             weight_abs_max,
             kappa: (kappa as f32).next_up(),
             perm,
-            compact: OnceLock::from(CompactScreen {
-                data: compact_data,
-                meta: compact_meta,
-                max_zero_abs,
-            }),
+            compact: if with_compact {
+                OnceCell::from(CompactScreen {
+                    data: compact_data,
+                    meta: compact_meta,
+                    max_zero_abs,
+                })
+            } else {
+                OnceCell::new()
+            },
         })
     }
 
@@ -467,17 +556,16 @@ impl ScreenedHead {
             weight_abs_max,
             kappa,
             perm,
-            compact: OnceLock::new(),
+            compact: OnceCell::new(),
         })
     }
 
     /// Build the compact primary screen once on the calling Rayon pool if not yet initialized.
-    pub(crate) fn prepare_compact(&self, weights: HeadWeights<'_>) -> Result<()> {
-        if self.compact.get().is_none() {
+    pub(crate) fn prepare_compact(&self, weights: HeadWeights<'_>, directory: Option<&std::path::Path>) -> Result<()> {
+        self.compact.get_or_try_init(|| {
             ensure!(weights.len() == self.vocab * self.dim, "mapped screen weights shape");
-            let compact = CompactScreen::build(weights, self.vocab, self.dim, &self.perm)?;
-            let _ = self.compact.set(compact);
-        }
+            cache::load_or_build(weights, self.vocab, self.dim, &self.perm, directory)
+        })?;
         Ok(())
     }
 
@@ -486,7 +574,7 @@ impl ScreenedHead {
         if let Some(compact) = self.compact.get() {
             return Some(compact);
         }
-        self.prepare_compact(weights).ok()?;
+        self.prepare_compact(weights, None).ok()?;
         self.compact.get()
     }
 
@@ -516,8 +604,10 @@ impl ScreenedHead {
         simd: crate::kernels::Simd,
         dot: Dot,
         scratch: &mut HeadScratch,
-        probe_margin: bool,
+        probe_margin: impl Into<Probe>,
     ) -> Screened {
+        scratch.refined = 0;
+        scratch.survivors = 0;
         let isa = VectorIsa::for_simd(simd);
         if isa.is_none() {
             assert_eq!(x.len(), self.dim, "screened head input width");
@@ -535,7 +625,7 @@ impl ScreenedHead {
         isa: Option<VectorIsa>,
         dot: Dot,
         scratch: &mut HeadScratch,
-        probe_margin: bool,
+        probe_margin: impl Into<Probe>,
     ) -> Screened {
         assert_eq!(x.len(), self.dim, "screened head input width");
         assert_eq!(weights.len(), self.vocab * self.dim, "screened head weights shape");
@@ -661,6 +751,7 @@ impl ScreenedHead {
     fn score_stage2(&self, isa: Option<VectorIsa>, x: &[f32], scratch: &mut HeadScratch) {
         Self::ensure_l1_norms(x, scratch);
         let count = scratch.stage1.len();
+        scratch.refined += count;
         scratch.stage2_upper.resize(count, 0.0);
         scratch.stage2_lower.resize(count, f32::NEG_INFINITY);
         let norms = &scratch.norms;
@@ -729,6 +820,7 @@ impl ScreenedHead {
         scratch: &mut HeadScratch,
         verified: &mut usize,
         l2: &mut f32,
+        digit_best: Option<f32>,
     ) -> bool {
         let count = scratch.stage1.len();
         if count == 0 {
@@ -754,9 +846,14 @@ impl ScreenedHead {
             for idx in 0..count {
                 let row = scratch.stage1[idx];
                 let u_i8 = scratch.stage2_upper[idx];
-                if scratch.upper[row as usize] <= *l2 || (u_i8.is_finite() && u_i8 <= *l2) {
+                if scratch.upper[row as usize] <= *l2
+                    || (u_i8.is_finite()
+                        && (u_i8 <= *l2
+                            || digit_best.is_some_and(|best| best - u_i8 >= crate::runner::LOW_DIGIT_MARGIN)))
+                {
                     continue;
                 }
+                scratch.survivors += 1;
                 *verified += 1;
                 let val = Self::verify_dot(x, weights, row, dim, dot, &mut scratch.row_buf);
                 if !val.is_finite() {
@@ -779,9 +876,11 @@ impl ScreenedHead {
         isa: Option<VectorIsa>,
         dot: Dot,
         scratch: &mut HeadScratch,
-        probe_margin: bool,
+        probe_margin: impl Into<Probe>,
     ) -> Screened {
         let dim = self.dim;
+        let probe = probe_margin.into();
+        let probe_margin = probe.active();
         let mut tau = f32::NEG_INFINITY;
         for &lm in &scratch.lower_max {
             if !lm.is_finite() {
@@ -839,6 +938,7 @@ impl ScreenedHead {
                     if scratch.candidates.len() == CANDIDATE_LIMIT {
                         return Screened::Fallback { verified };
                     }
+                    scratch.survivors += 1;
                     scratch.candidates.push(scratch.stage1[idx]);
                 }
             }
@@ -908,6 +1008,14 @@ impl ScreenedHead {
             (token, val, second)
         };
 
+        let digit_only = probe == Probe::Digits;
+        if digit_only && !crate::runner::is_digit_token(best_token) {
+            return Screened::Token {
+                token: best_token,
+                verified,
+                margin: None,
+            };
+        }
         if self.vocab <= 1 {
             return Screened::Token {
                 token: best_token,
@@ -940,7 +1048,11 @@ impl ScreenedHead {
         let mut l2 = second_cand_val;
         let already_checked_seed =
             seed1.is_some_and(|(r, _)| r == u_seed) || scratch.candidates.binary_search(&u_seed).is_ok();
-        let seeded_extra = if !already_checked_seed && scratch.upper[u_seed as usize] > l2 {
+        let seed_hi = scratch.upper[u_seed as usize];
+        let seeded_extra = if !already_checked_seed
+            && seed_hi > l2
+            && (!digit_only || best_val - seed_hi < crate::runner::LOW_DIGIT_MARGIN)
+        {
             verified += 1;
             let val = Self::verify_dot(x, weights, u_seed, dim, dot, &mut scratch.row_buf);
             if !val.is_finite() {
@@ -955,7 +1067,9 @@ impl ScreenedHead {
         scratch.stage1.clear();
         for v in 0..self.vocab {
             let hi = scratch.upper[v];
-            if hi <= l2 {
+            // Use the same rounded subtraction as the final strict comparison.
+            // Rounding a precomputed "best - threshold" cutoff can miss a boundary tie.
+            if hi <= l2 || (digit_only && best_val - hi >= crate::runner::LOW_DIGIT_MARGIN) {
                 continue;
             }
             let v_u32 = v as u32;
@@ -968,37 +1082,63 @@ impl ScreenedHead {
             }
             scratch.stage1.push(v_u32);
             if scratch.stage1.len() == STAGE1_LIMIT
-                && !self.flush_margin_stage1(isa, x, weights, dot, scratch, &mut verified, &mut l2)
+                && !self.flush_margin_stage1(
+                    isa,
+                    x,
+                    weights,
+                    dot,
+                    scratch,
+                    &mut verified,
+                    &mut l2,
+                    digit_only.then_some(best_val),
+                )
             {
                 return Screened::Fallback { verified };
             }
         }
-        if !self.flush_margin_stage1(isa, x, weights, dot, scratch, &mut verified, &mut l2) {
+        if !self.flush_margin_stage1(
+            isa,
+            x,
+            weights,
+            dot,
+            scratch,
+            &mut verified,
+            &mut l2,
+            digit_only.then_some(best_val),
+        ) {
             return Screened::Fallback { verified };
         }
         Screened::Token {
             token: best_token,
             verified,
-            margin: Some((best_val - l2).max(0.0)),
+            margin: Some(if digit_only {
+                (best_val - l2).clamp(0.0, crate::runner::LOW_DIGIT_MARGIN)
+            } else {
+                (best_val - l2).max(0.0)
+            }),
         }
     }
 
     /// [`ScreenedHead::select`] for `rows` inputs (`xs` is `rows x dim`),
     /// reading each compact screen row once for all of them; `out[r]` matches
     /// single-row `select` bitwise.
-    /// Bit `r` of `probe_mask` probes the exact logit margin for row `r`.
+    /// Each row can request an exact margin, a capped digit margin, or just the winner.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn select_rows(
         &self,
         xs: &[f32],
         rows: usize,
-        probe_mask: u16,
+        probe_mask: impl Into<Probes>,
         weights: HeadWeights<'_>,
         simd: crate::kernels::Simd,
         dot: Dot,
         scratch: &mut [HeadScratch],
         out: &mut [Screened],
     ) {
+        for s in scratch.iter_mut().take(rows) {
+            s.refined = 0;
+            s.survivors = 0;
+        }
         let isa = VectorIsa::for_simd(simd);
         if isa.is_none() {
             assert!(rows <= MAX_ROWS && rows <= out.len());
@@ -1016,7 +1156,7 @@ impl ScreenedHead {
         &self,
         xs: &[f32],
         rows: usize,
-        probe_mask: u16,
+        probe_mask: impl Into<Probes>,
         weights: HeadWeights<'_>,
         isa: Option<VectorIsa>,
         dot: Dot,
@@ -1104,8 +1244,9 @@ impl ScreenedHead {
                 }
             });
         }
+        let probes = probe_mask.into();
         for &r in &live[..n] {
-            let probe = (probe_mask >> r) & 1 != 0;
+            let probe = probes.get(r);
             out[r] = self.finish(&xs[r * dim..(r + 1) * dim], weights, isa, dot, &mut scratch[r], probe);
         }
     }

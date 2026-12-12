@@ -116,7 +116,7 @@ pub(super) struct Rows<'r, F> {
     feed: F,
     /// Vocabulary stop-token IDs.
     stops: Vec<u32>,
-    /// True when decoding uses the INT8 screened vocabulary head.
+    /// True when decoding uses the compact screened vocabulary head.
     screen: bool,
     /// Every started page's session, in start order; a finished page's
     /// cache is released and its empty session stays so indices hold.
@@ -137,7 +137,7 @@ pub(super) struct Rows<'r, F> {
     /// Optional `L_top1 - L_top2` margins for the current plain step.
     margins: Vec<Option<f32>>,
     /// Per-row margin-probe flags for the current plain step.
-    probe_rows: Vec<bool>,
+    probe_rows: Vec<crate::head_screen::Probe>,
     /// The result of the page that ran alone.
     alone: Option<(usize, OcrResult)>,
     /// Persistent decode team held across consecutive joint decode steps and
@@ -157,6 +157,8 @@ pub(super) struct Rows<'r, F> {
 /// Diagnostic counters printed when `--tune phases=1` is active on batched decode.
 #[derive(Default)]
 struct DraftProfile {
+    /// Row count and cost by source.
+    metrics: Box<super::super::verification::Metrics>,
     /// Joint speculative decode steps executed.
     steps: usize,
     /// Active page-steps summed across `steps`.
@@ -650,11 +652,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             .as_ref()
             .filter(|_| can_use_persistent_team && pages.len() < crate::head_screen::MAX_ROWS)
             .map(|_| Instant::now());
+        use super::super::verification::{Source, Timing};
         let before_draft_feeds = Instant::now();
         // Always consume pending feature rows from the previous forward before
         // any new forward (`decode_batch_trees_next` or `decode_batch_next`)
         // resizes or overwrites `session.features`.
         self.flush_pending_draft_feeds(pages)?;
+        let feed_ms = self
+            .draft_profile
+            .as_ref()
+            .map_or(0., |_| before_draft_feeds.elapsed().as_secs_f64() * 1000.);
 
         let speculate = runner.speculation.filter(|&(max_draft, _)| {
             max_draft > 0 && self.team.is_some() && pages.len() < crate::head_screen::MAX_ROWS
@@ -700,6 +707,22 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                     )
                 });
                 ctrl.set_key(key, &runner.spec_profiles);
+                if crate::optimizations::options().retire
+                    && drafter == crate::config::Drafter::Head
+                    && !has_any_transcript
+                    && ctrl.plain_won()
+                {
+                    // Drop state permanently. A newly installed page gets its own capture.
+                    for &page in pages {
+                        let row = self.rows[page].as_mut().expect("active page");
+                        if row.generation.len() >= 32
+                            && let Some(spec) = row.spec.as_mut()
+                            && spec.head_state.take().is_some()
+                        {
+                            self.sessions[row.session].retire_features();
+                        }
+                    }
+                }
                 spec_step_started = Some(before_draft_feeds);
                 Some(ctrl.current_arm())
             } else {
@@ -718,7 +741,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
         } else {
             None
         };
-        let mut used_transcript = false;
+        let mut transcript_pages = 0_u16;
 
         if let Some((max_draft, batch_arm)) = speculate_arm {
             let simd = self.sessions[self.indices[0]].simd();
@@ -762,7 +785,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                         let pages_left = pages.len() - p;
                         let transcript_cap = remaining_extra.div_ceil(pages_left).min(page_cap_depth);
                         td.propose(&row.generation.tokens, transcript_cap, &mut spec.draft_buf);
-                        used_transcript |= !spec.draft_buf.is_empty();
+                        transcript_pages |= u16::from(!spec.draft_buf.is_empty()) << p;
                     }
                     let arm_enabled = batch_arm.is_none_or(|arm| arm.enabled);
                     if page_cap_depth > 0 && (arm_enabled || !spec.draft_buf.is_empty()) {
@@ -863,11 +886,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             }
 
             // 2. Pack each page's finalized draft tree into the joint verification arrays.
-            let mut pack_probe_mask = 0_u16;
+            let mut pack_probe_mask = crate::head_screen::Probes::default();
             for (p, &page) in pages.iter().enumerate() {
                 let row = self.rows[page].as_mut().context("a decoding page has a row")?;
                 let root_token = row.generation.last();
-                let probing = row.generation.probes_margin();
+                let probing = row.generation.margin_probe();
                 if let Some(spec) = row.spec.as_mut() {
                     if spec.tree.drafted() == 0 {
                         spec.tree.len = 1;
@@ -882,19 +905,15 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                         pack_tokens[total_rows + r] = spec.tree.tokens[r];
                         pack_positions[total_rows + r] = base_positions[p] + spec.tree.depth[r] as usize;
                         pack_masks[total_rows + r] = spec.tree.mask[r];
-                        if probing {
-                            pack_probe_mask |= 1_u16 << (total_rows + r);
-                        }
                     }
+                    pack_probe_mask.add(total_rows, n, probing);
                     total_rows += n;
                 } else {
                     pack_row_counts[p] = 1;
                     pack_tokens[total_rows] = root_token;
                     pack_positions[total_rows] = base_positions[p];
                     pack_masks[total_rows] = 1;
-                    if probing {
-                        pack_probe_mask |= 1_u16 << total_rows;
-                    }
+                    pack_probe_mask.add(total_rows, 1, probing);
                     total_rows += 1;
                 }
             }
@@ -926,12 +945,20 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 let mut predicted = [0_u32; crate::head_screen::MAX_ROWS];
                 let mut predicted_margins = [None; crate::head_screen::MAX_ROWS];
                 for r in 0..total_rows {
-                    let need_margin = (pack_probe_mask >> r) & 1 != 0;
+                    let need_margin = (pack_probe_mask.active >> r) & 1 != 0;
                     (predicted[r], predicted_margins[r]) =
                         select_with_margin(&next, r, runner.model.config.vocab_size, need_margin)?;
                 }
                 let mut row_off = 0_usize;
                 let mut total_committed = 0;
+                let elapsed_ms = before_draft_feeds.elapsed().as_secs_f64() * 1000.;
+                let timing = self.draft_profile.as_ref().map(|_| Timing {
+                    feed: feed_ms,
+                    draft: started.duration_since(before_draft_feeds).as_secs_f64() * 1000. - feed_ms,
+                    target: ms,
+                    workers: crate::team::threads(),
+                    pages: pages.len(),
+                });
                 for (p, &page) in pages.iter().enumerate() {
                     let n = pack_row_counts[p];
                     let row = self.rows[page].as_mut().context("a decoding page has a row")?;
@@ -968,6 +995,22 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                         &self.stops,
                     );
                     total_committed += committed;
+                    let from_transcript = transcript_pages & (1 << p) != 0;
+                    if from_transcript && let Some(td) = row.spec.as_mut().and_then(|s| s.transcript.as_mut()) {
+                        td.observe(n - 1, accepted, committed, elapsed_ms / pages.len() as f64);
+                    }
+                    if let (Some(profile), Some(timing)) = (&mut self.draft_profile, timing.as_ref()) {
+                        let source = if n == 1 {
+                            Source::Plain
+                        } else if from_transcript {
+                            Source::Transcript
+                        } else if row.spec.as_ref().is_some_and(|s| !s.draft_buf.is_empty()) {
+                            Source::Ngram
+                        } else {
+                            Source::Head
+                        };
+                        profile.metrics.record(source, n, accepted, committed, timing);
+                    }
                     if done {
                         finished.push(page);
                     } else if let Some(spec) = row.spec.as_mut()
@@ -983,7 +1026,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 if let Some(profile) = &mut self.draft_profile {
                     profile.committed += total_committed;
                 }
-                if !used_transcript
+                if transcript_pages == 0
                     && let (Some(ctrl), Some(started)) = (self.spec_controller.as_mut(), spec_step_started)
                 {
                     let step_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -997,13 +1040,17 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
         let mut any_probe = false;
         for &page in pages {
             let row = self.rows[page].as_ref().context("a decoding page has a row")?;
-            let probe = row.generation.probes_margin();
+            let probe = row.generation.margin_probe();
             self.probe_rows.push(probe);
-            any_probe |= probe;
+            any_probe |= probe.active();
         }
         let probe_slice = if any_probe { self.probe_rows.as_slice() } else { &[] };
 
-        let (next, ms) = if let Some(team) = self.team.as_ref() {
+        let draft_ms = self
+            .draft_profile
+            .as_ref()
+            .map_or(0., |_| before_draft_feeds.elapsed().as_secs_f64() * 1000. - feed_ms);
+        let (next, ms, workers) = if let Some(team) = self.team.as_ref() {
             let started = Instant::now();
             let next = runner.model.decode_batch_next(
                 &self.tokens,
@@ -1018,7 +1065,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             )?;
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             team.record(ms, self.tokens.len());
-            (next, ms)
+            (next, ms, crate::team::threads())
         } else {
             runner.pool.install(|| {
                 let team = DecodeTeam::new(runner, None);
@@ -1036,14 +1083,19 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 )?;
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 team.record(ms, self.tokens.len());
-                Ok::<_, anyhow::Error>((next, ms))
+                Ok::<_, anyhow::Error>((next, ms, crate::team::threads()))
             })?
         };
         let step_rows = self.tokens.len();
         self.selected.clear();
         self.margins.clear();
         for row in 0..step_rows {
-            let (tok, margin) = select_with_margin(&next, row, runner.model.config.vocab_size, self.probe_rows[row])?;
+            let (tok, margin) = select_with_margin(
+                &next,
+                row,
+                runner.model.config.vocab_size,
+                self.probe_rows[row].active(),
+            )?;
             self.selected.push(tok);
             self.margins.push(margin);
         }
@@ -1062,6 +1114,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             && speculate.is_some()
         {
             profile.committed += step_rows;
+            let timing = Timing {
+                feed: feed_ms,
+                draft: draft_ms,
+                target: ms,
+                pages: step_rows,
+                workers,
+            };
+            for _ in pages {
+                profile.metrics.record(Source::Plain, 1, 0, 1, &timing);
+            }
         }
         if let (Some(ctrl), Some(started)) = (self.spec_controller.as_mut(), spec_step_started) {
             let step_ms = started.elapsed().as_secs_f64() * 1000.0;

@@ -14,7 +14,7 @@ use crate::{
 
 /// Margin threshold (`L_top1 - L_top2`) below which a generated digit token is
 /// counted as low-margin for selective `Mode::W4` table escalation.
-const LOW_DIGIT_MARGIN: f32 = 1.25;
+pub(crate) const LOW_DIGIT_MARGIN: f32 = 1.25;
 
 /// Whether `token` is one of the pinned tokenizer's isolated ASCII digit
 /// tokens `'0'..='9'` (`DIGIT_ZERO..DIGIT_ZERO + 10`).
@@ -98,6 +98,18 @@ impl Generation {
     /// Whether the next generated step requires a top-2 logit margin probe.
     pub(super) fn probes_margin(&self) -> bool {
         self.probes_margin64() || (self.probe_digits && self.low_margin_digits < self.digit_probe_cap)
+    }
+    /// Keep the first 64 positions exact even when a verification step
+    /// straddles the routing boundary. Later the counter only needs a predicate.
+    pub(super) fn margin_probe(&self) -> crate::head_screen::Probe {
+        use crate::head_screen::Probe;
+        if !self.probes_margin() {
+            Probe::Off
+        } else if self.len() >= 64 && crate::optimizations::options().digits {
+            Probe::Digits
+        } else {
+            Probe::Exact
+        }
     }
     /// Mean `L_top1 - L_top2` logit margin across up to the first 64 probed tokens.
     pub(super) fn mean_margin64(&self) -> Option<f32> {
@@ -228,7 +240,7 @@ impl Runner {
                 break;
             }
             d.team.select();
-            let probe = d.generation.probes_margin();
+            let probe = d.generation.margin_probe();
             let step_started = Instant::now();
             self.model.embed(&[token], None, d.simd, d.hidden)?;
             let phase = if d.trace.enabled() {
@@ -258,7 +270,7 @@ impl Runner {
                 }
                 (forced, None)
             } else {
-                select_with_margin(&next, 0, c.vocab_size, probe)?
+                select_with_margin(&next, 0, c.vocab_size, probe.active())?
             };
             d.trace.decode_step(1, step_ms, d.session.cache_bytes());
         }
@@ -303,6 +315,28 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::tokenizer::DIGIT_ZERO;
+
+    #[test]
+    fn digit_probes_start_after_the_route_window_and_stop_at_cap() {
+        use crate::head_screen::Probe;
+        let mut g = Generation::new(128, false);
+        g.set_probe_digits_limit(Some(1));
+        for _ in 0..64 {
+            assert_eq!(g.margin_probe(), Probe::Exact);
+            assert!(!g.push_with_margin(DIGIT_ZERO, Some(2.), &[]));
+        }
+        assert_eq!(
+            g.margin_probe(),
+            if crate::optimizations::options().digits {
+                Probe::Digits
+            } else {
+                Probe::Exact
+            }
+        );
+        assert!(!g.push_with_margin(DIGIT_ZERO, Some(1.), &[]));
+        assert_eq!(g.margin_probe(), Probe::Off);
+        assert_eq!(g.mean_margin64(), Some(2.));
+    }
 
     #[test]
     fn verified_step_credits_only_tokens_through_the_first_stop() {

@@ -211,8 +211,15 @@ enum Phase {
         low_windows: u8,
         /// Highest-throughput enabled arm index observed for periodic `Off` recovery probes.
         best_enabled_idx: usize,
-        /// Steps elapsed on `Off` since the last recovery probe.
-        off_steps_since_probe: usize,
+        /// Steps since the last comparison with the other policy.
+        steps_since_probe: usize,
+    },
+    /// Briefly measure plain decoding even if acceptance was high at startup.
+    CheckingPlain {
+        /// Enabled arm to restore when it still wins.
+        enabled_idx: usize,
+        /// Most recent enabled throughput for this exact batch shape.
+        recent_tps: f64,
     },
     /// Running a single-window probe on `probe_arm_idx` while `Off` is locked.
     ProbingFromOff {
@@ -530,7 +537,7 @@ impl SpecController {
             locked_tps,
             low_windows: 0,
             best_enabled_idx,
-            off_steps_since_probe: 0,
+            steps_since_probe: 0,
         };
     }
 
@@ -626,12 +633,18 @@ impl SpecController {
         }
     }
 
+    /// A page may retire a trained head only after an actual plain window won.
+    pub(crate) fn plain_won(&self) -> bool {
+        matches!(self.phase, Phase::Exploiting { arm_idx, .. } if !self.arms[arm_idx].enabled)
+    }
+
     /// The arm that should govern the next speculative decode step.
     pub(crate) fn current_arm(&self) -> SpecArm {
         let idx = match self.phase {
             Phase::Probing { arm_idx, .. } | Phase::Exploring { arm_idx } | Phase::Exploiting { arm_idx, .. } => {
                 arm_idx
             }
+            Phase::CheckingPlain { .. } => self.arm_count - 1,
             Phase::ProbingFromOff { probe_arm_idx, .. } => probe_arm_idx,
         };
         self.arms[idx]
@@ -683,7 +696,7 @@ impl SpecController {
                         locked_tps: if updated.is_finite() { updated } else { stored_tps },
                         low_windows: 0,
                         best_enabled_idx,
-                        off_steps_since_probe: 0,
+                        steps_since_probe: 0,
                     };
                 } else {
                     // Retain the just-measured window for `arm_idx` instead of
@@ -730,12 +743,10 @@ impl SpecController {
                 locked_tps,
                 low_windows,
                 best_enabled_idx,
-                mut off_steps_since_probe,
+                mut steps_since_probe,
             } => {
                 let is_off = !self.arms[arm_idx].enabled;
-                if is_off {
-                    off_steps_since_probe += 1;
-                }
+                steps_since_probe = steps_since_probe.saturating_add(1);
                 let mut next_low = low_windows;
                 if self.window_steps >= WINDOW_STEPS {
                     let Some((tps, _)) = self.take_window_metrics() else {
@@ -751,8 +762,19 @@ impl SpecController {
                     } else {
                         next_low = 0;
                     }
+                    if !is_off
+                        && steps_since_probe >= 12 * WINDOW_STEPS
+                        && tps > 0.
+                        && crate::optimizations::options().plain_probe
+                    {
+                        self.phase = Phase::CheckingPlain {
+                            enabled_idx: arm_idx,
+                            recent_tps: tps,
+                        };
+                        return;
+                    }
                 }
-                if is_off && off_steps_since_probe >= OFF_PROBE_EVERY && self.arms[best_enabled_idx].enabled {
+                if is_off && steps_since_probe >= OFF_PROBE_EVERY && self.arms[best_enabled_idx].enabled {
                     self.reset_window();
                     self.phase = Phase::ProbingFromOff {
                         off_idx: arm_idx,
@@ -765,9 +787,42 @@ impl SpecController {
                         locked_tps,
                         low_windows: next_low,
                         best_enabled_idx,
-                        off_steps_since_probe,
+                        steps_since_probe,
                     };
                 }
+            }
+            Phase::CheckingPlain {
+                enabled_idx,
+                recent_tps,
+            } => {
+                if self.window_steps < OFF_WINDOW_STEPS {
+                    return;
+                }
+                let Some((plain_tps, _)) = self.take_window_metrics() else {
+                    return;
+                };
+                // A small hysteresis avoids switching for timer noise.
+                let (arm_idx, locked_tps) = if plain_tps > recent_tps * 1.05 {
+                    (self.arm_count - 1, plain_tps)
+                } else {
+                    (enabled_idx, recent_tps)
+                };
+                bank.put(
+                    self.key,
+                    BankEntry {
+                        arm_idx,
+                        arm: self.arms[arm_idx],
+                        tps: locked_tps,
+                        best_enabled_idx: enabled_idx,
+                    },
+                );
+                self.phase = Phase::Exploiting {
+                    arm_idx,
+                    locked_tps,
+                    low_windows: 0,
+                    best_enabled_idx: enabled_idx,
+                    steps_since_probe: 0,
+                };
             }
             Phase::ProbingFromOff {
                 off_idx,
@@ -799,7 +854,7 @@ impl SpecController {
                         locked_tps: locked_off_tps,
                         low_windows: 0,
                         best_enabled_idx: probe_arm_idx,
-                        off_steps_since_probe: 0,
+                        steps_since_probe: 0,
                     };
                 }
             }
@@ -825,6 +880,21 @@ mod tests {
 
     fn head_key(input_tokens: usize) -> ProfileKey {
         ProfileKey::new(input_tokens, 1, false, true, Drafter::Head)
+    }
+
+    #[test]
+    fn expensive_high_acceptance_is_rechecked_against_plain() {
+        if !crate::optimizations::options().plain_probe {
+            return;
+        }
+        let bank = ProfileBank::default();
+        let mut ctrl = SpecController::single_page(head_key(1200), Drafter::Head, 0.35, false, 2, &bank);
+        feed_window(&mut ctrl, 13 * WINDOW_STEPS, 3, 12., &bank);
+        assert!(!ctrl.current_arm().enabled);
+        assert!(!ctrl.plain_won());
+        feed_window(&mut ctrl, OFF_WINDOW_STEPS, 1, 2., &bank);
+        assert!(ctrl.plain_won());
+        assert!(!bank.get(&head_key(1200)).unwrap().arm.enabled);
     }
 
     #[test]

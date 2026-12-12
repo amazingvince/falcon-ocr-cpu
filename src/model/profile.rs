@@ -66,6 +66,48 @@ thread_local! {
     static DECODE_PHASES: std::cell::RefCell<RowPhases> =
         const { std::cell::RefCell::new([([0.0; PHASES], 0); crate::head_screen::MAX_ROWS + 1]) };
 }
+/// Decode screen work by requested probe mode, accumulated on the calling thread.
+#[derive(Default, Clone, Copy)]
+struct ScreenStats {
+    /// Selection attempts.
+    calls: usize,
+    /// Rows passed to the INT8 refinement screen.
+    refined: usize,
+    /// Rows surviving the refinement screen.
+    survivors: usize,
+    /// Authoritative dots.
+    verified: usize,
+    /// Selections that could not certify the result.
+    fallback: usize,
+}
+thread_local! {
+    static SCREENS: std::cell::RefCell<[ScreenStats;3]> = Default::default();
+}
+
+/// Record a single or batched head with mixed probe modes.
+pub(super) fn screens(
+    probes: crate::head_screen::Probes,
+    results: &[crate::head_screen::Screened],
+    scratch: &[crate::head_screen::HeadScratch],
+) {
+    use crate::head_screen::Screened;
+    SCREENS.with_borrow_mut(|stats| {
+        for (r, (result, s)) in results.iter().zip(scratch).enumerate() {
+            let b = &mut stats[probes.get(r) as usize];
+            b.calls += 1;
+            b.refined += s.refined;
+            b.survivors += s.survivors;
+            b.verified += match result {
+                Screened::Token { verified, .. } => verified,
+                Screened::Fallback { verified } => {
+                    b.fallback += 1;
+                    verified
+                }
+            };
+        }
+    });
+}
+
 /// Charges the output head (final norm, screen or full logits) of a decode
 /// step with `rows` rows to its `final_norm+head` phase when dropped.
 pub(super) struct HeadClock {
@@ -148,6 +190,21 @@ pub(crate) fn report_decode_phases(enabled: bool) {
     if !enabled {
         return;
     }
+    SCREENS.with_borrow_mut(|stats| {
+        for (mode, s) in ["off", "exact", "digits"].into_iter().zip(std::mem::take(stats)) {
+            if s.calls > 0 {
+                crate::note!(
+                    "screen probe={} calls={} refined={} survivors={} verified={} fallback={}",
+                    mode,
+                    s.calls,
+                    s.refined,
+                    s.survivors,
+                    s.verified,
+                    s.fallback
+                );
+            }
+        }
+    });
     DECODE_PHASES.with(|cell| {
         let mut state = cell.borrow_mut();
         for (rows, (totals, steps)) in state.iter().enumerate() {

@@ -23,8 +23,10 @@ mod speculate;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod verification;
 
 use generate::{DecodeLoop, Generation, Page};
+pub(crate) use generate::{LOW_DIGIT_MARGIN, is_digit_token};
 pub use pipeline::{AdaptivePipeline, Pipeline};
 pub(crate) use routed::count_non_ws_chars;
 use routed::{

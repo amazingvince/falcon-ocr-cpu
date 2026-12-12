@@ -12,6 +12,7 @@ use anyhow::Result;
 
 use crate::draft_head::DraftRows::Single;
 
+use super::verification::{Metrics, Source, Timing};
 use super::{Runner, generate::DecodeLoop, select_with_margin};
 
 impl Runner {
@@ -37,6 +38,7 @@ impl Runner {
         let mut positions = Vec::with_capacity(row_cap);
         // (single steps, their ms, verify steps, their ms, drafted, accepted)
         let mut stats = (0_usize, 0.0_f64, 0_usize, 0.0_f64, 0_usize, 0_usize);
+        let mut metrics = self.config.tuning.phases.then(|| Box::new(Metrics::default()));
         let mut policy = crate::draft::DraftPolicy::new();
         let drafter = self.config.drafter;
         // The trained head, when the session captured the features it reads.
@@ -70,9 +72,20 @@ impl Runner {
         let mut last_feature_row = 0_usize;
         let mut done = d.generation.push_with_margin(d.next_token, d.next_margin, d.stops);
         while !done {
+            if crate::optimizations::options().retire
+                && drafter == crate::config::Drafter::Head
+                && transcript.is_none()
+                && d.generation.len() >= 32
+                && controller.as_ref().is_some_and(|ctrl| ctrl.plain_won())
+            {
+                controller = None;
+                head_state = None;
+                d.session.retire_features();
+            }
             let token = d.generation.last();
             d.team.select();
-            let probe = d.generation.probes_margin();
+            let margin_probe = d.generation.margin_probe();
+            let probe = margin_probe.active();
             let ctrl_started = Instant::now();
             if let (Some(h), Some(state)) = (head, head_state.as_mut()) {
                 fed.push(token);
@@ -146,7 +159,7 @@ impl Runner {
                     d.trace,
                     "",
                     d.screen,
-                    probe,
+                    margin_probe,
                 )?;
                 let target_ms = target_started.elapsed().as_secs_f64() * 1000.0;
                 let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
@@ -154,6 +167,21 @@ impl Runner {
                 d.team.record(target_ms, 1);
                 stats.0 += 1;
                 stats.1 += step_ms;
+                if let Some(m) = &mut metrics {
+                    m.record(
+                        Source::Plain,
+                        1,
+                        0,
+                        1,
+                        &Timing {
+                            feed: ctrl_ms - step_ms,
+                            draft: step_ms - target_ms,
+                            target: target_ms,
+                            pages: 1,
+                            workers: crate::team::threads(),
+                        },
+                    );
+                }
                 if let Some(ctrl) = controller.as_mut() {
                     ctrl.observe(1, ctrl_ms, &self.spec_profiles);
                 } else {
@@ -173,7 +201,7 @@ impl Runner {
                 positions.clear();
                 positions.extend((0..rows).map(|r| base_pos + tree.depth[r] as usize));
                 self.model.embed(&tree.tokens[..rows], None, d.simd, d.hidden)?;
-                let probe_mask = if probe { (1_u16 << rows) - 1 } else { 0 };
+                let probe_mask = crate::head_screen::Probes::uniform(rows, margin_probe);
                 let next = self.model.verify_next(
                     d.hidden,
                     &positions,
@@ -204,7 +232,7 @@ impl Runner {
                     accepted += 1;
                     cur = child;
                 }
-                if head.is_some() {
+                if head_state.is_some() {
                     fed.extend_from_slice(&accepted_tokens[..accepted]);
                     fed_rows.extend_from_slice(&keep[..accepted]);
                     last_feature_row = cur;
@@ -226,6 +254,21 @@ impl Runner {
                     d.stops,
                 );
                 done = stopped;
+                if let Some(m) = &mut metrics {
+                    m.record(
+                        Source::Head,
+                        rows,
+                        accepted,
+                        committed,
+                        &Timing {
+                            feed: ctrl_ms - step_ms,
+                            draft: step_ms - target_ms,
+                            target: target_ms,
+                            pages: 1,
+                            workers: crate::team::threads(),
+                        },
+                    );
+                }
                 if let Some(ctrl) = controller.as_mut() {
                     ctrl.observe(committed, ctrl_ms, &self.spec_profiles);
                 } else {
@@ -242,7 +285,7 @@ impl Runner {
             positions.extend((0..rows).map(|r| d.session.next_position + r));
             let kept = d.session.len;
             self.model.embed(&inputs, None, d.simd, d.hidden)?;
-            let probe_mask = if probe { (1_u16 << rows) - 1 } else { 0 };
+            let probe_mask = crate::head_screen::Probes::uniform(rows, margin_probe);
             let next = self
                 .model
                 .verify_next(d.hidden, &positions, None, d.session, d.screen, probe_mask, d.trace)?;
@@ -259,7 +302,7 @@ impl Runner {
                 .count();
             // Accepted drafts are verified positions for the head (row r's
             // output is draft[r]); they are fed with the next token.
-            if head.is_some() {
+            if head_state.is_some() {
                 fed.extend_from_slice(&draft[..accepted]);
                 fed_rows.extend(0..accepted);
                 last_feature_row = accepted;
@@ -280,7 +323,30 @@ impl Runner {
                 d.stops,
             );
             done = stopped;
-            if !from_transcript {
+            if let Some(m) = &mut metrics {
+                m.record(
+                    if from_transcript {
+                        Source::Transcript
+                    } else {
+                        Source::Ngram
+                    },
+                    rows,
+                    accepted,
+                    committed,
+                    &Timing {
+                        feed: ctrl_ms - step_ms,
+                        draft: step_ms - target_ms,
+                        target: target_ms,
+                        pages: 1,
+                        workers: crate::team::threads(),
+                    },
+                );
+            }
+            if from_transcript {
+                if let Some(td) = transcript.as_mut() {
+                    td.observe(draft.len(), accepted, committed, ctrl_ms);
+                }
+            } else {
                 if let Some(ctrl) = controller.as_mut() {
                     ctrl.observe(committed, ctrl_ms, &self.spec_profiles);
                 } else {
