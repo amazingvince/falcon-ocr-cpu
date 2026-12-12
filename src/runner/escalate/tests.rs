@@ -740,3 +740,49 @@ fn strict_digits_escalates_low_margin_formula_and_table_drift() {
     fast_recovered.text = "x".repeat(5200);
     assert!(!needs_rung2_for_attempt(&truncated_newspaper, &fast_recovered));
 }
+
+#[test]
+fn escalation_ladder_forwards_strongest_prior_transcript_to_each_rung() {
+    let options = GenerationOptions::default();
+    let page = Path::new("page.png");
+
+    let mut primary = w4_loop_result(100.0);
+    primary.token_ids = vec![1, 2, 3, 4, 4, 4];
+    let mut seen = Vec::new();
+    let mut ladder = EscalationLadder::with_fast(|| Ok("fast"), || Ok("near"));
+    let _ = ladder.escalate_with_prior(page, &options, primary.clone(), |runner, _, _, prior| {
+        seen.push((*runner, prior.token_ids.to_vec(), prior.trim_repetition));
+        if *runner == "fast" {
+            let mut fast = result(Some(Mode::Fast), FinishReason::Eos, 120.0);
+            fast.text = "<table><tr><td>unclosed".to_owned();
+            fast.token_ids = vec![1, 2, 3, 5, 6];
+            Ok(fast)
+        } else {
+            Ok(result(Some(Mode::NearExact), FinishReason::Eos, 150.0))
+        }
+    });
+    assert_eq!(
+        seen,
+        vec![
+            ("fast", vec![1, 2, 3, 4, 4, 4], true),
+            ("near", vec![1, 2, 3, 5, 6], false),
+        ]
+    );
+
+    seen.clear();
+    let mut ladder_r1_err = EscalationLadder::with_fast(|| Ok("fast"), || Ok("near"));
+    let _ = ladder_r1_err.escalate_with_prior(page, &options, primary, |runner, _, _, prior| {
+        seen.push((*runner, prior.token_ids.to_vec(), prior.trim_repetition));
+        if *runner == "fast" {
+            bail!("fast boom")
+        }
+        Ok(result(Some(Mode::NearExact), FinishReason::Eos, 150.0))
+    });
+    assert_eq!(
+        seen,
+        vec![
+            ("fast", vec![1, 2, 3, 4, 4, 4], true),
+            ("near", vec![1, 2, 3, 4, 4, 4], true),
+        ]
+    );
+}

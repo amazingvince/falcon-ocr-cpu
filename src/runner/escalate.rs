@@ -28,7 +28,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::{FinishReason, OcrResult, Runner};
+use super::{FinishReason, OcrResult, PriorTranscript, Runner};
 use crate::{
     auto::{Mode, ModelRequest, WeightsPlan, model_files_dir, resolve_weights},
     config::GenerationOptions,
@@ -411,7 +411,8 @@ impl<'a, R> Rung<'a, R> {
         &mut self,
         path: &Path,
         options: &GenerationOptions,
-        recognize: &mut dyn FnMut(&R, &Path, &GenerationOptions) -> Result<OcrResult>,
+        prior: PriorTranscript<'_>,
+        recognize: &mut dyn FnMut(&R, &Path, &GenerationOptions, PriorTranscript<'_>) -> Result<OcrResult>,
     ) -> Result<OcrResult> {
         if let Some(reason) = &self.failed {
             bail!("the {} model did not load: {reason}", self.label);
@@ -424,7 +425,7 @@ impl<'a, R> Rung<'a, R> {
             })?,
         };
         let rerun =
-            recognize(&runner, path, options).with_context(|| format!("reread the page in {} mode", self.label));
+            recognize(&runner, path, options, prior).with_context(|| format!("reread the page in {} mode", self.label));
         self.runner = Some(runner);
         rerun
     }
@@ -460,12 +461,27 @@ impl<'a, R> EscalationLadder<'a, R> {
     }
 
     /// Run escalation on `primary` using `recognize` for each invoked rung.
+    #[cfg(test)]
     fn escalate_with(
         &mut self,
         path: &Path,
         options: &GenerationOptions,
         primary: OcrResult,
         mut recognize: impl FnMut(&R, &Path, &GenerationOptions) -> Result<OcrResult>,
+    ) -> OcrResult {
+        self.escalate_with_prior(path, options, primary, |runner, page, opts, _| {
+            recognize(runner, page, opts)
+        })
+    }
+
+    /// Run escalation on `primary`, supplying the strongest prior attempt's
+    /// transcript to each invoked rung for speculative verification.
+    fn escalate_with_prior(
+        &mut self,
+        path: &Path,
+        options: &GenerationOptions,
+        primary: OcrResult,
+        mut recognize: impl FnMut(&R, &Path, &GenerationOptions, PriorTranscript<'_>) -> Result<OcrResult>,
     ) -> OcrResult {
         if !needs_escalation_with_tuning(&primary, self.strict_digits) {
             return primary;
@@ -474,16 +490,22 @@ impl<'a, R> EscalationLadder<'a, R> {
         let mut fast_fallback = None;
         if primary.mode == Some(Mode::W4)
             && let Some(fast) = &mut self.fast
-            && let Ok(fast_rerun) = fast.run(path, &rerun_opts, &mut recognize)
+            && let Ok(fast_rerun) = fast.run(
+                path,
+                &rerun_opts,
+                PriorTranscript::from_result(&primary),
+                &mut recognize,
+            )
         {
             if !needs_rung2_for_attempt(&primary, &fast_rerun) {
                 return escalated(primary, fast_rerun);
             }
             fast_fallback = Some(fast_rerun);
         }
+        let near_prior = PriorTranscript::from_result(fast_fallback.as_ref().unwrap_or(&primary));
         let near_outcome = self
             .near_exact
-            .run(path, &rerun_opts, &mut recognize)
+            .run(path, &rerun_opts, near_prior, &mut recognize)
             .map_err(|error| format!("{error:#}"));
         resolve_rung2(primary, fast_fallback, near_outcome)
     }
@@ -540,13 +562,14 @@ impl<'a> Escalation<'a> {
     /// the reason in `escalation_error`.
     pub fn escalate(&mut self, path: &Path, options: &GenerationOptions, fast: OcrResult) -> OcrResult {
         let primary_route = fast.route.clone();
-        self.ladder.escalate_with(path, options, fast, |runner, page, opts| {
-            let res = runner.recognize_file(page, opts)?;
-            match &primary_route {
-                Some(route) if route.multicol_tile => Ok(runner.rescue_completed_reread(page, opts, route, res)),
-                _ => Ok(res),
-            }
-        })
+        self.ladder
+            .escalate_with_prior(path, options, fast, |runner, page, opts, prior| {
+                let res = runner.recognize_file_with_prior(page, opts, Some(prior))?;
+                match &primary_route {
+                    Some(route) if route.multicol_tile => Ok(runner.rescue_completed_reread(page, opts, route, res)),
+                    _ => Ok(res),
+                }
+            })
     }
 }
 

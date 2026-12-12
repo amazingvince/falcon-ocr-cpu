@@ -15,7 +15,7 @@ use falcon_ocr::{
     },
     preprocess::BlankPatchPrune,
     quant::Kv,
-    runner::{ControlFlow, SharedDraftHead, escalate},
+    runner::{ControlFlow, PriorTranscript, SharedDraftHead, escalate},
 };
 
 use crate::cmd_run::{PageSlot, print_tuning};
@@ -104,12 +104,13 @@ fn recognize_rereads(
     runner: &Runner,
     paths: &[&PathBuf],
     options: &GenerationOptions,
+    priors: &[PriorTranscript<'_>],
     pipeline: Option<&Pipeline>,
     on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
 ) -> Result<()> {
     match pipeline {
-        Some(pipeline) => runner.recognize_files_pipelined(paths, options, pipeline, on_page),
-        None => runner.recognize_files_streaming(paths, options, on_page),
+        Some(pipeline) => runner.recognize_files_pipelined_with_priors(paths, options, pipeline, priors, on_page),
+        None => runner.recognize_files_streaming_with_priors(paths, options, priors, on_page),
     }
 }
 
@@ -256,14 +257,25 @@ impl DeferredEscalation {
                     }
                     for (_, (group_opts, items)) in groups {
                         let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _)| todo[idx].1).collect();
+                        let group_priors: Vec<PriorTranscript<'_>> = items
+                            .iter()
+                            .map(|(_, primary)| PriorTranscript::from_result(primary))
+                            .collect();
                         let mut r1_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
-                        let run_res = recognize_rereads(&fast_runner, &group_paths, &group_opts, pipeline, |i, res| {
-                            if let Ok(r) = &res {
-                                print_tuning(r);
-                            }
-                            r1_results[i] = Some(res);
-                            ControlFlow::Continue(())
-                        });
+                        let run_res = recognize_rereads(
+                            &fast_runner,
+                            &group_paths,
+                            &group_opts,
+                            &group_priors,
+                            pipeline,
+                            |i, res| {
+                                if let Ok(r) = &res {
+                                    print_tuning(r);
+                                }
+                                r1_results[i] = Some(res);
+                                ControlFlow::Continue(())
+                            },
+                        );
                         if let Err(error) = run_res {
                             note!(
                                 "warning: escalation: the fast reread stopped ({error:#}); its unread pages go to near-exact"
@@ -330,14 +342,27 @@ impl DeferredEscalation {
                 }
                 for (_, (group_opts, items)) in groups {
                     let group_paths: Vec<&PathBuf> = items.iter().map(|&(idx, _, _)| todo[idx].1).collect();
+                    let group_priors: Vec<PriorTranscript<'_>> = items
+                        .iter()
+                        .map(|(_, primary, fast_fallback)| {
+                            PriorTranscript::from_result(fast_fallback.as_ref().unwrap_or(primary))
+                        })
+                        .collect();
                     let mut r2_results: Vec<Option<Result<OcrResult>>> = (0..items.len()).map(|_| None).collect();
-                    let run_res = recognize_rereads(&near_runner, &group_paths, &group_opts, pipeline, |i, res| {
-                        if let Ok(r) = &res {
-                            print_tuning(r);
-                        }
-                        r2_results[i] = Some(res);
-                        ControlFlow::Continue(())
-                    });
+                    let run_res = recognize_rereads(
+                        &near_runner,
+                        &group_paths,
+                        &group_opts,
+                        &group_priors,
+                        pipeline,
+                        |i, res| {
+                            if let Ok(r) = &res {
+                                print_tuning(r);
+                            }
+                            r2_results[i] = Some(res);
+                            ControlFlow::Continue(())
+                        },
+                    );
                     let group_err = run_res.err().map(|e| format!("{e:#}"));
                     for (res_opt, (slot_idx, primary, fast_fallback)) in r2_results.into_iter().zip(items) {
                         let near_outcome = match res_opt {

@@ -576,6 +576,46 @@ pub(super) fn select_dot_u4g32(simd: crate::kernels::Simd) -> DotU4G32 {
     }
 }
 
+/// A gate and up channel over one contiguous block of input rows.
+pub(super) type GateUp = fn(&[f32], usize, &[u8], &[u32], &mut [f32], &mut [f32]);
+
+/// Select only when register pressure permits two full sets of accumulators.
+pub(super) fn select_gate_up(simd: crate::kernels::Simd, rows: usize) -> Option<GateUp> {
+    #[cfg(target_arch = "x86_64")]
+    if rows <= 6 && QuantIsa::for_simd(simd) == QuantIsa::Avx512 && crate::optimizations::options().gate_up {
+        return Some(|x, stride, p, sz, gate, up| {
+            assert!(stride > 0 && stride.is_multiple_of(32) && p.len() == stride && sz.len() == stride / 16);
+            assert!(x.len().is_multiple_of(stride));
+            // SAFETY: ISA checked at dispatch, the input and packed shapes are checked above.
+            unsafe { gate_up_avx512(x, stride, p, sz, gate, up) }
+        });
+    }
+    let _ = (simd, rows);
+    None
+}
+
+/// Run both quantized dot products without intermediate weight copies.
+///
+/// # Safety
+/// The caller checks AVX-512F, AVX2 and FMA and supplies complete 32-wide groups.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn gate_up_avx512(x: &[f32], stride: usize, p: &[u8], sz: &[u32], gate: &mut [f32], up: &mut [f32]) {
+    use crate::simd::dot_gate_up;
+    // SAFETY: each specialization matches the input shape and target features above.
+    unsafe {
+        match x.len() / stride {
+            1 => dot_gate_up::<1>(x, stride, p, sz, gate, up),
+            2 => dot_gate_up::<2>(x, stride, p, sz, gate, up),
+            3 => dot_gate_up::<3>(x, stride, p, sz, gate, up),
+            4 => dot_gate_up::<4>(x, stride, p, sz, gate, up),
+            5 => dot_gate_up::<5>(x, stride, p, sz, gate, up),
+            6 => dot_gate_up::<6>(x, stride, p, sz, gate, up),
+            _ => unreachable!("paired dot row count"),
+        }
+    }
+}
+
 /// Selects the multi-row dot kernel for 4-bit asymmetric group-32 weights.
 pub(super) fn select_dot_rows_u4g32(simd: crate::kernels::Simd) -> Option<DotRowsU4G32> {
     match QuantIsa::for_simd(simd) {

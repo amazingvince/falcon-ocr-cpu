@@ -105,13 +105,10 @@ loading and `--probe` measures memory bandwidth and the decode floor.
 For model and thread selection, see
 [automatic configuration](docs/ARCHITECTURE.md#automatic-configuration).
 
-Example load and probe output for near-exact on a Ryzen 9 7950X (16 cores,
-32 threads), Windows 11:
-
-```text
-load: 7 ms, screened head 53 MB
-probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
-```
+For the published models, the screened head reads about 30 MB per scan
+and retains a 53 MB secondary screen for candidate refinement.
+`doctor --load` includes screen preparation. The recognition command also
+times runner initialization and draft-head loading.
 
 ## Command line
 
@@ -123,10 +120,10 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N` | Prefill pool (default: all logical CPUs) |
 | `--decode-threads auto\|pool\|N` | Decode team (default auto) |
-| `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
+| `--speculate N` | Maximum drafts per page and step, including rereads (0 disables drafting, default 4, maximum 7). `--speculate-min-match M` defaults to 2. `--document-drafts=false` stops cross-page drafts. |
 | `--draft-head F` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)) |
 | `--drafter ngram\|head\|both` | Draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` requires `--draft-head F` |
-| `--draft-confidence P` | Minimum draft-head confidence (default 0.35) |
+| `--draft-confidence P` | Fix the draft-head threshold. Without this flag, recognition tunes it online starting at 0.35 (0.45 for W4). |
 | `--stop-repetition=false` | Let loops run to the cap |
 | `--head screened\|full` | Both select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |

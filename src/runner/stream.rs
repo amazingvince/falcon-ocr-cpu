@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ops::ControlFlow, path::Path};
 
 use anyhow::Result;
 
-use super::{OcrResult, Runner};
+use super::{OcrResult, PriorTranscript, Runner};
 use crate::{
     config::GenerationOptions,
     trace::{NoTrace, Trace},
@@ -140,6 +140,47 @@ impl Runner {
         }
         options.validate()?;
         self.stream_rows(paths, options, &mut NoTrace, &mut Emitter::new(&mut on_page));
+        Ok(())
+    }
+
+    /// [`Runner::recognize_files_streaming`] seeded with one prior-rung
+    /// transcript per input path for lossless speculative verification during
+    /// escalation rereads.
+    #[doc(hidden)]
+    pub fn recognize_files_streaming_with_priors<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        priors: &[PriorTranscript<'_>],
+        mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            priors.len() == paths.len(),
+            "prior transcript count ({}) must match path count ({})",
+            priors.len(),
+            paths.len()
+        );
+        options.validate()?;
+        if self.config.batch_size == 1 {
+            if let Some(mut history) = self.document_history() {
+                history.clear();
+            }
+            let mut emit = Emitter::new(&mut on_page);
+            for (index, (path, &prior)) in paths.iter().zip(priors).enumerate() {
+                if emit
+                    .finish(index, self.recognize_file_with_prior(path, options, Some(prior)))
+                    .is_break()
+                {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        let drafters = priors
+            .iter()
+            .map(|&prior| self.build_transcript_drafter(Some(prior)))
+            .collect();
+        self.stream_rows_with_priors(paths, options, drafters, &mut NoTrace, &mut Emitter::new(&mut on_page));
         Ok(())
     }
 

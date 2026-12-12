@@ -195,13 +195,23 @@ pub enum DecodePlan {
 pub struct ByteBudget {
     /// Body weights (codes, scales and any exception columns) read per token.
     pub weights_per_token: usize,
-    /// Vocabulary head read per token (the INT8 screen, or the FP32 head).
+    /// Primary screen or full head bytes per scan. Candidate reads vary with the logits.
     pub head_per_token: usize,
     /// KV cache bytes per cached position, summed over layers.
     pub kv_per_position: usize,
     /// Total `tok_embeddings` payload bytes (`qweight` + `scales`, BF16, or FP32).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedding_bytes: Option<usize>,
+}
+
+impl ByteBudget {
+    /// Fixed traffic for one vocabulary scan, shared by the plan and runtime mode changes.
+    pub(crate) fn head_bytes(c: &ModelConfig, head: HeadMode, output_bf16: bool) -> usize {
+        match head {
+            HeadMode::Screened => crate::head_screen::scan_bytes(c.vocab_size, c.dim),
+            HeadMode::Full => c.vocab_size * c.dim * if output_bf16 { 2 } else { 4 },
+        }
+    }
 }
 
 /// The plan a runner executes for a host, config and model.
@@ -255,6 +265,12 @@ pub struct Resolved {
     /// Active draft head file path when a head-based drafter is enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_head: Option<PathBuf>,
+    /// Fixed draft-head confidence, or the initial value for online tuning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_confidence: Option<f32>,
+    /// Whether the controller may vary the confidence threshold.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_draft_confidence: bool,
     /// Cross-page n-gram document drafting toggle.
     pub document_drafts: bool,
     /// Degenerate repetition-loop stop toggle.
@@ -325,6 +341,11 @@ impl Resolved {
             speculation: config.speculation,
             drafter: config.drafter,
             draft_head: config.draft_head.clone().filter(|_| config.drafter != Drafter::Ngram),
+            draft_confidence: (config.speculation.is_some() && config.drafter != Drafter::Ngram)
+                .then_some(config.draft_confidence),
+            auto_draft_confidence: config.speculation.is_some()
+                && config.drafter != Drafter::Ngram
+                && config.auto_draft_confidence,
             document_drafts: config.document_drafts,
             repetition_stop: config.repetition_stop,
             repetition_counting: config.repetition_stop,
@@ -393,11 +414,7 @@ pub(super) fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, out
     } else {
         body_params * 4
     };
-    let head_params = c.vocab_size * c.dim;
-    let head_per_token = match head {
-        HeadMode::Screened => head_params + head_params / 64 * 4,
-        HeadMode::Full => head_params * if output_bf16 { 2 } else { 4 },
-    };
+    let head_per_token = ByteBudget::head_bytes(c, head, output_bf16);
     // Split records hold 160 elements per KV group and position (the shared
     // temporal key half, both heads' spatial halves and the value); the coded
     // formats add one 16-bit scale per 32 elements. Rotation adds no bytes.
@@ -412,7 +429,7 @@ pub(super) fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, out
         weights_per_token,
         head_per_token,
         kv_per_position: c.n_layers * c.n_kv_heads * record,
-        embedding_bytes: Some(head_params * 4),
+        embedding_bytes: Some(c.vocab_size * c.dim * 4),
     }
 }
 
@@ -441,6 +458,11 @@ impl std::fmt::Display for Resolved {
                 }
             ),
             None => "off".to_owned(),
+        };
+        let speculation = match self.draft_confidence {
+            Some(c) if self.auto_draft_confidence => format!("{speculation}, confidence auto (start {c})"),
+            Some(c) => format!("{speculation}, confidence fixed {c}"),
+            None => speculation,
         };
         let weights = match &self.weights {
             WeightsSource::Packed { path } => format!("packed {}", path.display()),

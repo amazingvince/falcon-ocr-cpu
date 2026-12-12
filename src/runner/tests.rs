@@ -12,6 +12,93 @@ fn argmax_handles_ties_and_rejects_nan() {
 
 #[test]
 #[ignore = "requires packed W4 weights and smoke input PNG"]
+fn transcript_rereads_honor_the_per_page_draft_cap() {
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct Steps {
+        widest: usize,
+        seal_ms: f64,
+    }
+    impl Trace for Steps {
+        fn enabled(&self) -> bool {
+            false
+        }
+        fn tensor(&mut self, _: &str, _: &[usize], _: &[f32]) -> Result<()> {
+            unreachable!()
+        }
+        fn prefix_sealed(&mut self, _: usize, _: usize, ms: f64) {
+            self.seal_ms += ms;
+        }
+        fn decode_step(&mut self, rows: usize, _: f64, _: usize) {
+            self.widest = self.widest.max(rows);
+        }
+    }
+
+    let packed = Path::new("artifacts/packed");
+    let model = Arc::new(Model::load_mode(packed, crate::Mode::W4).unwrap());
+    let path = Path::new("artifacts/reference/smoke-fp32/canonical-rgb.png");
+    let opts = GenerationOptions {
+        max_dimension: 256,
+        max_new_tokens: 24,
+        ..Default::default()
+    };
+    let make_runner = |batch_size, max_draft| {
+        Runner::new(
+            model.clone(),
+            packed,
+            RunnerConfig {
+                threads: 4,
+                decode_threads: crate::DecodeThreads::Fixed(2),
+                batch_size,
+                speculation: (max_draft > 0).then_some(crate::Speculation {
+                    max_draft,
+                    min_match: 2,
+                }),
+                document_drafts: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let plain = make_runner(1, 0).recognize_file(path, &opts).unwrap();
+    let prior = PriorTranscript::from_result(&plain);
+    assert!(plain.token_ids.len() >= 9);
+    for cap in [0, 1, 4, 7] {
+        let mut single = Steps::default();
+        let result = make_runner(1, cap)
+            .recognize_file_inner(path, &opts, Some(prior), &mut single)
+            .unwrap();
+        assert_eq!(result.token_ids, plain.token_ids);
+        assert_eq!(result.finish_reason, plain.finish_reason);
+        assert_eq!(single.widest, 1 + cap);
+        assert!(single.seal_ms > 0.0);
+
+        let runner = make_runner(2, cap);
+        let priors = (0..2).map(|_| runner.build_transcript_drafter(Some(prior))).collect();
+        let mut batch = Steps::default();
+        let mut count = 0;
+        let mut check = |_, item: Result<OcrResult>| {
+            let result = item.unwrap();
+            assert_eq!(result.token_ids, plain.token_ids);
+            assert_eq!(result.finish_reason, plain.finish_reason);
+            count += 1;
+            ControlFlow::Continue(())
+        };
+        runner.stream_rows_with_priors(
+            &[path, path],
+            &opts,
+            priors,
+            &mut batch,
+            &mut stream::Emitter::new(&mut check),
+        );
+        assert_eq!(count, 2);
+        assert_eq!(batch.widest, (2 * (1 + cap)).min(crate::head_screen::MAX_ROWS));
+    }
+}
+
+#[test]
+#[ignore = "requires packed W4 weights and smoke input PNG"]
 fn results_report_the_decode_team_reclaimed_after_prefill() {
     let packed = std::path::Path::new("artifacts/packed");
     let model = Arc::new(Model::load_packed(packed.join("falcon-ocr-v1.5-int4-qat-g32.safetensors"), false).unwrap());

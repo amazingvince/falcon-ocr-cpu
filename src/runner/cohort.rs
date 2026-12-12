@@ -258,6 +258,17 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
+        self.run_page_with_prior(page, options, None, trace)
+    }
+
+    /// [`Self::run_page`] seeded with an optional prior-rung transcript drafter.
+    pub(super) fn run_page_with_prior(
+        &self,
+        page: PreparedPage,
+        options: &GenerationOptions,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+    ) -> Result<OcrResult> {
         let page_options = page.options(options);
         let early_routed = page.routed_stop(options);
         let BatchInput {
@@ -266,12 +277,13 @@ impl Runner {
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let (mut result, margin64) = self.run_attempt(
+        let (mut result, margin64) = self.run_attempt_with_prior(
             prepared,
             tokens,
             &page_options,
             preprocessing_ms,
             early_routed,
+            transcript,
             trace,
             &[],
         )?;
@@ -493,9 +505,9 @@ impl Runner {
             let mut any_probe = false;
             for &index in &active {
                 tokens.push(states[index].generation.last());
-                let probe = states[index].generation.probes_margin();
+                let probe = states[index].generation.margin_probe();
                 probe_rows.push(probe);
-                any_probe |= probe;
+                any_probe |= probe.active();
             }
             let probe_slice = if any_probe { probe_rows.as_slice() } else { &[] };
             let phase = if trace.enabled() {
@@ -524,7 +536,7 @@ impl Runner {
             team.record(step_ms, active.len());
             trace.decode_step(active.len(), step_ms, sessions.iter().map(Session::cache_bytes).sum());
             for (row, &index) in active.iter().enumerate() {
-                let need_margin = probe_rows[row];
+                let need_margin = probe_rows[row].active();
                 let (token, margin) = select_with_margin(&next, row, c.vocab_size, need_margin)?;
                 let state = &mut states[index];
                 state.finished = state.generation.push_with_margin(token, margin, &stops);

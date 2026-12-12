@@ -660,6 +660,65 @@ pub(crate) unsafe fn dot_u4g32_rows_avx512<const R: usize>(
     }
 }
 
+/// Two adjacent group-32 output channels sharing each activation load.
+/// Keep the same two accumulation chains and 8-lane reduction as the
+/// independent AVX-512 dots. R <= 6 bounds the live accumulators at 24.
+///
+/// # Safety
+/// Requires AVX2, FMA and AVX-512F. Both packed channels have `stride / 32`
+/// complete groups and `x` holds R contiguous input rows.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn dot_gate_up<const R: usize>(
+    x: &[f32],
+    stride: usize,
+    packed: &[u8],
+    sz: &[u32],
+    gate: &mut [f32],
+    up: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let groups = stride / 32;
+    debug_assert!(R <= 6 && x.len() == R * stride && stride.is_multiple_of(32));
+    debug_assert_eq!(packed.len(), stride);
+    debug_assert_eq!(sz.len(), 2 * groups);
+    // SAFETY: each group occupies 16 packed bytes and 32 input elements.
+    unsafe {
+        let mask = _mm_set1_epi8(15);
+        let mut acc = [[[_mm512_setzero_ps(); 2]; 2]; R];
+        for g in 0..groups {
+            let weights = [g, groups + g].map(|i| {
+                let raw = _mm_loadu_si128(packed.as_ptr().add(i * 16).cast());
+                let scale = _mm512_set1_ps(f32::from_bits(sz[i] << 16));
+                let bias = _mm512_set1_ps(f32::from_bits(sz[i] & 0xffff_0000));
+                [raw, _mm_srli_epi16(raw, 4)].map(|codes| {
+                    let lanes = _mm512_cvtepu8_epi32(_mm_and_si128(codes, mask));
+                    _mm512_fmadd_ps(_mm512_cvtepi32_ps(lanes), scale, bias)
+                })
+            });
+            for (r, sums) in acc.iter_mut().enumerate() {
+                let xr = x.as_ptr().add(r * stride + g * 32);
+                for half in 0..2 {
+                    let v = _mm512_loadu_ps(xr.add(half * 16));
+                    sums[0][half] = _mm512_fmadd_ps(v, weights[0][half], sums[0][half]);
+                    sums[1][half] = _mm512_fmadd_ps(v, weights[1][half], sums[1][half]);
+                }
+            }
+        }
+        for (r, pair) in acc.iter().enumerate() {
+            let reduce = |v| {
+                _mm256_add_ps(
+                    _mm512_castps512_ps256(v),
+                    _mm256_castpd_ps(_mm512_extractf64x4_pd::<1>(_mm512_castps_pd(v))),
+                )
+            };
+            let [g, u] = pair.map(|[lo, hi]| Avx2::sum(_mm256_add_ps(reduce(lo), reduce(hi))));
+            gate[r] = g;
+            up[r] = u;
+        }
+    }
+}
+
 /// `y += a * x` with one FMA per element in eight-wide chunks and an unfused
 /// scalar tail (`kernels::x86::axpy_avx2` order).
 ///

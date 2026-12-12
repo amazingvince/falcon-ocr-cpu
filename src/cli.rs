@@ -30,8 +30,8 @@ pub struct RunnerArgs {
     pub batch_size: Option<BatchSize>,
     /// FP32 greedy head [default: screened for recognition, full for traces
     /// and falcon-ocr-eval]: `screened` selects the same tokens as `full`
-    /// through an exact INT8 screen (53 MB extra); traces always record full
-    /// logits.
+    /// through a compact screen (30 MB per scan, plus a 53 MB secondary
+    /// screen for refinement). Traces always record full logits.
     #[arg(long, value_enum, global = true)]
     pub head: Option<HeadMode>,
     /// Stop a page once it repeats a cycle of at most 128 tokens for at
@@ -53,12 +53,12 @@ pub struct RunnerArgs {
     /// (--prefill-threads, by default the threads the team leaves).
     #[arg(long, global = true)]
     pub decode_threads: Option<DecodeThreads>,
-    /// Speculative decoding: verify up to N tokens drafted from earlier output
-    /// in one step (0 = off, at most 7) [default: 4 for recognition, off for
+    /// Speculative decoding: verify up to N drafts per page per step,
+    /// including rereads (0 = off, at most 7) [default: 4 for recognition, off for
     /// falcon-ocr-eval]. Every verified token is the model's own greedy
     /// choice, so outputs are unchanged. Drafting switches itself off while
     /// drafts are rejected too often to pay (normal text) and on for
-    /// repetitive output (tables, loops). Single pages with a split KV cache.
+    /// repetitive output (tables, loops). Requires a split KV cache.
     #[arg(long, global = true)]
     pub speculate: Option<usize>,
     /// Minimum n-gram match in the earlier output for a draft [default: 2].
@@ -82,8 +82,8 @@ pub struct RunnerArgs {
     /// unchanged.
     #[arg(long, value_enum, global = true)]
     pub drafter: Option<Drafter>,
-    /// The draft head drafts while its top token's probability is at least
-    /// this [default: 0.35, the best of 0.25-0.6 on calibration pages].
+    /// Fix the draft-head confidence threshold. When omitted, recognition
+    /// tunes it online starting at 0.35 (0.45 in W4).
     #[arg(long, global = true)]
     pub draft_confidence: Option<f32>,
     /// Online prefill exp on x86: `fast` (polynomial, the recognition
@@ -142,6 +142,7 @@ impl RunnerArgs {
             }),
             draft_head: self.draft_head.clone().or(base.draft_head.clone()),
             draft_confidence: self.draft_confidence.unwrap_or(base.draft_confidence),
+            auto_draft_confidence: self.draft_confidence.is_none() && base.auto_draft_confidence,
             exp: self.exp.unwrap_or(base.exp),
             tuning: Tuning::from_pairs(&self.tune)?,
             ..base

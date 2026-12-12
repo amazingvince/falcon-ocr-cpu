@@ -113,6 +113,18 @@ impl LayerCache {
             _ => None,
         }
     }
+    /// Whether this layer is an empty unsealed compact cache expecting `rows` prefix rows.
+    pub(super) fn is_empty_compact_prefix(&self, rows: usize) -> bool {
+        matches!(
+            self,
+            Self::Compact {
+                prefix_k,
+                generated_k,
+                v,
+                prefix_len,
+            } if *prefix_len == rows && prefix_k.is_empty() && generated_k.is_empty() && v.is_empty()
+        )
+    }
     /// Append expanded rows, retaining unique GQA heads where possible.
     /// `offset` is the first row's cache position.
     pub(super) fn append(&mut self, k: &[f32], v: &[f32], offset: usize, c: &ModelConfig) {
@@ -238,6 +250,21 @@ fn append_unique_heads(output: &mut Vec<f32>, expanded: &[f32], c: &ModelConfig)
         output.extend_from_slice(&group[..c.head_dim]);
     }
 }
+/// Resolved sealed KV record format for layer `i`, honoring `tuning.kv_q8_layers`.
+pub(super) fn layer_kv_format(i: usize, mode: crate::quant::Kv, tuning: &Tuning) -> crate::quant::Kv {
+    let q8 = tuning
+        .kv_q8_layers
+        .checked_shr(i as u32)
+        .is_some_and(|mask| mask & 1 != 0);
+    if q8 { crate::quant::Kv::Q8 } else { mode }
+}
+
+/// Whether sealed decode attention uses the polynomial exp for cache mode `mode`
+/// (selected by the session's cache mode, not a per-layer Q8 override).
+pub(super) fn layer_fast_exp(mode: crate::quant::Kv, exp: ExpMode, tuning: &Tuning) -> bool {
+    crate::quant::kv::default_fast_exp(mode, exp == ExpMode::Fast, tuning.decode_fast_exp)
+}
+
 /// Seal one complete layer prefix and pass its FP32 buffers to the next
 /// compact layer. Returns the layer's allocated bytes before and after.
 #[allow(clippy::too_many_arguments)]
@@ -269,12 +296,7 @@ pub(super) fn seal_layer(
         "seal only a complete prefix, before any text decode"
     );
     let before = 4 * (prefix_k.capacity() + generated_k.capacity() + v.capacity());
-    // The cache's mode, not this layer's format, picks the exp.
-    let q8 = tuning
-        .kv_q8_layers
-        .checked_shr(i as u32)
-        .is_some_and(|mask| mask & 1 != 0);
-    let format = if q8 { crate::quant::Kv::Q8 } else { mode };
+    let format = layer_kv_format(i, mode, tuning);
     let packed = crate::quant::kv::SplitPrefix::from_compact_with_simd(
         prefix_k,
         v,
@@ -285,11 +307,7 @@ pub(super) fn seal_layer(
         tuning.split_chunks,
         simd,
     )?
-    .with_fast_exp(crate::quant::kv::default_fast_exp(
-        mode,
-        exp == ExpMode::Fast,
-        tuning.decode_fast_exp,
-    ));
+    .with_fast_exp(layer_fast_exp(mode, exp, tuning));
     let after = packed.bytes();
     let mut keys = std::mem::take(prefix_k);
     let mut values = std::mem::take(v);
@@ -426,9 +444,9 @@ impl Session {
     /// Allocate a cache per layer for a prompt and subsequent generated rows.
     /// Rejects an invalid image interval or prefix, capacity beyond the model
     /// context, and allocation or size-overflow failures. `seal` means the
-    /// prefill seals each compact layer after its attention (`seal_layer`):
-    /// the first layer's prefix buffers then pass from layer to layer, and
-    /// nothing else is reserved.
+    /// prefill seals each compact layer into [`LayerCache::Split`] (directly
+    /// during the BF16 fused QKV pass when eligible, otherwise via `seal_layer`
+    /// reusing layer 0's lazily allocated prefix buffers).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         c: &ModelConfig,
@@ -461,7 +479,10 @@ impl Session {
                     v: reserve(capacity, c.query_dim())?,
                 },
                 CacheLayout::Compact => {
-                    let prefix_rows = if seal && i != 0 { 0 } else { prefix_len };
+                    if seal && i == 0 {
+                        let _ = prefix_len.checked_mul(c.query_dim()).context("cache size overflow")?;
+                    }
+                    let prefix_rows = if seal { 0 } else { prefix_len };
                     let generated_rows = if seal { 0 } else { capacity - prefix_len };
                     LayerCache::Compact {
                         prefix_k: reserve(prefix_rows, c.query_dim())?,
@@ -495,6 +516,10 @@ impl Session {
             rows: 0,
             data: Vec::with_capacity(crate::head_screen::MAX_ROWS * layers.len() * dim),
         });
+    }
+    /// Stop capture only after discarding the draft state for the rest of the page.
+    pub(crate) fn retire_features(&mut self) {
+        self.features = None;
     }
     /// Captured layer outputs, if feature capture has been enabled.
     pub(crate) fn features(&self) -> Option<&FeatureCapture> {
@@ -564,14 +589,25 @@ impl Workspace {
     /// Size the layer intermediates for `rows`; head and RoPE buffers are
     /// managed separately.
     pub(super) fn resize(&mut self, rows: usize, c: &ModelConfig) {
-        sized(&mut self.normalized, rows * c.dim);
+        self.resize_for_kernel(rows, c, false);
+    }
+
+    /// Fused panel prefill bypasses five intermediates. Keep a small decode
+    /// reserve, including the final normalization row needed after prefill.
+    pub(super) fn resize_for_kernel(&mut self, rows: usize, c: &ModelConfig, fused_panel: bool) {
+        let scratch = if fused_panel {
+            rows.min(crate::head_screen::MAX_ROWS)
+        } else {
+            rows
+        };
+        sized(&mut self.normalized, scratch * c.dim);
         sized(&mut self.qkv, rows * (c.query_dim() + 2 * c.kv_dim()));
         sized(&mut self.q, rows * c.query_dim());
-        sized(&mut self.k, rows * c.query_dim());
-        sized(&mut self.v, rows * c.query_dim());
+        sized(&mut self.k, scratch * c.query_dim());
+        sized(&mut self.v, scratch * c.query_dim());
         sized(&mut self.attn, rows * c.query_dim());
-        sized(&mut self.projected, rows * c.dim);
-        sized(&mut self.ffn_packed, rows * 2 * c.ffn_dim);
+        sized(&mut self.projected, scratch * c.dim);
+        sized(&mut self.ffn_packed, scratch * 2 * c.ffn_dim);
         sized(&mut self.gated, rows * c.ffn_dim);
     }
 }
@@ -580,6 +616,22 @@ impl Workspace {
 mod tests {
     use super::*;
     use crate::quant::{Kv, kv::SplitPrefix};
+
+    #[test]
+    fn panel_workspace_can_return_to_full_and_small_decode_shapes() {
+        let c: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap();
+        let mut w = Workspace::default();
+        w.resize_for_kernel(128, &c, true);
+        let scratch =
+            |w: &Workspace| w.normalized.len() + w.k.len() + w.v.len() + w.projected.len() + w.ffn_packed.len();
+        assert_eq!(scratch(&w), crate::head_screen::MAX_ROWS * 8192);
+        assert_eq!(w.q.len(), 128 * c.query_dim());
+        assert_eq!(w.gated.len(), 128 * c.ffn_dim);
+        w.resize(128, &c);
+        assert_eq!(scratch(&w), 128 * 8192);
+        w.resize(3, &c);
+        assert_eq!(scratch(&w), 3 * 8192);
+    }
 
     #[test]
     fn compact_validates_every_layer_before_mutating_any() {

@@ -62,11 +62,11 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Decode, Decoder, OcrResult, Prefilled, Runner,
+    Decode, Decoder, OcrResult, Prefilled, PriorTranscript, Runner,
     cohort::{BatchInput, Planned, PreparedPage},
     stream::Emitter,
 };
-use crate::{config::GenerationOptions, trace::NoTrace};
+use crate::{config::GenerationOptions, trace::NoTrace, transcript_draft::TranscriptDrafter};
 
 /// Prepared pages the prefetch queue holds. With the page the prefetch
 /// thread holds while the queue is full and the page prefilling on the
@@ -183,7 +183,32 @@ impl Runner {
         pipeline: &Pipeline,
         mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
     ) -> Result<()> {
-        self.recognize_files_pipelined_inner(paths, options, pipeline, &mut Emitter::new(&mut on_page))
+        self.recognize_files_pipelined_inner(paths, options, pipeline, Vec::new(), &mut Emitter::new(&mut on_page))
+    }
+
+    /// [`Runner::recognize_files_pipelined`] seeded with one prior-rung
+    /// transcript per input path for lossless speculative verification during
+    /// escalation rereads.
+    #[doc(hidden)]
+    pub fn recognize_files_pipelined_with_priors<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        pipeline: &Pipeline,
+        priors: &[PriorTranscript<'_>],
+        mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
+    ) -> Result<()> {
+        ensure!(
+            priors.len() == paths.len(),
+            "prior transcript count ({}) must match path count ({})",
+            priors.len(),
+            paths.len()
+        );
+        let drafters = priors
+            .iter()
+            .map(|&prior| self.build_transcript_drafter(Some(prior)))
+            .collect();
+        self.recognize_files_pipelined_inner(paths, options, pipeline, drafters, &mut Emitter::new(&mut on_page))
     }
 
     /// Stream pages in input order and observe successful results waiting
@@ -208,7 +233,7 @@ impl Runner {
         };
         let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut waiting);
         if let Some(pipeline) = pipeline {
-            self.recognize_files_pipelined_inner(paths, options, pipeline, &mut emit)
+            self.recognize_files_pipelined_inner(paths, options, pipeline, Vec::new(), &mut emit)
         } else {
             options.validate()?;
             self.stream_rows(paths, options, &mut NoTrace, &mut emit);
@@ -221,6 +246,7 @@ impl Runner {
         paths: &[P],
         options: &GenerationOptions,
         pipeline: &Pipeline,
+        mut priors: Vec<Option<TranscriptDrafter>>,
         emit: &mut Emitter<'_, Result<OcrResult>>,
     ) -> Result<()> {
         options.validate()?;
@@ -235,7 +261,7 @@ impl Runner {
             self.leave_half_to_prefill(threads, self.config.batch_size);
         }
         if self.config.batch_size > 1 {
-            self.stream_rows_pipelined(paths, options, pipeline, emit);
+            self.stream_rows_pipelined(paths, options, pipeline, priors, emit);
             return Ok(());
         }
         // Each call is one document for cross-page drafts.
@@ -269,9 +295,10 @@ impl Runner {
                 } else {
                     None
                 };
+                let prior = priors.get_mut(index).and_then(Option::take);
                 let flow = std::thread::scope(|overlap| -> Result<ControlFlow<()>> {
                     let next = side.map(|pool| overlap.spawn(|| self.stage(&pages, pool, options)));
-                    let flow = emit.finish(index, self.finish_staged(staged, options));
+                    let flow = emit.finish(index, self.finish_staged(staged, options, prior, next.is_some()));
                     if let Some(next) = next {
                         let staged = next.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
                         ahead = Some(staged);
@@ -410,7 +437,13 @@ impl Runner {
 
     /// Decode a staged page on the runner's pool, then finish it as a batch
     /// page does (the safety net when routed). Its timings are its stages.
-    fn finish_staged(&self, staged: Staged, options: &GenerationOptions) -> Result<OcrResult> {
+    fn finish_staged(
+        &self,
+        staged: Staged,
+        options: &GenerationOptions,
+        prior: Option<TranscriptDrafter>,
+        prefill_overlapping: bool,
+    ) -> Result<OcrResult> {
         let Staged {
             prefilled,
             route,
@@ -418,7 +451,7 @@ impl Runner {
         } = staged;
         let (mut result, margin64) = self
             .pool
-            .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[]))?;
+            .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[], prior, prefill_overlapping))?;
         let timings = &mut result.timings;
         timings.image_decode_ms = image_decode_ms;
         timings.time_to_first_token_ms = image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;

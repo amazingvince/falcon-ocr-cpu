@@ -619,6 +619,7 @@ fn main() -> Result<()> {
                 "weights_sha256":model.weights_sha256(),"binary_sha256":digest(&std::env::current_exe()?)?,
                 "hardware":hardware,"threads":config.threads,"backend":config.backend,"batch_size":config.batch_size,
                 "head":config.head,"screened_head_bytes":model.screened_head_bytes(),
+                "refinement_head_bytes":model.refinement_head_bytes(),
                 "stop_repetition":config.repetition_stop,"decode_threads":config.decode_threads.to_string(),
                 "decode_threads_chosen":runner.decode_threads_chosen(),
                 "speculate":config.speculation.map_or(0, |s| s.max_draft),"speculate_min_match":config.speculation.map_or(2, |s| s.min_match),

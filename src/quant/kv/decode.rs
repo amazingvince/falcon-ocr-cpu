@@ -1280,6 +1280,60 @@ unsafe fn pv_row<S: Isa, const WIDE: bool>(
     }
 }
 
+/// Stream a shared prefix value directly to all three or four verifier rows.
+/// Each half uses 4*N accumulators, leaving room for weights on AVX-512.
+/// Keep key order identical to the fallback, including the denominator sum.
+///
+/// # Safety
+/// AVX2, AVX-512F and VL must be enabled. The first N queries share the
+/// `base..base+len` prefix records, and each has `len <= TILE` live keys.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn shared_prefix_values<R: RecordStore, const N: usize>(
+    store: &R,
+    base: usize,
+    len: usize,
+    logits: &[[[f32; TILE]; 2]; MAX_ROWS],
+    denominator: &mut [[f32; 2]; MAX_ROWS],
+    parts: &mut [Partial],
+) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(parts.len(), N);
+    // SAFETY: both 32-float halves are in each 64-float value and output.
+    unsafe {
+        for half in [0, 32] {
+            let mut sums = [[[_mm512_setzero_ps(); 2]; 2]; N];
+            for (r, pair) in sums.iter_mut().enumerate() {
+                for (h, sum) in pair.iter_mut().enumerate() {
+                    let p = parts[r].out[h].as_ptr().add(half);
+                    *sum = [_mm512_loadu_ps(p), _mm512_loadu_ps(p.add(16))];
+                }
+            }
+            for (j, _) in logits[0][0][..len].iter().enumerate() {
+                let [a, b] = store.load32_wide(base + j, PREFIX.value + half);
+                for (r, pair) in sums.iter_mut().enumerate() {
+                    for (h, sum) in pair.iter_mut().enumerate() {
+                        let w = logits[r][h][j];
+                        if half == 0 {
+                            denominator[r][h] += w;
+                        }
+                        let v = _mm512_set1_ps(w);
+                        sum[0] = _mm512_fmadd_ps(v, a, sum[0]);
+                        sum[1] = _mm512_fmadd_ps(v, b, sum[1]);
+                    }
+                }
+            }
+            for (r, pair) in sums.iter().enumerate() {
+                for (h, sum) in pair.iter().enumerate() {
+                    let p = parts[r].out[h].as_mut_ptr().add(half);
+                    _mm512_storeu_ps(p, sum[0]);
+                    _mm512_storeu_ps(p.add(16), sum[1]);
+                }
+            }
+        }
+    }
+}
+
 /// Multi-row online-softmax decode attention over `spans` (`1..=MAX_ROWS`),
 /// decoding each `SUB`-key sub-tile once across all active rows.
 ///
@@ -1403,6 +1457,25 @@ unsafe fn pair_rows<S: Isa, R: RecordStore, T: RecordStore, const WIDE: bool>(
                 let [l0, l1] = &mut logits[r];
                 S::exp_shifted(&mut l0[..lens[r]], exp_shift_safe(new_max[r][0]));
                 S::exp_shifted(&mut l1[..lens[r]], exp_shift_safe(new_max[r][1]));
+            }
+            // Only equal live prefix tiles can share all values. Uneven and
+            // tree-tail tiles retain the original masked continuation path.
+            #[cfg(target_arch = "x86_64")]
+            if WIDE
+                && matches!(n, 3 | 4)
+                && start + len <= prefix_len
+                && lens[..n].iter().all(|&l| l == len)
+                && crate::optimizations::options().attention
+            {
+                let base = first_record + start;
+                if n == 3 {
+                    shared_prefix_values::<R, 3>(store, base, len, &logits, &mut denominator, parts);
+                } else {
+                    shared_prefix_values::<R, 4>(store, base, len, &logits, &mut denominator, parts);
+                }
+                max[..n].copy_from_slice(&new_max[..n]);
+                start += len;
+                continue;
             }
             let values = &mut sub_buf[..SUB * 64];
             for sub in (0..len).step_by(SUB) {

@@ -14,7 +14,7 @@ use crate::{
 
 /// Margin threshold (`L_top1 - L_top2`) below which a generated digit token is
 /// counted as low-margin for selective `Mode::W4` table escalation.
-const LOW_DIGIT_MARGIN: f32 = 1.25;
+pub(crate) const LOW_DIGIT_MARGIN: f32 = 1.25;
 
 /// Whether `token` is one of the pinned tokenizer's isolated ASCII digit
 /// tokens `'0'..='9'` (`DIGIT_ZERO..DIGIT_ZERO + 10`).
@@ -99,6 +99,18 @@ impl Generation {
     pub(super) fn probes_margin(&self) -> bool {
         self.probes_margin64() || (self.probe_digits && self.low_margin_digits < self.digit_probe_cap)
     }
+    /// Keep the first 64 positions exact even when a verification step
+    /// straddles the routing boundary. Later the counter only needs a predicate.
+    pub(super) fn margin_probe(&self) -> crate::head_screen::Probe {
+        use crate::head_screen::Probe;
+        if !self.probes_margin() {
+            Probe::Off
+        } else if self.len() >= 64 && crate::optimizations::options().digits {
+            Probe::Digits
+        } else {
+            Probe::Exact
+        }
+    }
     /// Mean `L_top1 - L_top2` logit margin across up to the first 64 probed tokens.
     pub(super) fn mean_margin64(&self) -> Option<f32> {
         (self.margin64_count > 0).then(|| self.margin64_sum / self.margin64_count as f32)
@@ -152,6 +164,25 @@ impl Generation {
             return true;
         }
         self.tokens.len() == self.max_new_tokens
+    }
+    /// Commit a verified path up to the first stop, including its bonus only
+    /// when we reach it. The controller measures tokens actually generated.
+    pub(super) fn push_verified(
+        &mut self,
+        tokens: &[u32],
+        margins: &[Option<f32>],
+        bonus: (u32, Option<f32>),
+        stops: &[u32],
+    ) -> (usize, bool) {
+        debug_assert_eq!(tokens.len(), margins.len());
+        let before = self.len();
+        let done = tokens
+            .iter()
+            .copied()
+            .zip(margins.iter().copied())
+            .chain(std::iter::once(bonus))
+            .any(|(token, margin)| self.push_with_margin(token, margin, stops));
+        (self.len() - before, done)
     }
     /// Number of tokens generated so far, including any stop token.
     pub(super) fn len(&self) -> usize {
@@ -209,7 +240,7 @@ impl Runner {
                 break;
             }
             d.team.select();
-            let probe = d.generation.probes_margin();
+            let probe = d.generation.margin_probe();
             let step_started = Instant::now();
             self.model.embed(&[token], None, d.simd, d.hidden)?;
             let phase = if d.trace.enabled() {
@@ -239,7 +270,7 @@ impl Runner {
                 }
                 (forced, None)
             } else {
-                select_with_margin(&next, 0, c.vocab_size, probe)?
+                select_with_margin(&next, 0, c.vocab_size, probe.active())?
             };
             d.trace.decode_step(1, step_ms, d.session.cache_bytes());
         }
@@ -284,6 +315,53 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::tokenizer::DIGIT_ZERO;
+
+    #[test]
+    fn digit_probes_start_after_the_route_window_and_stop_at_cap() {
+        use crate::head_screen::Probe;
+        let mut g = Generation::new(128, false);
+        g.set_probe_digits_limit(Some(1));
+        for _ in 0..64 {
+            assert_eq!(g.margin_probe(), Probe::Exact);
+            assert!(!g.push_with_margin(DIGIT_ZERO, Some(2.), &[]));
+        }
+        assert_eq!(
+            g.margin_probe(),
+            if crate::optimizations::options().digits {
+                Probe::Digits
+            } else {
+                Probe::Exact
+            }
+        );
+        assert!(!g.push_with_margin(DIGIT_ZERO, Some(1.), &[]));
+        assert_eq!(g.margin_probe(), Probe::Off);
+        assert_eq!(g.mean_margin64(), Some(2.));
+    }
+
+    #[test]
+    fn verified_step_credits_only_tokens_through_the_first_stop() {
+        let mut page = Generation::new(128, false);
+        let accepted = [20, 21, 22];
+        let bonus = (23, None);
+        assert_eq!(page.push_verified(&accepted, &[None; 3], bonus, &[21]), (2, true));
+        assert_eq!(page.tokens, [20, 21]);
+        assert_eq!(page.reason, FinishReason::Eos);
+
+        let mut page = Generation::new(128, false);
+        page.set_early_routed_stop(RoutedStop::Retry);
+        page.set_low_confidence_floor(1.5);
+        for _ in 0..62 {
+            assert!(!page.push_with_margin(10, Some(0.8), &[]));
+        }
+        assert_eq!(page.push_verified(&accepted, &[Some(0.8); 3], bonus, &[]), (2, true));
+        assert_eq!(page.len(), 64);
+        assert_eq!(page.reason, FinishReason::LowConfidence);
+
+        let mut page = Generation::new(128, false);
+        assert_eq!(page.push_verified(&accepted, &[None; 3], bonus, &[]), (4, false));
+        assert_eq!(page.push_verified(&[], &[], bonus, &[23]), (1, true));
+        assert_eq!(page.tokens, [20, 21, 22, 23, 23]);
+    }
 
     /// A page that falls into a counting loop ends with reason `Repetition`
     /// and keeps exactly the tokens a page without the stop records first.

@@ -55,6 +55,17 @@ impl Model {
     /// use [`PACKED_FORMAT_EXCEPTIONS`] with exception columns or
     /// [`PACKED_FORMAT`] without them.
     pub fn write_packed(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.write_packed_impl(path.as_ref(), self.screened.get().is_some())
+    }
+
+    /// Pack the serialized refinement screen without materializing the compact runtime screen.
+    /// For mixed W4 the refinement screen must describe the rounded BF16 output rows.
+    pub fn pack_with_screen(&self, path: impl AsRef<Path>) -> Result<()> {
+        self.write_packed_impl(path.as_ref(), true)
+    }
+
+    /// Write a packed file, optionally constructing the refinement data in the stored precision.
+    fn write_packed_impl(&self, path: &Path, include_screen: bool) -> Result<()> {
         let profile = self.profile;
         let format = if profile.weights == Weights::F32 {
             PackedFormat::Fp32
@@ -65,15 +76,10 @@ impl Model {
                 exceptions: self.exception_bytes() > 0,
             }
         };
-        let prepared_screen = if format == PackedFormat::MixedW4 {
-            self.screened.get()
-        } else {
-            Some(
-                self.screened
-                    .get()
-                    .context("prepare the screened head before packing")?,
-            )
-        };
+        ensure!(
+            include_screen || format == PackedFormat::MixedW4,
+            "prepare the screened head before packing"
+        );
         let c = &self.config;
         let fp32 = |w: &Weight| -> &[u8] { self.map.slice(w.range.clone()) };
         let to_bf16 = |w: &Weight| -> Vec<u16> {
@@ -84,7 +90,7 @@ impl Model {
         };
         let emb_bf16_storage;
         let out_bf16_storage;
-        let mut bf16_screen = None;
+        use crate::head_screen::{HeadWeights, ScreenedHead};
         let mut tensors: Vec<(String, Dtype, Vec<usize>, &[u8])> = Vec::new();
         match &self.embedding {
             super::EmbeddingWeight::Dense(w) => {
@@ -135,20 +141,30 @@ impl Model {
                 fp32(&self.output)
             } else {
                 out_bf16_storage = to_bf16(&self.output);
-                if prepared_screen.is_some() {
-                    bf16_screen = Some(crate::head_screen::ScreenedHead::build_bf16(
-                        &out_bf16_storage,
-                        c.vocab_size,
-                        c.dim,
-                    )?);
-                }
                 bytemuck::cast_slice(&out_bf16_storage)
             };
             (Dtype::BF16, bytes)
         } else {
             (Dtype::F32, fp32(&self.output))
         };
-        let screen = bf16_screen.as_ref().or(prepared_screen);
+        let built;
+        let screen = if !include_screen {
+            None
+        } else if let Some(prepared) = self.screened.get()
+            && (out_dtype == Dtype::BF16) == self.output.bf16
+        {
+            Some(prepared)
+        } else {
+            let weights = match out_dtype {
+                Dtype::BF16 => HeadWeights::Bf16(
+                    bytemuck::try_cast_slice(out_bytes).map_err(|_| anyhow::anyhow!("unaligned BF16 output"))?,
+                ),
+                Dtype::F32 => HeadWeights::F32(self.w(&self.output)),
+                _ => unreachable!(),
+            };
+            built = ScreenedHead::build_impl(weights, c.vocab_size, c.dim, None, false)?;
+            Some(&built)
+        };
         tensors.extend([
             (
                 "img_projector.weight".into(),
@@ -282,7 +298,7 @@ impl Model {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        safetensors::serialize_to_file(views, Some(metadata), path.as_ref())?;
+        safetensors::serialize_to_file(views, Some(metadata), path)?;
         Ok(())
     }
 
@@ -444,8 +460,9 @@ impl Model {
         if format != PackedFormat::MixedW4 {
             ensure!(has_screen_codes, "packed tensor output.__screen_codes missing");
         }
-        let screened = OnceLock::new();
+        let screened = once_cell::sync::OnceCell::new();
         if has_screen_codes {
+            let norm_buf = crate::buf::Buf::<f32>::mapped(&map, norm.range.clone(), c.dim)?;
             let screen = crate::head_screen::ScreenedHead::from_mapped(
                 c.vocab_size,
                 c.dim,
@@ -454,6 +471,7 @@ impl Model {
                 find("output.__screen_scales", Dtype::F32, &[c.vocab_size, c.dim / 64])?,
                 constant("screen_weight_abs_max")?,
                 constant("screen_kappa")?,
+                &norm_buf,
             )?;
             let _ = screened.set(screen);
         }

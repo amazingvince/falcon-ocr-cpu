@@ -77,8 +77,11 @@ fn missing_draft_head() -> FileStatus {
 pub struct LoadReport {
     /// Wall-clock milliseconds spent loading weights and building the screened head.
     pub load_ms: f64,
-    /// Allocated byte size of the INT8 screened vocabulary head.
+    /// Bytes scanned by the primary compact screen.
     pub screened_head_bytes: usize,
+    /// Retained secondary screen payload, accessed only for candidate refinement.
+    #[serde(default)]
+    pub refinement_head_bytes: usize,
 }
 
 /// `doctor --probe`: memory read bandwidth and the decode floor it implies.
@@ -163,6 +166,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 load_report = Some(LoadReport {
                     load_ms: started.elapsed().as_secs_f64() * 1000.0,
                     screened_head_bytes: model.screened_head_bytes(),
+                    refinement_head_bytes: model.refinement_head_bytes(),
                 });
                 plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
             }
@@ -257,9 +261,10 @@ impl std::fmt::Display for Doctor {
         if let Some(load) = &self.load {
             writeln!(
                 f,
-                "load: {:.0} ms, screened head {:.0} MB",
+                "load: {:.0} ms, screened head {:.0} MB per scan, {:.0} MB refinement storage",
                 load.load_ms,
-                load.screened_head_bytes as f64 / 1e6
+                load.screened_head_bytes as f64 / 1e6,
+                load.refinement_head_bytes as f64 / 1e6
             )?;
         }
         if let Some(probe) = &self.probe {

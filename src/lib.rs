@@ -32,6 +32,7 @@ pub mod kernels;
 mod median;
 /// Checkpoint loading, packed files and forward execution.
 pub mod model;
+mod optimizations;
 /// Experimental AVX2 weight packing for joint decode projections.
 pub mod packed_kernels;
 /// Page decoding, resizing, cropping and patch construction.
@@ -42,11 +43,13 @@ pub mod router;
 /// Recognition sessions, generation results and page scheduling.
 pub mod runner;
 mod simd;
+mod spec_controller;
 mod team;
 /// Pinned tokenizer loading, prompt construction and output decoding.
 pub mod tokenizer;
 /// Optional execution callbacks and named tensor capture.
 pub mod trace;
+mod transcript_draft;
 mod tune;
 
 pub use auto::{HostInfo, Mode, Resolved};

@@ -310,6 +310,122 @@ pub(crate) fn attention_with(
     online::attention(q, kv, geometry, sinks, output, selected);
 }
 
+/// Common hardware and shape guard for `prefill64::bf16::compact_prefill`.
+fn can_run_prefill_bf16(
+    query_len: usize,
+    head_dim: usize,
+    prefix_len: usize,
+    total_len: usize,
+    geometry: Geometry,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        query_len >= 4
+            && head_dim == 64
+            && geometry.query_offset == 0
+            && query_len == total_len
+            && total_len == prefix_len
+            && avx2_available()
+            && avx512bf16_available()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (query_len, head_dim, prefix_len, total_len, geometry);
+        false
+    }
+}
+
+/// Whether [`attention_prefill_bf16_converted`] is guaranteed to run strictly
+/// from pre-converted BF16 key/value buffers without reading FP32 `prefix_k`
+/// or `v` (including trailing short tiles when using the online softmax).
+pub(crate) fn prefill_bf16_only_available(
+    total_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    geometry: Geometry,
+    softmax: PrefillSoftmax,
+) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        can_run_prefill_bf16(total_len, head_dim, total_len, total_len, geometry)
+            && n_heads > 0
+            && n_kv_heads > 0
+            && n_heads.is_multiple_of(n_kv_heads)
+            && geometry.image_start <= geometry.image_end
+            && geometry.image_end <= total_len
+            && prefill64::bf16::uses_only_bf16(total_len, geometry, softmax)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (total_len, n_heads, n_kv_heads, head_dim, geometry, softmax);
+        false
+    }
+}
+
+/// BF16 pure-prefill attention consuming pre-converted BF16 key/value buffers
+/// without an accompanying FP32 `prefix_k`/`v` copy.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_prefill_bf16_converted(
+    q: &[f32],
+    keys: &[u32],
+    values: &[u32],
+    total_len: usize,
+    n_heads: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    geometry: Geometry,
+    sinks: &[f32],
+    output: &mut [f32],
+    options: PrefillOptions,
+) {
+    assert!(
+        prefill_bf16_only_available(total_len, n_heads, n_kv_heads, head_dim, geometry, options.softmax),
+        "direct BF16 prefill attention preconditions not met"
+    );
+    let query_width = elements(n_heads, head_dim);
+    assert_eq!(q.len(), elements(total_len, query_width), "attention Q shape");
+    assert_eq!(output.len(), q.len(), "attention output shape");
+    assert_eq!(sinks.len(), n_heads, "attention sink shape");
+    assert_eq!(
+        keys.len(),
+        elements(elements(n_heads, total_len), head_dim / 2),
+        "attention BF16 keys shape"
+    );
+    assert_eq!(
+        values.len(),
+        elements(elements(n_kv_heads, total_len.div_ceil(2)), head_dim),
+        "attention BF16 values shape"
+    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        let kv = CompactKv {
+            prefix_k: &[],
+            generated_k: &[],
+            v: &[],
+            prefix_len: total_len,
+            total_len,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        };
+        // SAFETY: `prefill_bf16_only_available` verified CPU features and that no
+        // tile touches the empty FP32 `prefix_k`/`v` slices; shapes checked above.
+        unsafe {
+            prefill64::bf16::compact_prefill(
+                q,
+                &kv,
+                total_len,
+                geometry,
+                sinks,
+                output,
+                Bf16Kv::Converted(keys, values),
+                options,
+            );
+        }
+    }
+}
+
 /// BF16 form of the pure-prefill attention (fast mode on AVX512-BF16 CPUs,
 /// see `prefill64::bf16`): Q, K, V and the probabilities round to BF16;
 /// scores, softmax and outputs stay FP32. `bf16` supplies the BF16 key and
@@ -318,6 +434,7 @@ pub(crate) fn attention_with(
 /// bounded by 8 in magnitude and AVX512BW, and otherwise runs online).
 /// Returns false, writing nothing, when the CPU or the shape does not
 /// qualify.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn attention_prefill_bf16(
     q: &[f32],
     kv: &CompactKv<'_>,
@@ -330,14 +447,7 @@ pub(crate) fn attention_prefill_bf16(
 ) -> bool {
     kv.validate(q, query_len, &geometry, sinks, output);
     #[cfg(target_arch = "x86_64")]
-    if query_len >= 4
-        && kv.head_dim == 64
-        && geometry.query_offset == 0
-        && query_len == kv.total_len
-        && kv.total_len == kv.prefix_len
-        && avx2_available()
-        && avx512bf16_available()
-    {
+    if can_run_prefill_bf16(query_len, kv.head_dim, kv.prefix_len, kv.total_len, geometry) {
         // SAFETY: AVX2/FMA/AVX-512F/AVX512-BF16 detected; shapes validated.
         unsafe {
             prefill64::bf16::compact_prefill(q, kv, query_len, geometry, sinks, output, bf16, options);
