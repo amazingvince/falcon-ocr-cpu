@@ -52,7 +52,7 @@
 //! cache and the next page's prefill (its completed layers' sealed caches,
 //! one FP32 layer and forward workspace), on top of a sequential run's peak.
 use std::{
-    ops::ControlFlow,
+    ops::{ControlFlow, RangeInclusive},
     path::Path,
     sync::{Mutex, OnceLock, mpsc},
 };
@@ -83,6 +83,14 @@ pub struct Pipeline {
     /// two. With `None` an automatic decode team takes at most half of three
     /// or more threads (see the module notes).
     pub prefill_threads: Option<usize>,
+}
+
+impl Pipeline {
+    /// The values of `prefill_threads` a runner with `threads` threads
+    /// takes: at least one, and at most its own.
+    pub fn prefill_thread_counts(threads: usize) -> RangeInclusive<usize> {
+        1..=threads
+    }
 }
 
 /// Configuration for [`Runner::recognize_files_adaptive`]: combines overlapped
@@ -225,11 +233,10 @@ impl Runner {
     ) -> Result<()> {
         options.validate()?;
         let threads = self.pool.current_num_threads();
+        let counts = Pipeline::prefill_thread_counts(threads);
         ensure!(
-            pipeline
-                .prefill_threads
-                .is_none_or(|prefill| (1..=threads).contains(&prefill)),
-            "the page pipeline's prefill threads must be 1..={threads}, the runner's threads"
+            pipeline.prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
+            "the page pipeline's prefill threads must be {counts:?}, the runner's threads"
         );
         if pipeline.prefill_threads.is_none() {
             self.leave_half_to_prefill(threads, self.config.batch_size);

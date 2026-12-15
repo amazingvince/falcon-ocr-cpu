@@ -209,13 +209,13 @@ impl RunJob {
         }
         .validate()?;
         // The runner's pool: --threads, or every logical CPU.
-        let threads = match config.threads {
+        let counts = Pipeline::prefill_thread_counts(match config.threads {
             0 => crate::cpu::logical_cpus(),
             threads => threads,
-        };
+        });
         ensure!(
-            prefill_threads.is_none_or(|prefill| (1..=threads).contains(&prefill)),
-            Usage(format!("--prefill-threads must be 1..={threads}, the runner's threads"))
+            prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
+            Usage(format!("--prefill-threads must be {counts:?}, the runner's threads"))
         );
         ensure!(
             !*escalate || config.repetition_stop,

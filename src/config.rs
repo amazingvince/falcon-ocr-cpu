@@ -373,6 +373,10 @@ pub enum DecodeThreads {
     /// As many threads as the prefill pool.
     Pool,
 }
+impl DecodeThreads {
+    /// The sizes of a `Fixed` team (a runner also caps it at its threads).
+    pub const FIXED: RangeFrom<usize> = 1..;
+}
 impl std::str::FromStr for DecodeThreads {
     type Err = String;
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
@@ -383,7 +387,7 @@ impl std::str::FromStr for DecodeThreads {
             return Ok(Self::Pool);
         }
         match value.parse::<usize>() {
-            Ok(n) if n >= 1 => Ok(Self::Fixed(n)),
+            Ok(n) if Self::FIXED.contains(&n) => Ok(Self::Fixed(n)),
             _ => Err(format!(
                 "expected `auto`, `pool` or a positive thread count, got `{value}`"
             )),
@@ -668,8 +672,9 @@ impl RunnerConfig {
             Self::DRAFT_CONFIDENCES
         );
         ensure!(
-            !matches!(self.decode_threads, DecodeThreads::Fixed(0)),
-            "decode_threads must be at least 1"
+            !matches!(self.decode_threads, DecodeThreads::Fixed(n) if !DecodeThreads::FIXED.contains(&n)),
+            "decode_threads must be at least {}",
+            DecodeThreads::FIXED.start
         );
         if self.weight_layout == WeightLayout::PhasePacked {
             ensure!(
@@ -838,6 +843,16 @@ mod tests {
             assert_eq!(parsed.is_ok(), valid, "{batch_size}");
         }
         assert_eq!("auto".parse::<BatchSize>(), Ok(BatchSize::Auto));
+        // So does a fixed decode team.
+        for team in [0, 1, 2] {
+            let parsed = team.to_string().parse::<DecodeThreads>();
+            let valid = RunnerConfig {
+                decode_threads: DecodeThreads::Fixed(team),
+                ..Default::default()
+            }
+            .validate();
+            assert_eq!(parsed.is_ok(), valid.is_ok(), "{team}");
+        }
     }
     #[test]
     fn phase_packing_is_opt_in_and_rejects_incompatible_dispatch() {
