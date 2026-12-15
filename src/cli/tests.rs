@@ -564,6 +564,7 @@ fn a_failed_page_prints_one_error_line_whatever_the_run() {
             single,
             streamed,
             line: None,
+            headers: vec!["page 1/3  a.png".to_owned(), "page 2/3  broken.png".to_owned()],
         };
         let (written, lines) = diag::capture(|| {
             let mut sink = json_sink(&mut shown, None);
@@ -633,6 +634,61 @@ fn a_pages_warnings_count_it_as_its_line_does_and_its_record_keeps_its_index() {
     assert!(lines[2].starts_with("stopped  2/3  2 tokens  "), "{lines:?}");
     let record = String::from_utf8(shown).unwrap();
     assert!(record.starts_with(r#"{"path":"scans/p4.png","page":4,"#), "{record}");
+}
+
+#[test]
+fn each_text_page_on_a_terminal_has_its_header_before_its_text_streamed_or_not() {
+    let paths: Vec<PathBuf> = ["a.png", "b.png"].into_iter().map(PathBuf::from).collect();
+    let headers: Vec<String> = (paths.iter().enumerate())
+        .map(|(index, path)| crate::cli::ui::page_header(index + 1, 2, path))
+        .collect();
+    let todo: Vec<(usize, &PathBuf)> = paths.iter().enumerate().collect();
+    // The text is written at each page's end (batched, routed or escalated
+    // runs): the report prints the header right before the page's text.
+    // When the text streams, the stream prints it as the text starts.
+    for streamed in [false, true] {
+        let report_headers = if streamed { Vec::new() } else { headers.clone() };
+        let mut report = Report {
+            streamed,
+            headers: report_headers,
+            ..Report::default()
+        };
+        let mut slots: Vec<Option<PageSlot>> = ["A", "B"]
+            .into_iter()
+            .map(|text| Some(PageSlot::Ready(crate::book::test_result(text))))
+            .collect();
+        let mut sink = Sink::new(
+            Out::Write {
+                w: Vec::new(),
+                file: None,
+                form_feeds: false,
+            },
+            Format::Text,
+            None,
+            None,
+        );
+        let (written, lines) = diag::capture(|| {
+            flush_leading_slots(
+                &mut slots,
+                &mut 0,
+                &todo,
+                &mut sink,
+                &mut Summary::default(),
+                &mut report,
+                false,
+            )
+        });
+        written.unwrap();
+        let lines: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
+        let (first, second) = (
+            "   done  1/2  2 tokens  0.0 s  500.0 tok/s  a.png",
+            "   done  2/2  2 tokens  0.0 s  500.0 tok/s  b.png",
+        );
+        match streamed {
+            false => assert_eq!(lines, ["page 1/2  a.png", first, "page 2/2  b.png", second]),
+            true => assert_eq!(lines, [first, second]),
+        }
+    }
 }
 
 #[test]

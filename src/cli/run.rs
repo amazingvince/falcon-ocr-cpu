@@ -488,6 +488,16 @@ impl RunJob {
             single: self.inputs.len() == 1 && todo.len() == 1,
             streamed: streams,
             line: None,
+            headers: Vec::new(),
+        };
+        // A run of several text pages on a terminal has a dim header on
+        // stderr before each page's text: the stream writes it as the text
+        // starts, and otherwise the report as the page is written.
+        let headers: Vec<String> = match (self.format, self.target.is_terminal(), todo.len()) {
+            (Format::Text, true, total) if total > 1 => (todo.iter().enumerate())
+                .map(|(index, (_, path))| ui::page_header(index + 1, total, path))
+                .collect(),
+            _ => Vec::new(),
         };
         let progress = match streams {
             true => Some(Progress::streaming()),
@@ -503,16 +513,13 @@ impl RunJob {
         // refuse the run, and holds no lock on stdout between pages.
         let out = match progress.filter(|_| streams) {
             Some(progress) => {
-                let headers = match todo.len() {
-                    1 => Vec::new(),
-                    total => (todo.iter().enumerate())
-                        .map(|(index, (_, path))| ui::page_header(index + 1, total, path))
-                        .collect(),
-                };
                 let tokens = Tokens::new(runner.tokenizer().clone());
                 Out::Streamed(status.stream(Stream::new(progress, tokens, headers, todo.len())))
             }
-            None => self.target.open()?,
+            None => {
+                report.headers = headers;
+                self.target.open()?
+            }
         };
         let mut sink = Sink::new(out, self.format, file, Some(self.options.clone()));
         let run_result = {

@@ -407,7 +407,8 @@ pub(crate) fn page_label(number: usize, total: usize, path: &Path) -> String {
 }
 
 /// The header of page `number` of `total`, read from `path`, before its
-/// text streams to the terminal: `page 3/12  scans/p003.png`.
+/// text on the terminal, streamed or written at the page's end: `page
+/// 3/12  scans/p003.png`.
 pub(crate) fn page_header(number: usize, total: usize, path: &Path) -> String {
     format!("page {number}/{total}  {}", path.display())
 }

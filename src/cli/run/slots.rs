@@ -11,7 +11,9 @@ use crate::{FinishReason, Mode, OcrResult, book::Summary};
 /// How a run reports the pages it writes on stderr: a line per page
 /// ([`ui::page_line`]), or for a run of one page, that page's line alone at
 /// the end in place of the summary ([`ui::single_line`]). A page that fails
-/// has its line at once in either, as an error ([`emit_result`]).
+/// has its line at once in either, as an error ([`emit_result`]). On a
+/// terminal a run of several text pages also has a header before each
+/// page's text ([`Report::header`]).
 #[derive(Default)]
 pub(crate) struct Report {
     /// Whether the run has one page, whose line waits for the run's end.
@@ -21,9 +23,26 @@ pub(crate) struct Report {
     pub(crate) streamed: bool,
     /// That page's line, once it has been written.
     pub(crate) line: Option<String>,
+    /// The header of each page, by its place in the run, when the report
+    /// prints them: in a run of several text pages on a terminal whose
+    /// text does not stream (a stream prints its own as each page's text
+    /// starts).
+    pub(crate) headers: Vec<String>,
 }
 
 impl Report {
+    /// Print the header of page `number` (from 1), dim, right before its
+    /// text is written, if the run has headers ([`Report::headers`]).
+    pub(crate) fn header(&self, number: usize) {
+        let Some(header) = number.checked_sub(1).and_then(|index| self.headers.get(index)) else {
+            return;
+        };
+        match ui::installed() {
+            Some(ui) => ui.dim(header),
+            None => note!("{header}"),
+        }
+    }
+
     /// Print `line`, a page's line: dim when the page's text streamed to
     /// the terminal, where it should not draw the eye from the text.
     pub(crate) fn say(&self, line: &str) {
@@ -46,8 +65,9 @@ pub(crate) enum PageSlot {
 }
 
 /// Write one completed or failed page to `sink`, update `summary`, and emit the
-/// page's warnings (a kept escalation, the repetition stop) and its line on
-/// stderr: as `report` says, or for a page that failed, at once, as an error.
+/// page's warnings (a kept escalation, the repetition stop), the header before
+/// its text ([`Report::header`]) and its line on stderr: as `report` says, or
+/// for a page that failed, at once, as an error.
 /// `page` is the input's index, which its record keeps; on stderr the page is
 /// `number` of the run's `total`, counted from 1, as the page lines count.
 pub(crate) fn emit_result<W: std::io::Write>(
@@ -75,6 +95,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
                     result.output_tokens
                 );
             }
+            report.header(number);
             match sink.page(path, page, result) {
                 Ok(()) => {
                     summary.done += 1;
