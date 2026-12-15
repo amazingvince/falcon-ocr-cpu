@@ -5,9 +5,9 @@ The first 300 tokens each mode generates on the journal page
 tokens) under the automatic configuration, recorded with the CLI:
 
 ```sh
-falcon-ocr --model artifacts/model --mode near-exact run <page> --max-new-tokens 300
-falcon-ocr --model artifacts/model --mode fast run <page> --max-new-tokens 300
-falcon-ocr --model artifacts/packed --mode w4 --verify-model-file run <page> --max-new-tokens 300
+focr --model artifacts/model --mode near-exact --json run <page> --max-new-tokens 300
+focr --model artifacts/model --mode fast --json run <page> --max-new-tokens 300
+focr --model artifacts/packed --mode w4 --verify-model-file --json run <page> --max-new-tokens 300
 ```
 
 `token_ids` is the result's `token_ids`; `overlay_sha256` is the SHA-256 of

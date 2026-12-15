@@ -1004,9 +1004,9 @@ run would generate beyond that point. Both rules together cost about
 Legitimate content that matches a rule is cut: a 256-token page of
 identical lines, or at least 128 counting cycles in a sufficiently long
 blank numbered form or number chart. When a page ends by repetition, the
-CLI prints a note to stderr naming the page and
-`--stop-repetition=false`, including with `--text`. Use that option when
-the page intentionally matches a rule.
+CLI prints a warning to stderr naming the page and
+`--stop-repetition=false`. Use that option when the page intentionally
+matches a rule.
 
 `run --escalate` rereads fast-mode pages that either rule ends with the
 near-exact model, and under `--max-dimension auto` the router's
@@ -1034,7 +1034,7 @@ near-exact mode.
 
 ## Packed model files
 
-`falcon-ocr pack --output F` writes a kernel-ready SafeTensors file.
+`focr pack --output F` writes a kernel-ready SafeTensors file.
 Select `--mode exact` for FP32, `--mode near-exact` (default) for INT16, or
 `--mode fast` for GPTQ INT8. The published filenames identify body weight
 storage, independently of the mode names and KV cache choices above:

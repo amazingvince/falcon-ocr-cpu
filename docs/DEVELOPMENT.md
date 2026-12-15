@@ -12,20 +12,42 @@ args>` find installed tools or fetch checksum-verified local copies of NASM
 and CMake into `artifacts/tools/` (no global changes); without NASM on
 `PATH`, set `ASM_NASM` to the executable. Linux also needs a C compiler and
 GNU make. The Linux helper writes binaries to `target/linux/release` by
-default. `cargo build --no-default-features` drops libjpeg-turbo (JPEG then
-decodes through the `image` crate, not Pillow-exact).
+default. `cargo build --no-default-features` drops the three default
+features below.
 
-Cargo features: `turbojpeg` (default on); `gemm-avx512` (the `gemm` crate's
-AVX-512 kernels for FP32 projections: token-checked, under 2% on Zen 4).
+Cargo features:
+
+- `turbojpeg` (default): libjpeg-turbo, which decodes JPEG byte for byte as
+  the pinned Pillow does and needs CMake and NASM. Without it the `image`
+  crate decodes JPEG, which is not Pillow-exact; PNG is unaffected.
+- `clipboard` (default): `focr -c`, through `arboard`: X11 on Linux, so a
+  Wayland session needs XWayland (the code reads `DISPLAY` and
+  `WAYLAND_DISPLAY` to tell a missing session from an empty clipboard),
+  and the native clipboard on macOS and Windows. Without it `-c` still
+  parses and fails at run time, telling the user to pipe the file in.
+- `download` (default): the first-use model download, through `ureq` with
+  rustls ([lookup and download](ARCHITECTURE.md#model-lookup-and-download)).
+  Without it a model that is missing fails with the `hf download` command
+  that fetches it; the lookup and `doctor` are unchanged. The stripped
+  `focr` is about 4 MB smaller.
+- `gemm-avx512` (off): the `gemm` crate's AVX-512 kernels for FP32
+  projections: token-checked, under 2% on Zen 4.
+
+A `--no-default-features` build therefore decodes JPEG through the `image`
+crate, cannot read the clipboard and cannot download. CI lints it and runs
+the aarch64 compile check with it.
 
 The build writes two executables: `focr`, the command line, which
-`cargo run --release -- doctor --text` runs, and `falcon-ocr`, the same
-program under its former name. The research commands (profiles, timed
-benchmarks, agreement, traces, Gram capture) are `focr eval`. The command
-line lives in the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
+`cargo run --release -- doctor` runs, and `falcon-ocr`, the same program
+under its former name. The research commands (profiles, timed benchmarks,
+agreement, traces, Gram capture) are `focr eval`. The command line lives in
+the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
 `src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`. Page images
 without a subcommand run `run` (`focr page.png` is `focr run page.png`), so
-recognition options cannot precede a subcommand.
+recognition options cannot precede a subcommand. The product commands print
+the plan and the tuner's choices (decode threads, automatic batch size,
+pipeline split) only under `-v`; `focr eval` always prints them, and `-q`
+silences its notes.
 
 ## The check
 
@@ -103,7 +125,37 @@ the platform-dependent math; the token-parity gates are separate checks.
   fixtures, tokenizer prompts, and `run`'s flag, input, list and output-file
   checks (`tests/run_cli.rs`). The router's parity tests (library) compare
   its 26 statistics, both tree scores and the route bit for bit with the
-  Python specification on synthetic pages and the decode fixtures.
+  Python specification on synthetic pages and the decode fixtures. The
+  command line has five more files, each of which runs `focr` from a
+  temporary working directory, so no `./artifacts/model` is found, and none
+  reaches the network:
+  - `tests/config.rs`: the config file end to end, with its own config,
+    cache and home folders and every proxy variable pointed at a closed
+    port, so that a download that should not happen fails. Each run names
+    its file with `--config`, except the tests of the default location, which
+    are Unix only (Windows names that folder through a known-folder lookup
+    that no variable redirects).
+  - `tests/model_lookup.rs` (Unix only, for the same reason): where `focr`
+    looks for the model and what it says when nothing holds it, with the
+    cache folder redirected through `XDG_CACHE_HOME` (and `HOME` on macOS).
+  - `tests/clipboard.rs`: the usage errors of `-c` and the failures of a
+    session or a build that has no clipboard; the display variables are
+    removed from the child and its stdin never ends, so a run that read
+    stdin would hang and fail the test. No test reads a real clipboard.
+  - `tests/closed_stdout.rs`: `doctor`, `eval doctor` and `eval route` with
+    a stdout pipe whose reader has closed exit 1 and print nothing.
+  - `tests/diagnostics.rs`: the lines on stderr: `--color`, `NO_COLOR`,
+    `-q`, `-v` and what `focr eval` prints.
+
+  Except `tests/config.rs`, which supplies its own config folders, the
+  helpers of these files and of `tests/run_cli.rs` and
+  `tests/negative_inputs.rs` pass `--no-config`, so no test reads a
+  developer's config file; they pass `--offline` too, or name a model folder
+  or a proxy that cannot download, so none reaches the network. The unit
+  tests drive the download store with scripted in-memory sources and the
+  lookup with temporary folders; the one test that downloads
+  (`cli::fetch::tests::live_download_resumes_and_verifies`, about 20 MB) is
+  ignored and needs `FOCR_FETCH_LIVE_DIR`.
 - **Ignored integration gates** need `artifacts/` (the pinned checkpoint,
   the GPTQ overlay, the packed files, the GPU smoke reference and the corpus).
   `python scripts/fetch_fixtures.py` downloads the FP32 GPU smoke record and
@@ -171,9 +223,8 @@ the platform-dependent math; the token-parity gates are separate checks.
   tokens on every entry point.
 
   With the near-exact file in `artifacts/packed`: `run` resumes an
-  interrupted output, under
-  `--keep-going` records a failing page and runs the rest, and goes on when
-  stderr is closed.
+  interrupted `--records` file, under `--keep-going` records a failing page
+  and runs the rest, and goes on when stderr is closed.
 - **Draft head** (needs an exported head, its `<head>.fixture.json` sidecar
   and `artifacts/model`):
   `FALCON_OCR_DRAFT_HEAD=<head>.safetensors cargo test --release --lib
@@ -325,12 +376,12 @@ Fetch the checkpoint, build, and pack:
 python scripts/fetch_reference.py --output artifacts/model
 cargo build --release --locked --bins
 mkdir -p artifacts/repacked
-target/release/falcon-ocr --mode exact pack \
+target/release/focr --mode exact pack \
   --output artifacts/repacked/falcon-ocr-v1.5-fp32.safetensors
-target/release/falcon-ocr --mode near-exact pack \
+target/release/focr --mode near-exact pack \
   --output artifacts/repacked/falcon-ocr-v1.5-int16-g64.safetensors
 bash tools/make_gptq_overlay.sh
-target/release/falcon-ocr --mode fast pack \
+target/release/focr --mode fast pack \
   --output artifacts/repacked/falcon-ocr-v1.5-int8-gptq-g64.safetensors
 ```
 
@@ -347,9 +398,9 @@ To investigate exception columns with existing Grams:
 python tools/w8_proxy.py --gram-dir artifacts/w8/gram \
   --include 'feed_forward\.w2' --jobs 16
 EXCEPTIONS=4 REUSE_GRAMS=1 bash tools/make_gptq_overlay.sh
-target/release/falcon-ocr --mode fast \
+target/release/focr --mode fast \
   --w8-artifact artifacts/model/w8-gptq-exc4.safetensors run page.png
-target/release/falcon-ocr --mode fast \
+target/release/focr --mode fast \
   --w8-artifact artifacts/model/w8-gptq-exc4.safetensors pack \
   --output artifacts/repacked/fast-exc4.safetensors
 ```
@@ -383,9 +434,17 @@ B=target/release
 PAGE=artifacts/corpus/v3/3f294b5e60a0c2d4/canonical-rgb.png
 OUT=artifacts/measure-journal
 mkdir -p "$OUT"
-$B/falcon-ocr --model artifacts/packed doctor --probe --text
+$B/focr --model artifacts/packed doctor --load --probe
 $B/focr eval --profile reference bench "$PAGE" \
   --samples 3 --report "$OUT/reference.json"
+```
+
+For near-exact on a Ryzen 9 7950X (16 cores, 32 threads), Windows 11,
+`doctor --load --probe` reports its load time and the bandwidth probe as:
+
+```text
+load: 7 ms, screened head 53 MB
+probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 ```
 
 The page needs the restored corpus. Choose a new `OUT` for another run;
@@ -469,12 +528,15 @@ escalates), `split-chunks` and
 `decode-exp` that of split-cache decode attention and `kv-layers` the
 precision of the listed layers' caches; the others schedule or measure
 (`Tuning` in `src/config/tuning.rs`).
-`--kv-cache compact|f32-split|q16|q8|q8r|q4r` (`falcon-ocr` run and doctor)
+`--kv-cache compact|f32-split|q16|q8|q8r|q4r` (`focr` run and doctor)
 replaces the KV half of the resolved profile; the plan and every result
 name the profile that runs, a research one unless it is a mode's own.
 These flags are hidden from `--help` and configured through CLI arguments.
-Environment-variable controls belong to tests and probes, including the
-[workspace and KV diagnostics](#diagnostic-environment-controls).
+Apart from the environment a program usually honours (`NO_COLOR` and
+`CLICOLOR` for colour, `DISPLAY` and `WAYLAND_DISPLAY` for the clipboard,
+the proxy variables for downloads, and the user's cache and config
+folders), environment-variable controls belong to tests and probes,
+including the [workspace and KV diagnostics](#diagnostic-environment-controls).
 
 ## Diagnostic environment controls
 
@@ -491,6 +553,7 @@ name.
 | `FOCR_WORKSPACE_BASELINE` | `mixed_batch_workspace_trace` | Optional completed trace to compare by tensor name, dtype, shape and bytes |
 | `PROBE_MODE` | `quant::kv::probe::verify_rows_probe` | Cache format: `q8` (default), `q16`, `f32`, `q8r` or `q4r` |
 | `PROBE_THREADS` | `quant::kv::probe::verify_rows_probe` | Thread count (default 12) |
+| `FOCR_FETCH_LIVE_DIR` | `cli::fetch::tests::live_download_resumes_and_verifies` (ignored) | Folder the test downloads about 20 MB into; required |
 
 The KV verification-row timing probe builds synthetic caches and needs no
 model files. `focr eval bench` also reads `PROCESSOR_IDENTIFIER` as optional
