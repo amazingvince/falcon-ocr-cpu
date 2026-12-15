@@ -191,6 +191,7 @@ pub(super) fn execute(
                 doctor.probe,
                 None,
                 Some(&settings.report(format)),
+                None,
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),

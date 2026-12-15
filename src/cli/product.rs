@@ -198,7 +198,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                     None,
                 );
             }
-            require_published_heads(cli, &files_dir, draft_mode, false)?;
+            // `doctor` reports a missing head as the reason there is no plan.
+            let headless = require_published_heads(cli, &files_dir, draft_mode, false).err();
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -209,6 +210,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 doctor.probe,
                 Some(&lookup),
                 Some(&report),
+                headless,
             );
         }
         ProductCommand::Inspect => Work::Inspect,

@@ -221,7 +221,7 @@ and the folder on each platform, and
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: all logical CPUs); decode team (default auto) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
-| `--draft-head F`, `--drafter ngram\|head\|both` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)); draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` drafts from the mode's published head beside the weights, and fails when it is missing |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)); draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` drafts from the mode's published head beside the weights, and fails when it is missing (`doctor` reports it as the reason there is no plan) |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
 | `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |

@@ -275,9 +275,18 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     assert!(!cache.exists());
 }
 
+/// The error of `--drafter DRAFTER` without a head at `missing`.
+fn no_head(drafter: &str, missing: &Path) -> String {
+    format!(
+        "--drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head FILE",
+        missing.display()
+    )
+}
+
 /// `--drafter head` or `both` without --draft-head drafts from the head the
-/// automatic choice would take (the w4 one in w4 mode), and without it
-/// fails naming where it looked and --draft-head.
+/// automatic choice would take (the w4 one in w4 mode), and without it a
+/// run fails naming where it looked and --draft-head; doctor reports it as
+/// the reason there is no plan.
 #[test]
 fn an_explicit_head_drafter_drafts_from_the_published_head() {
     let sandbox = Sandbox::new();
@@ -298,20 +307,25 @@ fn an_explicit_head_drafter_drafts_from_the_published_head() {
         ];
         sandbox.focr(&arguments)
     };
-    for (drafter, mode, command, missing) in [
-        ("head", "near-exact", "page.png", &head),
-        ("both", "near-exact", "doctor", &head),
-        ("head", "w4", "doctor", &w4_head),
+    let stderr = failure(&with("head", "near-exact", "page.png"));
+    assert_eq!(stderr, format!("error: {}\n", no_head("head", &head)));
+    for (drafter, mode, missing) in [
+        ("head", "near-exact", &head),
+        ("both", "near-exact", &head),
+        ("head", "w4", &w4_head),
     ] {
-        let stderr = failure(&with(drafter, mode, command));
-        assert_eq!(
-            stderr,
-            format!(
-                "error: --drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head \
-                 FILE\n",
-                missing.display()
-            )
-        );
+        // The folder holds no w4 weights, which the plan's reason names
+        // before the head, as a run would.
+        let reason = if mode == "w4" {
+            format!("no w4 model in {}", model.display())
+        } else {
+            no_head(drafter, missing)
+        };
+        let output = with(drafter, mode, "doctor");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(report.contains(&format!("plan: none ({reason}")), "{report}");
+        assert!(report.contains(&format!("{} (missing)", missing.display())), "{report}");
         fs::write(missing, b"stub").unwrap();
         // doctor reads no tensor of it; the folder holds no w4 weights, so
         // that plan is none.
@@ -325,7 +339,90 @@ fn an_explicit_head_drafter_drafts_from_the_published_head() {
     }
     // The w4 head is not the stock modes' fallback.
     fs::write(&w4_head, b"stub").unwrap();
-    assert!(failure(&with("head", "near-exact", "doctor")).contains(&head.display().to_string()));
+    let report = String::from_utf8(with("head", "near-exact", "doctor").stdout).unwrap();
+    assert!(
+        report.contains(&format!("plan: none ({}", no_head("head", &head))),
+        "{report}"
+    );
+}
+
+/// `doctor --drafter head` in a folder that serves the weights but lacks the
+/// head reports what is missing as the reason there is no plan, in the text
+/// and in the JSON record, and loads nothing; `run` and `trace` fail
+/// there.
+#[test]
+fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
+    let sandbox = Sandbox::new();
+    let model = sandbox.path("model");
+    fs::create_dir(&model).unwrap();
+    fabricate_packed(&model.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    let message = no_head("head", &model.join(NEAR_EXACT[1]));
+    let folder = model.to_str().unwrap();
+    let text = sandbox.focr(&["--model", folder, "--drafter", "head", "doctor", "--load"]);
+    assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+    let text = String::from_utf8(text.stdout).unwrap();
+    for row in [
+        format!("plan: none ({message})"),
+        format!("model: {} (--model)", model.display()),
+    ] {
+        assert!(text.contains(&row), "{row:?} not in {text}");
+    }
+    assert!(!text.contains("load:"), "{text}");
+    let json = sandbox.focr(&["--model", folder, "--drafter", "head", "doctor", "--load", "--json"]);
+    assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
+    let record: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(record["plan"], Value::Null, "{record}");
+    assert_eq!(record["error"], message.as_str(), "{record}");
+    assert_eq!(record["load"], Value::Null, "{record}");
+    assert_eq!(record["model_lookup"]["found"], "explicit", "{record}");
+    // The head named by --draft-head is not looked for beside the weights.
+    let stub = sandbox.path("stub-head.safetensors");
+    fs::write(&stub, b"stub").unwrap();
+    let record = sandbox.doctor(&[
+        "--model",
+        folder,
+        "--drafter",
+        "head",
+        "--draft-head",
+        stub.to_str().unwrap(),
+    ]);
+    assert!(record["plan"].is_object(), "{record}");
+    assert_eq!(record["error"], Value::Null, "{record}");
+    // A run fails there, with the same message.
+    let stderr = failure(&sandbox.focr(&["--model", folder, "--drafter", "head", "page.png"]));
+    assert_eq!(stderr, format!("error: {message}\n"));
+}
+
+/// `doctor --drafter head` with no folder that serves the model reports the
+/// lookup, as plain `doctor` does: the folder's own reason comes first, as
+/// in a run, because a folder that holds no model has no head to miss (the
+/// download brings it).
+#[test]
+fn doctor_with_a_head_drafter_and_no_model_anywhere_reports_the_lookup() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    let text = sandbox.focr(&["--offline", "--drafter", "head", "doctor"]);
+    assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
+    let text = String::from_utf8(text.stdout).unwrap();
+    for row in [
+        "plan: none (no near-exact model in artifacts/model or ".to_owned(),
+        format!("model: none (looked in artifacts/model, then {})", cache.display()),
+        format!("cache: {} (0 of the 4 near-exact files)", cache.display()),
+    ] {
+        assert!(text.contains(&row), "{row:?} not in {text}");
+    }
+    assert!(!text.contains("drafts from a draft head"), "{text}");
+    let record = sandbox.doctor(&["--offline", "--drafter", "both"]);
+    assert_eq!(record["plan"], Value::Null, "{record}");
+    assert!(
+        record["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("no near-exact model in artifacts/model or "),
+        "{record}"
+    );
+    assert_eq!(record["model_lookup"]["found"], "none", "{record}");
+    assert!(!cache.exists(), "doctor created {}", cache.display());
 }
 
 #[test]

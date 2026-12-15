@@ -14,7 +14,7 @@ use serde::Serialize;
 
 use crate::{
     auto::{self, Doctor, ModelRequest},
-    config::RunnerConfig,
+    config::{Drafter, RunnerConfig},
 };
 
 mod args;
@@ -95,9 +95,12 @@ pub fn main() -> ExitCode {
 /// `lookup`, where it looked for the model, the folders it passed over and
 /// what the cache folder holds (rows, or the JSON field `model_lookup`):
 /// when no folder serves a run, the error says why, as a run's would, and
-/// the plan is none unless `--model-file` names the weights. Both `doctor`
-/// and `eval doctor` add their config file and `settings` (rows, or the
-/// field `config`).
+/// the plan is none unless `--model-file` names the weights. The plan is
+/// also none, with `headless`'s error as the reason, when a folder serves
+/// the weights but lacks the head that `--drafter head` drafts from: a run
+/// fails there, and the report says what is missing. Both `doctor` and
+/// `eval doctor` add their config file and `settings` (rows, or the field
+/// `config`).
 pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
@@ -106,18 +109,35 @@ pub(crate) fn print_doctor(
     probe: bool,
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
+    headless: Option<anyhow::Error>,
 ) -> Result<()> {
     let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
+    // A --model-file's plan stands without the folder that would supply its
+    // tokenizer; the error then reads as a warning beside it.
+    let plan_stands = headless.is_none() && lookup.is_some_and(lookup::Lookup::names_its_weights);
+    // A config that drafts from a head it lacks does not validate, and its
+    // plan is dropped below: the report is made for the n-gram drafter.
+    let ngram;
+    let config = if headless.is_some() {
+        ngram = RunnerConfig {
+            drafter: Drafter::Ngram,
+            ..config.clone()
+        };
+        &ngram
+    } else {
+        config
+    };
+    // The folder's own error comes first, as in a run: a folder that holds
+    // no model has no head to miss.
+    let unplanned = unserved.or(headless);
     // A file of the lookup's folder that does not load says so, as in a run.
     let mut report =
-        auto::doctor(request, config, load && unserved.is_none(), probe).map_err(|error| match lookup {
+        auto::doctor(request, config, load && unplanned.is_none(), probe).map_err(|error| match lookup {
             Some(lookup) => lookup.unloadable(error),
             None => error,
         })?;
-    if let Some(error) = unserved {
-        // A --model-file's plan stands without the folder that would supply
-        // its tokenizer; the error then reads as a warning beside it.
-        if !lookup.is_some_and(lookup::Lookup::names_its_weights) {
+    if let Some(error) = unplanned {
+        if !plan_stands {
             report.plan = None;
         }
         report.error = Some(format!("{error:#}"));
