@@ -206,6 +206,13 @@ fn an_output_dir_refuses_colliding_names_and_files_it_would_replace() {
     let message = refusal(&["--output-dir", out_arg], &[&first, &second], Format::Text);
     assert!(message.contains("would both write"), "{message}");
     assert!(message.contains(&out.join("p.txt").display().to_string()), "{message}");
+    // That is a usage error; a file the run would replace is not.
+    let usage = |arguments: &[&str], inputs: &[&Path]| {
+        let error = target(arguments, inputs, Format::Text).err().unwrap();
+        error.downcast_ref::<Usage>().is_some()
+    };
+    assert!(usage(&["--output-dir", out_arg], &[&first, &second]));
+    assert!(!usage(&["-o", arg(&first)], &[&first]));
     // An input given twice writes its one file twice.
     target(&["--output-dir", out_arg], &[&first, &first], Format::Text).unwrap();
     // Names differing only in case collide where file names ignore case.
@@ -386,6 +393,8 @@ fn a_page_from_stdin_goes_to_stdout_or_to_dash_o_only() {
     let pages = dir.path().join("pages");
     let error = piped(&["-", "--output-dir", arg(&pages)]).err().unwrap();
     assert_eq!(error.to_string(), "stdin has no file name; use -o FILE");
+    // How the run was invoked rules it out: a usage error.
+    assert!(error.downcast_ref::<Usage>().is_some());
 }
 
 #[test]

@@ -398,6 +398,14 @@ pub(crate) fn page_line(
     }
 }
 
+/// Page `number` of `total`, read from `path`, as a line on stderr that is
+/// about it names it: `page 3/12 (scans/p003.png)`, counted from 1 as the
+/// page lines count ([`page_line`]); only a page's record keeps its 0-based
+/// input index.
+pub(crate) fn page_label(number: usize, total: usize, path: &Path) -> String {
+    format!("page {number}/{total} ({})", path.display())
+}
+
 /// The header of page `number` of `total`, read from `path`, before its
 /// text streams to the terminal: `page 3/12  scans/p003.png`.
 pub(crate) fn page_header(number: usize, total: usize, path: &Path) -> String {

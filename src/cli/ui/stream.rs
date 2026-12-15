@@ -75,15 +75,15 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    /// Stream the pages whose tokens `progress` keeps (a streaming handle),
-    /// decoded by `tokens`, to stdout; `headers` are the dim lines that go
-    /// before each page's text on stderr, in reading order (none for a run
-    /// of one page).
-    pub(crate) fn new(progress: Arc<Progress>, tokens: Tokens, headers: Vec<String>) -> Self {
+    /// Stream the `total` pages whose tokens `progress` keeps (a streaming
+    /// handle), decoded by `tokens`, to stdout; `headers` are the dim lines
+    /// that go before each page's text on stderr, in reading order (none for
+    /// a run of one page).
+    pub(crate) fn new(progress: Arc<Progress>, tokens: Tokens, headers: Vec<String>, total: usize) -> Self {
         Self {
             progress,
             ids: Vec::new(),
-            writer: Writer::new(tokens, Box::new(io::stdout()), super::installed(), headers),
+            writer: Writer::new(tokens, Box::new(io::stdout()), super::installed(), headers, total),
         }
     }
 
@@ -138,6 +138,8 @@ pub(crate) struct Writer<D> {
     ui: Option<&'static Ui>,
     /// The header of each page, in reading order.
     headers: Vec<String>,
+    /// The pages of the run.
+    total: usize,
     /// The page being read, counted from 0.
     page: usize,
     /// Whether the page is open: its first tokens came, its header was
@@ -157,14 +159,21 @@ pub(crate) struct Writer<D> {
 }
 
 impl<D: Decode> Writer<D> {
-    /// Write pages decoded by `decode` to `out`, holding `ui` while a page
-    /// is open; `headers` as in [`Stream::new`].
-    pub(crate) fn new(decode: D, out: Box<dyn Write + Send>, ui: Option<&'static Ui>, headers: Vec<String>) -> Self {
+    /// Write `total` pages decoded by `decode` to `out`, holding `ui` while
+    /// a page is open; `headers` as in [`Stream::new`].
+    pub(crate) fn new(
+        decode: D,
+        out: Box<dyn Write + Send>,
+        ui: Option<&'static Ui>,
+        headers: Vec<String>,
+        total: usize,
+    ) -> Self {
         Self {
             decode,
             out,
             ui,
             headers,
+            total,
             page: 0,
             open: false,
             decodes: true,
@@ -223,10 +232,10 @@ impl<D: Decode> Writer<D> {
             true => self.write("\n"),
             false => Ok(()),
         };
-        let page = self.page + 1;
+        let (page, total) = (self.page + 1, self.total);
         self.end();
         let warning = format!(
-            "warning: page {page}: the text streamed to the terminal is not the start of the page's text; \
+            "warning: page {page}/{total}: the text streamed to the terminal is not the start of the page's text; \
              the whole text follows"
         );
         match self.ui {
@@ -343,13 +352,15 @@ mod tests {
     }
 
     /// A writer onto a fresh screen, with a diagnostics writer showing notes
-    /// onto the same screen, and `headers`.
+    /// onto the same screen, and `headers`: a run of that many pages, or of
+    /// one without them.
     fn writer(headers: &[&str]) -> (Writer<Script>, &'static Ui, Screen) {
         let screen = Screen::default();
         let ui: &'static Ui = Box::leak(Box::new(Ui::new(false, Level::Note, Box::new(screen.clone()))));
         let pieces = HashMap::from([(1, "Hel"), (2, "lo"), (3, ", wor"), (4, "ld"), (5, "\n12"), (6, "345")]);
+        let total = headers.len().max(1);
         let headers = headers.iter().map(|header| (*header).to_owned()).collect();
-        let writer = Writer::new(Script(pieces), Box::new(screen.clone()), Some(ui), headers);
+        let writer = Writer::new(Script(pieces), Box::new(screen.clone()), Some(ui), headers, total);
         (writer, ui, screen)
     }
 
@@ -391,7 +402,7 @@ mod tests {
         writer.finish("Goodbye").unwrap();
         assert_eq!(
             screen.text(),
-            "Hello\nwarning: page 1: the text streamed to the terminal is not the start of the page's text; the \
+            "Hello\nwarning: page 1/1: the text streamed to the terminal is not the start of the page's text; the \
              whole text follows\nGoodbye\n"
         );
         // Nothing is left open.
@@ -438,7 +449,7 @@ mod tests {
                 Ok(())
             }
         }
-        let mut writer = Writer::new(Script(HashMap::from([(1, "x")])), Box::new(Closed), None, Vec::new());
+        let mut writer = Writer::new(Script(HashMap::from([(1, "x")])), Box::new(Closed), None, Vec::new(), 1);
         writer.push(&[1]);
         let error = writer.finish("x").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);

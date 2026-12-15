@@ -220,16 +220,20 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
             "--output-dir page.png is not a directory".to_owned(),
         ),
         (sandbox.piped(&[], &png[..40]), "decoding the image on stdin".to_owned()),
-        (
-            sandbox.piped(&["--output-dir", "pages"], &png),
-            "stdin has no file name; use -o FILE".to_owned(),
-        ),
     ];
     for (output, expected) in failures {
         let stderr = failure(&output);
         assert!(stderr.contains(&expected), "{expected:?} not in {stderr}");
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
     }
+    // An image on stdin with --output-dir: a usage error, exit 2.
+    let output = sandbox.piped(&["--output-dir", "pages"], &png);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.starts_with("error: stdin has no file name; use -o FILE"),
+        "{stderr}"
+    );
     // A whole image on stdin is decoded, and only then is the model looked
     // up.
     let stderr = failure(&sandbox.piped(&["--offline"], &png));

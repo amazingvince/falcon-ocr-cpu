@@ -695,7 +695,7 @@ fn text_output_warns_when_the_repetition_stop_ends_a_page() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(result.status.success(), "{stderr}");
     assert!(
-        stderr.contains(&format!("warning: page 0 ({})", page.display())),
+        stderr.contains(&format!("warning: page 1/1 ({})", page.display())),
         "{stderr}"
     );
     assert!(stderr.contains("the repetition stop ended the page"), "{stderr}");

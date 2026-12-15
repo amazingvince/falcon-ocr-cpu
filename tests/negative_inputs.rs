@@ -11,8 +11,9 @@ use falcon_ocr::{
 use image::{ImageFormat, Rgb, RgbImage};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::Arc,
 };
 
@@ -263,6 +264,84 @@ fn resume_refuses_dash_o_and_needs_no_model_when_every_page_has_a_record() {
         ),
         "{stderr}"
     );
+}
+
+/// Inputs and flags that cannot go together exit 2 before anything loads,
+/// printed as clap's usage errors are; what stdin or a file holds is no
+/// usage error, and exits 1.
+#[test]
+fn inputs_and_flags_that_cannot_go_together_are_usage_errors() {
+    let cases = FileCases::new();
+    let directory = cases.valid.parent().unwrap();
+    let png = fs::read(&cases.valid).unwrap();
+    let (png, none): (&[u8], &[u8]) = (&png, &[]);
+    let run = |arguments: &[&str], stdin: &[u8]| {
+        let mut child = cli()
+            .current_dir(directory)
+            .args(["--model", "no-model", "run"])
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that refuses its stdin unread closes the pipe.
+        let _ = child.stdin.take().unwrap().write_all(stdin);
+        child.wait_with_output().unwrap()
+    };
+    for (arguments, stdin, expected) in [
+        (&["-", "-"][..], png, "stdin can be read only once"),
+        (&["-", "--list", "-"], png, "stdin can be read only once"),
+        (&["valid.png", "-"], png, "an image on stdin must be the only input"),
+        (
+            &["--list", "-"],
+            png,
+            "--list - reads a list of image paths, and stdin holds an image",
+        ),
+        (
+            &["-", "--output-dir", "pages"],
+            png,
+            "stdin has no file name; use -o FILE",
+        ),
+        (
+            &["-", "--records", "r.jsonl", "--resume"],
+            png,
+            "and the image on stdin has none",
+        ),
+        (
+            &["valid.png", "valid.jpg", "--output-dir", "pages"],
+            none,
+            "would both write",
+        ),
+        (
+            &["valid.png", "valid.png", "--records", "r.jsonl", "--resume"],
+            none,
+            "is an input twice",
+        ),
+        (
+            &["valid.png", "--adaptive", "--max-dimension", "1024"],
+            none,
+            "--adaptive already selects",
+        ),
+    ] {
+        let output = run(arguments, stdin);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_cli_error(output, expected);
+        assert!(
+            stderr.starts_with("error: ") && stderr.contains("\nUsage: focr "),
+            "{stderr}"
+        );
+    }
+    for (arguments, stdin, expected) in [
+        (&["-"][..], none, "error: stdin is empty"),
+        (&["-"], &png[..40], "error: decoding the image on stdin"),
+        (&["missing.png"], none, "error: reading image missing.png"),
+    ] {
+        let output = run(arguments, stdin);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_cli_error(output, expected);
+    }
 }
 
 #[test]

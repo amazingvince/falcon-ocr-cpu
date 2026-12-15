@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::super::{sink::Sink, ui};
-use crate::{Mode, OcrResult, book::Summary};
+use crate::{FinishReason, Mode, OcrResult, book::Summary};
 
 /// How a run reports the pages it writes on stderr: a line per page
 /// ([`ui::page_line`]), or for a run of one page, that page's line alone at
@@ -45,25 +45,34 @@ pub(crate) enum PageSlot {
     Error(anyhow::Error),
 }
 
-/// Write one completed or failed page to `sink`, update `summary`, and emit any
-/// escalation warning and the page's line on stderr: as `report` says, or for a
-/// page that failed, at once, as an error.
+/// Write one completed or failed page to `sink`, update `summary`, and emit the
+/// page's warnings (a kept escalation, the repetition stop) and its line on
+/// stderr: as `report` says, or for a page that failed, at once, as an error.
+/// `page` is the input's index, which its record keeps; on stderr the page is
+/// `number` of the run's `total`, counted from 1, as the page lines count.
 pub(crate) fn emit_result<W: std::io::Write>(
     sink: &mut Sink<W>,
     summary: &mut Summary,
     report: &mut Report,
     path: &Path,
     page: usize,
-    total_pages: usize,
+    number: usize,
+    total: usize,
     result: Result<&OcrResult, &anyhow::Error>,
 ) -> Result<()> {
+    let label = || ui::page_label(number, total, path);
     match result {
         Ok(result) => {
             if let Some(error) = &result.escalation_error {
                 let kept_label = result.mode.map_or("primary", Mode::label);
+                note!("warning: {}: kept the {kept_label}-mode result: {error}", label());
+            }
+            if result.finish_reason == FinishReason::Repetition {
                 note!(
-                    "warning: page {page} ({}): kept the {kept_label}-mode result: {error}",
-                    path.display()
+                    "warning: {}: the repetition stop ended the page after {} tokens; use --stop-repetition=false to \
+                     read through repeated or templated content",
+                    label(),
+                    result.output_tokens
                 );
             }
             match sink.page(path, page, result) {
@@ -72,8 +81,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
                     if report.single {
                         report.line = Some(ui::single_line(result));
                     } else {
-                        let number = summary.done + summary.failed;
-                        report.say(&ui::page_line(number, total_pages, path, Ok(result)));
+                        report.say(&ui::page_line(number, total, path, Ok(result)));
                     }
                     Ok(())
                 }
@@ -85,13 +93,12 @@ pub(crate) fn emit_result<W: std::io::Write>(
         }
         Err(error) => {
             summary.failed += 1;
-            let number = summary.done + summary.failed;
             // The one line of a failed page, in a run of one page too. It is
             // an error whatever the line's prefix, so `-q` shows it, and it
             // is never dim: its `failed` stays red when the text streams.
             crate::diag::emit(
                 crate::diag::Level::Error,
-                format_args!("{}", ui::page_line(number, total_pages, path, Err(error))),
+                format_args!("{}", ui::page_line(number, total, path, Err(error))),
             );
             sink.error(path, page, error)
         }
@@ -116,7 +123,7 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
             _ => break,
         };
         let (page, path) = todo[*next_emit];
-        emit_result(sink, summary, report, path, page, todo.len(), res)?;
+        emit_result(sink, summary, report, path, page, *next_emit + 1, todo.len(), res)?;
         *slot = None;
         *next_emit += 1;
     }

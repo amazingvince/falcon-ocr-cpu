@@ -792,6 +792,19 @@ fn output_flags_take_their_shapes() {
 }
 
 #[test]
+fn the_help_says_how_inputs_are_read_and_named() {
+    let help = help(&["--help"]).split_whitespace().collect::<Vec<_>>().join(" ");
+    for sentence in [
+        "Whitespace around each line is trimmed, blank lines and lines starting with `#` are skipped",
+        "Inputs must differ in that name: `a/p.png` and `b/p.jpg` would both write `p.txt`",
+        "Write what stdout would get to FILE instead (`-o -`: stdout)",
+        "Inputs match records by their paths as written: `./p.png` is not `p.png`",
+    ] {
+        assert!(help.contains(sentence), "{sentence:?} is not in {help}");
+    }
+}
+
+#[test]
 fn product_flags_under_eval_and_kv_cache_outside_run_and_doctor_are_refused() {
     for (arguments, expected) in [
         (

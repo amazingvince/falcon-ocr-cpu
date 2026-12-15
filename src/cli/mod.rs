@@ -41,7 +41,8 @@ pub(crate) use runner_args::RunnerArgs;
 
 /// Run the `focr` command line on the process arguments and return
 /// its exit status. Help and version exit 0 and a usage error exits 2, both
-/// through clap; a command that fails prints one `error:` line on stderr,
+/// through clap, as does a usage error that a command finds after parsing
+/// ([`args::Usage`]); a command that fails prints one `error:` line on stderr,
 /// with the causes of the failure after it (and, for page images alone
 /// that look like a mistyped subcommand, a `tip:` line), and exits 1, as
 /// does every command but `doctor` when the config file is broken. A
@@ -70,13 +71,16 @@ pub fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if sink::StdoutClosed::caused(&error) => ExitCode::FAILURE,
-        Err(error) => {
-            note!("error: {error:#}");
-            if let Some(tip) = action.tip() {
-                note!("{tip}");
+        Err(error) => match error.downcast_ref::<args::Usage>() {
+            Some(usage) => usage.print(settings.color.value),
+            None => {
+                note!("error: {error:#}");
+                if let Some(tip) = action.tip() {
+                    note!("{tip}");
+                }
+                ExitCode::FAILURE
             }
-            ExitCode::FAILURE
-        }
+        },
     }
 }
 

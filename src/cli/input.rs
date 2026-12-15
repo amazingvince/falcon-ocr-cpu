@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::run_args::RunArgs;
+use super::{args::Usage, run_args::RunArgs};
 use crate::{
     book,
     preprocess::{SourceImage, decode_bytes},
@@ -159,22 +159,30 @@ pub(crate) fn collect(run: &RunArgs) -> Result<Inputs> {
 /// The inputs `run` names, in order: the positional images, with what
 /// stdin lists in place of `-`, then the `--list` paths (stdin's for
 /// `--list -`). `read` reads stdin, at most `cap + 1` bytes, once; an
-/// image there must be the only input, and is decoded here.
+/// image there must be the only input, and is decoded here. Stdin named
+/// twice, and an image there beside other inputs or under `--list -`, are
+/// [`Usage`] errors.
 pub(crate) fn collect_with(run: &RunArgs, read: impl FnOnce(u64) -> Result<Vec<u8>>, cap: u64) -> Result<Inputs> {
     let list_from_stdin = run.list.as_deref().is_some_and(is_stdin);
     let reads = run.images.iter().filter(|image| is_stdin(image)).count() + usize::from(list_from_stdin);
-    ensure!(reads <= 1, "stdin can be read only once");
+    ensure!(reads <= 1, Usage("stdin can be read only once".to_owned()));
     let mut listed = Vec::new();
     if reads == 1 {
         match classify(read(cap)?, cap)? {
             Piped::Image(bytes) => {
                 ensure!(
                     !list_from_stdin,
-                    "--list - reads a list of image paths, and stdin holds an image; give it as `-` instead"
+                    Usage(
+                        "--list - reads a list of image paths, and stdin holds an image; give it as `-` instead"
+                            .to_owned()
+                    )
                 );
                 ensure!(
                     run.images.len() == 1 && run.list.is_none(),
-                    "an image on stdin must be the only input; save it to a file to recognize it with other pages"
+                    Usage(
+                        "an image on stdin must be the only input; save it to a file to recognize it with other pages"
+                            .to_owned()
+                    )
                 );
                 let (source, decode_ms) = decode_bytes(&bytes).context("decoding the image on stdin")?;
                 return Ok(Inputs {
@@ -214,13 +222,16 @@ pub(crate) fn collect_with(run: &RunArgs, read: impl FnOnce(u64) -> Result<Vec<u
     Ok(Inputs { paths, page: None })
 }
 
-/// Read stdin to its end, at most `cap + 1` bytes; a terminal is refused,
-/// since reading it would wait for typing.
+/// Read stdin to its end, at most `cap + 1` bytes; a terminal is refused
+/// ([`Usage`]), since reading it would wait for typing.
 fn read_stdin(cap: u64) -> Result<Vec<u8>> {
     let stdin = io::stdin();
     ensure!(
         !stdin.is_terminal(),
-        "stdin is a terminal; pipe a PNG or JPEG image or a list of image paths into it (`focr - < page.png`)"
+        Usage(
+            "stdin is a terminal; pipe a PNG or JPEG image or a list of image paths into it (`focr - < page.png`)"
+                .to_owned()
+        )
     );
     let mut bytes = Vec::new();
     stdin

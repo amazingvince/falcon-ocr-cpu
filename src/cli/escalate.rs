@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use super::{
     product::apply_mode_defaults,
     run::slots::{PageSlot, print_tuning},
+    ui,
 };
 use crate::{
     GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
@@ -274,7 +275,7 @@ impl DeferredEscalation {
                             );
                         }
                         for (res_opt, (slot_idx, primary)) in r1_results.into_iter().zip(items) {
-                            let (page, path) = todo[slot_idx];
+                            let path = todo[slot_idx].1;
                             match res_opt {
                                 Some(Ok(r1_res)) => {
                                     let r1_res = match &primary.route {
@@ -291,8 +292,8 @@ impl DeferredEscalation {
                                 }
                                 Some(Err(error)) => {
                                     note!(
-                                        "warning: escalation: page {page} ({}): the fast reread failed ({error:#}); rereading it in near-exact mode",
-                                        path.display()
+                                        "warning: escalation: {}: the fast reread failed ({error:#}); rereading it in near-exact mode",
+                                        ui::page_label(slot_idx + 1, todo.len(), path)
                                     );
                                     pending_r2.push((slot_idx, primary, None));
                                 }

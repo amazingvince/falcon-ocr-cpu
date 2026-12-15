@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::Format,
+    args::{Format, Usage},
     escalate::DeferredEscalation,
     input::{self, Inputs, PipedPage},
     run_args::RunArgs,
@@ -56,7 +56,9 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
         && let Some(dim) = max_dimension
         && *dim != MaxDimension::Adaptive
     {
-        bail!("--adaptive already selects --max-dimension adaptive; drop --max-dimension {dim}");
+        bail!(Usage(format!(
+            "--adaptive already selects --max-dimension adaptive; drop --max-dimension {dim}"
+        )));
     }
     let mut options = GenerationOptions {
         max_new_tokens: max_new_tokens.unwrap_or(8192),
@@ -150,8 +152,9 @@ impl RunJob {
     /// inputs ([`input::collect`], which reads stdin for `-` and decodes an
     /// image there) and checking the flags, the display ([`Target::new`])
     /// and that every input file it will read (under `--resume`, those
-    /// without a successful record) is a readable PNG or JPEG file. Nothing
-    /// is written.
+    /// without a successful record) is a readable PNG or JPEG file. Inputs
+    /// and flags that cannot go together are [`Usage`] errors. Nothing is
+    /// written.
     pub(crate) fn new(run: &RunArgs, config: &RunnerConfig, format: Format) -> Result<Self> {
         let (options, pipeline, adaptive) = run_settings(run)?;
         let RunArgs {
@@ -175,7 +178,9 @@ impl RunJob {
         );
         ensure!(
             !*escalate || config.repetition_stop,
-            "--escalate rereads the pages that the repetition stop ended; drop --stop-repetition=false"
+            Usage(
+                "--escalate rereads the pages that the repetition stop ended; drop --stop-repetition=false".to_owned()
+            )
         );
         if let Some(path) = records.as_deref() {
             ensure!(!path.is_dir(), "--records {} is a directory", path.display());
@@ -198,11 +203,15 @@ impl RunJob {
         if let Some(origin) = page.as_ref().map(|page| page.origin) {
             ensure!(
                 !*escalate,
-                "--escalate rereads a page from its file, and the image on {origin} has none; save it to a file"
+                Usage(format!(
+                    "--escalate rereads a page from its file, and the image on {origin} has none; save it to a file"
+                ))
             );
             ensure!(
                 !*resume,
-                "--resume matches records by input path, and the image on {origin} has none; save it to a file"
+                Usage(format!(
+                    "--resume matches records by input path, and the image on {origin} has none; save it to a file"
+                ))
             );
         }
         let target = Target::new(run, &inputs, page.as_ref().map(|page| page.origin), format)?;
@@ -212,16 +221,18 @@ impl RunJob {
         if records.is_some()
             && let Some(path) = inputs.iter().find(|input| input.to_str().is_none())
         {
-            bail!("{path:?} is not UTF-8, so a record in --records cannot name it; rename it");
+            bail!(Usage(format!(
+                "{path:?} is not UTF-8, so a record in --records cannot name it; rename it"
+            )));
         }
         if *resume {
             // Resumed runs match records by path.
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             if let Some(twice) = inputs.iter().find(|input| !seen.insert(input.to_string_lossy())) {
-                bail!(
+                bail!(Usage(format!(
                     "--resume matches records by input path, and {} is an input twice",
                     twice.display()
-                );
+                )));
             }
         }
         // The records file is read (not yet created or repaired) before the
@@ -499,7 +510,7 @@ impl RunJob {
                         .collect(),
                 };
                 let tokens = Tokens::new(runner.tokenizer().clone());
-                Out::Streamed(status.stream(Stream::new(progress, tokens, headers)))
+                Out::Streamed(status.stream(Stream::new(progress, tokens, headers, todo.len())))
             }
             None => self.target.open()?,
         };
@@ -517,22 +528,20 @@ impl RunJob {
                         print_tuning(&result);
                         if needs_escalation(&result) {
                             let mode_label = result.mode.map_or("primary", Mode::label);
+                            let label = ui::page_label(index + 1, todo.len(), path);
                             if result.finish_reason == crate::FinishReason::Repetition {
                                 note!(
-                                    "page {page} ({}): the repetition stop ended it in {mode_label} mode after {} tokens; queuing for escalation",
-                                    path.display(),
+                                    "{label}: the repetition stop ended it in {mode_label} mode after {} tokens; queuing for escalation",
                                     result.output_tokens
                                 );
                             } else if let Some(digits) = result.low_margin_digits.filter(|&d| d > 0) {
                                 note!(
-                                    "page {page} ({}): {digits} low-margin digits in {mode_label} output after {} tokens; queuing for escalation",
-                                    path.display(),
+                                    "{label}: {digits} low-margin digits in {mode_label} output after {} tokens; queuing for escalation",
                                     result.output_tokens
                                 );
                             } else {
                                 note!(
-                                    "page {page} ({}): premature EOS coverage in {mode_label} output after {} tokens; queuing for escalation",
-                                    path.display(),
+                                    "{label}: premature EOS coverage in {mode_label} output after {} tokens; queuing for escalation",
                                     result.output_tokens
                                 );
                             }

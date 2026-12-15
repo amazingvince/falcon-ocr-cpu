@@ -21,9 +21,9 @@ pub(crate) struct RunArgs {
     pub(crate) images: Vec<PathBuf>,
     /// Also read image paths from FILE, one per line (`-`: stdin).
     ///
-    /// They come after the positional images. Blank lines and lines
-    /// starting with `#` are skipped, and relative paths resolve against
-    /// the current directory.
+    /// They come after the positional images. Whitespace around each line
+    /// is trimmed, blank lines and lines starting with `#` are skipped, and
+    /// relative paths resolve against the current directory.
     #[arg(long, value_name = "FILE", help_heading = "Input")]
     pub(crate) list: Option<PathBuf>,
     /// Read the image, or the image files, copied to the clipboard.
@@ -48,9 +48,10 @@ pub(crate) struct RunArgs {
     pub(crate) output: Option<PathBuf>,
     /// Write each page to its own file in DIR.
     ///
-    /// DIR is created if missing. Each file is named after its input:
-    /// `<name>.txt` holds its text, or `<name>.json` its record with
-    /// --json. Inputs must have distinct names.
+    /// DIR is created if missing. Each file is named after its input's file
+    /// name without the extension: `<name>.txt` holds its text, or
+    /// `<name>.json` its record with --json. Inputs must differ in that
+    /// name: `a/p.png` and `b/p.jpg` would both write `p.txt`.
     #[arg(long, value_name = "DIR", help_heading = "Output")]
     pub(crate) output_dir: Option<PathBuf>,
     /// Output token cap [default: 8192, lowered with a warning when the

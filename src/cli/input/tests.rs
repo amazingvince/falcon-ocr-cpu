@@ -163,6 +163,27 @@ fn stdin_is_read_once_and_only_for_a_dash() {
     assert_eq!(error.to_string(), "stdin is a terminal");
 }
 
+#[test]
+fn how_stdin_is_named_is_a_usage_error_and_what_it_holds_is_not() {
+    let usage = |arguments: &[&str], stdin: &[u8]| {
+        let error = collect(arguments, stdin).err().unwrap();
+        error.downcast_ref::<Usage>().is_some()
+    };
+    // Stdin named twice, an image there beside other inputs or as a list.
+    for arguments in [
+        &["-", "-"][..],
+        &["-", "--list", "-"],
+        &["a.png", "-"],
+        &["--list", "-"],
+    ] {
+        assert!(usage(arguments, &png()), "{arguments:?}");
+    }
+    // Nothing there, a broken image, a list of no paths: the run fails.
+    for stdin in [&b""[..], b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", b"# nothing yet\n"] {
+        assert!(!usage(&["-"], stdin), "{stdin:?}");
+    }
+}
+
 /// A regular file, a pipe and a socket hold data; `/dev/null` does not.
 #[cfg(unix)]
 #[test]

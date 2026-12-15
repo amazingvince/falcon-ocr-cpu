@@ -162,6 +162,34 @@ impl Action {
     }
 }
 
+/// A usage error that only a check after parsing finds: inputs or flags
+/// that cannot go together, such as stdin named twice, an image on stdin
+/// beside other inputs, or two inputs that would write one --output-dir
+/// file. How the program was invoked rules the run out, whatever the files
+/// hold, so it exits 2 as clap's usage errors do, and prints as they do
+/// ([`Usage::print`]). Failures of the files themselves (missing,
+/// unreadable, not an image) and of the run are not usage errors.
+#[derive(Debug)]
+pub(crate) struct Usage(pub(crate) String);
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Usage {}
+
+impl Usage {
+    /// Print the error on stderr as clap prints a usage error, coloured as
+    /// `color` says, and return its exit code, 2.
+    pub(crate) fn print(&self, color: clap::ColorChoice) -> std::process::ExitCode {
+        let error = Cli::command().color(color).error(ErrorKind::ArgumentConflict, &self.0);
+        let _ = error.print();
+        std::process::ExitCode::from(2)
+    }
+}
+
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
 /// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`

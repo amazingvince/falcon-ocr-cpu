@@ -567,7 +567,16 @@ fn a_failed_page_prints_one_error_line_whatever_the_run() {
         };
         let (written, lines) = diag::capture(|| {
             let mut sink = json_sink(&mut shown, None);
-            emit_result(&mut sink, &mut summary, &mut report, &path, 1, total, Err(&error))
+            emit_result(
+                &mut sink,
+                &mut summary,
+                &mut report,
+                &path,
+                1,
+                done + 1,
+                total,
+                Err(&error),
+            )
         });
         written.unwrap();
         // One line, an error (so `-q` shows it), not the old `page 1 (…)
@@ -581,6 +590,49 @@ fn a_failed_page_prints_one_error_line_whatever_the_run() {
             "{\"path\":\"/tmp/x/broken.png\",\"page\":1,\"error\":\"unexpected end of file\"}\n"
         );
     }
+}
+
+#[test]
+fn a_pages_warnings_count_it_as_its_line_does_and_its_record_keeps_its_index() {
+    // Input 4 (the inputs before it skipped by --resume) is page 2 of the
+    // run's 3; it looped, and its escalation failed.
+    let path = PathBuf::from("scans/p4.png");
+    let mut looped = crate::book::test_result("la la");
+    looped.finish_reason = crate::FinishReason::Repetition;
+    looped.escalation_error = Some("no near-exact model".to_owned());
+    let mut shown = Vec::new();
+    let mut summary = Summary {
+        done: 1,
+        ..Summary::default()
+    };
+    let (written, lines) = diag::capture(|| {
+        let mut sink = json_sink(&mut shown, None);
+        emit_result(
+            &mut sink,
+            &mut summary,
+            &mut Report::default(),
+            &path,
+            4,
+            2,
+            3,
+            Ok(&looped),
+        )
+    });
+    written.unwrap();
+    let lines: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(
+        lines[0],
+        "warning: page 2/3 (scans/p4.png): kept the near-exact-mode result: no near-exact model"
+    );
+    assert_eq!(
+        lines[1],
+        "warning: page 2/3 (scans/p4.png): the repetition stop ended the page after 2 tokens; use \
+         --stop-repetition=false to read through repeated or templated content"
+    );
+    assert!(lines[2].starts_with("stopped  2/3  2 tokens  "), "{lines:?}");
+    let record = String::from_utf8(shown).unwrap();
+    assert!(record.starts_with(r#"{"path":"scans/p4.png","page":4,"#), "{record}");
 }
 
 #[test]

@@ -13,9 +13,13 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{args::Format, run_args::RunArgs, ui};
+use super::{
+    args::{Format, Usage},
+    run_args::RunArgs,
+    ui,
+};
 use crate::{
-    FinishReason, GenerationOptions, OcrResult,
+    GenerationOptions, OcrResult,
     book::{append, record_line},
 };
 
@@ -96,7 +100,10 @@ impl Target {
             return Ok(Self::Stdout);
         }
         if let Some(origin) = piped {
-            ensure!(run.output_dir.is_none(), "{origin} has no file name; use -o FILE");
+            ensure!(
+                run.output_dir.is_none(),
+                Usage(format!("{origin} has no file name; use -o FILE"))
+            );
         }
         // The files the display must not replace, by `identity`.
         let mut others: HashMap<Identity, String> = inputs
@@ -152,10 +159,10 @@ impl Target {
         let mut files = Vec::with_capacity(inputs.len());
         for input in inputs {
             let Some(stem) = input.file_stem() else {
-                bail!(
+                bail!(Usage(format!(
                     "--output-dir names each file after its input, and {} has no file name",
                     input.display()
-                );
+                )));
             };
             let mut name = stem.to_owned();
             name.push(".");
@@ -165,12 +172,12 @@ impl Target {
             if let Some(earlier) = named.insert(fold(&name), input)
                 && identity(earlier) != identity(input)
             {
-                bail!(
+                bail!(Usage(format!(
                     "--output-dir: {} and {} would both write {}; rename one, or use -o FILE",
                     earlier.display(),
                     input.display(),
                     file.display()
-                );
+                )));
             }
             if let Some(other) = others.get(&identity(&file)) {
                 bail!("--output-dir would write {}, which is {other}", file.display());
@@ -436,13 +443,6 @@ impl<W: Write> Sink<W> {
     /// records file too, but for a closed stdout: [`Sink::show`]) or the
     /// record could not be written.
     pub(crate) fn page(&mut self, path: &Path, page: usize, result: &OcrResult) -> Result<()> {
-        if result.finish_reason == FinishReason::Repetition {
-            note!(
-                "warning: page {page} ({}): the repetition stop ended the page after {} tokens; use --stop-repetition=false to read through repeated or templated content",
-                path.display(),
-                result.output_tokens
-            );
-        }
         let line = record_line(path, page, Ok(result), self.options.as_ref())?;
         let shown = match self.format {
             Format::Text => result.text.as_str(),
