@@ -791,7 +791,8 @@ enum Decoder {
     /// Its own decode (`Runner::decode_prefilled`), drafting when the runner
     /// speculates.
     Page,
-    /// A row of continuous batching: the joint step's workspace, no drafts.
+    /// A row of continuous batching: it decodes with the joint step's
+    /// workspace, and the batch sets up its drafts (`batch/rows.rs`).
     Row,
 }
 
