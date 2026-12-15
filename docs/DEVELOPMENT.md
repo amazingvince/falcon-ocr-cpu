@@ -235,11 +235,30 @@ token-parity gates are separate checks.
   With the near-exact file in `artifacts/packed`: `run` resumes an
   interrupted `--records` file, under `--keep-going` records a failing page
   and runs the rest, and goes on when stderr is closed.
-- **Draft head** (needs an exported head, its `<head>.fixture.json` sidecar
-  and `artifacts/model`):
+- **W4 draft-head packing** checks the published three-feature head against
+  its [FP32 source](https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu/blob/e4262befc0dc1b842d9f8027b9506fd7d202f10b/falcon-ocr-v1.5-draft-head-w4-source.safetensors).
+  The shared `falcon-ocr-v1.5-draft-head.safetensors` comes from a different
+  training run. The source is only needed for verification. Fetch both
+  files at the same revision and run this test from the repository root.
+
+  ```sh
+  hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
+    falcon-ocr-v1.5-draft-head-w4-source.safetensors \
+    falcon-ocr-v1.5-draft-head-w4.safetensors \
+    --revision e4262befc0dc1b842d9f8027b9506fd7d202f10b --local-dir artifacts/draft-probe
+  FALCON_OCR_DRAFT_HEAD=artifacts/draft-probe/falcon-ocr-v1.5-draft-head-w4-source.safetensors \
+  FALCON_OCR_DRAFT_PACKED=artifacts/draft-probe/falcon-ocr-v1.5-draft-head-w4.safetensors \
+  cargo test --release --locked --lib prepacked_head_matches_w4_quantization_of_fp32_head -- --ignored
+  ```
+
+  The test checks the source SHA-256 recorded in the W4 header before it
+  compares the vocabulary, normalization weights and quantized projections.
+- **Draft head parity and timing** needs an exported head, its
+  `<head>.fixture.json` sidecar and `artifacts/model`.
   `FALCON_OCR_DRAFT_HEAD=<head>.safetensors cargo test --release --lib
-  draft_head -- --ignored --nocapture` checks the Rust chain against the
-  PyTorch fixture written by `export_head.py` (equal tokens up to the first
+  -- --ignored --nocapture matches_the_pytorch_chain draft_step_profile`
+  checks the Rust chain against the PyTorch fixture written by
+  `export_head.py` (equal tokens up to the first
   near tie) with FP32 and INT8 drafter caches, and prints the draft-step
   timing probe (warm and cold). The published head does not include the
   parity sidecar, and the fixture download does not supply it.

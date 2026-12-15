@@ -5,9 +5,9 @@ use super::*;
 
 /// `research/qat/pack_draft_head.py` stamps the packed file with the
 /// SHA-256 of the FP32 head it read, so a pair that does not belong together
-/// is refused by name before any tensor is compared. Of the published files
-/// only the packed head exists for this test: its FP32 source is not in the
-/// model repository, whose FP32 head is another training run.
+/// is refused by name before any tensor is compared. For the published W4
+/// head use `falcon-ocr-v1.5-draft-head-w4-source.safetensors`. The shared
+/// FP32 head comes from another training run. See `docs/DEVELOPMENT.md`.
 #[test]
 #[ignore = "needs matching FALCON_OCR_DRAFT_HEAD and FALCON_OCR_DRAFT_PACKED files"]
 fn prepacked_head_matches_w4_quantization_of_fp32_head() {
