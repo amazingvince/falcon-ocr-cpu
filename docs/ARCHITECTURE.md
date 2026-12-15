@@ -530,7 +530,7 @@ explain the repetition-only policy and its measured effect.
 | File | Holds |
 |---|---|
 | `cli/mod.rs` | `cli::main`: the config file, the diagnostics writer, the exit status and the one `error:` line; `print_doctor` |
-| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot; `Usage`, the typed error of a problem that only a check after parsing finds (raised in `input.rs`, `run.rs` and `sink.rs`), which exits 2 as clap's errors do; and `given_last`, which settles a repeated flag, or two opposite ones, by the later across a subcommand |
+| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot; `Usage`, the typed error of a problem that only a check after parsing finds (raised in `input.rs`, `run.rs` and `sink.rs`), which exits 2 as clap's errors do; `given_last`, which settles a repeated flag, or two opposite ones, by the later across a subcommand; and `given_values`, which keeps the values of `--tune` and `--keep-fp32` from both sides of a subcommand |
 | `cli/run_args.rs` | `RunArgs`: the inputs and flags of recognition, with or without `run` |
 | `cli/runner_args.rs` | `RunnerArgs`: the runner flags, shared with `eval` |
 | `cli/config.rs` | The config file: its five keys (`model` and `offline` count only for recognition and `doctor`), the settings they make with the flags, and the report `doctor` prints |

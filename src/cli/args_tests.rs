@@ -649,7 +649,8 @@ fn a_repeated_flag_counts_once_and_a_repeated_option_takes_its_later_value() {
 }
 
 /// The options that collect values keep every one: --tune and the page
-/// images, and --keep-fp32 under `eval`; --list and -o take one.
+/// images, and --keep-fp32 under `eval`, on both sides of a subcommand in
+/// either spelling; --list and -o take one.
 #[test]
 fn options_that_collect_values_keep_collecting() {
     let (cli, run, _) = recognition(&["--tune", "phases=1", "a.png", "--tune=prefill-profile=1", "b.png"]);
@@ -658,11 +659,50 @@ fn options_that_collect_values_keep_collecting() {
     let (cli, run, _) = recognition(&["run", "a.png", "--tune", "phases=1", "b.png", "--tune", "phases=1"]);
     assert_eq!(cli.runner.tune, ["phases=1", "phases=1"]);
     assert_eq!(run.images, paths(&["a.png", "b.png"]));
-    match focr(&["eval", "--keep-fp32", "a", "--keep-fp32", "b,c", "doctor"]) {
-        Ok((_, Action::Eval(eval))) => assert_eq!(eval.opts.keep_fp32, ["a", "b", "c"]),
-        Ok(_) => panic!("not eval"),
-        Err(error) => panic!("{error}"),
+    let keep_fp32 = |arguments: &[&str]| match focr(arguments) {
+        Ok((_, Action::Eval(eval))) => eval.opts.keep_fp32,
+        Ok(_) => panic!("{arguments:?} is not eval"),
+        Err(error) => panic!("{arguments:?}: {error}"),
+    };
+    assert_eq!(
+        keep_fp32(&["eval", "--keep-fp32", "a", "--keep-fp32", "b,c", "doctor"]),
+        ["a", "b", "c"]
+    );
+    // Before and after a subcommand, in both spellings: every value, in
+    // the order given.
+    for arguments in [
+        &["--tune", "phases=1", "run", "a.png", "--tune=draft-kv=f32"][..],
+        &["--tune=phases=1", "a.png", "--tune", "draft-kv=f32"],
+        &["--tune", "phases=1", "doctor", "--tune", "draft-kv=f32"],
+        &["--tune=phases=1", "eval", "--tune", "draft-kv=f32", "doctor"],
+        &["eval", "--tune", "phases=1", "doctor", "--tune=draft-kv=f32"],
+    ] {
+        let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"], "{arguments:?}");
     }
+    for arguments in [
+        &["eval", "--keep-fp32", "a", "doctor", "--keep-fp32=b,c"][..],
+        &["eval", "--keep-fp32=a,b", "doctor", "--keep-fp32", "c"],
+    ] {
+        assert_eq!(keep_fp32(arguments), ["a", "b", "c"], "{arguments:?}");
+    }
+    // After `--` the option is a page image, and a value spelled like it
+    // is the other option's value.
+    let (cli, run, _) = recognition(&["--tune", "phases=1", "run", "--tune=draft-kv=f32", "--", "--tune", "x"]);
+    assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"]);
+    assert_eq!(run.images, paths(&["--tune", "x"]));
+    for value in [
+        &["run", "p.png", "--output=--tune"][..],
+        &["p.png", "-o--tune"],
+        &["--config=--tune", "doctor"],
+    ] {
+        let arguments = [&["--tune", "phases=1"], value, &["--tune", "draft-kv=f32"]].concat();
+        let (cli, _) = focr(&arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"], "{arguments:?}");
+    }
+    // Only after `=` or in a cluster: on its own it is no value.
+    let (_, message) = usage_error(&["--list", "--tune", "phases=1", "p.png"]);
+    assert!(message.contains("a value is required for '--list <FILE>'"), "{message}");
     let (_, run, _) = recognition(&["--list", "a.txt", "--list", "b.txt", "-o", "x", "--output", "y"]);
     assert_eq!((run.list, run.output), (Some("b.txt".into()), Some("y".into())));
 }
