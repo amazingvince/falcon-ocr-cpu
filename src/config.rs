@@ -514,7 +514,9 @@ impl std::fmt::Display for MaxDimension {
 /// output so far by an n-gram match of at least `min_match` tokens are
 /// verified in one step. Every accepted token is the model's own greedy
 /// choice, so outputs never change; drafting pauses itself while it does not
-/// pay. Single pages with a split KV cache only.
+/// pay. It needs a split KV cache. It runs on a single page and on the rows
+/// of continuous batching while fewer than twelve pages decode together;
+/// fixed cohorts and traced runs draft nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Speculation {
     /// Maximum drafted tokens verified per step ([`Self::MAX_DRAFTS`]).
