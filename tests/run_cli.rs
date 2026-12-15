@@ -858,13 +858,23 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     assert!(partial[2]["error"].is_string());
     assert!(!alternate.exists());
     // An escalated page stays skipped with either policy, but resuming
-    // without --escalate must disclose that later loops would run otherwise.
+    // without --escalate must disclose that later loops would run otherwise,
+    // once a page to read loads the model (a run that reads none loads none).
     let mut escalated = resumed[0].clone();
     escalated["escalated_from"] = serde_json::json!({"mode": "fast", "finish_reason": "repetition"});
     let written = format!("{escalated}\n");
-    fs::write(&output, &written).unwrap();
+    let third = case.write("third.png", &fs::read(first).unwrap());
     for escalate in [false, true] {
-        let mut args = vec![first, "--max-new-tokens", "8", "--records", arg(&output), "--resume"];
+        fs::write(&output, &written).unwrap();
+        let mut args = vec![
+            first,
+            arg(&third),
+            "--max-new-tokens",
+            "8",
+            "--records",
+            arg(&output),
+            "--resume",
+        ];
         if escalate {
             args.push("--escalate");
         }
@@ -873,8 +883,8 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
         assert!(result.status.success(), "{stderr}");
         assert_eq!(stderr.contains("--escalate is off"), !escalate, "{stderr}");
         assert_eq!(stderr.contains("1 escalated from fast"), !escalate, "{stderr}");
-        assert!(stderr.contains("pages: 0 done, 0 failed, 1 skipped"), "{stderr}");
-        assert_eq!(fs::read_to_string(&output).unwrap(), written);
+        assert!(stderr.contains("pages: 1 done, 0 failed, 1 skipped"), "{stderr}");
+        assert!(fs::read_to_string(&output).unwrap().starts_with(&written));
     }
 }
 

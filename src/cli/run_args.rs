@@ -130,7 +130,10 @@ pub(crate) struct RunArgs {
     /// Skip inputs that already have a successful record in the --records
     /// file (a page whose record was cut short by a crash runs again),
     /// and take over the finished pages that an interrupted --escalate
-    /// run saved in FILE.held instead of reading them again.
+    /// run saved in FILE.held instead of reading them again. Inputs match
+    /// records by their paths as written: `./p.png` is not `p.png`. A run
+    /// that has a record of every input loads no model. It writes only the
+    /// pages it reads, so it takes --output-dir, not -o.
     #[arg(long, requires = "records", help_heading = "Long runs", hide_short_help = true)]
     pub(crate) resume: bool,
     /// Go on past a page that fails: its error goes to stderr, and its

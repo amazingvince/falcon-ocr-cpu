@@ -12,6 +12,7 @@ use super::{
             PageSlot, Report, count_buffered_pass1, emit_result, flush_leading_slots, keep_writable_escalations,
             take_over_held,
         },
+        unmatched_resume,
     },
     run_args::RunArgs,
     sink::{Out, Sink},
@@ -662,5 +663,41 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
     assert!(
         out_str.contains("one escalated") && !out_str.contains("p4.png"),
         "{out_str}"
+    );
+}
+
+#[test]
+fn a_resumed_run_that_matches_no_record_says_so() {
+    let records = std::path::Path::new("book.jsonl");
+    let done: std::collections::HashSet<String> = ["scans/b.png", "scans/p.png", "a.png"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let inputs = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
+    // Paths compare as written: `./scans/p.png` is not `scans/p.png`. The
+    // warning names the record of the same file name, and the input.
+    assert_eq!(
+        unmatched_resume(records, &done, &inputs(&["./scans/p.png", "./scans/q.png"])).as_deref(),
+        Some(
+            "warning: none of the inputs has a record in book.jsonl, whose 3 successful records name other paths, \
+             such as scans/p.png (this run reads ./scans/p.png); --resume compares paths as written, so every page \
+             runs"
+        )
+    );
+    // Without a record of that file name, the first recorded path.
+    let warning = unmatched_resume(records, &done, &inputs(&["c.png"])).unwrap();
+    assert!(warning.contains("such as a.png (this run reads c.png)"), "{warning}");
+    // One record is named as one.
+    let one: std::collections::HashSet<String> = ["p.png".to_owned()].into();
+    let warning = unmatched_resume(records, &one, &inputs(&["./p.png"])).unwrap();
+    assert!(
+        warning.contains("book.jsonl, whose one successful record names p.png (this run reads ./p.png);"),
+        "{warning}"
+    );
+    // One input that matches, or no successful record at all: no warning.
+    assert_eq!(unmatched_resume(records, &done, &inputs(&["x.png", "a.png"])), None);
+    assert_eq!(
+        unmatched_resume(records, &Default::default(), &inputs(&["a.png"])),
+        None
     );
 }

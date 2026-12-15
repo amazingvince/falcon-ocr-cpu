@@ -2,6 +2,7 @@
 //! itself, which writes each page in input order as soon as it can
 //! (`slots.rs`, into the sink).
 use std::{
+    collections::HashSet,
     fs::File,
     path::{Path, PathBuf},
     sync::Arc,
@@ -85,6 +86,33 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
         prefill_threads: *prefill_threads,
     });
     Ok((options, pipeline, None))
+}
+
+/// The warning of a resumed run none of whose `inputs` has one of the
+/// successful records `done` of the records file `records`, when it has
+/// some: as `--resume` compares paths as written, `./p.png` misses the
+/// record of `p.png`, and every page runs again. It names a recorded path
+/// (one with the first input's file name when there is one) and that input.
+pub(crate) fn unmatched_resume(records: &Path, done: &HashSet<String>, inputs: &[PathBuf]) -> Option<String> {
+    let first = inputs.first()?;
+    if inputs
+        .iter()
+        .any(|input| done.contains(input.to_string_lossy().as_ref()))
+    {
+        return None;
+    }
+    let named = |path: &&String| Path::new(path.as_str()).file_name() == first.file_name();
+    let recorded = done.iter().filter(named).min().or_else(|| done.iter().min())?;
+    let held = match done.len() {
+        1 => format!("whose one successful record names {recorded}"),
+        count => format!("whose {count} successful records name other paths, such as {recorded}"),
+    };
+    Some(format!(
+        "warning: none of the inputs has a record in {}, {held} (this run reads {}); --resume compares paths as \
+         written, so every page runs",
+        records.display(),
+        first.display()
+    ))
 }
 
 /// A `run` command checked before the model loads: its options and inputs.
@@ -204,6 +232,12 @@ impl RunJob {
             Some(path) => book::read_output(path)?,
             None => Default::default(),
         };
+        if *resume
+            && let Some(path) = records.as_deref()
+            && let Some(warning) = unmatched_resume(path, &existing.done, &inputs)
+        {
+            note!("{warning}");
+        }
         if let Some(path) = records.as_deref().filter(|_| !*resume) {
             let again = inputs
                 .iter()
@@ -250,6 +284,25 @@ impl RunJob {
             adaptive,
             escalate: *escalate,
         })
+    }
+
+    /// Whether the run reads no page: `--resume` found a successful record
+    /// of every input. It then ends with its summary ([`RunJob::skip`]),
+    /// and no model is looked up, downloaded or loaded.
+    pub(crate) fn reads_nothing(&self) -> bool {
+        self.todo_count == 0
+    }
+
+    /// End a run that reads no page ([`RunJob::reads_nothing`]): the
+    /// summary, every page skipped.
+    pub(crate) fn skip(&self) {
+        note!(
+            "{}",
+            Summary {
+                skipped: self.inputs.len(),
+                ..Summary::default()
+            }
+        );
     }
 
     /// `--records`, open for appending, and what it already held; a record

@@ -165,7 +165,8 @@ impl Action {
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
 /// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`
-/// outside `run` and `doctor`, and recognition with no input). Every error
+/// outside `run` and `doctor`, `-o FILE` with `--resume`, and recognition
+/// with no input); `-o -` becomes no `-o` at all, stdout. Every error
 /// here is a usage error, which exits 2; help and version come back as
 /// errors that exit 0. A flag given twice counts once, and of an option
 /// given twice the later value wins, on one side of a subcommand or across
@@ -251,10 +252,22 @@ where
         command: ProductCommand::Run(run),
         ..
     } = &mut action
-        && run.output.as_deref() == Some(Path::new("-"))
     {
         // `-o -` is stdout, as if -o were not given.
-        run.output = None;
+        if run.output.as_deref() == Some(Path::new("-")) {
+            run.output = None;
+        }
+        if run.resume
+            && let Some(output) = &run.output
+        {
+            let message = format!(
+                "-o {} cannot be used with --resume: a resumed run writes only the pages it reads, and -o would \
+                 replace the file with them; write a file per page with --output-dir DIR, or take every page \
+                 from the --records file",
+                output.display()
+            );
+            return Err(command.error(ErrorKind::ArgumentConflict, message));
+        }
     }
     if let Action::Product {
         command: ProductCommand::Run(run),

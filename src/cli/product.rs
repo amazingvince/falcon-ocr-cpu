@@ -121,6 +121,11 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             m.label()
         );
     }
+    // A resumed run that has a record of every input reads no page.
+    if let Some(job) = job.as_ref().filter(|job| job.reads_nothing()) {
+        job.skip();
+        return Ok(());
+    }
     let local = ModelRequest {
         model_dir: Path::new(LOCAL),
         model_file: cli.model.model_file.as_deref(),

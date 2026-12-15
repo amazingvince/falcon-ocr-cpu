@@ -739,18 +739,44 @@ fn a_short_takes_a_value_in_every_command_or_in_none() {
 
 #[test]
 fn output_flags_take_their_shapes() {
-    let (_, run, _) = recognition(&["p.png", "-o", "out.txt", "--records", "r.jsonl", "--resume"]);
+    let (_, run, _) = recognition(&["p.png", "-o", "out.txt", "--records", "r.jsonl"]);
     assert_eq!(run.output, Some(PathBuf::from("out.txt")));
     assert_eq!(run.records, Some(PathBuf::from("r.jsonl")));
-    assert!(run.resume);
-    let (_, run, _) = recognition(&["run", "p.png", "--output-dir", "pages"]);
+    let (_, run, _) = recognition(&[
+        "run",
+        "p.png",
+        "--output-dir",
+        "pages",
+        "--records",
+        "r.jsonl",
+        "--resume",
+    ]);
     assert_eq!(run.output_dir, Some(PathBuf::from("pages")));
-    // --resume reads the records file; -o and --output-dir are two displays.
+    assert!(run.resume);
+    // `-o -` is stdout, as if -o were not given: --resume goes with it.
+    for arguments in [&["p.png", "-o", "-"][..], &["run", "p.png", "--output=-"]] {
+        assert_eq!(recognition(arguments).1.output, None, "{arguments:?}");
+    }
+    let (_, run, _) = recognition(&["p.png", "-o", "-", "--records", "r.jsonl", "--resume"]);
+    assert_eq!((run.output, run.resume), (None, true));
+    // --resume reads the records file, and writes only the pages it reads,
+    // which -o would replace the earlier pages with; -o and --output-dir
+    // are two displays.
     for (arguments, kind, expected) in [
         (
             &["p.png", "--resume"][..],
             ErrorKind::MissingRequiredArgument,
             "--records",
+        ),
+        (
+            &["p.png", "-o", "out.txt", "--records", "r.jsonl", "--resume"],
+            ErrorKind::ArgumentConflict,
+            "-o out.txt cannot be used with --resume: a resumed run writes only the pages it reads",
+        ),
+        (
+            &["run", "--resume", "-o", "out.txt", "--records", "r.jsonl", "p.png"],
+            ErrorKind::ArgumentConflict,
+            "write a file per page with --output-dir DIR, or take every page from the --records file",
         ),
         (
             &["p.png", "-o", "a.txt", "--output-dir", "d"],

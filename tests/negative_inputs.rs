@@ -214,6 +214,57 @@ fn cli_requires_an_image_before_attempting_model_load() {
     assert_cli_error(output, "no input: give page images or --list FILE");
 }
 
+/// A resumed run writes only the pages it reads: `-o FILE` beside it is a
+/// usage error, and a run that has a record of every input reads none and
+/// needs no model. Inputs match records by their paths as written.
+#[test]
+fn resume_refuses_dash_o_and_needs_no_model_when_every_page_has_a_record() {
+    let cases = FileCases::new();
+    let directory = cases.valid.parent().unwrap();
+    let records = directory.join("book.jsonl");
+    let record = "{\"path\":\"valid.png\",\"page\":0,\"text\":\"t\"}\n";
+    fs::write(&records, record).unwrap();
+    let out = directory.join("out.txt");
+    fs::write(&out, "an earlier run\n").unwrap();
+    let run = |arguments: &[&str]| {
+        cli()
+            .current_dir(directory)
+            .args(["--model", "no-model", "run", "--records", "book.jsonl", "--resume"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let output = run(&["valid.png", "-o", "out.txt"]);
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert_cli_error(
+        output,
+        "-o out.txt cannot be used with --resume: a resumed run writes only the pages it reads",
+    );
+    assert_eq!(fs::read_to_string(&out).unwrap(), "an earlier run\n");
+    // Every input has its record: the summary, and no model is looked for.
+    for display in [&[][..], &["-o", "-"]] {
+        let output = run(&[&["valid.png"][..], display].concat());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{display:?}: {stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains("pages: 0 done, 0 failed, 1 skipped"), "{stderr}");
+        assert!(!stderr.contains("model"), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(&records).unwrap(), record);
+    // Another spelling of the input matches no record: a warning, and the
+    // page runs (here into the absent model).
+    let output = run(&["./valid.png"]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_cli_error(output, "no near-exact model in");
+    assert!(
+        stderr.contains(
+            "warning: none of the inputs has a record in book.jsonl, whose one successful record names valid.png \
+             (this run reads ./valid.png)"
+        ),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn cli_kv_cache_applies_to_run_and_doctor_only() {
     let temporary = tempfile::tempdir().unwrap();
