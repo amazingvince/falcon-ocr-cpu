@@ -114,29 +114,34 @@ impl Model {
     /// Load a checkpoint directory, enforcing pinned SHA-256 digests when
     /// `verified` or validating weight finiteness when `!verified`.
     fn load_checkpoint(dir: &Path, verified: bool) -> Result<Self> {
-        let config_bytes = std::fs::read(dir.join("config.json"))?;
+        let config_path = dir.join("config.json");
+        let config_bytes = std::fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
         if verified {
             ensure!(
                 format!("{:x}", Sha256::digest(&config_bytes)) == CONFIG_SHA256,
-                "config.json SHA-256 mismatch"
+                "{} SHA-256 mismatch",
+                config_path.display()
             );
         }
-        let config: ModelConfig = serde_json::from_slice(&config_bytes)?;
+        let config: ModelConfig =
+            serde_json::from_slice(&config_bytes).with_context(|| format!("parsing {}", config_path.display()))?;
         config.validate()?;
-        let file = File::open(dir.join("model.safetensors"))
-            .context("open model.safetensors; run scripts/fetch_reference.py first")?;
+        let path = dir.join("model.safetensors");
+        let file = File::open(&path)
+            .with_context(|| format!("opening {}; run scripts/fetch_reference.py first", path.display()))?;
         // SAFETY: read-only mapping lives with Model (when mapped); API documents
         // that backing files must remain unchanged. Every typed tensor view is
         // checked for alignment and size.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(&file).with_context(|| format!("mapping {}", path.display()))? };
         let hash = format!("{:x}", Sha256::digest(&map));
         if verified {
             ensure!(
                 hash == WEIGHTS_SHA256,
-                "checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}"
+                "{}: checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}",
+                path.display()
             );
         }
-        let tensors = SafeTensors::deserialize(&map)?;
+        let tensors = SafeTensors::deserialize(&map).with_context(|| format!("reading {}", path.display()))?;
         let all_f32 = verified || tensors.tensors().iter().all(|(_, t)| t.dtype() == Dtype::F32);
         let mut owned_words: Vec<u32> = Vec::new();
         let mut weights = HashMap::new();

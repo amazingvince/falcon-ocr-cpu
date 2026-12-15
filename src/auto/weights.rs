@@ -1,14 +1,20 @@
 //! Inference modes, published draft-head discovery, and model weight resolution.
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{Drafter, RunnerConfig},
     model::{Model, WeightsSource},
     quant::{Kv, Profile, Weights},
+    tokenizer::OcrTokenizer,
 };
+
+/// Tests of what a folder must hold for a request; `auto`'s tests share
+/// its stand-in checkpoint.
+#[cfg(test)]
+pub(super) mod tests;
 
 /// What the runner optimizes for. `near-exact` is the default: 16-bit body
 /// weights and a 16-bit KV cache changed 1 token in 24,262 against FP32.
@@ -377,15 +383,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             profile,
         });
     }
-    let mode = request.mode.unwrap_or(Mode::NearExact);
-    ensure!(
-        request.w8_artifact.is_none() || mode == Mode::Fast,
-        "--w8-artifact applies to --mode fast"
-    );
-    ensure!(
-        !(mode == Mode::W4 && request.allow_rtn),
-        "--allow-rtn applies to --mode fast; w4 mode requires QAT weights (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
-    );
+    let mode = request_mode(request)?;
     if let Some(name) = mode.packed_file_name()
         && !request.from_checkpoint
         && request.w8_artifact.is_none()
@@ -422,7 +420,8 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             dir.display()
         );
     }
-    require_checkpoint(dir, Some(mode))?;
+    // `pack` reads the checkpoint whatever the mode: no packed file serves it.
+    require_checkpoint(dir, (!request.from_checkpoint).then_some(mode))?;
     let profile = mode.profile(request.split_exact);
     let mut overlay = None;
     if mode == Mode::Fast {
@@ -458,16 +457,45 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     })
 }
 
-/// Fail with [`MissingModel`] when `dir` holds no FP32 checkpoint.
+/// The mode of a request without `model_file`, `w4_artifact` or `profile`,
+/// after the checks that hold whatever its folder holds: `w8_artifact`
+/// belongs to fast mode, and w4 mode has no round-to-nearest.
+/// [`resolve_weights`] makes them before it looks in the folder, so such a
+/// request that passes them can fail there only over the folder's files.
+pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
+    let mode = request.mode.unwrap_or(Mode::NearExact);
+    ensure!(
+        request.w8_artifact.is_none() || mode == Mode::Fast,
+        "--w8-artifact applies to --mode fast"
+    );
+    ensure!(
+        !(mode == Mode::W4 && request.allow_rtn),
+        "--allow-rtn applies to --mode fast; w4 mode requires QAT weights (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
+    );
+    Ok(mode)
+}
+
+/// Fail unless `dir` holds the FP32 checkpoint the loader reads:
+/// `model.safetensors` and its `config.json`. Without either it fails with
+/// [`MissingModel`].
 fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
-    if dir.join("model.safetensors").is_file() {
-        return Ok(());
+    match (
+        dir.join("model.safetensors").is_file(),
+        dir.join("config.json").is_file(),
+    ) {
+        (true, true) => Ok(()),
+        (true, false) => bail!(
+            "{} holds model.safetensors but not its config.json; python scripts/fetch_reference.py --output {} \
+             fetches both",
+            dir.display(),
+            dir.display()
+        ),
+        (false, _) => Err(MissingModel {
+            mode,
+            dir: dir.to_path_buf(),
+        }
+        .into()),
     }
-    Err(MissingModel {
-        mode,
-        dir: dir.to_path_buf(),
-    }
-    .into())
 }
 
 /// The error of a request whose folder holds neither the mode's kernel-ready
@@ -476,42 +504,95 @@ fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
 /// recognises it to say what it does instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissingModel {
-    /// The requested mode; `None` for a research profile, which reads the
-    /// checkpoint.
+    /// The requested mode; `None` when only the FP32 checkpoint serves the
+    /// request (a research profile, or `pack`).
     pub mode: Option<Mode>,
     /// The folder that lacks the model.
     pub dir: PathBuf,
 }
 
 impl std::fmt::Display for MissingModel {
-    /// `no <mode> model in <dir>: ` and the download remedies.
+    /// `no <mode> model in <dir>: ` and the download remedies: the mode's
+    /// packed file, and the FP32 checkpoint for every mode but w4, which
+    /// cannot use it alone. Without a mode, `no FP32 checkpoint in <dir>`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let dir = self.dir.display();
-        write!(f, "no {} model in {dir}: ", self.mode.map_or("checkpoint", Mode::label))?;
-        if let Some(name) = self.mode.and_then(Mode::packed_file_name) {
+        let Some(mode) = self.mode else {
+            return write!(
+                f,
+                "no FP32 checkpoint (model.safetensors and config.json) in {dir}: download it with python \
+                 scripts/fetch_reference.py --output {dir}"
+            );
+        };
+        write!(f, "no {mode} model in {dir}: ")?;
+        if let Some(name) = mode.packed_file_name() {
             write!(
                 f,
                 "download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {name} \
-                 --local-dir {dir} (or pass --model-file); or "
+                 --local-dir {dir} (or pass --model-file)"
             )?;
         }
-        write!(
-            f,
-            "download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir}"
-        )
+        if mode != Mode::W4 {
+            write!(
+                f,
+                "; or download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir}"
+            )?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for MissingModel {}
 
+/// The error of a run whose tokenizer folder lacks tokenizer files
+/// ([`OcrTokenizer::FILES`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingTokenizer {
+    /// The folder the runner reads the tokenizer from.
+    pub dir: PathBuf,
+    /// The files it lacks.
+    pub files: Vec<&'static str>,
+}
+
+impl std::fmt::Display for MissingTokenizer {
+    /// `<dir> lacks <files>, which recognition reads`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} lacks {}, which recognition reads",
+            self.dir.display(),
+            self.files.join(" and ")
+        )
+    }
+}
+
+impl std::error::Error for MissingTokenizer {}
+
+/// Check that the folder a runner reads `source`'s tokenizer from
+/// ([`WeightsSource::tokenizer_dir`] with `model_dir`) holds every tokenizer
+/// file; return that folder.
+pub fn check_tokenizer(source: &WeightsSource, model_dir: &Path) -> Result<PathBuf, MissingTokenizer> {
+    let dir = source.tokenizer_dir(model_dir);
+    let files: Vec<_> = OcrTokenizer::FILES
+        .into_iter()
+        .filter(|name| !dir.join(name).is_file())
+        .collect();
+    if files.is_empty() {
+        Ok(dir)
+    } else {
+        Err(MissingTokenizer { dir, files })
+    }
+}
+
 /// Load the weights a plan names. `verify` checks every tensor digest of a
-/// kernel-ready file.
+/// kernel-ready file. Every error names the file it is about.
 pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
     match &plan.source {
         WeightsSource::Packed { path } => {
             // The file records its mode's profile; the plan may name another
             // KV cache for the same weights (`ModelRequest::kv_cache`).
-            let model = Model::load_packed_checked(path, verify, !plan.allow_unverified_weights)?;
+            let model = Model::load_packed_checked(path, verify, !plan.allow_unverified_weights)
+                .with_context(|| format!("loading {}", path.display()))?;
             ensure!(
                 model.profile().weights == plan.profile.weights,
                 "{} holds {} weights, not those of the planned {}",
@@ -529,6 +610,14 @@ pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
             } else {
                 Model::load_profile(dir, plan.profile, overlay.as_deref())
             }
+            .with_context(|| match overlay {
+                Some(overlay) => format!(
+                    "loading the FP32 checkpoint in {} with the overlay {}",
+                    dir.display(),
+                    overlay.display()
+                ),
+                None => format!("loading the FP32 checkpoint in {}", dir.display()),
+            })
         }
     }
 }

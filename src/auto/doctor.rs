@@ -144,12 +144,14 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         },
     };
     let (mut plan, mut load_report) = (None, None);
-    let error = match resolve_weights(request) {
+    // A header or config.json that does not read is reported, not fatal.
+    let resolved = resolve_weights(request)
+        .and_then(|weights| ModelFacts::from_plan_with_overlay_error(&weights).map(|facts| (weights, facts)));
+    let error = match resolved {
         Err(e) => Some(format!("{e:#}")),
-        Ok(weights) => {
+        Ok((weights, (facts, overlay_error))) => {
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
             files.tokenizer = FileStatus::of(tokenizer_dir.join("tokenizer.json"));
-            let (facts, overlay_error) = ModelFacts::from_plan_with_overlay_error(&weights)?;
             let mut config = config.clone();
             config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;

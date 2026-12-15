@@ -7,6 +7,7 @@ use crate::model::{PACKED_FORMAT, PACKED_FORMAT_FP32};
 #[path = "../../tests/support/packed_fixture.rs"]
 mod packed_fixture;
 use packed_fixture::fabricate_packed;
+use weights::tests::write_checkpoint_stub;
 
 #[test]
 fn mode_labels_profiles_and_packed_names_round_trip() {
@@ -216,7 +217,7 @@ fn packed_fp32_uses_exact_cache_defaults_and_explicit_overrides() {
         .is_err()
     );
     // Packing reads the original checkpoint even when the FP32 file exists.
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let plan = resolve_weights(&ModelRequest {
         from_checkpoint: true,
         ..request
@@ -242,7 +243,7 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
         "{error}"
     );
     // A checkpoint alone: near-exact quantizes at load, fast needs the overlay.
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let plan = resolve_weights(&request).unwrap();
     assert_eq!(
         (plan.mode, plan.profile),
@@ -388,12 +389,18 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
         })
         .is_err()
     );
-    // The tokenizer comes from the file's folder only when it holds one.
+    // The tokenizer comes from the file's folder only when it holds both
+    // tokenizer files.
     assert_eq!(
         plan.source.tokenizer_dir(Path::new("elsewhere")),
         PathBuf::from("elsewhere")
     );
     std::fs::write(root.join("tokenizer.json"), b"{}").unwrap();
+    assert_eq!(
+        plan.source.tokenizer_dir(Path::new("elsewhere")),
+        PathBuf::from("elsewhere")
+    );
+    std::fs::write(root.join("tokenizer_config.json"), b"{}").unwrap();
     assert_eq!(plan.source.tokenizer_dir(Path::new("elsewhere")), root.to_path_buf());
 }
 
@@ -424,7 +431,7 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
         error.contains("applies to the FP32 checkpoint") && error.contains("drop --w8-artifact"),
         "{error}"
     );
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let plan = resolve_weights(&with_overlay).unwrap();
     assert_eq!(
         plan.source,
@@ -481,7 +488,7 @@ fn byte_budget_matches_the_documented_figures() {
 fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let request = |mode, kv_cache| ModelRequest {
         model_dir: root,
         mode,
@@ -1280,19 +1287,19 @@ fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
             ),
         ]),
     );
-    assert!(
-        doctor(
-            &ModelRequest {
-                model_dir: dir,
-                model_file: Some(&both),
-                ..Default::default()
-            },
-            &RunnerConfig::default(),
-            false,
-            false,
-        )
-        .is_err()
-    );
+    // doctor reports it as the reason there is no plan.
+    let rejected = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&both),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(rejected.plan.is_none() && rejected.error.is_some(), "{rejected:?}");
 
     // 5. Non-zero `routed_margin_floor` and `strict_digits` appear in `Resolved::Display`,
     //    while zero / None stay omitted; `doctor --probe` respects explicit `config.threads`.

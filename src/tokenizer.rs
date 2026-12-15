@@ -32,17 +32,21 @@ pub struct OcrTokenizer {
 }
 
 impl OcrTokenizer {
+    /// The files [`OcrTokenizer::load`] reads from its folder.
+    pub const FILES: [&'static str; 2] = ["tokenizer.json", "tokenizer_config.json"];
+
     /// Load and verify the pinned tokenizer files and required special tokens.
     /// Returns an error for missing, modified, or incompatible artifacts.
     pub fn load(model_dir: &Path) -> Result<Self> {
-        let path = model_dir.join("tokenizer.json");
+        let [tokenizer_file, config_file] = Self::FILES;
+        let path = model_dir.join(tokenizer_file);
         let tokenizer_bytes = pinned_file(
             &path,
             "4a9892af2b1ef021a421f140c7e3c064f5b255f7d75ba18c883996d86e1cf15a",
         )?;
         let tokenizer =
             Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| anyhow!("loading {}: {error}", path.display()))?;
-        let config_path = model_dir.join("tokenizer_config.json");
+        let config_path = model_dir.join(config_file);
         let config: serde_json::Value = serde_json::from_slice(&pinned_file(
             &config_path,
             "074e03d3fd56d190dac763ec5dfe75a728e15783fc5d919d4b5cbe72bcd24d26",

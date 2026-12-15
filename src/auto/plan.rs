@@ -84,7 +84,8 @@ impl ModelFacts {
             WeightsSource::Checkpoint { dir, overlay, .. } => {
                 let path = dir.join("config.json");
                 let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
-                let config: ModelConfig = serde_json::from_slice(&bytes)?;
+                let config: ModelConfig =
+                    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
                 config.validate()?;
                 let facts = overlay
                     .as_deref()

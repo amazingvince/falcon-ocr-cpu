@@ -56,12 +56,14 @@ pub enum WeightsSource {
 }
 
 impl WeightsSource {
-    /// The folder whose `tokenizer.json` serves this model: a kernel-ready
-    /// file's folder when it ships one, otherwise `model_dir`.
+    /// The folder whose tokenizer files (`OcrTokenizer::FILES`) serve this
+    /// model: a kernel-ready file's folder when it holds both, otherwise
+    /// `model_dir`.
     pub fn tokenizer_dir(&self, model_dir: &std::path::Path) -> std::path::PathBuf {
+        let files = crate::tokenizer::OcrTokenizer::FILES;
         if let Self::Packed { path } = self
             && let Some(dir) = path.parent()
-            && dir.join("tokenizer.json").is_file()
+            && files.iter().all(|name| dir.join(name).is_file())
         {
             return dir.to_path_buf();
         }

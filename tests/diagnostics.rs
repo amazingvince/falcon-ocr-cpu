@@ -111,7 +111,7 @@ fn eval_doctor_prints_the_same_whatever_the_display_flags() {
     let (report, errors) = doctor(&[]);
     assert!(report.starts_with("host: "), "{report}");
     assert!(
-        report.contains("\nplan: none (no checkpoint model in absent"),
+        report.contains("\nplan: none (no FP32 checkpoint (model.safetensors and config.json) in absent"),
         "{report}"
     );
     assert_eq!(errors, "");
