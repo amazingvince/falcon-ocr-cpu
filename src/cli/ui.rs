@@ -19,6 +19,7 @@ use std::{
 use anstyle::{AnsiColor, Style};
 use clap::{Args, ColorChoice};
 
+use super::args::given_last;
 use crate::{
     Resolved,
     config::Drafter,
@@ -53,37 +54,14 @@ pub(crate) struct DisplayArgs {
 }
 
 impl DisplayArgs {
-    /// Settle `-q` and `-v` given on both sides of a subcommand, `args`
-    /// being the parsed command line: the later one wins. On one side
-    /// clap's override settles them, but a global flag set on each side
-    /// keeps both, and clap numbers each side's arguments from zero, so
-    /// only the arguments themselves tell which came last. Up to a `--`,
-    /// that is the last `--quiet`, `--verbose`, or short cluster holding a
-    /// `q` or a `v` (no short option of `focr` takes a value).
-    pub(crate) fn settle(&mut self, args: &[OsString]) {
-        if !(self.quiet && self.verbose) {
-            return;
-        }
-        let quiet_last = args
-            .iter()
-            .skip(1)
-            .take_while(|arg| *arg != "--")
-            .filter_map(|arg| match arg.to_str()? {
-                "--quiet" => Some(true),
-                "--verbose" => Some(false),
-                short if short.starts_with('-') && !short.starts_with("--") => {
-                    short.chars().rev().find_map(|flag| match flag {
-                        'q' => Some(true),
-                        'v' => Some(false),
-                        _ => None,
-                    })
-                }
-                _ => None,
-            })
-            .last();
-        match quiet_last {
-            Some(true) => self.verbose = false,
-            _ => self.quiet = false,
+    /// Settle `-q` and `-v` given on both sides of a subcommand of
+    /// `command`, `args` being the parsed command line: the later one wins
+    /// ([`given_last`]), as clap's override settles them on one side.
+    pub(crate) fn settle(&mut self, command: &clap::Command, args: &[OsString]) {
+        if self.quiet && self.verbose {
+            let quiet = given_last(command, args, &["quiet", "verbose"]) == Some(0);
+            self.quiet = quiet;
+            self.verbose = !quiet;
         }
     }
 

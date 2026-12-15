@@ -599,7 +599,7 @@ fn the_records_file_is_left_alone_until_the_model_loads() {
 fn the_display_is_checked_before_the_model_loads_and_written_after() {
     let case = Case::new();
     let valid = arg(&case.valid);
-    // Usage errors: clap's, and --text with --json across the subcommand.
+    // Usage errors: clap's.
     for (global, run, expected) in [
         (
             &[][..],
@@ -607,11 +607,6 @@ fn the_display_is_checked_before_the_model_loads_and_written_after() {
             "--output-dir",
         ),
         (&[], &[valid, "--progress"], "--progress"),
-        (
-            &["--json"],
-            &[valid, "--text"],
-            "--text and --json were given on both sides",
-        ),
     ] {
         let output = case.run(global, run);
         assert_eq!(output.status.code(), Some(2), "{run:?}");

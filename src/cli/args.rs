@@ -85,10 +85,12 @@ impl Action {
 
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
-/// flags before a subcommand, `--text` and `--json` on both sides of one, a
-/// product-only flag under `eval`, `--kv-cache` outside `run` and `doctor`,
-/// and recognition with no input). Every error here is a usage error, which
-/// exits 2; help and version come back as errors that exit 0.
+/// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`
+/// outside `run` and `doctor`, and recognition with no input). Every error
+/// here is a usage error, which exits 2; help and version come back as
+/// errors that exit 0. Of two opposite flags given on both sides of a
+/// subcommand (`-q` and `-v`, `--text` and `--json`) the later one wins, as
+/// it does on one side.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -115,7 +117,8 @@ where
     let color = matches.get_one::<clap::ColorChoice>("color").copied();
     let mut command = command.color(color.unwrap_or_default());
     let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
-    cli.display.settle(&args);
+    cli.display.settle(&command, &args);
+    cli.ui.settle(&command, &args);
     let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(
@@ -144,15 +147,6 @@ where
         },
         (None, Some(Command::Eval(eval))) => Action::Eval(eval),
     };
-    // Within one side the last of the two wins (`overrides_with_all`);
-    // clap copies a global flag across the subcommand, so both are set only
-    // when they were given on different sides.
-    if cli.ui.text && cli.ui.json {
-        return Err(command.error(
-            ErrorKind::ArgumentConflict,
-            "--text and --json were given on both sides of the subcommand; give one of them",
-        ));
-    }
     let scope =
         match &action {
             Action::Eval(_) => cli.product.given().map(|flag| {
@@ -204,6 +198,117 @@ fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
             None => format!("<{}>", id.as_str().to_uppercase()),
         },
         None => id.to_string(),
+    }
+}
+
+/// Which of the flags `ids` (argument ids of `command`) the command line
+/// `args`, program name first, gives last, by its index in `ids`; `None`
+/// when it gives none of them. Global flags need this when they were given
+/// on both sides of a subcommand: clap keeps both, and it numbers each
+/// side's arguments from zero, so only the arguments tell which came last.
+/// They are read as clap reads them, up to a `--`: a short cluster ends at
+/// its first short that takes a value (`-oq` names the file `q`), and an
+/// option that takes its value from the next argument (`-o q`, `--output
+/// q`) skips that argument. Which options take values is asked of `command`
+/// and its subcommands.
+pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str]) -> Option<usize> {
+    let mut valued = Valued::default();
+    valued.add(command);
+    let flags: Vec<(Vec<String>, Vec<char>)> = ids
+        .iter()
+        .map(|id| {
+            command
+                .get_arguments()
+                .find(|arg| arg.get_id() == id)
+                .map_or_else(Default::default, spellings)
+        })
+        .collect();
+    let mut last = None;
+    let mut args = args.iter().skip(1);
+    while let Some(arg) = args.next() {
+        // Not UTF-8: no flag, and no option that takes a value.
+        let Some(arg) = arg.to_str() else {
+            continue;
+        };
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            if let Some(index) = flags
+                .iter()
+                .position(|(longs, _)| longs.iter().any(|name| name == long))
+            {
+                last = Some(index);
+            } else if valued.longs.contains(long) {
+                args.next();
+            }
+            continue;
+        }
+        // A value, a page image, or `-` (stdin).
+        let Some(cluster) = arg.strip_prefix('-') else {
+            continue;
+        };
+        for (at, short) in cluster.char_indices() {
+            if let Some(index) = flags.iter().position(|(_, shorts)| shorts.contains(&short)) {
+                last = Some(index);
+            } else if let Some(&from_next) = valued.shorts.get(&short) {
+                // The rest of the cluster is its value, or else the next
+                // argument is.
+                if from_next && at + short.len_utf8() == cluster.len() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    last
+}
+
+/// The long names and the shorts of `arg`, aliases included.
+fn spellings(arg: &clap::Arg) -> (Vec<String>, Vec<char>) {
+    let longs = arg
+        .get_long()
+        .into_iter()
+        .chain(arg.get_all_aliases().unwrap_or_default())
+        .map(str::to_owned)
+        .collect();
+    let shorts = arg
+        .get_short()
+        .into_iter()
+        .chain(arg.get_all_short_aliases().unwrap_or_default())
+        .collect();
+    (longs, shorts)
+}
+
+/// The options of a command and its subcommands that take a value, as
+/// [`given_last`] skips them.
+#[derive(Default)]
+struct Valued {
+    /// Long names whose value can be the next argument (`--output FILE`).
+    longs: std::collections::HashSet<String>,
+    /// Shorts that take a value, and whether it can be the next argument
+    /// (`-o FILE`) when it is not the rest of the cluster (`-oFILE`).
+    shorts: std::collections::HashMap<char, bool>,
+}
+
+impl Valued {
+    /// Add the options of `command` and of its subcommands, recursively.
+    fn add(&mut self, command: &clap::Command) {
+        let options = command
+            .get_arguments()
+            .filter(|arg| !arg.is_positional() && arg.get_action().takes_values());
+        for arg in options {
+            // `--crop-margins=PAD`: a value only after `=`.
+            let from_next = !arg.is_require_equals_set();
+            let (longs, shorts) = spellings(arg);
+            if from_next {
+                self.longs.extend(longs);
+            }
+            self.shorts.extend(shorts.into_iter().map(|short| (short, from_next)));
+        }
+        for subcommand in command.get_subcommands() {
+            self.add(subcommand);
+        }
     }
 }
 
@@ -335,7 +440,7 @@ impl ProductArgs {
 }
 
 /// What every command prints on stdout: text or JSON. Each command has its
-/// own default ([`UiArgs::format`]).
+/// own default ([`UiArgs::format`]); of the two flags the later one wins.
 #[derive(Args)]
 pub(crate) struct UiArgs {
     /// Print text: each page's recognized text (the default) and the
@@ -349,6 +454,17 @@ pub(crate) struct UiArgs {
 }
 
 impl UiArgs {
+    /// Settle `--text` and `--json` given on both sides of a subcommand of
+    /// `command`, `args` being the parsed command line: the later one wins
+    /// ([`given_last`]), as clap's override settles them on one side.
+    pub(crate) fn settle(&mut self, command: &clap::Command, args: &[OsString]) {
+        if self.text && self.json {
+            let text = given_last(command, args, &["text", "json"]) == Some(0);
+            self.text = text;
+            self.json = !text;
+        }
+    }
+
     /// The format `--text` or `--json` asks for, else `default`.
     pub(crate) fn format(&self, default: Format) -> Format {
         match (self.text, self.json) {

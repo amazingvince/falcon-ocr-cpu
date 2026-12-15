@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{CommandFactory, error::ErrorKind};
 
 use super::{
-    args::{Action, Cli, Format, ProductCommand, RunArgs, parse, parse_with, subcommand_tip},
+    args::{Action, Cli, Format, ProductCommand, RunArgs, given_last, parse, parse_with, subcommand_tip},
     input::StdinKind,
 };
 use crate::Mode;
@@ -167,8 +167,8 @@ fn recognition_options_before_a_subcommand_are_refused_by_name() {
     }
 }
 
-/// `--text` and `--json` go before or after any subcommand; on one side the
-/// last one wins, and on both sides they are a usage error.
+/// `--text` and `--json` go before or after any subcommand, and the last
+/// one wins.
 #[test]
 fn text_and_json_are_one_global_pair() {
     let format = |arguments: &[&str], default: Format| match focr(arguments) {
@@ -197,18 +197,120 @@ fn text_and_json_are_one_global_pair() {
     for arguments in [&["--text", "eval", "doctor"][..], &["eval", "doctor", "--text"]] {
         assert_eq!(format(arguments, Format::Json), Format::Text, "{arguments:?}");
     }
-    for arguments in [
-        &["--json", "run", "p.png", "--text"][..],
-        &["--text", "doctor", "--json"],
-        &["--json", "eval", "doctor", "--text"],
+    // On both sides of a subcommand, in either order.
+    for (arguments, expected) in [
+        (&["--json", "run", "p.png", "--text"][..], Format::Text),
+        (&["--text", "run", "p.png", "--json"], Format::Json),
+        (&["--text", "doctor", "--json"], Format::Json),
+        (&["--json", "doctor", "--text"], Format::Text),
+        (&["--json", "eval", "doctor", "--text"], Format::Text),
+        (&["eval", "--text", "doctor", "--json"], Format::Json),
+        (&["--text", "--json", "run", "--json", "p.png", "--text"], Format::Text),
     ] {
-        let (kind, message) = usage_error(arguments);
-        assert_eq!(kind, ErrorKind::ArgumentConflict, "{arguments:?}");
-        assert!(
-            message.contains("--text and --json were given on both sides"),
-            "{message}"
-        );
+        assert_eq!(format(arguments, Format::Json), expected, "{arguments:?}");
+        let (cli, _) = focr(arguments).unwrap();
+        assert!(!(cli.ui.text && cli.ui.json), "{arguments:?}");
     }
+}
+
+/// The display flags of `arguments`: `(quiet, verbose)`, the format, and
+/// the `-o` file.
+fn display(arguments: &[&str]) -> (bool, bool, Format, Option<PathBuf>) {
+    let (cli, action) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+    let output = match action {
+        Action::Product {
+            command: ProductCommand::Run(run),
+            ..
+        } => run.output,
+        _ => None,
+    };
+    let format = cli.ui.format(Format::Text);
+    (cli.display.quiet, cli.display.verbose, format, output)
+}
+
+/// Opposite flags on both sides of a subcommand are settled by reading the
+/// command line as clap does: a short that takes a value ends its cluster,
+/// and its value is no flag; `--` ends the options.
+#[test]
+fn the_later_of_two_opposite_flags_wins_across_a_subcommand() {
+    let (text, json) = (Format::Text, Format::Json);
+    let out = |name: &str| Some(PathBuf::from(name));
+    for (arguments, expected) in [
+        // Both pairs, both sides, both orders.
+        (&["-q", "run", "p.png", "-v"][..], (false, true, text, None)),
+        (&["-v", "run", "p.png", "-q"], (true, false, text, None)),
+        (
+            &["--quiet", "--json", "run", "p.png", "--text", "-v"],
+            (false, true, text, None),
+        ),
+        (
+            &["-v", "--text", "run", "-q", "p.png", "--json"],
+            (true, false, json, None),
+        ),
+        // `-oq` names the file `q`: the -v before it is the later flag.
+        (&["-q", "run", "p.png", "-v", "-oq"], (false, true, text, out("q"))),
+        (&["-v", "run", "p.png", "-q", "-ov"], (true, false, text, out("v"))),
+        // `-o q`: the value is no flag either.
+        (&["-q", "run", "p.png", "-v", "-o", "q"], (false, true, text, out("q"))),
+        (
+            &["-q", "run", "p.png", "-v", "--output", "q"],
+            (false, true, text, out("q")),
+        ),
+        // A short before the one that takes a value counts.
+        (
+            &["-v", "run", "p.png", "-qo", "out.txt"],
+            (true, false, text, out("out.txt")),
+        ),
+        (
+            &["-q", "run", "p.png", "-qo", "out.txt", "-v"],
+            (false, true, text, out("out.txt")),
+        ),
+        (&["-q", "run", "p.png", "-vo=q"], (false, true, text, out("q"))),
+        // After `--` a flag is a page image.
+        (&["-v", "run", "-q", "--", "-v"], (true, false, text, None)),
+        (&["--json", "run", "--text", "--", "--json"], (false, false, text, None)),
+    ] {
+        assert_eq!(display(arguments), expected, "{arguments:?}");
+    }
+    let (_, run, _) = recognition(&["--json", "run", "--text", "--", "--json", "-v"]);
+    assert_eq!(run.images, paths(&["--json", "-v"]));
+    // A value that would start like a flag is clap's usage error.
+    let (_, message) = usage_error(&["p.png", "-o", "-q"]);
+    assert!(
+        message.contains("a value is required for '--output <FILE>'"),
+        "{message}"
+    );
+}
+
+/// [`given_last`] treats a short that takes a value in any command as
+/// taking one in every command, which is exact only while no short is a
+/// flag in one command and takes a value in another.
+#[test]
+fn a_short_takes_a_value_in_every_command_or_in_none() {
+    fn walk(command: &clap::Command, seen: &mut std::collections::HashMap<char, bool>) {
+        for arg in command.get_arguments() {
+            if let Some(short) = arg.get_short() {
+                let takes = arg.get_action().takes_values();
+                assert_eq!(*seen.entry(short).or_insert(takes), takes, "-{short}");
+            }
+        }
+        for subcommand in command.get_subcommands() {
+            walk(subcommand, seen);
+        }
+    }
+    let mut command = Cli::command();
+    command.build();
+    let mut seen = std::collections::HashMap::new();
+    walk(&command, &mut seen);
+    assert_eq!(seen.get(&'o'), Some(&true));
+    assert_eq!(seen.get(&'q'), Some(&false));
+    // Direct: the scan is the command's, over the raw arguments.
+    let args = |words: &[&str]| -> Vec<std::ffi::OsString> { words.iter().map(Into::into).collect() };
+    let ids = ["quiet", "verbose"];
+    assert_eq!(given_last(&command, &args(&["focr", "p.png"]), &ids), None);
+    assert_eq!(given_last(&command, &args(&["focr", "-qv", "-oqv"]), &ids), Some(1));
+    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "-v"]), &ids), Some(0));
+    assert_eq!(given_last(&command, &args(&["focr", "-v", "--", "-q"]), &ids), Some(1));
 }
 
 #[test]
