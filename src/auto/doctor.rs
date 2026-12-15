@@ -13,7 +13,8 @@ use super::{
     model_files_dir, request_uses_w4, resolve_weights,
 };
 use crate::{
-    config::{HeadMode, RunnerConfig},
+    config::{Drafter, HeadMode, RunnerConfig},
+    draft_head::DraftHead,
     tokenizer::OcrTokenizer,
 };
 
@@ -76,8 +77,8 @@ fn missing_draft_head() -> FileStatus {
     FileStatus::of(PathBuf::from(DRAFT_HEAD_FILE))
 }
 
-/// `doctor --load`: the tokenizer and the model were loaded and the model's
-/// screened head built.
+/// `doctor --load`: the tokenizer, the model and the draft head the plan
+/// names were loaded and the model's screened head built.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoadReport {
     /// Wall-clock milliseconds spent loading weights and building the screened head.
@@ -121,9 +122,10 @@ pub struct Doctor {
 }
 
 /// What `auto` would do for `request` and `config` on this host, without
-/// reading tensors or the tokenizer unless `load`, which loads both as a
-/// run does; `probe` measures memory bandwidth (up to 512 MiB capped to a
-/// quarter of available RAM, five passes).
+/// reading tensors or the tokenizer unless `load`, which loads them and the
+/// draft head `config` drafts from as a run does; `probe` measures memory
+/// bandwidth (up to 512 MiB capped to a quarter of available RAM, five
+/// passes).
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
     config.validate()?;
     let host = HostInfo::detect().clone();
@@ -170,6 +172,11 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                     load_ms: started.elapsed().as_secs_f64() * 1000.0,
                     screened_head_bytes: model.screened_head_bytes(),
                 });
+                // And the draft head the plan names, after the weights it
+                // must match; it is not timed either.
+                if let (Some(path), Drafter::Head | Drafter::Both) = (&config.draft_head, config.drafter) {
+                    DraftHead::load(path)?.check_model(&model.config)?;
+                }
                 plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
             }
             overlay_error.map(|e| {

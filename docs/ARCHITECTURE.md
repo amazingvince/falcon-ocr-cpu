@@ -808,7 +808,7 @@ checkpoint that `pack` and `eval` read. `inspect`, `pack` and `trace` say
 that they do not download rather than blaming `--offline`, and `pack` asks
 for the FP32 checkpoint. A file of the folder the lookup chose that fails to
 load (the weights, the tokenizer or the draft head, in a run or in `doctor
---load`, which loads the tokenizer too) names the folder, the file and
+--load`, which loads them as a run does) names the folder, the file and
 `--model DIR`: the loaders mark their errors with the file's folder
 (`auto::FolderFile`), and every other error stays as it is. For a cached
 file that has its published size but does not load, the error says to

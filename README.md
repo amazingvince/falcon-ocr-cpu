@@ -48,8 +48,8 @@ focr --model models/falcon-ocr-cpu --mode exact page.png
 ```
 
 `doctor` shows the host, the model files, what a run would download and the
-plan; `--load` also loads and times the model. For books and PDFs, see
-[Books and PDFs](#books-and-pdfs).
+plan; `--load` also loads the model, timed, and the tokenizer and draft
+head a run reads. For books and PDFs, see [Books and PDFs](#books-and-pdfs).
 
 ## Modes
 

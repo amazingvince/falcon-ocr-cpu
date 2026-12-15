@@ -911,8 +911,8 @@ pub(crate) enum ProductCommand {
 /// The flags of `doctor` and `eval doctor`.
 #[derive(Args)]
 pub(crate) struct DoctorArgs {
-    /// Load the model (timed) and the tokenizer, and build the screened head
-    /// when the plan uses it.
+    /// Load the model (timed), the tokenizer and the draft head the plan
+    /// names, and build the screened head when the plan uses it.
     #[arg(long)]
     pub(crate) load: bool,
     /// Measure memory read bandwidth (up to 512 MB, five passes) and the

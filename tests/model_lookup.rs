@@ -522,11 +522,29 @@ fn cache_files_that_do_not_load_are_named_with_the_way_out() {
 #[test]
 #[ignore = "needs the published near-exact files in artifacts/packed; loads the model"]
 fn a_damaged_cached_tokenizer_names_the_way_out() {
+    damaged_cached_file_names_the_way_out(NEAR_EXACT[2], |file| format!("{file} SHA-256 mismatch: expected "));
+}
+
+/// So does a damaged draft head, which the run loads after the weights and
+/// `doctor` reads only with --load.
+#[test]
+#[ignore = "needs the published near-exact files in artifacts/packed; loads the model"]
+fn a_damaged_cached_draft_head_names_the_way_out() {
+    damaged_cached_file_names_the_way_out(NEAR_EXACT[1], |file| {
+        format!("loading {file}: draft head header out of bounds")
+    });
+}
+
+/// The cache folder of the published near-exact files, with `damaged` of
+/// its published size but filled with `x`, fails a run and `doctor --load`
+/// with the error `cause` gives for the file's path, naming the folder, the
+/// file and the way out; `doctor` alone reads no tensor and reports the
+/// cache folder.
+fn damaged_cached_file_names_the_way_out(damaged: &str, cause: fn(&str) -> String) {
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
     let sandbox = Sandbox::new();
     let cache = sandbox.cache();
     fs::create_dir_all(&cache).unwrap();
-    let tokenizer = cache.join(NEAR_EXACT[2]);
     for (name, size) in NEAR_EXACT.into_iter().zip(NEAR_EXACT_SIZES) {
         let published = packed.join(name);
         assert_eq!(
@@ -535,21 +553,21 @@ fn a_damaged_cached_tokenizer_names_the_way_out() {
             "{}",
             published.display()
         );
-        if name == NEAR_EXACT[2] {
-            fs::write(&tokenizer, vec![b'x'; size as usize]).unwrap();
+        if name == damaged {
+            fs::write(cache.join(name), vec![b'x'; size as usize]).unwrap();
         } else {
             std::os::unix::fs::symlink(&published, cache.join(name)).unwrap();
         }
     }
     let record = sandbox.doctor(&["--offline"]);
     assert_eq!(record["model_lookup"]["found"], "cache", "{record}");
+    let cause = cause(&cache.join(damaged).display().to_string());
     for arguments in [&["--offline", "page.png"][..], &["--offline", "doctor", "--load"]] {
         let stderr = failure(&sandbox.focr(arguments));
         assert!(
             stderr.starts_with(&format!(
-                "error: loading the model from {}, focr's download folder: {} SHA-256 mismatch: expected ",
+                "error: loading the model from {}, focr's download folder: {cause}",
                 cache.display(),
-                tokenizer.display()
             )) && stderr.contains(
                 "; pass --model DIR to read another folder, or delete that file and fetch it again with: hf download "
             ),
