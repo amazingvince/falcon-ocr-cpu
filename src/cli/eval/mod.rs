@@ -154,12 +154,20 @@ struct Session<'a> {
 
 /// Run the research command `eval` with the model files `model` and the
 /// runner flags `runner`, over [`RunnerConfig::reference`]; `doctor` prints
-/// in `format` (the other commands write their own reports).
-pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, format: Format, eval: &EvalArgs) -> Result<()> {
+/// in the output format of `settings` (JSON unless they say otherwise),
+/// with the config file and the settings that `eval` reads (the other
+/// commands write their own reports).
+pub(super) fn execute(
+    model: &ModelArgs,
+    runner: &RunnerArgs,
+    settings: &super::config::Settings,
+    eval: &EvalArgs,
+) -> Result<()> {
     let opts = &eval.opts;
     let job = match &eval.command {
         EvalCommand::Route(route) => return route_pages(route),
         EvalCommand::Doctor(doctor) => {
+            let format = settings.format(Format::Json);
             let config = checked_config(model, runner, opts)?;
             let allow_rtn = run_profile(model.model_file.as_deref(), opts.profile)
                 .ok()
@@ -184,6 +192,7 @@ pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, format: Format, ev
                 doctor.load,
                 doctor.probe,
                 None,
+                Some(&settings.report(format)),
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),

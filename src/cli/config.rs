@@ -282,6 +282,10 @@ pub(crate) struct Settings {
     pub(crate) model: Setting<ModelDir>,
     /// Never download.
     pub(crate) offline: Setting<bool>,
+    /// Whether the command reads `model` and `offline`
+    /// ([`Action::reads_model_settings`]); the report leaves them out of
+    /// one that does not.
+    reads_model: bool,
     /// The config file, read or looked for.
     path: Option<PathBuf>,
     /// What came of reading it.
@@ -294,7 +298,8 @@ impl Settings {
     /// ([`Action::reads_model_settings`]); a broken file counts nowhere.
     pub(crate) fn new(cli: &Cli, action: &Action, loaded: Loaded) -> Self {
         let Loaded { path, state, values } = loaded;
-        let (model, offline) = match action.reads_model_settings() {
+        let reads_model = action.reads_model_settings();
+        let (model, offline) = match reads_model {
             true => (values.model, values.offline),
             false => (None, None),
         };
@@ -310,6 +315,7 @@ impl Settings {
             quiet: Setting::pick(cli.display.quiet_given(), values.quiet, false),
             model: Setting::pick(model_args.dir.clone(), model, ModelDir::Auto),
             offline: Setting::pick(offline_given, offline, false),
+            reads_model,
             path,
             state,
         }
@@ -320,8 +326,8 @@ impl Settings {
         self.output.value.unwrap_or(default)
     }
 
-    /// The error that stops a command other than `doctor` when the config
-    /// file is broken: `config file PATH: WHY`.
+    /// The error that stops a command other than `doctor` and `eval doctor`
+    /// when the config file is broken: `config file PATH: WHY`.
     pub(crate) fn error(&self) -> Option<anyhow::Error> {
         match (&self.state, &self.path) {
             (State::Broken(why), Some(path)) => Some(anyhow!("config file {}: {why}", path.display())),
@@ -339,7 +345,9 @@ impl Settings {
         }
     }
 
-    /// What `doctor` reports, its format being `format`.
+    /// What `doctor` or `eval doctor` reports, its format being `format`:
+    /// the settings the command reads, so `eval doctor`'s leave out `model`
+    /// and `offline`.
     pub(crate) fn report(&self, format: Format) -> Report {
         let (state, error) = match &self.state {
             State::Loaded => ("loaded", None),
@@ -359,17 +367,22 @@ impl Settings {
             ModelDir::Auto => "auto".to_owned(),
             ModelDir::Dir(dir) => dir.display().to_string(),
         };
+        let mut settings = vec![
+            ("output", text(format.name(), self.output.source)),
+            ("color", text(&self.color.value.to_string(), self.color.source)),
+            ("quiet", flag(&self.quiet)),
+        ];
+        if self.reads_model {
+            settings.extend([
+                ("model", text(&model, self.model.source)),
+                ("offline", flag(&self.offline)),
+            ]);
+        }
         Report {
             path: self.path.clone(),
             state,
             error,
-            settings: vec![
-                ("output", text(format.name(), self.output.source)),
-                ("color", text(&self.color.value.to_string(), self.color.source)),
-                ("quiet", flag(&self.quiet)),
-                ("model", text(&model, self.model.source)),
-                ("offline", flag(&self.offline)),
-            ],
+            settings,
         }
     }
 }
@@ -385,7 +398,8 @@ pub(crate) struct Report {
     /// With `error`: why the file could not be used.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Each setting by its key, in [`KEYS`] order: its value and source.
+    /// Each setting the command reads by its key, in [`KEYS`] order: its
+    /// value and source.
     #[serde(serialize_with = "as_map")]
     settings: Vec<(&'static str, Entry)>,
 }

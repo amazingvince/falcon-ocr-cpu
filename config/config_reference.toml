@@ -8,7 +8,7 @@
 # It holds only these five top-level keys and no tables. Any other key is an error.
 # None of these keys can change the text focr recognizes.
 # A broken file (unreadable, not TOML, an unknown key, a wrong value) stops focr with one error naming the file, the line and the key.
-# `focr doctor` reports a broken file instead and runs on the built-in defaults.
+# `focr doctor` and `focr eval doctor` report a broken file instead and run on the built-in defaults.
 
 # ---------- Output: every command reads these keys ----------
 # Overridden by: --text and --json for output, --color for color, and -q, --no-quiet and -v for quiet.

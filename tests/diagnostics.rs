@@ -175,14 +175,33 @@ fn eval_doctor_prints_the_same_whatever_the_display_flags() {
         "{report}"
     );
     assert_eq!(errors, "");
+    // The config rows give the display settings and their sources; the rest
+    // of the report is the same whatever they are.
+    assert!(report.contains("config: quiet    false (default)\n"), "{report}");
+    let without_settings = |report: &str| {
+        report
+            .lines()
+            .filter(|line| !line.starts_with("config: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     for flags in [
         &["-v"][..],
         &["-q"],
         &["--color", "always"],
         &["-v", "--color", "always"],
     ] {
-        assert_eq!(doctor(flags), (report.clone(), errors.clone()), "{flags:?}");
+        let (other, other_errors) = doctor(flags);
+        assert_eq!(
+            (without_settings(&other), other_errors),
+            (without_settings(&report), errors.clone()),
+            "{flags:?}"
+        );
     }
+    assert!(
+        doctor(&["-q"]).0.contains("config: quiet    true (command line)\n"),
+        "{report}"
+    );
 }
 
 /// `doctor` prints its report as text unless --json says otherwise, on

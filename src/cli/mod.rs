@@ -47,9 +47,9 @@ pub(crate) use runner_args::RunnerArgs;
 /// broken config file's error. A command that fails prints one `error:`
 /// line on stderr, with the causes of the failure after it (and, for page
 /// images alone that look like a mistyped subcommand, a `tip:` line), and
-/// exits 1, as does every command but `doctor` when the config file is
-/// broken. A command whose stdout pipe was closed ([`sink::StdoutClosed`])
-/// exits 1 quietly.
+/// exits 1, as does every command but `doctor` and `eval doctor`, which
+/// report it, when the config file is broken. A command whose stdout pipe
+/// was closed ([`sink::StdoutClosed`]) exits 1 quietly.
 /// Every other line on stderr goes through the writer that `ui.rs`
 /// installs once the config file is read, which honours --color, -q and -v
 /// and the file's `color` and `quiet`.
@@ -61,14 +61,17 @@ pub fn main() -> ExitCode {
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
     ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
-    if let Some(error) = settings.error().filter(|_| !action.is_doctor()) {
+    // `doctor` and `eval doctor` report a broken file instead.
+    let reports_config = action.is_doctor()
+        || matches!(&action, Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Doctor(_)));
+    if let Some(error) = settings.error().filter(|_| !reports_config) {
         error!("{error:#}");
         return ExitCode::FAILURE;
     }
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
     let result = match &action {
-        Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, settings.format(Format::Json), eval),
+        Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, &settings, eval),
         Action::Product { command, .. } => product::execute(&cli, &settings, command),
     };
     match result {
@@ -92,17 +95,18 @@ pub fn main() -> ExitCode {
 /// `lookup`, where it looked for the model, the folders it passed over and
 /// what the cache folder holds (rows, or the JSON field `model_lookup`):
 /// when no folder serves a run, the error says why, as a run's would, and
-/// the plan is none unless `--model-file` names the weights. It also adds
-/// its config file and settings (rows, or the field `config`).
+/// the plan is none unless `--model-file` names the weights. Both `doctor`
+/// and `eval doctor` add their config file and `settings` (rows, or the
+/// field `config`).
 pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
     format: Format,
     load: bool,
     probe: bool,
-    product: Option<(&lookup::Lookup, &config::Report)>,
+    lookup: Option<&lookup::Lookup>,
+    settings: Option<&config::Report>,
 ) -> Result<()> {
-    let lookup = product.map(|(lookup, _)| lookup);
     let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
     // A file of the lookup's folder that does not load says so, as in a run.
     let mut report =
@@ -119,15 +123,15 @@ pub(crate) fn print_doctor(
         report.error = Some(format!("{error:#}"));
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
-    let settings = product.map(|(_, settings)| settings);
     match format {
-        Format::Text => match (&model_lookup, settings) {
-            (Some(model_lookup), Some(settings)) => sink::print(format_args!("{report}{model_lookup}{settings}")),
-            _ => sink::print(&report),
-        },
+        Format::Text => {
+            let model_lookup = model_lookup.as_ref().map(ToString::to_string).unwrap_or_default();
+            let settings = settings.map(ToString::to_string).unwrap_or_default();
+            sink::print(format_args!("{report}{model_lookup}{settings}"))
+        }
         Format::Json => {
-            /// The JSON record: the report, and the product command's lookup
-            /// and config file.
+            /// The JSON record: the report, the product command's lookup and
+            /// the config file.
             #[derive(Serialize)]
             struct Record<'a> {
                 /// The report.

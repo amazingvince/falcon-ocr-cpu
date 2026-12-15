@@ -189,8 +189,16 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
             let format = settings.format(Format::Text);
-            let product = Some((&lookup, &settings.report(format)));
-            return print_doctor(&request, &config, format, doctor.load, doctor.probe, product);
+            let report = settings.report(format);
+            return print_doctor(
+                &request,
+                &config,
+                format,
+                doctor.load,
+                doctor.probe,
+                Some(&lookup),
+                Some(&report),
+            );
         }
         ProductCommand::Inspect => Work::Inspect,
         ProductCommand::Pack(pack) => Work::Pack(&pack.output),

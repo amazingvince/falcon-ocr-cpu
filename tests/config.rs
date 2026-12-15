@@ -223,7 +223,7 @@ fn a_relative_model_folder_is_read_from_the_config_file_s_folder() {
 #[test]
 fn an_unknown_key_fails_naming_the_file_the_line_and_the_keys() {
     let case = Case::new("quiet = false\ncolour = \"never\"\n");
-    for arguments in [&["page.png"][..], &["inspect"], &["eval", "doctor"]] {
+    for arguments in [&["page.png"][..], &["inspect"], &["eval", "route", "page.png"]] {
         let stderr = failure(&case.focr(arguments));
         assert_eq!(
             stderr,
@@ -257,6 +257,43 @@ fn doctor_reports_a_broken_file_and_runs_on_the_defaults() {
     assert_eq!(
         stderr,
         format!("error: config file {}: {why}\n", case.config().display())
+    );
+}
+
+/// `eval doctor` reports the config file too, with the settings it reads:
+/// output, color and quiet, not model and offline, which it ignores. A
+/// broken file is reported, not a stop.
+#[test]
+fn eval_doctor_reports_the_config_file_and_the_settings_it_reads() {
+    let case = Case::new("output = \"text\"\nmodel = \"elsewhere\"\n");
+    let text = success(&case.focr(&["eval", "doctor"]));
+    assert!(serde_json::from_str::<Value>(&text).is_err(), "{text}");
+    for row in [
+        format!("config: {} (loaded)\n", case.config().display()),
+        "config: output   text (config)\n".to_owned(),
+        "config: quiet    false (default)\n".to_owned(),
+    ] {
+        assert!(text.contains(&row), "{row:?} not in {text}");
+    }
+    assert!(
+        !text.contains("config: model") && !text.contains("config: offline"),
+        "{text}"
+    );
+    let config = doctor_config(&case.focr(&["eval", "doctor", "--json"]));
+    assert_eq!(config["state"], "loaded");
+    let mut keys: Vec<_> = config["settings"].as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["color", "output", "quiet"]);
+    assert_eq!(
+        config["settings"]["output"],
+        serde_json::json!({"value": "json", "source": "command_line"})
+    );
+    let broken = Case::new("quiet = \"yes\"\n");
+    let config = doctor_config(&broken.focr(&["eval", "doctor"]));
+    assert_eq!(config["state"], "error");
+    assert_eq!(
+        config["error"],
+        "line 1, key quiet: invalid type: string \"yes\", expected a boolean"
     );
 }
 
