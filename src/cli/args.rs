@@ -100,10 +100,10 @@ where
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked
-/// only for recognition with neither images nor `--list`, which then reads
-/// stdin as `-` does when it is piped or redirected ([`StdinKind::Data`])
-/// and is a usage error otherwise, so that a run whose stdin is a
-/// terminal, `/dev/null` or closed never waits on it.
+/// only for recognition with neither images, `--list` nor `--clipboard`,
+/// which then reads stdin as `-` does when it is piped or redirected
+/// ([`StdinKind::Data`]) and is a usage error otherwise, so that a run
+/// whose stdin is a terminal, `/dev/null` or closed never waits on it.
 pub(crate) fn parse_with<I, T>(args: I, stdin: impl FnOnce() -> StdinKind) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -169,6 +169,7 @@ where
     } = &mut action
         && run.images.is_empty()
         && run.list.is_none()
+        && !run.clipboard
     {
         if stdin() != StdinKind::Data {
             return Err(command.error(
@@ -562,6 +563,12 @@ pub(crate) struct RunArgs {
     /// skipped; relative paths resolve against the current directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) list: Option<PathBuf>,
+    /// Read the input from the clipboard instead: the files copied there
+    /// (their paths are the inputs), else the image copied there. It is the
+    /// only input, and stdin is not read. Needs a graphical session; on
+    /// Linux the clipboard is reached through X11 (XWayland on Wayland).
+    #[arg(short = 'c', long, conflicts_with_all = ["images", "list"])]
+    pub(crate) clipboard: bool,
     /// Output token cap [default: 8192, lowered with a warning when the
     /// page's input tokens leave less room in the 16384-token context; an
     /// explicit value that does not fit is an error].

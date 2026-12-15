@@ -1,8 +1,9 @@
 //! The inputs of `focr run`: the page paths, the paths of `--list FILE`,
 //! and stdin (`-`, or implicitly when nothing else is given and stdin is
 //! piped or redirected), which holds either one PNG or JPEG image or a list
-//! of image paths. Everything is read, and a piped image decoded, before
-//! the model loads.
+//! of image paths; or, alone, the clipboard (`--clipboard`), which holds
+//! files or one image. Everything is read, and a piped or copied image
+//! decoded, before the model loads.
 use std::{
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
@@ -15,6 +16,9 @@ use crate::{
     book,
     preprocess::{SourceImage, decode_bytes},
 };
+
+/// `--clipboard`: the files or the image copied to the clipboard.
+mod clipboard;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +34,9 @@ const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
 
 /// The name of a page read from stdin, in its record and on stderr.
 pub(crate) const STDIN_PAGE: &str = "<stdin>";
+
+/// The name of a page copied to the clipboard, in its record and on stderr.
+pub(crate) const CLIPBOARD_PAGE: &str = "<clipboard>";
 
 /// What the process's stdin is, as far as reading inputs from it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,16 +113,18 @@ fn kind_of(_: &io::Stdin) -> StdinKind {
 
 /// The inputs of a run, in order.
 pub(crate) struct Inputs {
-    /// The input paths; a page held in memory is named [`STDIN_PAGE`].
+    /// The input paths; a page held in memory is named [`STDIN_PAGE`] or
+    /// [`CLIPBOARD_PAGE`].
     pub(crate) paths: Vec<PathBuf>,
-    /// The page read from stdin, decoded, when stdin held an image; it is
-    /// then the only input.
+    /// The page read from stdin or the clipboard, decoded, when it was an
+    /// image; it is then the only input.
     pub(crate) page: Option<PipedPage>,
 }
 
-/// A page that came as bytes on stdin rather than as a file.
+/// A page that came as an image in memory (piped on stdin, or copied to the
+/// clipboard) rather than as a file.
 pub(crate) struct PipedPage {
-    /// Where it came from, for messages: `stdin`.
+    /// Where it came from, for messages: `stdin` or `the clipboard`.
     pub(crate) origin: &'static str,
     /// Its decoded pixels.
     pub(crate) source: SourceImage,
@@ -137,8 +146,13 @@ fn is_stdin(path: &Path) -> bool {
     path.as_os_str() == "-"
 }
 
-/// The inputs `run` names, with stdin read for `-` ([`collect_with`]).
+/// The inputs `run` names: the clipboard's under `--clipboard`, which is
+/// the only input and never touches stdin, else the images and lists, with
+/// stdin read for `-` ([`collect_with`]).
 pub(crate) fn collect(run: &RunArgs) -> Result<Inputs> {
+    if run.clipboard {
+        return clipboard::collect();
+    }
     collect_with(run, read_stdin, CAP)
 }
 
