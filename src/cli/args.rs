@@ -251,6 +251,15 @@ where
         command: ProductCommand::Run(run),
         ..
     } = &mut action
+        && run.output.as_deref() == Some(Path::new("-"))
+    {
+        // `-o -` is stdout, as if -o were not given.
+        run.output = None;
+    }
+    if let Action::Product {
+        command: ProductCommand::Run(run),
+        ..
+    } = &mut action
         && run.images.is_empty()
         && run.list.is_none()
         && !run.clipboard

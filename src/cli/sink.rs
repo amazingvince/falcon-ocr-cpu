@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
 };
@@ -85,10 +85,12 @@ impl Target {
     /// The display `run` asks for, for `inputs` shown in `format`, checked:
     /// `-o` names a file, in a folder that exists, that is none of the
     /// run's other files (an input, the `--list` file, the `--records`
-    /// file); `--output-dir` is a directory or missing, and gives every
-    /// input a file of its own that is none of those either. `piped` names
-    /// where the one input came from when it is a page held in memory
-    /// (`stdin`), which has no file name for `--output-dir`.
+    /// file) and that can be written if it exists; `--output-dir` is a
+    /// directory or missing, and gives every input a file of its own that
+    /// is none of those either. Files are compared by [`identity`], so a
+    /// hard link is the file it links. `piped` names where the one input
+    /// came from when it is a page held in memory (`stdin`), which has no
+    /// file name for `--output-dir`. Nothing is created or changed.
     pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], piped: Option<&str>, format: Format) -> Result<Self> {
         if run.output.is_none() && run.output_dir.is_none() {
             return Ok(Self::Stdout);
@@ -97,7 +99,7 @@ impl Target {
             ensure!(run.output_dir.is_none(), "{origin} has no file name; use -o FILE");
         }
         // The files the display must not replace, by `identity`.
-        let mut others: HashMap<PathBuf, String> = inputs
+        let mut others: HashMap<Identity, String> = inputs
             .iter()
             .filter(|_| piped.is_none())
             .map(|input| (identity(input), format!("the input {}", input.display())))
@@ -123,6 +125,14 @@ impl Target {
             );
             if let Some(other) = others.get(&identity(path)) {
                 bail!("-o {} is {other}, which -o would replace", path.display());
+            }
+            // Opened to write without truncating it, so that only the run's
+            // first page replaces it ([`Replace`]).
+            if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+                OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .with_context(|| format!("-o {}", path.display()))?;
             }
             return Ok(Self::File(path.clone()));
         }
@@ -193,8 +203,9 @@ impl Target {
     }
 
     /// Open the display once the model has loaded: stdout as it is (with
-    /// form feeds unless it is a terminal), the `-o` file created or
-    /// emptied, the `--output-dir` folder created when missing.
+    /// form feeds unless it is a terminal), the `-o` file to be created or
+    /// replaced by the first page written to it ([`Replace`]), the
+    /// `--output-dir` folder created when missing.
     pub(crate) fn open(self) -> Result<Out<Box<dyn Write>>> {
         Ok(match self {
             Self::Stdout => {
@@ -209,14 +220,11 @@ impl Target {
                     form_feeds: !terminal,
                 }
             }
-            Self::File(path) => {
-                let file = File::create(&path).with_context(|| format!("creating -o {}", path.display()))?;
-                Out::Write {
-                    w: Box::new(file),
-                    name: path.display().to_string(),
-                    form_feeds: true,
-                }
-            }
+            Self::File(path) => Out::Write {
+                name: path.display().to_string(),
+                w: Box::new(Replace { path, file: None }),
+                form_feeds: true,
+            },
             Self::Dir(dir, files) => {
                 std::fs::create_dir_all(&dir).with_context(|| format!("creating --output-dir {}", dir.display()))?;
                 Out::Dir(files)
@@ -262,6 +270,37 @@ impl Write for AboveStatus {
     }
 }
 
+/// The `-o` file, created (or emptied) by its first write or flush, which
+/// is the run's first page: a run that writes no page leaves an existing
+/// file as it was and creates none.
+struct Replace {
+    /// The file's path.
+    path: PathBuf,
+    /// The file, once created.
+    file: Option<File>,
+}
+
+impl Replace {
+    /// The file, created now if it was not.
+    fn file(&mut self) -> io::Result<&mut File> {
+        let file = match self.file.take() {
+            Some(file) => file,
+            None => File::create(&self.path)?,
+        };
+        Ok(self.file.insert(file))
+    }
+}
+
+impl Write for Replace {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file()?.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file()?.flush()
+    }
+}
+
 /// The folder `path` is in: its parent, or `.` for a bare file name.
 pub(crate) fn folder(path: &Path) -> &Path {
     match path.parent() {
@@ -270,11 +309,54 @@ pub(crate) fn folder(path: &Path) -> &Path {
     }
 }
 
-/// What `path` names, so that two spellings of one file compare equal: the
+/// What a path names, so that every name of one file compares equal.
+#[derive(PartialEq, Eq, Hash)]
+enum Identity {
+    /// An existing regular file, by what the file system identifies it
+    /// with ([`file_id`]): its hard links and every spelling of its path
+    /// share it.
+    File(FileId),
+    /// Anything else, above all a file not created yet: its path resolved
+    /// ([`resolved`]).
+    Path(PathBuf),
+}
+
+/// What the file system identifies a file with: its device and inode
+/// numbers.
+#[cfg(unix)]
+type FileId = (u64, u64);
+
+/// What the file system identifies a file with: an open handle, which
+/// compares by volume and file index.
+#[cfg(not(unix))]
+type FileId = same_file::Handle;
+
+/// The [`Identity`] of `path`.
+fn identity(path: &Path) -> Identity {
+    file_id(path).map_or_else(|| Identity::Path(resolved(path)), Identity::File)
+}
+
+/// The identity of the regular file at `path` ([`same_file`]), if it is
+/// one that can be opened. Only a regular file is opened: opening a named
+/// pipe would wait for a writer. On Unix the numbers are kept and the file
+/// is closed, so that a run of thousands of inputs holds no descriptors.
+fn file_id(path: &Path) -> Option<FileId> {
+    if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
+        return None;
+    }
+    let handle = same_file::Handle::from_path(path).ok()?;
+    #[cfg(unix)]
+    let id = (handle.dev(), handle.ino());
+    #[cfg(not(unix))]
+    let id = handle;
+    Some(id)
+}
+
+/// `path` resolved, so that two spellings of one path compare equal: the
 /// file resolved (links, `.` and `..`), or, when it does not exist, its
 /// resolved folder joined with its name; case-folded where file names
 /// ignore case ([`fold`]).
-fn identity(path: &Path) -> PathBuf {
+fn resolved(path: &Path) -> PathBuf {
     let resolved =
         std::fs::canonicalize(path).unwrap_or_else(|_| match (std::fs::canonicalize(folder(path)), path.file_name()) {
             (Ok(folder), Some(name)) => folder.join(name),
@@ -406,12 +488,14 @@ impl<W: Write> Sink<W> {
                     bytes.extend_from_slice(body.as_bytes());
                     bytes.push(b'\n');
                 }
-                if bytes.is_empty() {
-                    return Ok(());
-                }
                 // One write per page, which another thread's output on the
-                // same stream cannot split.
-                let written = w.write_all(&bytes).and_then(|()| w.flush());
+                // same stream cannot split. A page with nothing to show (a
+                // failed first page) is a flush, which creates the -o file
+                // as a page written to it does.
+                let written = match bytes.is_empty() {
+                    true => w.flush(),
+                    false => w.write_all(&bytes).and_then(|()| w.flush()),
+                };
                 written.err().map(|error| (error, name.clone()))
             }
             Out::Dir(files) => {

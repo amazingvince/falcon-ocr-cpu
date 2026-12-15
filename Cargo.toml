@@ -35,6 +35,8 @@ indicatif = { version = "0.18", default-features = false, features = ["unicode-w
 memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "=0.8.0"
+# Whether two paths name one file, hard links included (`src/cli/sink.rs`).
+same-file = "1.0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"

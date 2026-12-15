@@ -244,15 +244,47 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     let page = dir.path().join("page.png");
     fs::write(&page, b"").unwrap();
     let out = dir.path().join("out.txt");
-    fs::write(&out, "an earlier run's text, much longer than this one\n").unwrap();
+    let earlier = "an earlier run's text, much longer than this one\n";
+    fs::write(&out, earlier).unwrap();
     let display = target(&["-o", arg(&out)], &[&page], Format::Text).unwrap();
-    // Untouched until the display opens, after the model loads.
-    assert!(fs::read_to_string(&out).unwrap().starts_with("an earlier"));
+    // Untouched when the display opens, and by a run that writes no page.
+    let sink = Sink::new(display.open().unwrap(), Format::Text, None, None);
+    drop(sink);
+    assert_eq!(fs::read_to_string(&out).unwrap(), earlier);
+    let absent = dir.path().join("absent.txt");
+    let display = target(&["-o", arg(&absent)], &[&page], Format::Text).unwrap();
+    drop(Sink::new(display.open().unwrap(), Format::Text, None, None));
+    assert!(!absent.exists());
+    // Replaced by the first page written to it.
+    let display = target(&["-o", arg(&out)], &[&page], Format::Text).unwrap();
     let mut sink = Sink::new(display.open().unwrap(), Format::Text, None, None);
     pages(&mut sink, &[Some("A"), Some("B")]).unwrap();
     drop(sink);
     // A file gets form feeds, as a pipe does.
     assert_eq!(fs::read_to_string(&out).unwrap(), "A\n\x0c\nB\n");
+    // A failed first page is written as the empty page it is.
+    let display = target(&["-o", arg(&out)], &[&page], Format::Text).unwrap();
+    let mut sink = Sink::new(display.open().unwrap(), Format::Text, None, None);
+    pages(&mut sink, &[None]).unwrap();
+    drop(sink);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "");
+    // `-o -` is stdout.
+    assert!(matches!(
+        target(&["-o", "-"], &[&page], Format::Text).unwrap(),
+        Target::Stdout
+    ));
+    // An existing file that cannot be written is refused, unchanged.
+    let locked = dir.path().join("locked.txt");
+    fs::write(&locked, earlier).unwrap();
+    let mut permissions = fs::metadata(&locked).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&locked, permissions).unwrap();
+    // (A superuser writes it all the same.)
+    if fs::OpenOptions::new().write(true).open(&locked).is_err() {
+        let message = refusal(&["-o", arg(&locked)], &[&page], Format::Text);
+        assert!(message.starts_with(&format!("-o {}: ", locked.display())), "{message}");
+    }
+    assert_eq!(fs::read_to_string(&locked).unwrap(), earlier);
     // A directory, a missing folder, and the run's other files are refused,
     // under any spelling of their path.
     let message = refusal(&["-o", arg(dir.path())], &[&page], Format::Text);
@@ -281,6 +313,65 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     assert!(message.contains("is the --list file"), "{message}");
     // Neither flag: stdout.
     assert!(matches!(target(&[], &[&page], Format::Text).unwrap(), Target::Stdout));
+}
+
+#[test]
+fn a_hard_link_is_the_file_it_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let link = |original: &Path, name: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::hard_link(original, &path).unwrap();
+        path
+    };
+    let page = file("a.png", b"\x89PNG\r\n\x1a\n");
+    let list = file("pages.txt", b"a.png\n");
+    let records = file("records.jsonl", b"");
+    // -o naming another name of an input, the --list file or the --records
+    // file is refused, and the file is left as it was.
+    let message = refusal(&["-o", arg(&link(&page, "b.png"))], &[&page], Format::Text);
+    assert!(message.contains("which -o would replace"), "{message}");
+    assert!(message.contains("is the input"), "{message}");
+    let message = refusal(
+        &["-o", arg(&link(&list, "list.out")), "--list", arg(&list)],
+        &[&page],
+        Format::Text,
+    );
+    assert!(message.contains("is the --list file"), "{message}");
+    let message = refusal(
+        &["-o", arg(&link(&records, "records.out")), "--records", arg(&records)],
+        &[&page],
+        Format::Json,
+    );
+    assert!(message.contains("is the --records file"), "{message}");
+    assert_eq!(fs::read(&page).unwrap(), b"\x89PNG\r\n\x1a\n");
+    // So is an --output-dir file that is another name of one of them.
+    let out = dir.path().join("out");
+    link(&page, "out/a.txt");
+    let message = refusal(&["--output-dir", arg(&out)], &[&page], Format::Text);
+    assert!(message.contains("which is the input"), "{message}");
+    link(&records, "out/c.json");
+    let other = file("c.png", b"");
+    let message = refusal(
+        &["--output-dir", arg(&out), "--records", arg(&records)],
+        &[&other],
+        Format::Json,
+    );
+    assert!(message.contains("which is the --records file"), "{message}");
+    // Two names of one input write one file, once per name.
+    let twin = link(&page, "twin/a.png");
+    target(
+        &["--output-dir", arg(&dir.path().join("fresh"))],
+        &[&page, &twin],
+        Format::Text,
+    )
+    .unwrap();
 }
 
 #[test]

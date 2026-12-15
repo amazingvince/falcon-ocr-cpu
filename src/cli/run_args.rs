@@ -33,10 +33,11 @@ pub(crate) struct RunArgs {
     /// on Linux the clipboard is reached through X11 (XWayland on Wayland).
     #[arg(short = 'c', long, conflicts_with_all = ["images", "list"], help_heading = "Input")]
     pub(crate) clipboard: bool,
-    /// Write what stdout would get to FILE instead.
+    /// Write what stdout would get to FILE instead (`-o -`: stdout).
     ///
-    /// FILE is replaced once the model has loaded. Text pages are separated
-    /// by a form-feed line, as on a pipe.
+    /// FILE is created, or replaced, when the first page is written to it;
+    /// a run that writes no page leaves it as it was. Text pages are
+    /// separated by a form-feed line, as on a pipe.
     #[arg(
         short = 'o',
         long,
