@@ -1,6 +1,6 @@
 //! Unit tests for `focr` CLI configuration, `DeferredEscalation` isolation,
 //! `split_exact` batch eligibility, and `PageSlot` error flushing.
-use std::{path::PathBuf, time::Instant};
+use std::path::PathBuf;
 
 use super::{
     args::{self, Action, Cli, Format, ProductCommand, RunArgs},
@@ -8,7 +8,9 @@ use super::{
     product,
     run::{
         RunSettings, run_settings,
-        slots::{PageSlot, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held},
+        slots::{
+            PageSlot, Report, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held,
+        },
     },
     sink::{Out, Sink},
 };
@@ -462,7 +464,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &todo,
             &mut sink,
             &mut summary,
-            Instant::now(),
+            &mut Report::default(),
             false,
         )
         .unwrap();
@@ -488,7 +490,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &todo,
             &mut sink,
             &mut Summary::default(),
-            Instant::now(),
+            &mut Report::default(),
             true
         )
         .is_err()
@@ -508,7 +510,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &todo,
             &mut sink,
             &mut summary,
-            Instant::now(),
+            &mut Report::default(),
             true,
         )
         .unwrap();
@@ -576,7 +578,16 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
     {
         let mut sink = json_sink(&mut out_buf, None);
         let mut flush = |slots: &mut [Option<PageSlot>], next_emit: &mut usize, summary: &mut Summary| {
-            flush_leading_slots(slots, next_emit, &todo, &mut sink, summary, Instant::now(), true).unwrap();
+            flush_leading_slots(
+                slots,
+                next_emit,
+                &todo,
+                &mut sink,
+                summary,
+                &mut Report::default(),
+                true,
+            )
+            .unwrap();
         };
         slots[0] = Some(PageSlot::Ready(dummy_result("zero", "eos")));
         flush(&mut slots, &mut next_emit, &mut summary);

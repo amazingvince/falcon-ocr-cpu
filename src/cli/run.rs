@@ -4,6 +4,7 @@
 use std::{
     fs::File,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -14,18 +15,20 @@ use super::{
     escalate::DeferredEscalation,
     input::{self, Inputs, PipedPage},
     sink::{self, Sink, StdoutClosed, Target},
+    ui::{self, Status},
 };
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
     book::{self, Existing, Summary},
-    runner::{ControlFlow, escalate::needs_escalation_with_tuning},
+    runner::{ControlFlow, Progress, escalate::needs_escalation_with_tuning},
 };
 
 /// The slots that keep a run's pages in input order until they are written.
 pub(super) mod slots;
 
 use slots::{
-    PageSlot, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, print_tuning, take_over_held,
+    PageSlot, Report, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, print_tuning,
+    take_over_held,
 };
 
 /// What a `run` command asks of every page and of the page pipeline: its
@@ -265,14 +268,32 @@ impl RunJob {
         }
         Ok(Some((file, existing)))
     }
+
+    /// What the run reads and where its text goes, as the banner's second
+    /// row says it: `scans/page-0001.png -> stdout`, `12 pages -> out/`,
+    /// `<stdin> -> book.txt`. Paths are given in full.
+    pub(crate) fn flow(&self) -> String {
+        let inputs = match self.inputs.as_slice() {
+            [input] => input.display().to_string(),
+            inputs => format!("{} pages", ui::count(inputs.len() as u64)),
+        };
+        format!("{inputs} -> {}", self.target.name())
+    }
 }
 
 impl RunJob {
     /// Recognize the inputs that still need it, writing each page as soon
     /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
     /// Pass 1 finishes and drops the primary runner), then print the summary.
+    /// `status` shows the run as it goes, and is cleared before the summary.
     /// Fails at the end when a page failed.
-    pub(crate) fn run(self, runner: Runner, escalation: Option<DeferredEscalation>, auto_batch: bool) -> Result<()> {
+    pub(crate) fn run(
+        self,
+        mut runner: Runner,
+        escalation: Option<DeferredEscalation>,
+        auto_batch: bool,
+        status: Status,
+    ) -> Result<()> {
         let resolved = runner.resolved();
         let mut this = book::this_run(
             resolved.mode,
@@ -381,11 +402,22 @@ impl RunJob {
         // An emitted error line does not settle a saved OCR result for that input.
         let mut error_records = std::collections::HashSet::new();
         summary.not_run = remaining.len();
+        let mut report = Report {
+            single: self.inputs.len() == 1 && todo.len() == 1,
+            line: None,
+        };
+        if status.drawn() {
+            // Counting the accepted tokens never changes them.
+            let progress = Arc::new(Progress::counting());
+            runner.set_progress(Some(Arc::clone(&progress)));
+            status.pages(progress, remaining.len(), runner.config().batch_size == 1);
+        }
         let run_result = {
             let mut on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&index) = remaining.get(index) else {
                     return ControlFlow::Continue(());
                 };
+                status.page_finished();
                 summary.not_run -= 1;
                 let (page, path) = todo[index];
                 match result {
@@ -430,7 +462,7 @@ impl RunJob {
                             &todo,
                             &mut sink,
                             &mut summary,
-                            started,
+                            &mut report,
                             self.keep_going,
                         ) {
                             write_failed = true;
@@ -456,7 +488,7 @@ impl RunJob {
                             &todo,
                             &mut sink,
                             &mut summary,
-                            started,
+                            &mut report,
                             true,
                         ) {
                             write_failed = true;
@@ -472,7 +504,7 @@ impl RunJob {
                             &todo,
                             &mut sink,
                             &mut summary,
-                            started,
+                            &mut report,
                             false,
                         );
                         write_failed |= written.is_err();
@@ -527,7 +559,7 @@ impl RunJob {
                 &todo,
                 &mut sink,
                 &mut summary,
-                started,
+                &mut report,
                 false,
             )
         {
@@ -555,6 +587,10 @@ impl RunJob {
             // Free primary model weights, sessions, and spin teams before loading Rung 1 / Rung 2.
             let fixed_batch = (!auto_batch).then_some(runner.config().batch_size);
             drop(runner);
+            status.spin(match pending_esc.len() {
+                1 => "escalate · 1 page".to_owned(),
+                pages => format!("escalate · {} pages", ui::count(pages as u64)),
+            });
             esc.run_batched(
                 &todo,
                 options,
@@ -571,7 +607,7 @@ impl RunJob {
                 &todo,
                 &mut sink,
                 &mut summary,
-                started,
+                &mut report,
                 true,
             )
         {
@@ -581,6 +617,8 @@ impl RunJob {
         if let Some(closed) = failure.take_if(|error| StdoutClosed::caused(error)) {
             return Err(closed);
         }
+        // The run's last lines follow the status line, not above it.
+        drop(status);
         let buffered = count_buffered_pass1(&slots, next_emit);
         match held.into_inner() {
             // Every held page has its record: the held file has done its job.
@@ -605,7 +643,13 @@ impl RunJob {
             _ => {}
         }
         summary.seconds = started.elapsed().as_secs_f64();
-        note!("{summary}");
+        // A run of one page ends with that page's line (none when it
+        // failed: the error says so); a run of several with the summary.
+        match report.line {
+            Some(line) => note!("{line}"),
+            None if report.single => {}
+            None => note!("{summary}"),
+        }
         if let Some(error) = failure {
             return Err(error);
         }

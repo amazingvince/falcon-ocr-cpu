@@ -1,6 +1,7 @@
 //! The terminal side of the diagnostics ([`crate::diag`]): the display
 //! flags, the writer the command line installs right after parsing them,
-//! and the lines it prints about the model it loaded.
+//! the lines it prints about the model it loaded and about each page, and
+//! a run's live status line ([`Status`], `status.rs`).
 //!
 //! The writer decides in one place whether a line's level is shown and how
 //! its prefix is styled. Under `-q` only errors and warnings show; by
@@ -13,6 +14,7 @@ use std::{
     borrow::Cow,
     ffi::OsString,
     io::Write,
+    path::Path,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
@@ -21,11 +23,15 @@ use clap::{Args, ColorChoice};
 
 use super::args::given_last;
 use crate::{
-    Resolved,
+    FinishReason, OcrResult, Resolved,
     config::Drafter,
     diag::{self, Level},
     kernels::{PrefillAttention, PrefillProjection},
 };
+
+mod status;
+
+pub(crate) use status::Status;
 
 /// The display flags, global to every command.
 #[derive(Args)]
@@ -149,6 +155,29 @@ impl Ui {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Whether lines at `level` are shown.
+    pub(crate) fn shows(&self, level: Level) -> bool {
+        level <= self.shown
+    }
+
+    /// Write every line from now on through `hook` (a status bar's
+    /// suspend), or straight to stderr again with `None`. Setting it waits
+    /// for a line being written to finish.
+    pub(crate) fn set_hook(&self, hook: Option<Hook>) {
+        self.state().hook = hook;
+    }
+
+    /// Run `write`, which writes to the terminal stderr shares (a page's
+    /// text on stdout), as a line is written: through the hook, so that a
+    /// status bar is cleared first and drawn again after, and never in the
+    /// middle of another line. `write` only writes.
+    pub(crate) fn suspend(&self, write: &mut dyn FnMut()) {
+        match &self.state().hook {
+            Some(hook) => hook(write),
+            None => write(),
+        }
+    }
 }
 
 #[cfg_attr(
@@ -177,12 +206,6 @@ impl Ui {
         if let Some(lines) = state.held.take().filter(|lines| !lines.is_empty()) {
             state.write(&lines.concat());
         }
-    }
-
-    /// Write every line from now on through `hook` (a status bar's
-    /// suspend), or straight to stderr again with `None`.
-    pub(crate) fn set_hook(&self, hook: Option<Hook>) {
-        self.state().hook = hook;
     }
 }
 
@@ -223,10 +246,6 @@ pub(crate) fn install(display: &DisplayArgs, eval: bool) {
 }
 
 /// The installed writer, if the command line installed one.
-#[expect(
-    dead_code,
-    reason = "the status line and the streamed text attach here in a later commit"
-)]
 pub(crate) fn installed() -> Option<&'static Ui> {
     UI.get()
 }
@@ -237,28 +256,125 @@ const PROGRAM: &str = "focr";
 /// The indent that puts a row under the banner's text, after `focr  `.
 const INDENT: &str = "      ";
 
-/// The prefixes that are styled: the first that starts a line is styled,
-/// up to its trailing spaces, and the rest of the line is not.
-const PREFIXES: [(&str, Style); 5] = [
+/// The prefixes that are styled: the first that starts a line, after the
+/// line's leading spaces, is styled up to its own trailing spaces, and the
+/// rest of the line is not.
+const PREFIXES: [(&str, Style); 8] = [
     ("error:", AnsiColor::Red.on_default().bold()),
     ("warning:", AnsiColor::Yellow.on_default().bold()),
     ("note:", Style::new().bold()),
     ("tip:", Style::new().bold()),
     // The banner's program name.
     ("focr  ", Style::new().bold()),
+    // How a page ended ([`page_line`], [`single_line`]).
+    ("done  ", AnsiColor::Green.on_default()),
+    ("stopped  ", AnsiColor::Yellow.on_default()),
+    ("failed  ", AnsiColor::Red.on_default()),
 ];
 
 /// `line` with its prefix styled when `color`; without colour, `line`
 /// itself.
 pub(crate) fn styled(line: &str, color: bool) -> Cow<'_, str> {
-    let prefix = PREFIXES.iter().find(|(prefix, _)| line.starts_with(prefix));
+    let body = line.trim_start_matches(' ');
+    let prefix = PREFIXES.iter().find(|(prefix, _)| body.starts_with(prefix));
     match prefix {
         Some((prefix, style)) if color => {
-            let (head, rest) = line.split_at(prefix.trim_end().len());
-            Cow::Owned(format!("{style}{head}{style:#}{rest}"))
+            let (indent, body) = line.split_at(line.len() - body.len());
+            let (head, rest) = body.split_at(prefix.trim_end().len());
+            Cow::Owned(format!("{indent}{style}{head}{style:#}{rest}"))
         }
         _ => Cow::Borrowed(line),
     }
+}
+
+/// A count with thousands separators: `1,204`.
+pub(crate) fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// A row under the banner's text: `text` indented past `focr  `.
+pub(crate) fn row(text: &str) -> String {
+    format!("{INDENT}{text}")
+}
+
+/// The word a finished page is reported with, `done` when it ended at its
+/// end-of-sequence token and else `stopped`, and why it stopped.
+fn outcome(reason: FinishReason) -> (&'static str, Option<&'static str>) {
+    match reason {
+        FinishReason::Eos => ("done", None),
+        FinishReason::Repetition => ("stopped", Some("repetition")),
+        FinishReason::Length => ("stopped", Some("token limit")),
+        FinishReason::LowConfidence => ("stopped", Some("low confidence")),
+    }
+}
+
+/// What a page line says after its counts: why the page stopped, or else
+/// its decode rate (its output tokens over its `decode_ms`), when it
+/// decoded for any time at all.
+fn reason_or_rate(result: &OcrResult) -> Option<String> {
+    match outcome(result.finish_reason).1 {
+        Some(reason) => Some(reason.to_owned()),
+        None => (result.timings.decode_ms > 0.0).then(|| {
+            format!(
+                "{:.1} tok/s",
+                result.output_tokens as f64 * 1000.0 / result.timings.decode_ms
+            )
+        }),
+    }
+}
+
+/// The line of page `number` of `total` in a run of several, read from
+/// `path`: `   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  p001.png`,
+/// `stopped  2/12  4,096 tokens  3m 12s  repetition  p002.png`, or for a
+/// page that failed (`None`) ` failed  3/12  p003.png`. The word is right
+/// aligned, so the columns after it line up; the path is never shortened.
+pub(crate) fn page_line(number: usize, total: usize, path: &Path, result: Option<&OcrResult>) -> String {
+    let (word, mut counts) = match result {
+        Some(result) => (
+            outcome(result.finish_reason).0,
+            format!(
+                "{} tokens  {}  ",
+                count(result.output_tokens as u64),
+                duration(result.timings.total_ms / 1000.0)
+            ),
+        ),
+        None => ("failed", String::new()),
+    };
+    if let Some(tail) = result.and_then(reason_or_rate) {
+        counts.push_str(&tail);
+        counts.push_str("  ");
+    }
+    format!("{word:>7}  {number}/{total}  {counts}{}", path.display())
+}
+
+/// The line of a run of one page, in place of its page line and the
+/// summary: `done  1,204 tokens in 58.1 s · first token 14.2 s · 28.3
+/// tok/s`, or `stopped  …` with the reason in place of the rate.
+pub(crate) fn single_line(result: &OcrResult) -> String {
+    // The first token comes at `time_to_first_token_ms`: for a page run on
+    // its own, its image decode, preprocessing and prefill, whose last step
+    // picks the first token (for a batched or pipelined page, the same
+    // stages of its own, without waiting for a row or a pool).
+    let mut line = format!(
+        "{}  {} tokens in {} · first token {}",
+        outcome(result.finish_reason).0,
+        count(result.output_tokens as u64),
+        duration(result.timings.total_ms / 1000.0),
+        duration(result.timings.time_to_first_token_ms / 1000.0)
+    );
+    if let Some(tail) = reason_or_rate(result) {
+        line.push_str(" · ");
+        line.push_str(&tail);
+    }
+    line
 }
 
 /// A duration as the terminal lines print it: `41.2 s` under a minute,
@@ -489,6 +605,99 @@ mod tests {
         ui.write(Level::Note, "four");
         // The held lines go through one suspend.
         assert_eq!(out.text(), "[one\n][two\nthree\n]four\n");
+    }
+
+    #[test]
+    fn writes_beside_the_lines_go_through_the_hook_too() {
+        let (ui, out) = ui(false, Level::Note);
+        let bar = out.clone();
+        let mut page = out.clone();
+        let mut write_page = |text: &[u8]| ui.suspend(&mut || page.write_all(text).unwrap());
+        write_page(b"text\n");
+        ui.set_hook(Some(Box::new(move |write: &mut dyn FnMut()| {
+            let mut bar = bar.clone();
+            bar.write_all(b"[").unwrap();
+            write();
+            bar.write_all(b"]").unwrap();
+        })));
+        ui.write(Level::Note, "line");
+        write_page(b"more\n");
+        assert_eq!(out.text(), "text\n[line\n][more\n]");
+    }
+
+    /// A page of `tokens` output tokens that ended for `reason`, `total`
+    /// seconds in all, `first` to its first token and `decode` decoding.
+    fn page(reason: &str, tokens: usize, total: f64, first: f64, decode: f64) -> OcrResult {
+        serde_json::from_value(serde_json::json!({
+            "text": "x", "token_ids": [5], "finish_reason": reason, "width": 64, "height": 32,
+            "input_tokens": 20, "output_tokens": tokens, "precision": "w16-body-kv-q16", "backend": "avx2",
+            "mode": "near-exact", "teacher_forced": false,
+            "timings": {"image_decode_ms": 0.0, "preprocessing_ms": 0.0, "prefill_ms": first * 1e3,
+                        "decode_ms": decode * 1e3, "total_ms": total * 1e3, "time_to_first_token_ms": first * 1e3}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn page_lines_say_how_each_page_ended() {
+        let path = Path::new("scans/p001.png");
+        let done = page("eos", 1_204, 58.1, 15.6, 42.5);
+        assert_eq!(
+            page_line(1, 12, path, Some(&done)),
+            "   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  scans/p001.png"
+        );
+        let looped = page("repetition", 4_096, 192.0, 2.0, 190.0);
+        assert_eq!(
+            page_line(2, 12, Path::new("scans/p002.png"), Some(&looped)),
+            "stopped  2/12  4,096 tokens  3m 12s  repetition  scans/p002.png"
+        );
+        assert_eq!(
+            page_line(3, 12, Path::new("scans/p003.png"), None),
+            " failed  3/12  scans/p003.png"
+        );
+        let capped = page("length", 8_192, 3600.0, 1.0, 0.0);
+        assert!(page_line(10, 12, path, Some(&capped)).contains("  1h 00m  token limit  "));
+        // A page that ended at its first token has no rate.
+        let blank = page("eos", 1, 1.0, 1.0, 0.0);
+        assert_eq!(
+            page_line(4, 12, path, Some(&blank)),
+            "   done  4/12  1 tokens  1.0 s  scans/p001.png"
+        );
+
+        assert_eq!(
+            single_line(&page("eos", 1_204, 58.1, 14.2, 42.5)),
+            "done  1,204 tokens in 58.1 s · first token 14.2 s · 28.3 tok/s"
+        );
+        assert_eq!(
+            single_line(&page("low_confidence", 64, 3.0, 1.2, 1.8)),
+            "stopped  64 tokens in 3.0 s · first token 1.2 s · low confidence"
+        );
+        // The word is styled, after the alignment and before the counts.
+        assert_eq!(
+            styled(&page_line(3, 12, path, None), true),
+            " \u{1b}[31mfailed\u{1b}[0m  3/12  scans/p001.png"
+        );
+        assert_eq!(
+            styled(&single_line(&done), true),
+            "\u{1b}[32mdone\u{1b}[0m  1,204 tokens in 58.1 s · first token 15.6 s · 28.3 tok/s"
+        );
+        assert!(styled(&page_line(2, 12, path, Some(&looped)), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  2/12"));
+        // A row under the banner is no page line.
+        assert_eq!(styled(&row("done.png -> stdout"), true), "      done.png -> stdout");
+    }
+
+    #[test]
+    fn counts_group_their_thousands() {
+        for (n, expected) in [
+            (0, "0"),
+            (999, "999"),
+            (1_000, "1,000"),
+            (1_204, "1,204"),
+            (123_456, "123,456"),
+            (1_234_567, "1,234,567"),
+        ] {
+            assert_eq!(count(n), expected);
+        }
     }
 
     #[test]

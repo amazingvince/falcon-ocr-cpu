@@ -1,15 +1,23 @@
 //! The pages of a run between recognition and the output: each finished,
 //! queued or failed page waits in its slot until every earlier page has
 //! been written, so records stay in input order.
-use std::{
-    path::{Path, PathBuf},
-    time::Instant,
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use super::super::sink::Sink;
+use super::super::{sink::Sink, ui};
 use crate::{Mode, OcrResult, book::Summary};
+
+/// How a run reports the pages it writes on stderr: a line per page
+/// ([`ui::page_line`]), or for a run of one page, that page's line alone at
+/// the end in place of the summary ([`ui::single_line`]).
+#[derive(Default)]
+pub(crate) struct Report {
+    /// Whether the run has one page, whose line waits for the run's end.
+    pub(crate) single: bool,
+    /// That page's line, once it has been written.
+    pub(crate) line: Option<String>,
+}
 
 /// Slot state in `RunJob::run` for in-order emission and deferred Pass 2 / Pass 3
 /// escalation.
@@ -23,14 +31,14 @@ pub(crate) enum PageSlot {
 }
 
 /// Write one completed or failed page to `sink`, update `summary`, and emit any
-/// escalation warning and the page's progress line on stderr.
+/// escalation warning and the page's line on stderr, as `report` says.
 pub(crate) fn emit_result<W: std::io::Write>(
     sink: &mut Sink<W>,
     summary: &mut Summary,
+    report: &mut Report,
     path: &Path,
     page: usize,
     total_pages: usize,
-    started: Instant,
     result: Result<&OcrResult, &anyhow::Error>,
 ) -> Result<()> {
     match result {
@@ -45,21 +53,12 @@ pub(crate) fn emit_result<W: std::io::Write>(
             match sink.page(path, page, result) {
                 Ok(()) => {
                     summary.done += 1;
-                    let elapsed = started.elapsed().as_secs_f64();
-                    let rate = if elapsed > 0.0 {
-                        summary.done as f64 * 3600.0 / elapsed
+                    if report.single {
+                        report.line = Some(ui::single_line(result));
                     } else {
-                        0.0
-                    };
-                    note!(
-                        "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
-                        summary.done + summary.failed,
-                        total_pages,
-                        path.display(),
-                        result.output_tokens,
-                        result.timings.total_ms / 1000.0,
-                        rate
-                    );
+                        let number = summary.done + summary.failed;
+                        note!("{}", ui::page_line(number, total_pages, path, Some(result)));
+                    }
                     Ok(())
                 }
                 Err(error) => {
@@ -70,6 +69,10 @@ pub(crate) fn emit_result<W: std::io::Write>(
         }
         Err(error) => {
             summary.failed += 1;
+            if !report.single {
+                let number = summary.done + summary.failed;
+                note!("{}", ui::page_line(number, total_pages, path, None));
+            }
             // A failed page is an error whatever the line's prefix.
             crate::diag::emit(
                 crate::diag::Level::Error,
@@ -88,7 +91,7 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
     todo: &[(usize, &PathBuf)],
     sink: &mut Sink<W>,
     summary: &mut Summary,
-    started: Instant,
+    report: &mut Report,
     flush_errors: bool,
 ) -> Result<()> {
     while let Some(slot) = slots.get_mut(*next_emit) {
@@ -98,7 +101,7 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
             _ => break,
         };
         let (page, path) = todo[*next_emit];
-        emit_result(sink, summary, path, page, todo.len(), started, res)?;
+        emit_result(sink, summary, report, path, page, todo.len(), res)?;
         *slot = None;
         *next_emit += 1;
     }

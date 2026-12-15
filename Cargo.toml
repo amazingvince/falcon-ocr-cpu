@@ -28,6 +28,7 @@ clap = { version = "4.5", features = ["derive"] }
 gemm = "=0.19.0"
 half = { version = "2.7", features = ["bytemuck"] }
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+indicatif = { version = "0.18", default-features = false, features = ["unicode-width"] }
 memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "=0.8.0"
@@ -36,6 +37,10 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
 turbojpeg = { version = "=1.5.1", optional = true, default-features = false, features = ["cmake", "require-simd"] }
+
+[target.'cfg(unix)'.dependencies]
+# The status line clears itself when Ctrl-C interrupts a run (SIGINT).
+libc = "0.2"
 
 [features]
 default = ["turbojpeg"]

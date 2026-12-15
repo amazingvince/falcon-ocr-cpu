@@ -203,8 +203,17 @@ With `--batch-size N` or `--pipeline`, an attempt's `total_ms` is the sum of
 its own stages (`time_to_first_token_ms + decode_ms`), which overlap other
 pages'. A router safety-net or escalation rerun adds the earlier attempt's
 `total_ms`; that accumulated total is larger than the final attempt's stage
-sum. The summary on stderr gives the pages done, failed, skipped and not
-run, the elapsed time and pages per hour.
+sum.
+
+**On stderr.** Each page gets a line once it is written: `done`, `stopped`
+with the reason or `failed`, then its number, output tokens, time, decode
+rate and path. A run of several pages ends with a summary of the pages
+done, failed, skipped and not run, the elapsed time and pages per hour; a
+run of one page ends with that page's line alone, which adds the time to
+its first token. While a run goes on, a terminal shows a status line above
+which every other line prints: the load, then each page's prefill and
+decode with its tokens and rate. It is not drawn under `-q` or when stderr
+is not a terminal, and Ctrl-C clears it.
 
 **The records file.** `--records FILE` appends the records to FILE,
 flushed after every page, whatever the display shows. Checked with the

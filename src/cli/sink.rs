@@ -13,7 +13,10 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::args::{Format, RunArgs};
+use super::{
+    args::{Format, RunArgs},
+    ui,
+};
 use crate::{
     FinishReason, GenerationOptions, OcrResult,
     book::{append, record_line},
@@ -170,6 +173,22 @@ impl Target {
         Ok(Self::Dir(dir.clone(), files))
     }
 
+    /// Where the display goes, in full: `stdout`, the `-o` file, or the
+    /// `--output-dir` folder with a separator after it (`out/`).
+    pub(crate) fn name(&self) -> String {
+        match self {
+            Self::Stdout => "stdout".to_owned(),
+            Self::File(path) => path.display().to_string(),
+            Self::Dir(dir, _) => {
+                let dir = dir.display().to_string();
+                match dir.ends_with(std::path::is_separator) {
+                    true => dir,
+                    false => format!("{dir}{}", std::path::MAIN_SEPARATOR),
+                }
+            }
+        }
+    }
+
     /// Open the display once the model has loaded: stdout as it is (with
     /// form feeds unless it is a terminal), the `-o` file created or
     /// emptied, the `--output-dir` folder created when missing.
@@ -177,11 +196,14 @@ impl Target {
         Ok(match self {
             Self::Stdout => {
                 let stdout = io::stdout();
-                let form_feeds = !stdout.is_terminal();
+                let terminal = stdout.is_terminal();
                 Out::Write {
-                    w: Box::new(stdout),
+                    w: match terminal {
+                        true => Box::new(AboveStatus(stdout)),
+                        false => Box::new(stdout),
+                    },
                     name: "stdout".to_owned(),
-                    form_feeds,
+                    form_feeds: !terminal,
                 }
             }
             Self::File(path) => {
@@ -197,6 +219,43 @@ impl Target {
                 Out::Dir(files)
             }
         })
+    }
+}
+
+/// Stdout on a terminal, which a run's status line on stderr shares: a
+/// page is written above the line, as a diagnostic is ([`Ui::suspend`]),
+/// so the line is cleared first and drawn again after, and no diagnostic
+/// cuts into the page.
+///
+/// [`Ui::suspend`]: super::ui::Ui::suspend
+struct AboveStatus(io::Stdout);
+
+impl AboveStatus {
+    /// Run `write` above the status line, if one is drawn.
+    fn above(write: &mut dyn FnMut()) {
+        match ui::installed() {
+            Some(ui) => ui.suspend(write),
+            None => write(),
+        }
+    }
+}
+
+impl Write for AboveStatus {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let mut written = Ok(0);
+        Self::above(&mut || written = self.0.write(bytes));
+        written
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+
+    /// All of `bytes`, flushed, in one pass above the line.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut written = Ok(());
+        Self::above(&mut || written = self.0.write_all(bytes).and_then(|()| self.0.flush()));
+        written
     }
 }
 

@@ -37,8 +37,9 @@ enum Work<'a> {
 enum RunnerWork<'a> {
     /// `trace`: capture the tensors of a fixture.
     Trace(&'a TraceArgs),
-    /// `run`: recognize the pages of a checked job.
-    Recognize(Box<RunJob>),
+    /// `run`: recognize the pages of a checked job, shown on its status
+    /// line from the model's load on.
+    Recognize(Box<RunJob>, ui::Status),
 }
 
 /// Compute `(can_split_exact, split_exact)` for `command` under `cli`: exact
@@ -147,11 +148,11 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
         ProductCommand::Trace(trace) => Work::Runner(RunnerWork::Trace(trace)),
         ProductCommand::Run(run) => {
             let job = RunJob::new(run, &config, cli.ui.format(Format::Text))?;
-            Work::Runner(RunnerWork::Recognize(Box::new(job)))
+            Work::Runner(RunnerWork::Recognize(Box::new(job), ui::Status::start()))
         }
     };
     let job = match &work {
-        Work::Runner(RunnerWork::Recognize(job)) => Some(job),
+        Work::Runner(RunnerWork::Recognize(job, _)) => Some(job),
         _ => None,
     };
     if job.is_some_and(|j| j.escalate)
@@ -239,13 +240,15 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
         )
     });
     match work {
-        RunnerWork::Recognize(job) => {
-            // The banner, and under -v the plan a row per fact.
+        RunnerWork::Recognize(job, status) => {
+            // The banner and what goes where, and under -v the plan a row
+            // per fact.
             note!("{}", ui::banner(runner.resolved(), load_ms / 1000.));
+            note!("{}", ui::row(&job.flow()));
             for line in ui::plan_lines(runner.resolved()) {
                 detail!("{line}");
             }
-            job.run(runner, escalation, auto_batch)
+            job.run(runner, escalation, auto_batch, status)
         }
         RunnerWork::Trace(trace) => {
             detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
