@@ -195,7 +195,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
             Some(cores) => (cores, "performance"),
             None => (host.physical_cores, "physical"),
         };
-        note!(
+        detail!(
             "auto batch size: {chosen} ({cores} {kind} cores, {ram_note}, mode {}, {} pages)",
             plan.mode.map_or("research", Mode::label),
             pages.unwrap_or(0)
@@ -237,7 +237,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
             cli.runner.draft_confidence.is_none(),
         )
     });
-    note!("{} | loaded in {load_ms:.0} ms", runner.resolved());
+    detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     match work {
         RunnerWork::Recognize(job) => job.run(runner, escalation, auto_batch),
         RunnerWork::Trace(trace) => trace_reference(&runner, trace),

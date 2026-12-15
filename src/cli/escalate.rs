@@ -200,7 +200,7 @@ impl DeferredEscalation {
             config,
             shared_head,
         )?;
-        note!(
+        detail!(
             "escalation: {} | loaded in {:.0} ms",
             runner.resolved(),
             started.elapsed().as_secs_f64() * 1000.

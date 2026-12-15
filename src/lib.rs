@@ -3,15 +3,29 @@
 //! Numerical correctness and performance qualification are tracked separately;
 //! consult the reference reports before treating a backend as GPU-equivalent.
 
-/// `eprintln!` for a diagnostic that must not stop a run: when stderr is
-/// closed (a pager that quit) the message is dropped instead of panicking.
+/// A diagnostic line at [`diag::Level::Note`] (`format!` arguments):
+/// progress, results, hints and what a flag asked for. With no writer
+/// installed it goes to stderr, and a closed stderr (a pager that quit)
+/// drops it instead of panicking.
 macro_rules! note {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Level::Note, format_args!($($arg)*))
+    };
 }
 pub(crate) use note;
+
+/// A diagnostic line at [`diag::Level::Detail`] (`format!` arguments): an
+/// unrequested description of what the automatic configuration chose.
+/// Without a writer it goes to stderr as [`note!`] does.
+macro_rules! detail {
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Level::Detail, format_args!($($arg)*))
+    };
+}
+pub(crate) use detail;
+
+/// Diagnostic lines on stderr and their levels.
+mod diag;
 
 /// Host capabilities, model discovery and execution plans.
 pub mod auto;

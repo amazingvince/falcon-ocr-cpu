@@ -70,7 +70,11 @@ pub(crate) fn emit_result<W: std::io::Write>(
         }
         Err(error) => {
             summary.failed += 1;
-            note!("page {page} ({}) failed: {error:#}", path.display());
+            // A failed page is an error whatever the line's prefix.
+            crate::diag::emit(
+                crate::diag::Level::Error,
+                format_args!("page {page} ({}) failed: {error:#}", path.display()),
+            );
             sink.error(path, page, error)
         }
     }
@@ -152,6 +156,6 @@ pub(crate) fn take_over_held(
 /// The decode-thread tuner's choice, on the page that carries it.
 pub(crate) fn print_tuning(result: &OcrResult) {
     if let Some(tuning) = &result.decode_tuning {
-        note!("{tuning}");
+        detail!("{tuning}");
     }
 }

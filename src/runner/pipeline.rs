@@ -323,7 +323,7 @@ impl Runner {
             && let Some(cap) = crate::tune::pipeline_decode_cap(physical, threads, batch_size)
             && let Some(largest) = auto.tuner.lock().unwrap().limit(cap)
         {
-            crate::note!(
+            crate::detail!(
                 "pipeline: the automatic decode team uses at most {largest} of {threads} threads, so the next \
                  page's prefill keeps the rest"
             );
@@ -354,7 +354,7 @@ impl Runner {
                 .build()
             {
                 Ok(built) => {
-                    crate::note!(
+                    crate::detail!(
                         "pipeline: the next page prefills on a {threads}-thread pool beside the {team}-thread decode team"
                     );
                     Some(built)
