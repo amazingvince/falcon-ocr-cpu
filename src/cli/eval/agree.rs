@@ -6,7 +6,7 @@ use std::{collections::HashMap, path::PathBuf, time::Instant};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 
-use super::{Session, check_images, digest, page_id, write_new};
+use super::{super::sink, Session, check_images, digest, page_id, write_new};
 use crate::GenerationOptions;
 
 /// The flags of `eval agree`.
@@ -267,10 +267,8 @@ pub(super) fn run(session: &Session<'_>, agree: &AgreeArgs) -> Result<()> {
         "weights_bf16":opts.weights_bf16,
         "wall_ms":started.elapsed().as_secs_f64() * 1000.0,"pages":pages});
     write_new(report, &report_value).with_context(|| format!("write {}", report.display()))?;
-    println!(
-        "{}",
+    sink::print_line(
         serde_json::json!({"report":report,"profile":profile,"steps":total_steps,
-            "flips":total_flips,"flips_per_1000":per_thousand,"kl_mean":kl_mean})
-    );
-    Ok(())
+        "flips":total_flips,"flips_per_1000":per_thousand,"kl_mean":kl_mean}),
+    )
 }

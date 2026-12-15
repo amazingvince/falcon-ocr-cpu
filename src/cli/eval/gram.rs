@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, ensure};
 use clap::Args;
 
-use super::{Session, check_images, page_id};
+use super::{super::sink, Session, check_images, page_id};
 use crate::{GenerationOptions, quant::Profile};
 
 /// The flags of `eval capture-gram`.
@@ -65,12 +65,10 @@ pub(super) fn run(session: &Session<'_>, gram: &CaptureGramArgs) -> Result<()> {
         );
     }
     let written = capture.save(&gram.output)?;
-    println!(
-        "{}",
+    sink::print_line(
         serde_json::json!({"output":gram.output,"pages":gram.images.len(),"matrices":written.len(),
-            "rows_per_matrix":written.first().map(|w| w.1)})
-    );
-    Ok(())
+            "rows_per_matrix":written.first().map(|w| w.1)}),
+    )
 }
 
 /// Accumulates `XᵀX` of every projection input over free-running pages (GPTQ

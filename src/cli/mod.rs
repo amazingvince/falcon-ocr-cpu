@@ -34,8 +34,9 @@ pub(crate) use runner_args::RunnerArgs;
 /// its exit status. Help and version exit 0 and a usage error exits 2, both
 /// through clap; a command that fails prints one `error:` line on stderr,
 /// with the causes of the failure after it (and, for page images alone
-/// that look like a mistyped subcommand, a `tip:` line), and exits 1. A run
-/// whose stdout pipe was closed ([`sink::StdoutClosed`]) exits 1 quietly.
+/// that look like a mistyped subcommand, a `tip:` line), and exits 1. A
+/// command whose stdout pipe was closed ([`sink::StdoutClosed`]) exits 1
+/// quietly.
 /// Every other line on stderr goes through the writer that `ui.rs`
 /// installs after parsing, which honours --color, -q and -v.
 pub fn main() -> ExitCode {
@@ -72,8 +73,7 @@ pub(crate) fn print_doctor(
 ) -> Result<()> {
     let report = auto::doctor(request, config, load, probe)?;
     match format {
-        Format::Text => print!("{report}"),
-        Format::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+        Format::Text => sink::print(&report),
+        Format::Json => sink::print_line(serde_json::to_string_pretty(&report)?),
     }
-    Ok(())
 }

@@ -11,7 +11,7 @@ use super::{
     escalate::{deferred_escalation, escalation_plans},
     print_doctor,
     run::RunJob,
-    ui,
+    sink, ui,
 };
 use crate::{
     BatchSize, CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
@@ -269,13 +269,11 @@ fn pack(model: &Model, output: &Path) -> Result<()> {
 
 /// `inspect`: print what loaded from `plan`, and how long it took.
 fn inspect(model: &Model, plan: &WeightsPlan, load_ms: f64) -> Result<()> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({"config":model.config(),
+    sink::print_line(serde_json::to_string_pretty(
+        &serde_json::json!({"config":model.config(),
         "weights_sha256":model.weights_sha256(),"load_ms":load_ms,"weights":plan.source,
-        "profile":plan.profile,"mode":plan.mode}))?
-    );
-    Ok(())
+        "profile":plan.profile,"mode":plan.mode}),
+    )?)
 }
 
 /// `trace`: capture the tensors of the fixture, save them and the result,
@@ -285,8 +283,7 @@ fn trace_reference(runner: &Runner, trace: &TraceArgs) -> Result<()> {
     let result = runner.trace_reference(&trace.fixture, trace.max_new_tokens, &mut tensors)?;
     tensors.save(&trace.output)?;
     std::fs::write(trace.output.with_extension("json"), serde_json::to_vec_pretty(&result)?)?;
-    println!("{}", serde_json::to_string(&result)?);
-    Ok(())
+    sink::print_line(serde_json::to_string(&result)?)
 }
 
 /// The runner configuration the flags of `cli` ask for `command`. Traces stay

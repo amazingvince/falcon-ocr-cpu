@@ -22,9 +22,10 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// The error of a run whose display is a pipe that its reader closed
-/// (`focr … | head`) while no `--records` file keeps the records: the run
-/// stops, and the program exits 1 without another word.
+/// The error of a command whose stdout is a pipe that its reader closed
+/// (`focr … | head`): a report ([`print`]), or a run's display while no
+/// `--records` file keeps the records. The command stops, and the program
+/// exits 1 without another word.
 #[derive(Debug)]
 pub(crate) struct StdoutClosed;
 
@@ -40,6 +41,32 @@ impl StdoutClosed {
     /// Whether `error` is [`StdoutClosed`], with or without context.
     pub(crate) fn caused(error: &anyhow::Error) -> bool {
         error.downcast_ref::<Self>().is_some()
+    }
+}
+
+/// Write `text` to a locked stdout and flush it, as `print!` does, but a
+/// reader that closed the pipe is [`StdoutClosed`] where `print!` panics.
+pub(crate) fn print(text: impl std::fmt::Display) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    write!(stdout, "{text}")
+        .and_then(|()| stdout.flush())
+        .map_err(stdout_error)
+}
+
+/// [`print`] of `line` and a newline, as `println!`.
+pub(crate) fn print_line(line: impl std::fmt::Display) -> Result<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(stdout_error)
+}
+
+/// The error of a failed write to stdout: [`StdoutClosed`] for a closed
+/// pipe.
+fn stdout_error(error: io::Error) -> anyhow::Error {
+    match error.kind() {
+        io::ErrorKind::BrokenPipe => StdoutClosed.into(),
+        _ => anyhow::Error::new(error).context("stdout"),
     }
 }
 

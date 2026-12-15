@@ -5,7 +5,7 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 
-use super::{Session, check_images, digest, telemetry, write_new};
+use super::{super::sink, Session, check_images, digest, telemetry, write_new};
 use crate::{GenerationOptions, MaxDimension};
 
 /// The flags of `eval bench`.
@@ -130,9 +130,5 @@ pub(super) fn run(session: &Session<'_>, bench: &BenchArgs) -> Result<()> {
         "timing_scope":"warm model, original encoded files to all returned text; load/import excluded; report serialization excluded",
         "limits":"KV counters are persistent-allocation snapshots, not OS RSS or transient conversion peaks. Source F32 mapping remains."});
     write_new(report, &report_value).with_context(|| format!("write {}", report.display()))?;
-    println!(
-        "{}",
-        serde_json::json!({"report":report,"profile":profile,"samples":samples})
-    );
-    Ok(())
+    sink::print_line(serde_json::json!({"report":report,"profile":profile,"samples":samples}))
 }

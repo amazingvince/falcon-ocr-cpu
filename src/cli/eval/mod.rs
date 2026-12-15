@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::{
     RunnerArgs,
     args::{DoctorArgs, Format, ModelArgs},
-    print_doctor,
+    print_doctor, sink,
 };
 use crate::{
     BatchSize, Model, Runner, RunnerConfig,
@@ -223,7 +223,7 @@ fn route_pages(route: &RouteArgs) -> Result<()> {
             let statistics: crate::router::Statistics = crate::router::statistics(&capped);
             line["statistics"] = statistics.to_vec().into();
         }
-        println!("{line}");
+        sink::print_line(line)?;
     }
     Ok(())
 }
