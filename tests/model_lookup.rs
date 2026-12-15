@@ -418,7 +418,7 @@ fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
     }
     let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
     let packed = cache.join(NEAR_EXACT[0]);
-    assert!(stderr.starts_with(&format!("{STRAY}\n")), "{stderr}");
+    assert!(stderr.starts_with(&format!("warning: {STRAY}\n")), "{stderr}");
     assert!(
         stderr.contains(&format!(
             "error: loading the model from {}, focr's download folder: loading {}: ",

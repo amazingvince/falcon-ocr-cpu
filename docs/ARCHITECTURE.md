@@ -772,8 +772,8 @@ Windows.
 
 A folder that exists and fails those checks for another reason than holding
 no model at all is passed over, and named once with the loader's reason: in
-a note when the command reads another folder, at the end of the error when
-none serves the command, and in `doctor` (the row
+a warning, which `-q` still shows, when the command reads another folder, at
+the end of the error when none serves the command, and in `doctor` (the row
 `model: passed over DIR: reason`, the JSON field `model_lookup.passed_over`).
 So a stray `model.safetensors` without its `config.json`, or a packed file
 without the tokenizer beside it, does not hide the cache folder or the

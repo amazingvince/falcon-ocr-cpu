@@ -188,7 +188,7 @@ later value wins, so an alias that adds `-q` still accepts a `-q`.
   tokenizer files. The cache is `falcon-ocr/8a9f909dd6f7` under
   `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS and
   `%LOCALAPPDATA%` on Windows. A folder that cannot serve is named once with
-  the reason, in a note, in the final error and in `doctor`. `--model DIR`
+  the reason, in a warning, in the final error and in `doctor`. `--model DIR`
   uses DIR as it is, and `--model-file F` takes its tokenizer from F's
   folder when that holds both files, else from the first of those two.
 - When none serves, recognition downloads the mode's files into the cache,

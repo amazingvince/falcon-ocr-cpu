@@ -333,16 +333,17 @@ impl Lookup {
             && !self.missing.is_empty()
     }
 
-    /// Name each folder the lookup passed over, with why, in a note, when
-    /// the command reads the model from another one (found, or downloaded
-    /// into). `doctor` reports them instead, and a command that no folder
-    /// serves says why in its error.
+    /// Name each folder the lookup passed over, with why, in a warning that
+    /// `-q` still shows, when the command reads the model from another one
+    /// (found, or downloaded into): the folder was skipped. `doctor` reports
+    /// them instead, and a command that no folder serves says why in its
+    /// error.
     pub(crate) fn announce(&self) {
         if self.command == Command::Doctor || (self.found == Found::None && !self.downloads()) {
             return;
         }
         for passed in &self.passed {
-            note!("passed over {}: {}", passed.dir.display(), passed.reason);
+            warning!("passed over {}: {}", passed.dir.display(), passed.reason);
         }
     }
 

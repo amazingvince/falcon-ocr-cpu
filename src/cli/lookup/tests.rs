@@ -249,7 +249,7 @@ fn a_folder_that_cannot_serve_the_command_is_passed_over_with_why() {
     let (lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
     assert!(lookup.passed.is_empty());
     // The cache folder lacks a file: recognition downloads it, after the
-    // note that names ./artifacts/model, which the error also names.
+    // warning that names ./artifacts/model, which the error also names.
     fs::remove_file(cache.join(TOKENIZER.name)).unwrap();
     let (mut lookup, _) = look_with(&temp, true, Reads::Published, |_| {
         Err(anyhow!("read {}: EOF", local.join("packed.safetensors").display()))
