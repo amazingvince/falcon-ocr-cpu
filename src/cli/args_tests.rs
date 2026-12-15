@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, error::ErrorKind};
 
-use super::args::{Action, Cli, ProductCommand, RunArgs, parse, subcommand_tip};
+use super::args::{Action, Cli, Format, ProductCommand, RunArgs, parse, subcommand_tip};
 use crate::Mode;
 
 /// [`parse`] of `focr` followed by `arguments`.
@@ -144,7 +144,7 @@ fn a_subcommand_name_after_an_image_or_dashes_or_as_a_value_is_not_a_subcommand(
 fn recognition_options_before_a_subcommand_are_refused_by_name() {
     for (arguments, flag, subcommand) in [
         (&["--list", "p.txt", "doctor"][..], "--list", "doctor"),
-        (&["--text", "doctor"], "--text", "doctor"),
+        (&["--records", "r.jsonl", "doctor"], "--records", "doctor"),
         (
             &["--max-new-tokens", "8", "--list", "p.txt", "run", "p.png"],
             "--max-new-tokens",
@@ -156,6 +156,78 @@ fn recognition_options_before_a_subcommand_are_refused_by_name() {
         assert_eq!(kind, ErrorKind::ArgumentConflict, "{arguments:?}");
         let expected = format!("{flag} is a recognition option and cannot precede the {subcommand} subcommand");
         assert!(message.contains(&expected), "{message}");
+    }
+}
+
+/// `--text` and `--json` go before or after any subcommand; on one side the
+/// last one wins, and on both sides they are a usage error.
+#[test]
+fn text_and_json_are_one_global_pair() {
+    let format = |arguments: &[&str], default: Format| match focr(arguments) {
+        Ok((cli, _)) => cli.ui.format(default),
+        Err(error) => panic!("{arguments:?}: {error}"),
+    };
+    for (arguments, expected) in [
+        (&["p.png"][..], Format::Text),
+        (&["--json", "p.png"], Format::Json),
+        (&["p.png", "--json"], Format::Json),
+        (&["run", "p.png", "--json"], Format::Json),
+        (&["--json", "run", "p.png"], Format::Json),
+        (&["--json", "p.png", "--text"], Format::Text),
+        (&["--text", "p.png", "--json"], Format::Json),
+        (&["--json", "--json", "p.png"], Format::Json),
+        (&["doctor"], Format::Text),
+        (&["--json", "doctor"], Format::Json),
+        (&["doctor", "--json"], Format::Json),
+        (&["--text", "doctor"], Format::Text),
+        (&["doctor", "--json", "--text"], Format::Text),
+    ] {
+        assert_eq!(format(arguments, Format::Text), expected, "{arguments:?}");
+    }
+    // `eval doctor` defaults to JSON and takes --text on either side.
+    assert_eq!(format(&["eval", "doctor"], Format::Json), Format::Json);
+    for arguments in [&["--text", "eval", "doctor"][..], &["eval", "doctor", "--text"]] {
+        assert_eq!(format(arguments, Format::Json), Format::Text, "{arguments:?}");
+    }
+    for arguments in [
+        &["--json", "run", "p.png", "--text"][..],
+        &["--text", "doctor", "--json"],
+        &["--json", "eval", "doctor", "--text"],
+    ] {
+        let (kind, message) = usage_error(arguments);
+        assert_eq!(kind, ErrorKind::ArgumentConflict, "{arguments:?}");
+        assert!(
+            message.contains("--text and --json were given on both sides"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn output_flags_take_their_shapes() {
+    let (_, run, _) = recognition(&["p.png", "-o", "out.txt", "--records", "r.jsonl", "--resume"]);
+    assert_eq!(run.output, Some(PathBuf::from("out.txt")));
+    assert_eq!(run.records, Some(PathBuf::from("r.jsonl")));
+    assert!(run.resume);
+    let (_, run, _) = recognition(&["run", "p.png", "--output-dir", "pages"]);
+    assert_eq!(run.output_dir, Some(PathBuf::from("pages")));
+    // --resume reads the records file; -o and --output-dir are two displays.
+    for (arguments, kind, expected) in [
+        (
+            &["p.png", "--resume"][..],
+            ErrorKind::MissingRequiredArgument,
+            "--records",
+        ),
+        (
+            &["p.png", "-o", "a.txt", "--output-dir", "d"],
+            ErrorKind::ArgumentConflict,
+            "--output-dir",
+        ),
+        (&["p.png", "--progress"], ErrorKind::UnknownArgument, "--progress"),
+    ] {
+        let (actual, message) = usage_error(arguments);
+        assert_eq!(actual, kind, "{arguments:?}: {message}");
+        assert!(message.contains(expected), "{message}");
     }
 }
 

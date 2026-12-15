@@ -8,10 +8,8 @@ use std::{
 
 use anyhow::Result;
 
-use crate::{
-    Mode, OcrResult,
-    book::{Sink, Summary},
-};
+use super::super::sink::Sink;
+use crate::{Mode, OcrResult, book::Summary};
 
 /// Slot state in `RunJob::run` for in-order emission and deferred Pass 2 / Pass 3
 /// escalation.
@@ -25,8 +23,7 @@ pub(crate) enum PageSlot {
 }
 
 /// Write one completed or failed page to `sink`, update `summary`, and emit any
-/// escalation warning or `--progress` line.
-#[allow(clippy::too_many_arguments)]
+/// escalation warning and the page's progress line on stderr.
 pub(crate) fn emit_result<W: std::io::Write>(
     sink: &mut Sink<W>,
     summary: &mut Summary,
@@ -34,7 +31,6 @@ pub(crate) fn emit_result<W: std::io::Write>(
     page: usize,
     total_pages: usize,
     started: Instant,
-    progress: bool,
     result: Result<&OcrResult, &anyhow::Error>,
 ) -> Result<()> {
     match result {
@@ -49,23 +45,21 @@ pub(crate) fn emit_result<W: std::io::Write>(
             match sink.page(path, page, result) {
                 Ok(()) => {
                     summary.done += 1;
-                    if progress {
-                        let elapsed = started.elapsed().as_secs_f64();
-                        let rate = if elapsed > 0.0 {
-                            summary.done as f64 * 3600.0 / elapsed
-                        } else {
-                            0.0
-                        };
-                        note!(
-                            "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
-                            summary.done + summary.failed,
-                            total_pages,
-                            path.display(),
-                            result.output_tokens,
-                            result.timings.total_ms / 1000.0,
-                            rate
-                        );
-                    }
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let rate = if elapsed > 0.0 {
+                        summary.done as f64 * 3600.0 / elapsed
+                    } else {
+                        0.0
+                    };
+                    note!(
+                        "page {}/{} ({}): {} tokens in {:.2} s ({:.1} pages/hour)",
+                        summary.done + summary.failed,
+                        total_pages,
+                        path.display(),
+                        result.output_tokens,
+                        result.timings.total_ms / 1000.0,
+                        rate
+                    );
                     Ok(())
                 }
                 Err(error) => {
@@ -84,7 +78,6 @@ pub(crate) fn emit_result<W: std::io::Write>(
 
 /// Flush contiguous leading [`PageSlot::Ready`] entries (and [`PageSlot::Error`]
 /// entries when `flush_errors` is true) starting at `*next_emit`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_leading_slots<W: std::io::Write>(
     slots: &mut [Option<PageSlot>],
     next_emit: &mut usize,
@@ -92,7 +85,6 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
     sink: &mut Sink<W>,
     summary: &mut Summary,
     started: Instant,
-    progress: bool,
     flush_errors: bool,
 ) -> Result<()> {
     while let Some(slot) = slots.get_mut(*next_emit) {
@@ -102,7 +94,7 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
             _ => break,
         };
         let (page, path) = todo[*next_emit];
-        emit_result(sink, summary, path, page, todo.len(), started, progress, res)?;
+        emit_result(sink, summary, path, page, todo.len(), started, res)?;
         *slot = None;
         *next_emit += 1;
     }

@@ -44,7 +44,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=["exact", "near-exact", "fast"], default="fast")
     ap.add_argument("--arm", action="append", default=[],
                     help="name=extra flags (replaces the default arms; `nospec` is always added); "
-                         "a first flag `@<exe>` runs that binary instead of target/release")
+                         "a first flag `@<exe>` runs that binary instead of target/release "
+                         "(add --json to its flags if it prints text by default)")
     a = ap.parse_args(argv)
     pages = [p.strip() for p in a.pages.read_text(encoding="utf-8").splitlines() if p.strip()]
     arms = {
@@ -67,10 +68,11 @@ def main(argv: list[str] | None = None) -> int:
             # An arm may set its own --decode-threads.
             threads = [] if "--decode-threads" in arms[name] else ["--decode-threads", a.decode_threads]
             flags = arms[name]
-            binary = BINARY
+            # The records are read from stdout: this tree's binary prints text unless --json.
+            binary, records = BINARY, ["--json"]
             if flags and flags[0].startswith("@"):
-                binary, flags = str(Path(flags[0][1:]).resolve()), flags[1:]
-            base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads,
+                binary, flags, records = str(Path(flags[0][1:]).resolve()), flags[1:], []
+            base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads, *records,
                     "--document-drafts=false", "--tune", "phases=1"]
             cmd = base + flags + ["run", *pages, "--max-new-tokens", a.max_new_tokens]
             out, err = a.out / f"{name}-r{r}.jsonl", a.out / f"{name}-r{r}.stderr"

@@ -14,7 +14,11 @@ use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
 use sha2::{Digest, Sha256};
 
-use super::{RunnerArgs, args::DoctorArgs, args::ModelArgs, print_doctor};
+use super::{
+    RunnerArgs,
+    args::{DoctorArgs, Format, ModelArgs},
+    print_doctor,
+};
 use crate::{
     BatchSize, Model, Runner, RunnerConfig,
     auto::{HostInfo, ModelRequest, recommend_batch_size},
@@ -137,8 +141,9 @@ struct Session<'a> {
 }
 
 /// Run the research command `eval` with the model files `model` and the
-/// runner flags `runner`, over [`RunnerConfig::reference`].
-pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, eval: &EvalArgs) -> Result<()> {
+/// runner flags `runner`, over [`RunnerConfig::reference`]; `doctor` prints
+/// in `format` (the other commands write their own reports).
+pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, format: Format, eval: &EvalArgs) -> Result<()> {
     let opts = &eval.opts;
     let job = match &eval.command {
         EvalCommand::Route(route) => return route_pages(route),
@@ -163,7 +168,7 @@ pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, eval: &EvalArgs) -
                     ..Default::default()
                 },
                 &config,
-                doctor.text,
+                format,
                 doctor.load,
                 doctor.probe,
             );

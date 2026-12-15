@@ -34,6 +34,9 @@ pub(crate) struct Cli {
     /// Shared runner thread, backend, speculation, and tuning flags.
     #[command(flatten)]
     pub(crate) runner: RunnerArgs,
+    /// What every command prints on stdout.
+    #[command(flatten)]
+    pub(crate) ui: UiArgs,
     /// Recognition without the `run` subcommand: `Some` when one of its
     /// arguments was given.
     #[command(flatten)]
@@ -74,9 +77,10 @@ impl Action {
 
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
-/// flags before a subcommand, a product-only flag under `eval`, and
-/// `--kv-cache` outside `run` and `doctor`). Every error here is a usage
-/// error, which exits 2; help and version come back as errors that exit 0.
+/// flags before a subcommand, `--text` and `--json` on both sides of one, a
+/// product-only flag under `eval`, and `--kv-cache` outside `run` and
+/// `doctor`). Every error here is a usage error, which exits 2; help and
+/// version come back as errors that exit 0.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -111,6 +115,15 @@ where
             ));
         }
     };
+    // Within one side the last of the two wins (`overrides_with_all`);
+    // clap copies a global flag across the subcommand, so both are set only
+    // when they were given on different sides.
+    if cli.ui.text && cli.ui.json {
+        return Err(command.error(
+            ErrorKind::ArgumentConflict,
+            "--text and --json were given on both sides of the subcommand; give one of them",
+        ));
+    }
     let scope =
         match &action {
             Action::Eval(_) => cli.product.given().map(|flag| {
@@ -275,6 +288,40 @@ impl ProductArgs {
     }
 }
 
+/// What every command prints on stdout: text or JSON. Each command has its
+/// own default ([`UiArgs::format`]).
+#[derive(Args)]
+pub(crate) struct UiArgs {
+    /// Print text: each page's recognized text (the default) and the
+    /// doctor's report (the default of `doctor`, not of `eval doctor`).
+    #[arg(long, global = true, overrides_with_all = ["text", "json"])]
+    pub(crate) text: bool,
+    /// Print JSON: one record per page (its text, token ids, stop reason,
+    /// timings and plan) and the doctor's report.
+    #[arg(long, global = true, overrides_with_all = ["text", "json"])]
+    pub(crate) json: bool,
+}
+
+impl UiArgs {
+    /// The format `--text` or `--json` asks for, else `default`.
+    pub(crate) fn format(&self, default: Format) -> Format {
+        match (self.text, self.json) {
+            (_, true) => Format::Json,
+            (true, false) => Format::Text,
+            (false, false) => default,
+        }
+    }
+}
+
+/// What a command prints for a page or a report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// Plain text: a page's recognized text, or the report for people.
+    Text,
+    /// JSON: a page's record, or the report as an object.
+    Json,
+}
+
 /// Subcommands supported by `focr`.
 #[derive(Subcommand)]
 pub(crate) enum Command {
@@ -296,7 +343,8 @@ pub(crate) enum Command {
 #[derive(Subcommand)]
 pub(crate) enum ProductCommand {
     /// What `auto` does here: the host, the model files found and the plan
-    /// the other flags produce. Reads no tensors unless --load.
+    /// the other flags produce, as a report (--json: as JSON). Reads no
+    /// tensors unless --load.
     Doctor(DoctorArgs),
     /// Load and verify the model the flags select, then print what it is.
     ///
@@ -307,9 +355,9 @@ pub(crate) enum ProductCommand {
     /// Write a kernel-ready model file for --mode exact, near-exact (default),
     /// fast or w4.
     Pack(PackArgs),
-    /// Recognize full-page PNG/JPEG images: one JSON line per page, in input
-    /// order, each printed as soon as its page and every earlier one are
-    /// done.
+    /// Recognize full-page PNG/JPEG images: each page's text (--json: its
+    /// JSON record), in input order, each printed as soon as its page and
+    /// every earlier one are done.
     ///
     /// Page images without the subcommand (`focr page.png`) run it too.
     Run(RunArgs),
@@ -320,9 +368,6 @@ pub(crate) enum ProductCommand {
 /// The flags of `doctor` and `eval doctor`.
 #[derive(Args)]
 pub(crate) struct DoctorArgs {
-    /// Plain text instead of JSON.
-    #[arg(long)]
-    pub(crate) text: bool,
     /// Load the model (timed) and build the screened head.
     #[arg(long)]
     pub(crate) load: bool,
@@ -391,28 +436,34 @@ pub(crate) struct RunArgs {
     /// so off by default; each result reports `pruned_patches`.
     #[arg(long, value_enum)]
     pub(crate) prune_patches: Option<BlankPatchPrune>,
-    /// Print each page's text instead of its JSON record (with --output,
-    /// the records still go to the file, and the run goes on if stdout
-    /// closes).
-    #[arg(long)]
-    pub(crate) text: bool,
-    /// Append the JSON records to FILE instead of printing them, flushed
-    /// after every page. An existing FILE must hold only records; a last
-    /// record cut short by a crash is removed first.
-    #[arg(long, value_name = "FILE")]
+    /// Write what stdout would get to FILE instead, replacing FILE once the
+    /// model has loaded. Text pages are separated by a form-feed line, as
+    /// on a pipe.
+    #[arg(short = 'o', long, value_name = "FILE", conflicts_with = "output_dir")]
     pub(crate) output: Option<PathBuf>,
-    /// Skip inputs that already have a successful record in the --output
+    /// Write each page to its own file in DIR (created if missing), named
+    /// after its input: `<name>.txt` holds its text, or `<name>.json` its
+    /// record with --json. Inputs must have distinct names.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) output_dir: Option<PathBuf>,
+    /// Also append each page's JSON record to FILE, flushed after every
+    /// page, whatever stdout shows. An existing FILE must hold only
+    /// records; a last record cut short by a crash is removed first.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) records: Option<PathBuf>,
+    /// Skip inputs that already have a successful record in the --records
     /// file (a page whose record was cut short by a crash runs again),
     /// and take over the finished pages that an interrupted --escalate
     /// run saved in FILE.held instead of reading them again.
-    #[arg(long, requires = "output")]
+    #[arg(long, requires = "records")]
     pub(crate) resume: bool,
-    /// Record a page that fails as {"path", "page", "error"} (with --text
-    /// and no --output, only its error on stderr) and go on; the exit
-    /// code is non-zero at the end if any page failed. Without it the
-    /// run stops at the first failing page. Either way an input the run
-    /// reads (any but those --resume skips) that is missing or not a PNG
-    /// or JPEG stops the run before the model loads.
+    /// Go on past a page that fails: its error goes to stderr, and its
+    /// {"path", "page", "error"} record to the --records file and, with
+    /// --json, to stdout (a text page on a pipe or file stays as an empty
+    /// page). The exit code is non-zero at the end if any page failed.
+    /// Without it the run stops at the first failing page. Either way an
+    /// input the run reads (any but those --resume skips) that is missing
+    /// or not a PNG or JPEG stops the run before the model loads.
     #[arg(long)]
     pub(crate) keep_going: bool,
     /// Read, prepare and prefill the next page while the current pages
@@ -431,10 +482,6 @@ pub(crate) struct RunArgs {
     /// near-exact file, else the checkpoint).
     #[arg(long)]
     pub(crate) escalate: bool,
-    /// Print a one-line progress update to stderr after each completed
-    /// page (useful on long multi-page runs writing to --output).
-    #[arg(long)]
-    pub(crate) progress: bool,
 }
 
 /// The flags of `trace`.

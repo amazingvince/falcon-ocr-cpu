@@ -38,10 +38,11 @@ The executable is `focr`; the build also writes `falcon-ocr`, the same
 program under its former name.
 
 `doctor --load` verifies that the model loads and prints the chosen plan and
-load time. Replace `page.png` with a PNG or JPEG page. `--text` prints its
-recognized text; without it, `run` prints one JSON line per page with the
-text, token ids, stop reason, timings and plan, in input order. For whole
-books and PDFs, see [Books and PDFs](#books-and-pdfs).
+load time. Replace `page.png` with a PNG or JPEG page. `run` prints its
+recognized text (`--text` says so explicitly); with `--json` it prints one
+JSON line per page with the text, token ids, stop reason, timings and plan,
+in input order. For whole books and PDFs, see
+[Books and PDFs](#books-and-pdfs).
 
 ## Modes
 
@@ -137,16 +138,17 @@ no subcommand: `focr page.png --text` is `focr run page.png --text`.
 | `--stop-repetition=false` | Let loops run to the cap |
 | `--head screened\|full` | Both select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
-| `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192 --text` | Image size bounds, output cap, text only |
+| `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192` | Image size bounds, output cap |
+| `--json`, `--text` | Print each page's JSON record, or its text (the default); text pages on a pipe or file are separated by a form-feed line |
+| `run -o F`, `run --output-dir D` | Write what stdout would get to F (replacing it), or each page to `D/<input name>.txt` (`.json` with `--json`) |
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
 | `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([docs/MODES.md](docs/MODES.md#margin-cropping)) |
 | `run --prune-patches safe\|scan-safe\|aggressive` | Experimental: drop uniform blank or flat-scan 16×16 patches while keeping 2D coordinates; changes model input and output ([docs/MODES.md](docs/MODES.md#blank-patch-pruning-experimental)) |
-| `run --progress` | Print live page throughput and elapsed time to stderr during multi-page runs |
-| `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
+| `run --list F --records F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
 | `run --escalate` | Fast or `w4` mode: reread looping or low-confidence pages (`fast` -> `near-exact` two-rung batched escalation in `w4`; `near-exact` rerun in `fast`) |
-| `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the plan |
+| `pack --output F`, `inspect`, `trace`, `doctor [--json] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the plan |
 
 `focr eval` holds the research commands: any weights × KV profile, timed
 benchmarks with telemetry, token agreement against the FP32 anchor, tensor
@@ -162,17 +164,18 @@ long side (`--help` has the rules). The whole book then runs as one job:
 ```sh
 pip install -r requirements/tools.txt
 python tools/pdf_to_pages.py book.pdf --output-dir book-pages
-target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pages.txt --output book.jsonl --keep-going
+target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pages.txt --records book.jsonl --keep-going
 # stopped by a crash or Ctrl-C? the same command with --resume runs only the missing pages
-target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pages.txt --output book.jsonl --keep-going --resume
+target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 ```
 
-- `--output` appends each page's record to the file as soon as the page is
-  done; each record names its input `path` and its `page` index.
+- `--records` appends each page's record to the file as soon as the page is
+  done, while stdout still shows the text; each record names its input
+  `path` and its `page` index.
 - `--resume` skips the pages that already have a successful record, and
   `--keep-going` records a page that fails and goes on to the rest.
-  Use a new output file to reread completed pages with changed settings.
-- Inputs and the output file are checked before the model loads, so a
+  Use a new records file to reread completed pages with changed settings.
+- Inputs and the output files are checked before the model loads, so a
   wrong path fails before inference starts.
 - `--pipeline` prefills the next page while the current one decodes; on a
   scanned book it gave 12-20% more pages per hour
@@ -187,9 +190,10 @@ target/release/falcon-ocr --model models/falcon-ocr-cpu run --list book-pages/pa
   back the pages that finish after it until it has been reread. Those pages
   are saved in `book.jsonl.held` as they finish: an interrupted run loses
   none of them, `--resume` takes them over instead of reading them again,
-  and the file is removed once their records are in the output.
-  Recovery files identify the output they belong to. If the normal name is
-  occupied by another file, recovery records go to `book.jsonl.held.v1`.
+  and the file is removed once their records are in the records file.
+  Recovery files identify the records file they belong to. If the normal
+  name is occupied by another file, recovery records go to
+  `book.jsonl.held.v1`.
 
 Record format and resume matching:
 [long runs](docs/ARCHITECTURE.md#long-runs).

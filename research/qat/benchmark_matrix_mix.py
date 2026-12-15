@@ -107,13 +107,13 @@ def main():
         if args.draft_confidence is not None:
             cmd += ["--draft-confidence", str(args.draft_confidence)]
         cmd += ["--mode", "fast"] if arm == "fast" else ["--w4-artifact", overlays[arm]]
-        cmd += ["run", "--list", args.pages, "--max-dimension", "1536", "--output", raw, "--progress"]
+        cmd += ["run", "--list", args.pages, "--max-dimension", "1536", "--records", raw]
         if args.pipeline:
             cmd += ["--pipeline"]
         print(f"Starting {label}", flush=True)
         with (args.out / f"{label}.log").open("w", encoding="utf8") as log:
             start = time.perf_counter()
-            subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, check=True)
             wall = time.perf_counter() - start
         records = list(map(json.loads, raw.read_text(encoding="utf-8-sig").splitlines()))
         result = dict(arm=arm, wall_s=wall, pages_per_hour=3600*len(pages)/wall, **score(records, pages),

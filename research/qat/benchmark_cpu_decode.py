@@ -35,7 +35,7 @@ def main():
     if args.both:
         cmd += ["--drafter", "both", "--speculate-min-match", "4"]
     cmd += ["run", "--list", str(args.pages), "--max-dimension", str(args.max_dimension), "--pipeline",
-            "--output", str(raw), "--progress"]
+            "--records", str(raw)]
     if args.limit:
         cmd += ["--max-new-tokens", str(args.limit)]
     if args.crop_margins:
@@ -43,7 +43,7 @@ def main():
     pages = [Path(s) for s in args.pages.read_text(encoding="utf-8-sig").splitlines() if s]
     with args.out.with_suffix(".log").open("w", encoding="utf8") as log:
         start = time.perf_counter()
-        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, check=True)
         elapsed = time.perf_counter() - start
     records = [json.loads(s) for s in raw.read_text(encoding="utf-8-sig").splitlines()]
     result = dict(command=cmd, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),

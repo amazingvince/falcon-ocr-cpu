@@ -211,7 +211,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
 }
 
 impl std::fmt::Display for Doctor {
-    /// The text form (`doctor --text`).
+    /// The text form (`doctor`, or `eval doctor --text`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let h = &self.host;
         writeln!(

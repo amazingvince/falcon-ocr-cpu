@@ -199,7 +199,7 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
     let case = Case::new();
     let valid = arg(&case.valid);
     let needs: [(&[&str], &str); 2] = [
-        (&[valid, "--resume"], "--output"),
+        (&[valid, "--resume"], "--records"),
         (&[valid, "--prefill-threads", "2"], "--pipeline"),
     ];
     for (run, missing) in needs {
@@ -251,12 +251,12 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
     let output = case.path("out.jsonl");
     assert_error(&case.run(&[], &[valid, valid]), NO_MODEL);
     assert_error(
-        &case.run(&[], &[valid, valid, "--output", arg(&output), "--resume"]),
+        &case.run(&[], &[valid, valid, "--records", arg(&output), "--resume"]),
         "is an input twice",
     );
     // A record writes its path as text, so a path that is not UTF-8 is
-    // refused with an output: written lossily, `x\xff.png` would share the
-    // record of `x\xfe.png`, which a resumed run would then skip.
+    // refused with a records file: written lossily, `x\xff.png` would share
+    // the record of `x\xfe.png`, which a resumed run would then skip.
     #[cfg(target_os = "linux")]
     {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
@@ -279,11 +279,14 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
                 .output()
                 .unwrap()
         };
-        for extra in [&["--output", arg(&output), "--resume"][..], &["--output", arg(&output)]] {
-            assert_error(&run(extra), "is not UTF-8, so a record in --output cannot name it");
+        for extra in [
+            &["--records", arg(&output), "--resume"][..],
+            &["--records", arg(&output)],
+        ] {
+            assert_error(&run(extra), "is not UTF-8, so a record in --records cannot name it");
         }
         assert_eq!(fs::read_to_string(&output).unwrap(), record);
-        // Without an output nothing is recorded, and the page runs.
+        // Without a records file nothing is recorded, and the page runs.
         assert_error(&run(&[]), NO_MODEL);
     }
 }
@@ -303,6 +306,7 @@ fn doctor_reports_the_effective_batch_size_of_a_packed_model() {
                 "--batch-size",
                 requested,
                 "doctor",
+                "--json",
             ])
             .output()
             .unwrap();
@@ -334,10 +338,10 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
         "--escalate needs tokenizer.json for the near-exact model",
     );
     fs::write(models.join("tokenizer.json"), b"{}").unwrap();
-    // The output file is neither created nor repaired when the check fails.
+    // The records file is neither created nor repaired when the check fails.
     let output = case.path("out.jsonl");
     assert_error(
-        &case.run_with(&models, &[], &[valid, "--escalate", "--output", arg(&output)]),
+        &case.run_with(&models, &[], &[valid, "--escalate", "--records", arg(&output)]),
         "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
     );
     assert!(!output.exists());
@@ -404,13 +408,13 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
 }
 
 #[test]
-fn the_output_file_is_left_alone_until_the_model_loads() {
+fn the_records_file_is_left_alone_until_the_model_loads() {
     let case = Case::new();
     let valid = arg(&case.valid);
     let record = r#"{"path":"valid.png","page":0,"text":"t","mode":"near-exact","precision":"w16-body-kv-q16"}"#;
     let cut = format!("{record}\n{{\"path\":\"other.png\",\"te");
     let output = case.write("out.jsonl", cut.as_bytes());
-    let run = [valid, "--output", arg(&output), "--resume"];
+    let run = [valid, "--records", arg(&output), "--resume"];
     // No weights: the file is left as it is.
     assert_error(&case.run(&[], &run), NO_MODEL);
     assert_eq!(fs::read_to_string(&output).unwrap(), cut);
@@ -424,19 +428,20 @@ fn the_output_file_is_left_alone_until_the_model_loads() {
     );
     assert!(!stderr.contains("removed a last record cut short"), "{stderr}");
     assert_eq!(fs::read_to_string(&output).unwrap(), cut);
-    // A directory is never an output; `--resume` reads the output, so it
-    // must be a regular file. Both are refused before the weights resolve.
+    // A directory is never a records file; `--resume` reads the records, so
+    // the file must be a regular one. Both are refused before the weights
+    // resolve.
     let directory = arg(case.directory.path());
-    assert_error(&case.run(&[], &[valid, "--output", directory]), "is a directory");
+    assert_error(&case.run(&[], &[valid, "--records", directory]), "is a directory");
     // A resumed run reads only the inputs without a successful record, so
     // one that has a record need not exist any more; any other must.
     let done = case.write("done.jsonl", b"{\"path\":\"gone.png\",\"page\":0,\"text\":\"t\"}\n");
     assert_error(
-        &case.run(&[], &["gone.png", valid, "--output", arg(&done), "--resume"]),
+        &case.run(&[], &["gone.png", valid, "--records", arg(&done), "--resume"]),
         NO_MODEL,
     );
     assert_error(
-        &case.run(&[], &["gone.png", valid, "--output", arg(&done)]),
+        &case.run(&[], &["gone.png", valid, "--records", arg(&done)]),
         "reading image",
     );
     // An editor's byte order mark does not hide the first record.
@@ -445,41 +450,41 @@ fn the_output_file_is_left_alone_until_the_model_loads() {
         b"\xef\xbb\xbf{\"path\":\"gone.png\",\"page\":0,\"text\":\"t\"}\r\n",
     );
     assert_error(
-        &case.run(&[], &["gone.png", valid, "--output", arg(&marked), "--resume"]),
+        &case.run(&[], &["gone.png", valid, "--records", arg(&marked), "--resume"]),
         NO_MODEL,
     );
     // Without --resume, the pages that have a record run again: a warning.
-    let stderr = assert_error(&case.run(&[], &["valid.png", "--output", arg(&done)]), NO_MODEL);
+    let stderr = assert_error(&case.run(&[], &["valid.png", "--records", arg(&done)]), NO_MODEL);
     assert!(!stderr.contains("run again"), "{stderr}");
     let again = case.write("again.jsonl", b"{\"path\":\"valid.png\",\"page\":0,\"text\":\"t\"}\n");
     // An input given twice is one page with a record.
     let stderr = assert_error(
-        &case.run(&[], &["valid.png", "valid.png", "--output", arg(&again)]),
+        &case.run(&[], &["valid.png", "valid.png", "--records", arg(&again)]),
         NO_MODEL,
     );
     assert!(
         stderr.contains("already holds records of 1 of these pages; without --resume they run again"),
         "{stderr}"
     );
-    // A file that is not an output is refused before the model loads, and
-    // left as it is: an input image (not UTF-8), or text that is not
-    // records, such as the input list itself.
+    // A file that holds other things than records is refused before the
+    // model loads, and left as it is: an input image (not UTF-8), or text
+    // that is not records, such as the input list itself.
     let image = fs::read(&case.valid).unwrap();
     assert_error(
-        &case.run(&[], &[valid, "--output", valid]),
+        &case.run(&[], &[valid, "--records", valid]),
         "is not a UTF-8 JSON-lines file",
     );
     assert_eq!(fs::read(&case.valid).unwrap(), image);
     let list = case.write("pages.txt", b"valid.png\n");
     for run in [
-        &["--list", "pages.txt", "--output", "pages.txt"][..],
-        &[valid, "--output", "pages.txt", "--resume"],
+        &["--list", "pages.txt", "--records", "pages.txt"][..],
+        &[valid, "--records", "pages.txt", "--resume"],
     ] {
         assert_error(&case.run(&[], run), "pages.txt: its line 1 is not a record");
     }
     let json = case.write("config.json", b"{\"model_type\":\"falcon\"}\n");
     assert_error(
-        &case.run(&[], &[valid, "--output", arg(&json)]),
+        &case.run(&[], &[valid, "--records", arg(&json)]),
         "config.json: its line 1 is not a record (a JSON object with a \"path\")",
     );
     assert_eq!(fs::read(&list).unwrap(), b"valid.png\n");
@@ -490,25 +495,112 @@ fn the_output_file_is_left_alone_until_the_model_loads() {
     ] {
         let file = case.write(name, bytes);
         assert_error(
-            &case.run(&[], &[valid, "--output", arg(&file)]),
+            &case.run(&[], &[valid, "--records", arg(&file)]),
             &format!("{name}: its line 1 is not a record"),
         );
         assert_eq!(fs::read(&file).unwrap(), bytes);
     }
-    // An output whose folder is missing is refused before the model loads.
+    // A records file whose folder is missing is refused before the model
+    // loads.
     assert_error(
-        &case.run(&[], &[valid, "--output", "absent/out.jsonl"]),
-        "--output absent/out.jsonl: the folder absent does not exist",
+        &case.run(&[], &[valid, "--records", "absent/out.jsonl"]),
+        "--records absent/out.jsonl: the folder absent does not exist",
     );
     assert_error(
-        &case.run(&[], &[valid, "--output", directory, "--resume"]),
+        &case.run(&[], &[valid, "--records", directory, "--resume"]),
         "is a directory",
     );
     #[cfg(unix)]
     assert_error(
-        &case.run(&[], &[valid, "--output", "/dev/null", "--resume"]),
+        &case.run(&[], &[valid, "--records", "/dev/null", "--resume"]),
         "is not a regular file",
     );
+}
+
+/// The display flags (`-o`, `--output-dir`, `--text`, `--json`) are checked
+/// before the model loads, and nothing is created or replaced until it has.
+#[test]
+fn the_display_is_checked_before_the_model_loads_and_written_after() {
+    let case = Case::new();
+    let valid = arg(&case.valid);
+    // Usage errors: clap's, and --text with --json across the subcommand.
+    for (global, run, expected) in [
+        (
+            &[][..],
+            &[valid, "-o", "a.txt", "--output-dir", "d"][..],
+            "--output-dir",
+        ),
+        (&[], &[valid, "--progress"], "--progress"),
+        (
+            &["--json"],
+            &[valid, "--text"],
+            "--text and --json were given on both sides",
+        ),
+    ] {
+        let output = case.run(global, run);
+        assert_eq!(output.status.code(), Some(2), "{run:?}");
+        assert_error(&output, expected);
+    }
+    // -o names a file that is none of the run's own.
+    let records = case.path("records.jsonl");
+    for (run, expected) in [
+        (
+            &[valid, "-o", arg(case.directory.path())][..],
+            "is a directory; --output-dir DIR writes one file per input",
+        ),
+        (&[valid, "-o", "absent/out.txt"], "the folder absent does not exist"),
+        (
+            &[valid, "-o", "./records.jsonl", "--records", arg(&records)],
+            "is the --records file",
+        ),
+        (&[valid, "--output", valid], "is the input"),
+    ] {
+        let output = case.run(&[], run);
+        assert_eq!(output.status.code(), Some(1), "{run:?}");
+        assert_error(&output, expected);
+    }
+    // --output-dir gives every input a file of its own.
+    fs::create_dir(case.path("other")).unwrap();
+    let twin = case.path("other/valid.jpg");
+    fs::copy(&case.valid, &twin).unwrap();
+    assert_error(
+        &case.run(&[], &[valid, arg(&twin), "--output-dir", "pages"]),
+        "would both write",
+    );
+    assert_error(&case.run(&[], &[valid, "--output-dir", valid]), "is not a directory");
+    // Accepted: the run reaches the model, and leaves -o and --output-dir
+    // as they were.
+    let earlier = case.write("out.txt", b"an earlier run\n");
+    assert_error(&case.run(&[], &[valid, "-o", arg(&earlier)]), NO_MODEL);
+    assert_eq!(fs::read(&earlier).unwrap(), b"an earlier run\n");
+    assert_error(&case.run(&["--json"], &[valid, "--output-dir", "pages"]), NO_MODEL);
+    assert!(!case.path("pages").exists());
+}
+
+/// `doctor` prints its report as text unless --json says otherwise, on
+/// either side of the subcommand; `eval doctor` prints JSON unless --text.
+#[test]
+fn doctor_prints_text_and_eval_doctor_json_by_default() {
+    let case = Case::new();
+    let doctor = |arguments: &[&str]| {
+        let output = focr()
+            .arg("--model")
+            .arg(case.path("no-model"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let is_json = |stdout: &str| serde_json::from_str::<serde_json::Value>(stdout).is_ok();
+    for arguments in [&["doctor"][..], &["--text", "doctor"], &["eval", "doctor", "--text"]] {
+        let stdout = doctor(arguments);
+        assert!(!stdout.is_empty() && !is_json(&stdout), "{arguments:?}: {stdout}");
+    }
+    for arguments in [&["--json", "doctor"][..], &["doctor", "--json"], &["eval", "doctor"]] {
+        let stdout = doctor(arguments);
+        assert!(is_json(&stdout), "{arguments:?}: {stdout}");
+    }
 }
 
 #[test]
@@ -554,7 +646,7 @@ fn dense_adaptive_pages_keep_their_routes_across_batch_sizes() {
                 "--adaptive",
                 "--max-new-tokens",
                 "2",
-                "--output",
+                "--records",
                 arg(&out),
                 arg(&page),
                 arg(&page),
@@ -581,7 +673,7 @@ fn first_failed_write_counts_the_other_two_pages_as_not_run() {
     let result = case.run_with(
         &packed,
         &["--mode", "fast", "--threads", "2", "--batch-size", "1"],
-        &["--max-new-tokens", "2", "--output", "/dev/full", page, page, page],
+        &["--max-new-tokens", "2", "--records", "/dev/full", page, page, page],
     );
     assert_error(&result, "0 done, 1 failed, 0 skipped, 2 not run");
 }
@@ -599,7 +691,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     };
     let run = |inputs: &[&str]| {
         let mut run = inputs.to_vec();
-        run.extend(["--max-new-tokens", "8", "--output", arg(&output), "--resume"]);
+        run.extend(["--max-new-tokens", "8", "--records", arg(&output), "--resume"]);
         let result = case.run_with(&packed, &[], &run);
         let stderr = String::from_utf8_lossy(&result.stderr).into_owned();
         assert!(result.status.success(), "{stderr}");
@@ -634,7 +726,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let result = case.run_with(
         &packed,
         &[],
-        &[second, "--resume", "--max-new-tokens", "8", "--output", arg(&output)],
+        &[second, "--resume", "--max-new-tokens", "8", "--records", arg(&output)],
     );
     assert_error(&result, "reading image");
     assert_eq!(fs::read_to_string(&output).unwrap(), written);
@@ -658,7 +750,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let result = case.run_with(
         &packed,
         &[],
-        &[second, "--resume", "--max-new-tokens", "7", "--output", arg(&output)],
+        &[second, "--resume", "--max-new-tokens", "7", "--records", arg(&output)],
     );
     assert_error(&result, "reading image");
     assert_eq!(fs::read_to_string(&output).unwrap(), torn);
@@ -678,7 +770,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
             "--resume",
             "--max-new-tokens",
             "8",
-            "--output",
+            "--records",
             arg(&output),
         ],
     );
@@ -694,7 +786,7 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let written = format!("{escalated}\n");
     fs::write(&output, &written).unwrap();
     for escalate in [false, true] {
-        let mut args = vec![first, "--max-new-tokens", "8", "--output", arg(&output), "--resume"];
+        let mut args = vec![first, "--max-new-tokens", "8", "--records", arg(&output), "--resume"];
         if escalate {
             args.push("--escalate");
         }
@@ -719,7 +811,7 @@ fn keep_going_records_a_failing_page_and_runs_the_rest() {
     let (valid, cut) = (arg(&case.valid), arg(&cut));
     let run = |name: &str, keep_going: bool| {
         let output = case.path(name);
-        let mut run = vec![valid, cut, valid, "--max-new-tokens", "8", "--output", arg(&output)];
+        let mut run = vec![valid, cut, valid, "--max-new-tokens", "8", "--records", arg(&output)];
         if keep_going {
             run.push("--keep-going");
         }
@@ -765,7 +857,7 @@ fn a_closed_stderr_does_not_stop_the_run() {
         .current_dir(case.directory.path())
         .arg("--model")
         .arg(&packed)
-        .args(["run", valid, valid, "--max-new-tokens", "8", "--output", arg(&output)])
+        .args(["run", valid, valid, "--max-new-tokens", "8", "--records", arg(&output)])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -796,7 +888,7 @@ fn eval_reads_tokenizers_beside_each_packed_variant() {
                 .arg(&file);
             command
         };
-        let doctor = command().arg("doctor").output().unwrap();
+        let doctor = command().args(["doctor", "--json"]).output().unwrap();
         assert!(doctor.status.success(), "{}", String::from_utf8_lossy(&doctor.stderr));
         let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
         assert_eq!(doctor["files"]["tokenizer"]["present"], true);

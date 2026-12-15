@@ -1,0 +1,339 @@
+//! Where `focr run` writes each page. The display shows it, as its text or
+//! as its JSON record, on stdout, in the `-o` file or in a file of its own
+//! under `--output-dir`; the `--records` file, which `--resume` continues,
+//! gets every record whatever the display shows. [`Target`] checks the
+//! display's flags before the model loads, and [`Sink`] writes the pages.
+use std::{
+    collections::HashMap,
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use super::args::{Format, RunArgs};
+use crate::{
+    FinishReason, GenerationOptions, OcrResult,
+    book::{append, record_line},
+};
+
+#[cfg(test)]
+mod tests;
+
+/// The error of a run whose display is a pipe that its reader closed
+/// (`focr … | head`) while no `--records` file keeps the records: the run
+/// stops, and the program exits 1 without another word.
+#[derive(Debug)]
+pub(crate) struct StdoutClosed;
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stdout was closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+impl StdoutClosed {
+    /// Whether `error` is [`StdoutClosed`], with or without context.
+    pub(crate) fn caused(error: &anyhow::Error) -> bool {
+        error.downcast_ref::<Self>().is_some()
+    }
+}
+
+/// The display of a run as its flags name it: checked before the model
+/// loads ([`Target::new`]) and opened after it ([`Target::open`]).
+pub(crate) enum Target {
+    /// Standard output.
+    Stdout,
+    /// `-o FILE`.
+    File(PathBuf),
+    /// `--output-dir DIR`, and the file of each input in it, by input index.
+    Dir(PathBuf, Vec<PathBuf>),
+}
+
+impl Target {
+    /// The display `run` asks for, for `inputs` shown in `format`, checked:
+    /// `-o` names a file, in a folder that exists, that is none of the
+    /// run's other files (an input, the `--list` file, the `--records`
+    /// file); `--output-dir` is a directory or missing, and gives every
+    /// input a file of its own that is none of those either.
+    pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], format: Format) -> Result<Self> {
+        if run.output.is_none() && run.output_dir.is_none() {
+            return Ok(Self::Stdout);
+        }
+        // The files the display must not replace, by `identity`.
+        let mut others: HashMap<PathBuf, String> = inputs
+            .iter()
+            .map(|input| (identity(input), format!("the input {}", input.display())))
+            .collect();
+        if let Some(list) = &run.list {
+            others.insert(identity(list), format!("the --list file {}", list.display()));
+        }
+        if let Some(records) = &run.records {
+            others.insert(identity(records), format!("the --records file {}", records.display()));
+        }
+        if let Some(path) = &run.output {
+            ensure!(
+                !path.is_dir(),
+                "-o {} is a directory; --output-dir DIR writes one file per input",
+                path.display()
+            );
+            let folder = folder(path);
+            ensure!(
+                folder.is_dir(),
+                "-o {}: the folder {} does not exist",
+                path.display(),
+                folder.display()
+            );
+            if let Some(other) = others.get(&identity(path)) {
+                bail!("-o {} is {other}, which -o would replace", path.display());
+            }
+            return Ok(Self::File(path.clone()));
+        }
+        let Some(dir) = &run.output_dir else {
+            return Ok(Self::Stdout);
+        };
+        ensure!(
+            !dir.exists() || dir.is_dir(),
+            "--output-dir {} is not a directory",
+            dir.display()
+        );
+        let extension = match format {
+            Format::Text => "txt",
+            Format::Json => "json",
+        };
+        let mut named: HashMap<OsString, &Path> = HashMap::new();
+        let mut files = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            let Some(stem) = input.file_stem() else {
+                bail!(
+                    "--output-dir names each file after its input, and {} has no file name",
+                    input.display()
+                );
+            };
+            let mut name = stem.to_owned();
+            name.push(".");
+            name.push(extension);
+            let file = dir.join(&name);
+            // An input given twice writes its one file twice.
+            if let Some(earlier) = named.insert(fold(&name), input)
+                && identity(earlier) != identity(input)
+            {
+                bail!(
+                    "--output-dir: {} and {} would both write {}; rename one, or use -o FILE",
+                    earlier.display(),
+                    input.display(),
+                    file.display()
+                );
+            }
+            if let Some(other) = others.get(&identity(&file)) {
+                bail!("--output-dir would write {}, which is {other}", file.display());
+            }
+            files.push(file);
+        }
+        Ok(Self::Dir(dir.clone(), files))
+    }
+
+    /// Open the display once the model has loaded: stdout as it is (with
+    /// form feeds unless it is a terminal), the `-o` file created or
+    /// emptied, the `--output-dir` folder created when missing.
+    pub(crate) fn open(self) -> Result<Out<Box<dyn Write>>> {
+        Ok(match self {
+            Self::Stdout => {
+                let stdout = io::stdout();
+                let form_feeds = !stdout.is_terminal();
+                Out::Write {
+                    w: Box::new(stdout),
+                    name: "stdout".to_owned(),
+                    form_feeds,
+                }
+            }
+            Self::File(path) => {
+                let file = File::create(&path).with_context(|| format!("creating -o {}", path.display()))?;
+                Out::Write {
+                    w: Box::new(file),
+                    name: path.display().to_string(),
+                    form_feeds: true,
+                }
+            }
+            Self::Dir(dir, files) => {
+                std::fs::create_dir_all(&dir).with_context(|| format!("creating --output-dir {}", dir.display()))?;
+                Out::Dir(files)
+            }
+        })
+    }
+}
+
+/// The folder `path` is in: its parent, or `.` for a bare file name.
+pub(crate) fn folder(path: &Path) -> &Path {
+    match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    }
+}
+
+/// What `path` names, so that two spellings of one file compare equal: the
+/// file resolved (links, `.` and `..`), or, when it does not exist, its
+/// resolved folder joined with its name; case-folded where file names
+/// ignore case ([`fold`]).
+fn identity(path: &Path) -> PathBuf {
+    let resolved =
+        std::fs::canonicalize(path).unwrap_or_else(|_| match (std::fs::canonicalize(folder(path)), path.file_name()) {
+            (Ok(folder), Some(name)) => folder.join(name),
+            _ => path.to_owned(),
+        });
+    PathBuf::from(fold(resolved.as_os_str()))
+}
+
+/// `name` as the file system compares names: lower-cased on macOS and
+/// Windows, whose default file systems ignore case, else unchanged.
+fn fold(name: &OsStr) -> OsString {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        name.to_string_lossy().to_lowercase().into()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Where the display writes, once open.
+pub(crate) enum Out<W> {
+    /// One stream for every page, in input order: stdout or the `-o` file.
+    Write {
+        /// The stream.
+        w: W,
+        /// What the stream is, for messages: `stdout` or the file's path.
+        name: String,
+        /// Whether a form-feed line goes before every text page but the
+        /// first: on a pipe or a file, not on a terminal.
+        form_feeds: bool,
+    },
+    /// `--output-dir`: the file of each input, by input index.
+    Dir(Vec<PathBuf>),
+}
+
+/// Where `focr run` puts each page: on the display ([`Out`]) in its
+/// format, and its record in the `--records` file, appended and flushed per
+/// page.
+pub(crate) struct Sink<W: Write> {
+    /// The display.
+    out: Out<W>,
+    /// What the display shows of a page.
+    format: Format,
+    /// The `--records` file.
+    records: Option<File>,
+    /// The generation options every record carries.
+    options: Option<GenerationOptions>,
+    /// Text pages shown so far on a stream with form feeds.
+    shown: usize,
+    /// The display failed beside a records file, which gets the rest of
+    /// the run alone.
+    closed: bool,
+}
+
+impl<W: Write> Sink<W> {
+    /// A sink showing pages on `out` in `format` and appending their records
+    /// to `records` when there is one; `options` are added to every
+    /// successful record.
+    pub(crate) fn new(out: Out<W>, format: Format, records: Option<File>, options: Option<GenerationOptions>) -> Self {
+        Self {
+            out,
+            format,
+            records,
+            options,
+            shown: 0,
+            closed: false,
+        }
+    }
+
+    /// A finished page: its record goes to the records file, then the page
+    /// to the display. An error when the record could not be written, or
+    /// when the display failed and no records file keeps the records
+    /// ([`StdoutClosed`] for a closed pipe).
+    pub(crate) fn page(&mut self, path: &Path, page: usize, result: &OcrResult) -> Result<()> {
+        if result.finish_reason == FinishReason::Repetition {
+            note!(
+                "warning: page {page} ({}): the repetition stop ended the page after {} tokens; use --stop-repetition=false to read through repeated or templated content",
+                path.display(),
+                result.output_tokens
+            );
+        }
+        let line = record_line(path, page, Ok(result), self.options.as_ref())?;
+        if let Some(records) = &mut self.records {
+            append(records, &line)?;
+        }
+        let shown = match self.format {
+            Format::Text => result.text.as_str(),
+            Format::Json => line.as_str(),
+        };
+        self.show(page, Some(shown))
+    }
+
+    /// A page that failed (`--keep-going`): its error record goes to the
+    /// records file and, in JSON, to a stream display; in text, a stream
+    /// with form feeds keeps the page's place as an empty page. An
+    /// `--output-dir` gets no file for it.
+    pub(crate) fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
+        let line = record_line(path, page, Err(error), None)?;
+        if let Some(records) = &mut self.records {
+            append(records, &line)?;
+        }
+        match (matches!(self.out, Out::Dir(_)), self.format) {
+            (true, _) => Ok(()),
+            (false, Format::Json) => self.show(page, Some(line.as_str())),
+            (false, Format::Text) => self.show(page, None),
+        }
+    }
+
+    /// Show the page `page` on the display: `body` and a newline, after a
+    /// form-feed line on a text stream that has shown a page already. A
+    /// failed display is a warning beside a records file, else the error.
+    fn show(&mut self, page: usize, body: Option<&str>) -> Result<()> {
+        if self.closed {
+            return Ok(());
+        }
+        let failed = match &mut self.out {
+            Out::Write { w, name, form_feeds } => {
+                let mut bytes = Vec::new();
+                if *form_feeds && self.format == Format::Text {
+                    if self.shown > 0 {
+                        bytes.extend_from_slice(b"\x0c\n");
+                    }
+                    self.shown += 1;
+                }
+                if let Some(body) = body {
+                    bytes.extend_from_slice(body.as_bytes());
+                    bytes.push(b'\n');
+                }
+                if bytes.is_empty() {
+                    return Ok(());
+                }
+                // One write per page, which another thread's output on the
+                // same stream cannot split.
+                let written = w.write_all(&bytes).and_then(|()| w.flush());
+                written.err().map(|error| (error, name.clone()))
+            }
+            Out::Dir(files) => {
+                let (Some(body), Some(file)) = (body, files.get(page)) else {
+                    return Ok(());
+                };
+                let written = std::fs::write(file, format!("{body}\n"));
+                written.err().map(|error| (error, file.display().to_string()))
+            }
+        };
+        let Some((error, name)) = failed else {
+            return Ok(());
+        };
+        if self.records.is_some() {
+            note!("warning: {name}: {error}; the records still go to the --records file");
+            self.closed = true;
+            return Ok(());
+        }
+        if error.kind() == io::ErrorKind::BrokenPipe && matches!(self.out, Out::Write { .. }) {
+            return Err(StdoutClosed.into());
+        }
+        Err(anyhow::Error::new(error).context(name))
+    }
+}

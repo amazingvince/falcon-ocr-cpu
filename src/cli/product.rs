@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Cli, ProductCommand, RunArgs, TraceArgs},
+    args::{Cli, Format, ProductCommand, RunArgs, TraceArgs},
     escalate::{deferred_escalation, escalation_plans},
     print_doctor,
     run::RunJob,
@@ -122,8 +122,8 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
     // `run` checks its options and inputs, then the weights (and those
     // `--escalate` needs); the model loads and the runner checks its
-    // configuration before the output file is created or repaired, so a
-    // run that cannot start leaves no output.
+    // configuration before the records file is repaired or the output
+    // created, so a run that cannot start leaves no output.
     let work = match command {
         ProductCommand::Doctor(doctor) => {
             if cli.runner.batch_size == Some(BatchSize::Auto) {
@@ -138,12 +138,16 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
                 );
                 request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
-            return print_doctor(&request, &config, doctor.text, doctor.load, doctor.probe);
+            let format = cli.ui.format(Format::Text);
+            return print_doctor(&request, &config, format, doctor.load, doctor.probe);
         }
         ProductCommand::Inspect => Work::Inspect,
         ProductCommand::Pack(pack) => Work::Pack(&pack.output),
         ProductCommand::Trace(trace) => Work::Runner(RunnerWork::Trace(trace)),
-        ProductCommand::Run(run) => Work::Runner(RunnerWork::Recognize(Box::new(RunJob::new(run, &config)?))),
+        ProductCommand::Run(run) => {
+            let job = RunJob::new(run, &config, cli.ui.format(Format::Text))?;
+            Work::Runner(RunnerWork::Recognize(Box::new(job)))
+        }
     };
     let job = match &work {
         Work::Runner(RunnerWork::Recognize(job)) => Some(job),

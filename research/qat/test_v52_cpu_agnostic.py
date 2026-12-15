@@ -42,9 +42,9 @@ class TestV52CpuAgnostic(unittest.TestCase):
                     json.dumps(stale) + "\n" + json.dumps(other) + "\n"
                 )
 
-            def decode(cmd, check):
+            def decode(cmd, check, stdout):
                 self.assertNotIn("--resume", cmd)
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+                out = pathlib.Path(cmd[cmd.index("--records") + 1])
                 for tier in tiers.glob("*.jsonl"):
                     self.assertEqual([json.loads(line) for line in tier.read_text().splitlines()], [other])
                 self.assertEqual(labels.read_text(), "")
@@ -88,9 +88,9 @@ class TestV52CpuAgnostic(unittest.TestCase):
             self.assertIn("stale", labels.read_text())
             self.assertEqual((tiers / "1536_dense.jsonl").read_text(), "")
 
-            def refresh(cmd, check):
+            def refresh(cmd, check, stdout):
                 self.assertEqual(labels.read_text(), "")
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+                out = pathlib.Path(cmd[cmd.index("--records") + 1])
                 out.write_text(json.dumps({**stale, "finish_reason": "eos", "text": "fresh"}) + "\n")
                 return rw4.subprocess.CompletedProcess(cmd, 0)
 
@@ -109,8 +109,8 @@ class TestV52CpuAgnostic(unittest.TestCase):
             labels = root / "labels.jsonl"
             args = ([page], {"p": fc}, pathlib.Path(sys.executable), root, root, labels,
                     8192, "1", 0.01, 0.01, True, False, 1)
-            def decode(cmd, check):
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+            def decode(cmd, check, stdout):
+                out = pathlib.Path(cmd[cmd.index("--records") + 1])
                 path = pathlib.Path(cmd[cmd.index("--list") + 1]).read_text().strip()
                 with out.open("a") as f:
                     f.write(json.dumps({"path": path, "finish_reason": "eos", "text": "fresh"}) + "\n")

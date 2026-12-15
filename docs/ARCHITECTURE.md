@@ -165,14 +165,29 @@ read must exist, be a regular file and start like a PNG or JPEG. A JPEG
 above the pinned Pillow's limit (178,956,970 pixels) fails its page when it
 is decoded.
 
-**Records.** Each page gives one JSON line, in input order: `path` (the
+**Records.** Each page gives one JSON record, in input order: `path` (the
 input as given) and `page` (its 0-based index among the inputs), the
 `OcrResult` fields, then the generation `options` the run asked for. A page
-that fails under `--keep-going` gives `{"path", "page", "error"}`. With
-`--text` and no `--output`, its error goes only to stderr. Without
-`--keep-going` the run stops at the first failing page, after the records of
-the pages before it, and pages after it that `--batch-size N` or
+that fails under `--keep-going` gives `{"path", "page", "error"}` and a line
+on stderr. Without `--keep-going` the run stops at the first failing page,
+after the pages before it, and pages after it that `--batch-size N` or
 `--pipeline` had already finished are not written and count as not run.
+
+**The display.** Each page goes to stdout as its text and a newline, or with
+`--json` as its record on one line. On a pipe or in a file, a form-feed line
+(`\f`) goes before every text page but the first, so a one-page run prints
+exactly its text and a newline; a page that failed under `--keep-going`
+keeps its place as an empty page, and in JSON gives its error record.
+`-o FILE` receives what stdout would and replaces FILE once the model has
+loaded. `--output-dir DIR` writes each page to `DIR/<input name>.txt`, or
+`.json` with `--json`, and no file for a page that failed; DIR is created
+when missing. Checked before the model loads: `-o` is not a directory, its
+folder exists, and it is none of the run's inputs, `--list` file or records
+file; `--output-dir` gives every input a name of its own (case-folded on
+macOS and Windows) that is none of those files. When stdout is a pipe that
+closes, the run stops and exits 1 without another message, unless a
+records file keeps the records: then the display failure is a warning and
+the run goes on.
 
 With `--batch-size N` or `--pipeline`, an attempt's `total_ms` is the sum of
 its own stages (`time_to_first_token_ms + decode_ms`), which overlap other
@@ -181,21 +196,20 @@ pages'. A router safety-net or escalation rerun adds the earlier attempt's
 sum. The summary on stderr gives the pages done, failed, skipped and not
 run, the elapsed time and pages per hour.
 
-**The output file.** `--output FILE` appends the records to FILE, flushed
-after every page. Checked with the inputs, before the model loads: FILE's
-folder must exist; an existing FILE must hold only records (JSON objects
-with a `path`; a byte order mark and blank lines are skipped), so an input
-image or list given as FILE is refused; and every input path must be UTF-8,
-since a record names its input by its path. A run without `--resume` over a
-FILE that already holds successful records of some inputs warns that they
-run again.
+**The records file.** `--records FILE` appends the records to FILE,
+flushed after every page, whatever the display shows. Checked with the
+inputs, before the model loads: FILE's folder must exist; an existing FILE
+must hold only records (JSON objects with a `path`; a byte order mark and
+blank lines are skipped), so an input image or list given as FILE is
+refused; and every input path must be UTF-8, since a record names its input
+by its path. A run without `--resume` over a FILE that already holds
+successful records of some inputs warns that they run again.
 
 FILE is created or repaired only after the model has loaded. A device or
-pipe (`/dev/stdout`) is written to as it is, without being read. With
-`--text`, each page's text goes to stdout, and a closed stdout or stderr
-does not stop the run.
+pipe (`/dev/stdout`) is written to as it is, without being read. A closed
+stdout or stderr does not stop a run that has a records file.
 
-**Resume.** `--resume` needs a regular `--output` file and skips the inputs
+**Resume.** `--resume` needs a regular `--records` file and skips the inputs
 whose path, as given, already has a successful record there. Skipped inputs
 are not read, so they need not exist any more, and no input may be listed
 twice.
@@ -227,7 +241,7 @@ softmax default.
 
 The counting threshold is not recorded or compared by `--resume`: completed
 pages stay skipped regardless of the threshold used for them. To reread
-those pages with a different threshold, use a new output file without
+those pages with a different threshold, use a new records file without
 `--resume`.
 
 An escalated record compares its near-exact rerun's kernel settings and the
@@ -246,7 +260,7 @@ An escalated record written before the weights or the attempt's prefill
 kernels were recorded matches any weights or any prefill kernels. On resume
 with `--escalate`, a warning counts fast-mode records that the repetition stop
 ended without a near-exact rerun, since their pages are skipped. A resumed
-run without `--escalate` warns when the output contains escalated records:
+run without `--escalate` warns when the records contain escalated ones:
 completed pages stay skipped, while later looping pages keep their fast
 result unless escalation is enabled.
 
@@ -260,11 +274,11 @@ W4-to-NearExact record against that rung's KV layer mask.
 escalation has no final record until the escalation pass, which runs after
 the last page. Every page that finishes behind it waits in memory until
 then. The runner appends these results to `FILE.held` beside a regular
-`--output FILE` as they finish. During continuous batching, results can
+`--records FILE` as they finish. During continuous batching, results can
 finish out of order, so the runner saves them before the ordered callback.
-The recovery file starts with a header identifying its sibling output and
-stores pages in the record format above. A run that writes to stdout or a
-pipe keeps no held file.
+The recovery file starts with a header identifying its sibling records file
+and stores pages in the record format above. A run without a regular
+records file keeps no held file.
 
 `--resume` takes over the held first attempts of the pages that still lack a
 record: a page that was queued is queued again, and the others are written
@@ -273,9 +287,10 @@ could have produced is used, by the comparison above; any other is counted
 in a warning and its page runs again, as does a page that failed under
 `--keep-going` while it was held back. A run interrupted during the
 escalation pass repeats that pass on resume. The held file is removed when a
-run ends with every held page's record in the output, and kept when the run
-stops before that or cannot write the output. If the held file itself cannot
-be read or written, the run warns once and goes on without it.
+run ends with every held page's record in the records file, and kept when
+the run stops before that or cannot write the records. If the held file
+itself cannot be read or written, the run warns once and goes on without
+it.
 
 **Escalation.** `--escalate` (`runner/escalate.rs`, `cli/escalate.rs`)
 rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
@@ -312,7 +327,7 @@ explain the repetition-only policy and its measured effect.
 |---|---|
 | `lib.rs`, `config.rs` | Public re-exports; `ModelConfig`, `GenerationOptions` (with `fit_budget`, `route` and `crop_margins`), `MaxDimension`, `RunnerConfig` (`Default` = automatic, `reference()` = CPU traces and numerical gates), `Backend`, `HeadMode`, `ExpMode`, `Speculation`, `Drafter`, `DecodeThreads`; `config/tuning.rs` (`Tuning`, the `--tune` knobs, with their value types `PrefillBf16`, `PrefillProjections`, `PrefillSoftmax` and `DraftKv`) |
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
-| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which `eval` shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `escalate.rs` (the deferred `--escalate` rereads), `eval/` (the research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree`) |
+| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which `eval` shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `sink.rs` (the display, stdout, `-o` or `--output-dir`, and the `--records` file each page goes to), `escalate.rs` (the deferred `--escalate` rereads), `eval/` (the research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree`) |
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
 | `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
@@ -321,7 +336,7 @@ explain the repetition-only policy and its measured effect.
 | `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `VectorIsa` dispatch shared with vocabulary screening across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
 | `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_i4_32`, `load_u4x32` and `dot_u4g32_rows`) |
 | `runner/` | `Runner` (prefill, decode, `recognize_files_adaptive`), `single.rs` (one page from a file, in-memory bytes, a decoded `SourceImage` or an RGB buffer), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching up to `MAX_ROWS = 12` with joint speculative tree verification: the scheduler, the page feed, the rows), `pipeline.rs` (`AdaptivePipeline` and the page pipeline), `escalate.rs` (single-rung `fast -> near-exact` and two-rung `w4 -> fast -> near-exact` escalation), `generate.rs` (`Generation`: the one stop ladder and `margin64` / digit-margin probes; results), `progress.rs` (`Progress`: the count, and optionally the tap, of accepted tokens that `Generation` reports to), `speculate.rs` (draft verification) |
-| `book/` | Long runs of `falcon-ocr run`: the input list, the input check before the model loads, the per-page JSON record, the output file `--resume` continues (`resume.rs`), the pages an escalating run holds back beside it (`held.rs`), the summary |
+| `book/` | Long runs of `focr run`: the input list, the input check before the model loads, the per-page JSON record, the records file `--resume` continues (`resume.rs`), the pages an escalating run holds back beside it (`held.rs`), the summary |
 | `team.rs`, `tune.rs`, `cpu.rs` | The decode spin team; the automatic team-size tuner (`pipeline_decode_cap`) and its report; host topology, performance cores, the bandwidth probe, and `return_large_frees_to_os`, which both binaries call first in `main` so that glibc returns large frees to the OS ([measurements](PERFORMANCE.md#peak-memory)) |
 | `head_screen.rs`, `draft.rs`, `repetition.rs` | The exact INT8 vocabulary screen (`1..=12` rows, FP32 or zero-copy BF16 full rows); n-gram drafts, the adaptive draft policy and document history; the repetition stop |
 | `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`, `draft_head/attend.rs`, `draft_head/tree.rs`): 3- or N-layer feature fusion (`v1`/`v2`), INT8 group-64 projections for unpacked FP32 heads and `W4G32-Asym` for prepacked W4 heads, its own FP32 or INT8 key/value cache of verified positions (optional `draft_window` sliding window with `draft_sink_tokens` pinned sinks), EAGLE-2 best-first speculative trees (`draft_trees_global_batch` with cross-page budget rollover up to `MAX_ROWS = 12`), an optional low-rank vocabulary head |

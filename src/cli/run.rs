@@ -1,6 +1,6 @@
 //! `focr run`: option validation before the model loads, then the run
 //! itself, which writes each page in input order as soon as it can
-//! (`slots.rs`).
+//! (`slots.rs`, into the sink).
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -9,10 +9,14 @@ use std::{
 
 use anyhow::{Result, bail, ensure};
 
-use super::{args::RunArgs, escalate::DeferredEscalation};
+use super::{
+    args::{Format, RunArgs},
+    escalate::DeferredEscalation,
+    sink::{self, Sink, StdoutClosed, Target},
+};
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
-    book::{self, Existing, Sink, Summary},
+    book::{self, Existing, Summary},
     runner::{ControlFlow, escalate::needs_escalation_with_tuning},
 };
 
@@ -86,13 +90,15 @@ pub(crate) struct RunJob {
     pub(crate) todo_count: usize,
     /// Validated per-page generation options.
     pub(crate) options: GenerationOptions,
-    /// Emit plain text instead of JSON lines on stdout.
-    pub(crate) text: bool,
-    /// `--output` ([`RunJob::open_output`]).
-    pub(crate) output: Option<PathBuf>,
+    /// What the display shows of each page.
+    format: Format,
+    /// Where the display is, checked.
+    target: Target,
+    /// `--records` ([`RunJob::open_records`]).
+    pub(crate) records: Option<PathBuf>,
     /// Recovery records inspected before source image validation.
     held: Option<book::Held>,
-    /// Skip inputs already completed in `--output`.
+    /// Skip inputs already completed in `--records`.
     pub(crate) resume: bool,
     /// Record per-page failures and continue recognizing subsequent pages.
     pub(crate) keep_going: bool,
@@ -102,26 +108,23 @@ pub(crate) struct RunJob {
     pub(crate) adaptive: Option<AdaptivePipeline>,
     /// Reread loop/low-margin/truncated pages on higher precision rungs.
     pub(crate) escalate: bool,
-    /// Emit per-page stderr throughput lines.
-    pub(crate) progress: bool,
 }
 
 impl RunJob {
-    /// The job of `run`, after checking the flags and that every input it
-    /// will read (under `--resume`, those without a successful record) is a
+    /// The job of `run`, showing each page in `format`, after checking the
+    /// flags, the display ([`Target::new`]) and that every input it will
+    /// read (under `--resume`, those without a successful record) is a
     /// readable PNG or JPEG file. Nothing is written.
-    pub(crate) fn new(run: &RunArgs, config: &RunnerConfig) -> Result<Self> {
+    pub(crate) fn new(run: &RunArgs, config: &RunnerConfig, format: Format) -> Result<Self> {
         let (options, pipeline, adaptive) = run_settings(run)?;
         let RunArgs {
             images,
             list,
-            text,
-            output,
+            records,
             resume,
             keep_going,
             prefill_threads,
             escalate,
-            progress,
             ..
         } = run;
         options.validate()?;
@@ -139,23 +142,20 @@ impl RunJob {
             !*escalate || config.repetition_stop,
             "--escalate rereads the pages that the repetition stop ended; drop --stop-repetition=false"
         );
-        if let Some(path) = output.as_deref() {
-            ensure!(!path.is_dir(), "--output {} is a directory", path.display());
+        if let Some(path) = records.as_deref() {
+            ensure!(!path.is_dir(), "--records {} is a directory", path.display());
             // The file itself is created after the model loads; a missing
             // folder would only fail then.
-            let folder = match path.parent() {
-                Some(folder) if !folder.as_os_str().is_empty() => folder,
-                _ => Path::new("."),
-            };
+            let folder = sink::folder(path);
             ensure!(
                 folder.is_dir(),
-                "--output {}: the folder {} does not exist",
+                "--records {}: the folder {} does not exist",
                 path.display(),
                 folder.display()
             );
             ensure!(
                 !*resume || book::is_file_or_missing(path),
-                "--resume reads the records in --output, and {} is not a regular file",
+                "--resume reads the --records file, and {} is not a regular file",
                 path.display()
             );
         }
@@ -164,13 +164,14 @@ impl RunJob {
             inputs.extend(book::read_list(list)?);
             ensure!(!inputs.is_empty(), "no input images: {} lists none", list.display());
         }
+        let target = Target::new(run, &inputs, format)?;
         // A record names its input by its path, as text: a path that is not
         // UTF-8 would lose bytes, and could then share a record with another
         // (which a resumed run would skip).
-        if output.is_some()
+        if records.is_some()
             && let Some(path) = inputs.iter().find(|input| input.to_str().is_none())
         {
-            bail!("{path:?} is not UTF-8, so a record in --output cannot name it; rename it");
+            bail!("{path:?} is not UTF-8, so a record in --records cannot name it; rename it");
         }
         if *resume {
             // Resumed runs match records by path.
@@ -182,15 +183,15 @@ impl RunJob {
                 );
             }
         }
-        // The output is read (not yet created or repaired) before the model
-        // loads, so a file that is not an output (an input image or list) is
-        // refused first. A resumed run reads only the inputs that have no
-        // successful record yet, so the others need not exist any more.
-        let existing = match output.as_deref() {
+        // The records file is read (not yet created or repaired) before the
+        // model loads, so a file that holds no records (an input image or
+        // list) is refused first. A resumed run reads only the inputs that
+        // have no successful record yet, so the others need not exist any more.
+        let existing = match records.as_deref() {
             Some(path) => book::read_output(path)?,
             None => Default::default(),
         };
-        if let Some(path) = output.as_deref().filter(|_| !*resume) {
+        if let Some(path) = records.as_deref().filter(|_| !*resume) {
             let again = inputs
                 .iter()
                 .map(|input| input.to_string_lossy())
@@ -206,7 +207,7 @@ impl RunJob {
             }
         }
         let done = if *resume { existing.done } else { Default::default() };
-        let held = output
+        let held = records
             .as_deref()
             .filter(|path| (*escalate || *resume) && book::is_file_or_missing(path))
             .map(book::Held::open);
@@ -224,23 +225,23 @@ impl RunJob {
             inputs,
             todo_count,
             options,
-            text: *text,
-            output: output.clone(),
+            format,
+            target,
+            records: records.clone(),
             held,
             resume: *resume,
             keep_going: *keep_going,
             pipeline,
             adaptive,
             escalate: *escalate,
-            progress: *progress,
         })
     }
 
-    /// `--output`, open for appending, and what it already held; a record
+    /// `--records`, open for appending, and what it already held; a record
     /// that a crash cut short is removed first. Opened once every other
     /// check has passed.
-    fn open_output(&self, check: impl FnOnce(&Existing) -> Result<()>) -> Result<Option<(File, Existing)>> {
-        let Some(path) = &self.output else {
+    fn open_records(&self, check: impl FnOnce(&Existing) -> Result<()>) -> Result<Option<(File, Existing)>> {
+        let Some(path) = &self.records else {
             return Ok(None);
         };
         let (file, existing) = book::open_output_checked(path, check)?;
@@ -282,7 +283,7 @@ impl RunJob {
                 .as_ref()
                 .is_some_and(|esc| needs_escalation_with_tuning(result, esc.strict_digits))
         };
-        let output = self.open_output(|existing| {
+        let output = self.open_records(|existing| {
             if self.resume
                 && let Some(held) = &self.held
             {
@@ -325,7 +326,9 @@ impl RunJob {
             skipped: self.inputs.len() - todo.len(),
             ..Summary::default()
         };
-        let mut sink = Sink::new(std::io::stdout().lock(), file, self.text, Some(self.options.clone()));
+        // The display opens after the records file, whose checks can still
+        // refuse the run, and holds no lock on stdout between pages.
+        let mut sink = Sink::new(self.target.open()?, self.format, file, Some(self.options.clone()));
         let mut failure = None;
         let options = &self.options;
         let started = Instant::now();
@@ -417,7 +420,6 @@ impl RunJob {
                             &mut sink,
                             &mut summary,
                             started,
-                            self.progress,
                             self.keep_going,
                         ) {
                             write_failed = true;
@@ -444,7 +446,6 @@ impl RunJob {
                             &mut sink,
                             &mut summary,
                             started,
-                            self.progress,
                             true,
                         ) {
                             write_failed = true;
@@ -454,19 +455,23 @@ impl RunJob {
                         ControlFlow::Continue(())
                     }
                     Err(error) => {
-                        write_failed |= flush_leading_slots(
+                        let written = flush_leading_slots(
                             &mut slots,
                             &mut next_emit,
                             &todo,
                             &mut sink,
                             &mut summary,
                             started,
-                            self.progress,
                             false,
-                        )
-                        .is_err();
+                        );
+                        write_failed |= written.is_err();
                         summary.failed += 1;
-                        failure = Some(error.context(format!("recognize {}", path.display())));
+                        failure = Some(match written {
+                            // With stdout gone, nothing more is written, this
+                            // failure included.
+                            Err(closed) if StdoutClosed::caused(&closed) => closed,
+                            _ => error.context(format!("recognize {}", path.display())),
+                        });
                         ControlFlow::Break(())
                     }
                 }
@@ -505,12 +510,16 @@ impl RunJob {
                 &mut sink,
                 &mut summary,
                 started,
-                self.progress,
                 false,
             )
         {
             write_failed = true;
             failure.get_or_insert(error.context("write the output"));
+        }
+        // A closed stdout ends the run without another word: no escalation,
+        // no notes, no summary.
+        if let Some(closed) = failure.take_if(|error| StdoutClosed::caused(error)) {
+            return Err(closed);
         }
         // A fail-fast error leaves a gap in the output. Reread queued pages
         // before that gap and keep later attempts for resume.
@@ -545,12 +554,14 @@ impl RunJob {
                 &mut sink,
                 &mut summary,
                 started,
-                self.progress,
                 true,
             )
         {
             write_failed = true;
             failure.get_or_insert(error.context("write the output"));
+        }
+        if let Some(closed) = failure.take_if(|error| StdoutClosed::caused(error)) {
+            return Err(closed);
         }
         let buffered = count_buffered_pass1(&slots, next_emit);
         match held.into_inner() {

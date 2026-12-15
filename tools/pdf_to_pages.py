@@ -39,7 +39,7 @@ component, colour space and filters when extracted, and why a page auto-rendered
 not extracted. Recognize the pages in order in one run, with the records in a file
 that --resume continues:
 
-  falcon-ocr run --list book-pages/pages.txt --output book.jsonl
+  falcon-ocr run --list book-pages/pages.txt --records book.jsonl
 
 or through xargs (the null-separated form works with GNU and BSD xargs; a long list
 may be split over several runs):

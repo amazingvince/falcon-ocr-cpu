@@ -1,6 +1,6 @@
-//! Long runs of `falcon-ocr run`, such as the few hundred pages of a book:
-//! the input list, the input check before the model loads, the per-page
-//! JSON record, the output file that `--resume` continues, the pages an
+//! Long runs of `focr run`, such as the few hundred pages of a book: the
+//! input list, the input check before the model loads, the per-page JSON
+//! record, the records file that `--resume` continues, the pages an
 //! escalating run holds back beside it, and the summary printed at the end.
 
 mod held;
@@ -104,80 +104,8 @@ pub fn record_line(
     })
 }
 
-/// Where `falcon-ocr run` puts each page: the JSON record goes to the
-/// `--output` file (appended and flushed per page) or else to `stdout`; with
-/// `text`, `stdout` gets the page's text instead of its record.
-pub struct Sink<W: Write> {
-    stdout: W,
-    file: Option<File>,
-    text: bool,
-    /// The generation options every record carries.
-    options: Option<GenerationOptions>,
-    /// `stdout` failed while it only showed the text beside the file's
-    /// records; the file gets the rest of the run alone.
-    closed: bool,
-}
-
-impl<W: Write> Sink<W> {
-    /// A sink writing to `file` when there is one, else to `stdout`;
-    /// `options` are added to every successful record.
-    pub fn new(stdout: W, file: Option<File>, text: bool, options: Option<GenerationOptions>) -> Self {
-        Self {
-            stdout,
-            file,
-            text,
-            options,
-            closed: false,
-        }
-    }
-
-    /// A finished page: an error when its record could not be written. With
-    /// a file, `stdout` only shows the text, so a failure there (a closed
-    /// pipe) is a warning, and later pages are written to the file alone.
-    pub fn page(&mut self, path: &Path, page: usize, result: &OcrResult) -> Result<()> {
-        if result.finish_reason == crate::FinishReason::Repetition {
-            crate::note!(
-                "warning: page {page} ({}): the repetition stop ended the page after {} tokens; use --stop-repetition=false to read through repeated or templated content",
-                path.display(),
-                result.output_tokens
-            );
-        }
-        let line = record_line(path, page, Ok(result), self.options.as_ref())?;
-        let Some(file) = &mut self.file else {
-            let shown = if self.text { &result.text } else { &line };
-            writeln!(self.stdout, "{shown}")?;
-            self.stdout.flush()?;
-            return Ok(());
-        };
-        append(file, &line)?;
-        if self.text && !self.closed {
-            let shown = writeln!(self.stdout, "{}", result.text).and_then(|()| self.stdout.flush());
-            if let Err(error) = shown {
-                crate::note!("warning: stdout: {error}; the records still go to the output file");
-                self.closed = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// A page that failed (`--keep-going`): its error record, where records
-    /// go (nowhere with `text` and no file; the error is on stderr).
-    pub fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
-        let line = record_line(path, page, Err(error), None)?;
-        match (&mut self.file, self.text) {
-            (Some(file), _) => append(file, &line),
-            (None, false) => {
-                writeln!(self.stdout, "{line}")?;
-                self.stdout.flush()?;
-                Ok(())
-            }
-            (None, true) => Ok(()),
-        }
-    }
-}
-
 /// Append one line in a single write and flush it.
-fn append(file: &mut File, line: &str) -> Result<()> {
+pub(crate) fn append(file: &mut File, line: &str) -> Result<()> {
     let mut bytes = Vec::with_capacity(line.len() + 1);
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
@@ -186,7 +114,7 @@ fn append(file: &mut File, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// The line `falcon-ocr run` prints on stderr at the end.
+/// The line `focr run` prints on stderr at the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Summary {
     /// Pages whose record was written.
@@ -223,7 +151,7 @@ impl std::fmt::Display for Summary {
 
 /// A near-exact result with `text`, for the tests.
 #[cfg(test)]
-fn test_result(text: &str) -> OcrResult {
+pub(crate) fn test_result(text: &str) -> OcrResult {
     serde_json::from_value(serde_json::json!({
         "text": text, "token_ids": [5, 11], "finish_reason": "eos", "width": 64, "height": 32,
         "input_tokens": 20, "output_tokens": 2, "precision": "w16-body-kv-q16", "backend": "avx2",
@@ -240,7 +168,6 @@ mod tests {
     use crate::FinishReason;
     use serde::Deserialize;
     use serde_json::Value;
-    use std::collections::HashSet;
     use test_result as result;
 
     #[test]
@@ -347,54 +274,6 @@ mod tests {
             line,
             r#"{"path":"book/p8.png","page":8,"error":"preparing book/p8.png: decode failed"}"#
         );
-    }
-
-    #[test]
-    fn the_sink_puts_records_or_text_where_the_flags_say() {
-        let page = result("Page text");
-        let failed = anyhow::anyhow!("corrupt");
-        let lines = |sink: Sink<Vec<u8>>| String::from_utf8(sink.stdout).unwrap();
-        // No file: records on stdout, errors too.
-        let mut sink = Sink::new(Vec::new(), None, false, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        let out = lines(sink);
-        assert!(out.starts_with(r#"{"path":"a.png","page":0,"#) && out.ends_with("\"error\":\"corrupt\"}\n"));
-        // Text only: stdout gets the text, errors stay on stderr.
-        let mut sink = Sink::new(Vec::new(), None, true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        assert_eq!(lines(sink), "Page text\n");
-        // A file: records there; with text, stdout still gets the text.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.jsonl");
-        let mut sink = Sink::new(Vec::new(), Some(open_output(&path).unwrap().0), true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        assert_eq!(lines(sink), "Page text\n");
-        let existing = scan_output(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(existing.done, HashSet::from(["a.png".to_owned()]));
-        assert_eq!(existing.keep, std::fs::metadata(&path).unwrap().len() as usize);
-        // A closed stdout beside a file only loses the text: every page is
-        // done once its record is in the file.
-        struct Closed;
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let path = dir.path().join("closed.jsonl");
-        let mut sink = Sink::new(Closed, Some(open_output(&path).unwrap().0), true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.page(Path::new("b.png"), 1, &page).unwrap();
-        let existing = scan_output(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(existing.done, HashSet::from(["a.png".to_owned(), "b.png".to_owned()]));
-        // Without a file, stdout holds the records: its failure is the page's.
-        let mut sink = Sink::new(Closed, None, true, None);
-        assert!(sink.page(Path::new("a.png"), 0, &page).is_err());
     }
 
     #[test]

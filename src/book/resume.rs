@@ -722,7 +722,7 @@ pub fn scan_output(text: &str) -> Existing {
 /// the control characters JSON escapes (below U+0020), and fails to parse
 /// only for want of more input (also once a digit is added, for a number
 /// cut after its `.`, `e` or `-`). Only such a last line is taken for a
-/// record cut short, so that another file given as `--output` (one holding
+/// record cut short, so that another file given as `--records` (one holding
 /// NaN, a trailing comma, two objects) is refused, not truncated.
 fn starts_like_a_record(text: &str) -> bool {
     const START: &str = "{\"path\":";
@@ -746,13 +746,13 @@ pub fn open_output(path: &Path) -> Result<(File, Existing)> {
 
 /// Inspect the latest output and validate remaining inputs before creating or repairing it.
 pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<()>) -> Result<(File, Existing)> {
-    ensure!(!path.is_dir(), "the output {} is a directory", path.display());
+    ensure!(!path.is_dir(), "the records file {} is a directory", path.display());
     if !is_file_or_missing(path) {
         check(&Existing::default())?;
         let file = OpenOptions::new()
             .append(true)
             .open(path)
-            .with_context(|| format!("opening the output {}", path.display()))?;
+            .with_context(|| format!("opening the records file {}", path.display()))?;
         return Ok((file, Existing::default()));
     }
     let (bytes, existing) = read_existing(path)?;
@@ -768,7 +768,7 @@ pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<
         .create(true)
         .append(true)
         .open(path)
-        .with_context(|| format!("opening the output {}", path.display()))?;
+        .with_context(|| format!("opening the records file {}", path.display()))?;
     if existing.unterminated {
         file.write_all(b"\n")?;
     }
@@ -794,7 +794,7 @@ fn read_existing(path: &Path) -> Result<(Vec<u8>, Existing)> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading the output {}", path.display())),
+        Err(error) => return Err(error).with_context(|| format!("reading the records file {}", path.display())),
     };
     let text = match std::str::from_utf8(&bytes) {
         Ok(text) => text,
@@ -852,7 +852,7 @@ pub fn this_run(
     }
 }
 
-/// A warning for a `--resume --escalate` run whose output holds fast-mode or
+/// A warning for a `--resume --escalate` run whose records hold fast-mode or
 /// w4-mode records eligible for escalation that were not reread: their pages
 /// count as done, so this run does not reread them.
 pub fn escalation_warning(existing: &Existing) -> Option<String> {
@@ -864,13 +864,13 @@ pub fn escalation_warning(existing: &Existing) -> Option<String> {
         };
         if existing.unescalated_eos == 0 {
             format!(
-                "the output holds {} {label} records that the repetition stop ended and that were not reread in \
-                 near-exact mode; --resume skips their pages, --escalate does not reach them",
+                "the records file holds {} {label} records that the repetition stop ended and that were not \
+                 reread in near-exact mode; --resume skips their pages, --escalate does not reach them",
                 existing.unescalated
             )
         } else {
             format!(
-                "the output holds {} {label} records eligible for escalation that were not reread; \
+                "the records file holds {} {label} records eligible for escalation that were not reread; \
                  --resume skips their pages, --escalate does not reach them",
                 existing.unescalated
             )
@@ -907,7 +907,7 @@ pub fn resume_warning(existing: &Existing, this: &Run) -> Option<String> {
                 .unwrap_or_default()
         };
         format!(
-            "the output holds records that ran otherwise than this run, {this}{rerun}: {}; \
+            "the records file holds records that ran otherwise than this run, {this}{rerun}: {}; \
              --resume skips their pages, it does not reread them",
             others.join(", ")
         )

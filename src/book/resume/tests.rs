@@ -1,6 +1,6 @@
 //! Output recovery and resume comparisons, including escalated records.
 use super::*;
-use crate::book::{Sink, record_line, test_result as result};
+use crate::book::{append, record_line, test_result as result};
 
 #[test]
 fn resume_finds_successful_records_and_drops_a_record_cut_by_a_crash() {
@@ -133,7 +133,10 @@ fn a_resume_with_escalate_warns_about_loops_it_will_not_reread() {
     // The two fast loops without a near-exact rerun, the failed one too.
     assert_eq!(existing.unescalated, 2);
     let warning = escalation_warning(&existing).unwrap();
-    assert!(warning.starts_with("the output holds 2 fast-mode records"), "{warning}");
+    assert!(
+        warning.starts_with("the records file holds 2 fast-mode records"),
+        "{warning}"
+    );
     assert_eq!(
         escalation_warning(&scan_output(&record("a.png", "fast", "eos", ""))),
         None
@@ -144,10 +147,10 @@ fn a_resume_with_escalate_warns_about_loops_it_will_not_reread() {
 fn the_output_file_is_repaired_before_records_are_appended() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("book.jsonl");
-    let sink_line = |file| {
-        let mut sink = Sink::new(Vec::new(), Some(file), false, None);
-        sink.page(Path::new("z.png"), 9, &result("z")).unwrap();
-        assert!(sink.stdout.is_empty());
+    // Append one record, as `focr run --records` does.
+    let sink_line = |mut file| {
+        let line = record_line(Path::new("z.png"), 9, Ok(&result("z")), None).unwrap();
+        append(&mut file, &line).unwrap();
     };
     // Missing: created.
     let (file, existing) = open_output(&path).unwrap();
@@ -195,10 +198,10 @@ fn the_output_file_is_repaired_before_records_are_appended() {
 fn a_device_output_is_written_without_being_read() {
     let null = Path::new("/dev/null");
     assert!(!is_file_or_missing(null));
-    let (file, existing) = open_output(null).unwrap();
+    let (mut file, existing) = open_output(null).unwrap();
     assert_eq!(existing, Existing::default());
-    let mut sink = Sink::new(Vec::new(), Some(file), false, None);
-    sink.page(Path::new("a.png"), 0, &result("a")).unwrap();
+    let line = record_line(Path::new("a.png"), 0, Ok(&result("a")), None).unwrap();
+    append(&mut file, &line).unwrap();
 }
 
 #[test]

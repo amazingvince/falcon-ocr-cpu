@@ -3,22 +3,34 @@
 use std::{path::PathBuf, time::Instant};
 
 use super::{
-    args::{self, Action, Cli, ProductCommand, RunArgs},
+    args::{self, Action, Cli, Format, ProductCommand, RunArgs},
     escalate::deferred_escalation,
     product,
     run::{
         RunSettings, run_settings,
         slots::{PageSlot, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held},
     },
+    sink::{Out, Sink},
 };
 use crate::{
     AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline, RunnerConfig,
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
-    book::{Sink, Summary},
+    book::Summary,
     model::WeightsSource,
     quant::Profile,
 };
 use product::apply_mode_defaults;
+
+/// A sink that shows each page's JSON record on `w`, as `run --json` does
+/// on a pipe, with `records` as the `--records` file.
+fn json_sink<W: std::io::Write>(w: W, records: Option<std::fs::File>) -> Sink<W> {
+    let out = Out::Write {
+        w,
+        name: "stdout".to_owned(),
+        form_feeds: true,
+    };
+    Sink::new(out, Format::Json, records, None)
+}
 
 /// A parsed product command line: its flags and its command.
 struct Parsed {
@@ -110,13 +122,12 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
     assert_eq!(adaptive, None);
     assert_eq!(runner_config(&cli).unwrap().batch_size, 1);
     // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
-    // second pool from the decode team; --progress toggles per-page updates.
-    let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
+    // second pool from the decode team.
+    let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline"]);
     let (options, pipeline, adaptive) = settings(&cli).unwrap();
     assert_eq!(options.crop_margins, Some(24));
     assert_eq!(pipeline, Some(Pipeline::default()));
     assert_eq!(adaptive, None);
-    assert!(run_args(&cli).progress);
     // --adaptive enables adaptive routing, crop-margins=24, and pipelined prefill.
     let cli = parse(&["run", "page.png", "--adaptive", "--prefill-threads", "4"]);
     let (options, pipeline, adaptive) = settings(&cli).unwrap();
@@ -444,7 +455,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     };
     let mut out_buf = Vec::new();
     {
-        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        let mut sink = json_sink(&mut out_buf, None);
         flush_leading_slots(
             &mut slots,
             &mut next_emit,
@@ -452,7 +463,6 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &mut sink,
             &mut summary,
             Instant::now(),
-            false,
             false,
         )
         .unwrap();
@@ -468,7 +478,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     // A write failure leaves the ready record and cursor available for recovery.
     let file = tempfile::NamedTempFile::new().unwrap();
     let read_only = std::fs::File::open(file.path()).unwrap();
-    let mut sink = Sink::new(Vec::new(), Some(read_only), false, None);
+    let mut sink = json_sink(Vec::new(), Some(read_only));
     let mut pending = [Some(PageSlot::Ready(dummy_result("saved")))];
     let mut cursor = 0;
     assert!(
@@ -479,7 +489,6 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &mut sink,
             &mut Summary::default(),
             Instant::now(),
-            false,
             true
         )
         .is_err()
@@ -492,7 +501,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     slots[1] = Some(PageSlot::Ready(dummy_result("one escalated")));
     let mut out_buf = Vec::new();
     {
-        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        let mut sink = json_sink(&mut out_buf, None);
         flush_leading_slots(
             &mut slots,
             &mut next_emit,
@@ -500,7 +509,6 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
             &mut sink,
             &mut summary,
             Instant::now(),
-            false,
             true,
         )
         .unwrap();
@@ -566,9 +574,9 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
     let mut summary = Summary::default();
     let mut out_buf = Vec::new();
     {
-        let mut sink = Sink::new(&mut out_buf, None, false, None);
+        let mut sink = json_sink(&mut out_buf, None);
         let mut flush = |slots: &mut [Option<PageSlot>], next_emit: &mut usize, summary: &mut Summary| {
-            flush_leading_slots(slots, next_emit, &todo, &mut sink, summary, Instant::now(), false, true).unwrap();
+            flush_leading_slots(slots, next_emit, &todo, &mut sink, summary, Instant::now(), true).unwrap();
         };
         slots[0] = Some(PageSlot::Ready(dummy_result("zero", "eos")));
         flush(&mut slots, &mut next_emit, &mut summary);

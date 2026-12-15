@@ -1,0 +1,355 @@
+//! Unit tests for the sink: each display, the form-feed rule, failed pages
+//! under `--keep-going`, `--output-dir` names and the display checks made
+//! before the model loads, the records file beside a display, and the
+//! closed-pipe error.
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::*;
+use crate::{
+    book::{open_output, scan_output, test_result as result},
+    cli::args::{Action, ProductCommand, parse},
+};
+
+/// The `run` arguments of `focr run` followed by `arguments`.
+fn run_args(arguments: &[&str]) -> RunArgs {
+    match parse(["focr", "run"].into_iter().chain(arguments.iter().copied())) {
+        Ok((
+            _,
+            Action::Product {
+                command: ProductCommand::Run(run),
+                ..
+            },
+        )) => run,
+        Ok(_) => panic!("{arguments:?} is not recognition"),
+        Err(error) => panic!("{arguments:?}: {error}"),
+    }
+}
+
+/// [`Target::new`] for `focr run` with `arguments` and the images `inputs`.
+fn target(arguments: &[&str], inputs: &[&Path], format: Format) -> Result<Target> {
+    let mut command_line = arguments.to_vec();
+    command_line.extend(inputs.iter().map(|input| arg(input)));
+    let inputs: Vec<PathBuf> = inputs.iter().map(|input| input.to_path_buf()).collect();
+    Target::new(&run_args(&command_line), &inputs, format)
+}
+
+/// The message of the error `target` gives for these arguments.
+fn refusal(arguments: &[&str], inputs: &[&Path], format: Format) -> String {
+    match target(arguments, inputs, format) {
+        Ok(_) => panic!("{arguments:?} was accepted"),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// `path` as a command-line argument.
+fn arg(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+/// An in-memory stream display, as stdout on a pipe (`form_feeds`) or a
+/// terminal.
+fn stream(form_feeds: bool) -> Out<Vec<u8>> {
+    Out::Write {
+        w: Vec::new(),
+        name: "stdout".to_owned(),
+        form_feeds,
+    }
+}
+
+/// What the stream display of `sink` received.
+fn shown(sink: Sink<Vec<u8>>) -> String {
+    match sink.out {
+        Out::Write { w, .. } => String::from_utf8(w).unwrap(),
+        Out::Dir(_) => panic!("not a stream"),
+    }
+}
+
+/// A stream whose reader went away.
+struct Closed;
+
+impl Write for Closed {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A stream whose device fails every write.
+struct Failing;
+
+impl Write for Failing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::other("device failed"))
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Recognize the pages `texts` (a page that is `None` failed) into `sink`,
+/// as `a.png`, `b.png`, ….
+fn pages<W: Write>(sink: &mut Sink<W>, texts: &[Option<&str>]) -> Result<()> {
+    let failed = anyhow::anyhow!("corrupt");
+    for (page, text) in texts.iter().enumerate() {
+        let path = PathBuf::from(format!("{}.png", char::from(b'a' + page as u8)));
+        match text {
+            Some(text) => sink.page(&path, page, &result(text))?,
+            None => sink.error(&path, page, &failed)?,
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn text_pages_on_a_pipe_or_file_are_separated_by_form_feed_lines() {
+    let run = |form_feeds: bool, format: Format, texts: &[Option<&str>]| {
+        let mut sink = Sink::new(stream(form_feeds), format, None, None);
+        pages(&mut sink, texts).unwrap();
+        shown(sink)
+    };
+    // One page is exactly its text and a newline.
+    assert_eq!(run(true, Format::Text, &[Some("A")]), "A\n");
+    // A form-feed line goes before every page but the first.
+    let three = [Some("A"), Some("B\nb"), Some("C")];
+    assert_eq!(run(true, Format::Text, &three), "A\n\x0c\nB\nb\n\x0c\nC\n");
+    // A terminal gets no form feeds.
+    assert_eq!(run(false, Format::Text, &three), "A\nB\nb\nC\n");
+    // JSON is one record per line, whatever the stream.
+    for form_feeds in [true, false] {
+        let json = run(form_feeds, Format::Json, &three);
+        let lines: Vec<&str> = json.lines().collect();
+        assert_eq!(lines.len(), 3, "{json}");
+        assert!(lines[0].starts_with(r#"{"path":"a.png","page":0,"text":"A""#), "{json}");
+        assert!(lines[2].starts_with(r#"{"path":"c.png","page":2,"text":"C""#), "{json}");
+        assert!(!json.contains('\x0c'));
+    }
+}
+
+#[test]
+fn a_failed_page_keeps_its_place_in_text_and_gives_its_record_in_json() {
+    let run = |form_feeds: bool, format: Format, texts: &[Option<&str>]| {
+        let mut sink = Sink::new(stream(form_feeds), format, None, None);
+        pages(&mut sink, texts).unwrap();
+        shown(sink)
+    };
+    // On a pipe or file the k-th chunk between form-feed lines is input k,
+    // empty for a page that failed, the first one included.
+    let text = run(true, Format::Text, &[Some("A"), None, Some("C")]);
+    assert_eq!(text, "A\n\x0c\n\x0c\nC\n");
+    assert_eq!(text.split("\x0c\n").collect::<Vec<_>>(), ["A\n", "", "C\n"]);
+    let text = run(true, Format::Text, &[None, Some("B")]);
+    assert_eq!(text.split("\x0c\n").collect::<Vec<_>>(), ["", "B\n"]);
+    // A terminal shows only the pages that ran; the error is on stderr.
+    assert_eq!(run(false, Format::Text, &[Some("A"), None, Some("C")]), "A\nC\n");
+    // JSON gives the error record in its place.
+    let json = run(true, Format::Json, &[Some("A"), None, Some("C")]);
+    let lines: Vec<&str> = json.lines().collect();
+    assert_eq!(lines[1], r#"{"path":"b.png","page":1,"error":"corrupt"}"#);
+    assert!(lines[2].starts_with(r#"{"path":"c.png","page":2,"#), "{json}");
+}
+
+#[test]
+fn an_output_dir_gets_one_file_per_input_and_none_for_a_failed_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = dir.path().join("in");
+    fs::create_dir(&inputs).unwrap();
+    let (a, b) = (inputs.join("a.png"), inputs.join("b.scan.jpg"));
+    for input in [&a, &b] {
+        fs::write(input, b"").unwrap();
+    }
+    // The folder is created when the display opens, after the model loads.
+    let out = dir.path().join("pages/text");
+    let display = target(&["--output-dir", arg(&out)], &[&a, &b], Format::Text).unwrap();
+    assert!(!out.exists());
+    let out_files = display.open().unwrap();
+    assert!(out.is_dir());
+    let Out::Dir(files) = &out_files else {
+        panic!("not a directory display");
+    };
+    assert_eq!(files, &[out.join("a.txt"), out.join("b.scan.txt")]);
+    let mut sink = Sink::new(out_files, Format::Text, None, None);
+    pages(&mut sink, &[Some("A"), None]).unwrap();
+    assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "A\n");
+    assert!(!out.join("b.scan.txt").exists());
+    // With --json each file holds the page's record and a newline.
+    let out = dir.path().join("pages/json");
+    let display = target(&["--output-dir", arg(&out)], &[&a], Format::Json).unwrap();
+    let mut sink = Sink::new(display.open().unwrap(), Format::Json, None, None);
+    pages(&mut sink, &[Some("A")]).unwrap();
+    let record = fs::read_to_string(out.join("a.json")).unwrap();
+    assert!(record.starts_with(r#"{"path":"a.png","page":0,"text":"A""#), "{record}");
+    assert_eq!(record.lines().count(), 1);
+    assert!(record.ends_with("}\n"));
+}
+
+#[test]
+fn an_output_dir_refuses_colliding_names_and_files_it_would_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let out = dir.path().join("out");
+    let out_arg = arg(&out);
+    // Two inputs of one name in different folders, or with different
+    // extensions, would write one file.
+    let (first, second) = (path("a/p.png"), path("b/p.jpg"));
+    let message = refusal(&["--output-dir", out_arg], &[&first, &second], Format::Text);
+    assert!(message.contains("would both write"), "{message}");
+    assert!(message.contains(&out.join("p.txt").display().to_string()), "{message}");
+    // An input given twice writes its one file twice.
+    target(&["--output-dir", out_arg], &[&first, &first], Format::Text).unwrap();
+    // Names differing only in case collide where file names ignore case.
+    let upper = path("c/P.png");
+    let cased = target(&["--output-dir", out_arg], &[&first, &upper], Format::Text);
+    assert_eq!(cased.is_err(), cfg!(any(target_os = "macos", target_os = "windows")));
+    // A file the run reads or appends to is never written over: an input
+    // (a PNG named .txt), the --list file and the --records file.
+    let named_txt = path("out/scan.txt");
+    let page = path("out/scan.png");
+    let message = refusal(&["--output-dir", out_arg], &[&named_txt, &page], Format::Text);
+    assert!(message.contains("which is the input"), "{message}");
+    let list = dir.path().join("out/pages.txt");
+    let pages = path("pages.png");
+    let message = refusal(
+        &["--output-dir", out_arg, "--list", arg(&list)],
+        &[&pages],
+        Format::Text,
+    );
+    assert!(message.contains("which is the --list file"), "{message}");
+    let records = dir.path().join("out/p.json");
+    let message = refusal(
+        &["--output-dir", out_arg, "--records", arg(&records)],
+        &[&first],
+        Format::Json,
+    );
+    assert!(message.contains("which is the --records file"), "{message}");
+    // The folder, when it exists, is a directory.
+    let file = path("file");
+    let message = refusal(&["--output-dir", arg(&file)], &[&first], Format::Text);
+    assert!(message.contains("is not a directory"), "{message}");
+}
+
+#[test]
+fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.png");
+    fs::write(&page, b"").unwrap();
+    let out = dir.path().join("out.txt");
+    fs::write(&out, "an earlier run's text, much longer than this one\n").unwrap();
+    let display = target(&["-o", arg(&out)], &[&page], Format::Text).unwrap();
+    // Untouched until the display opens, after the model loads.
+    assert!(fs::read_to_string(&out).unwrap().starts_with("an earlier"));
+    let mut sink = Sink::new(display.open().unwrap(), Format::Text, None, None);
+    pages(&mut sink, &[Some("A"), Some("B")]).unwrap();
+    drop(sink);
+    // A file gets form feeds, as a pipe does.
+    assert_eq!(fs::read_to_string(&out).unwrap(), "A\n\x0c\nB\n");
+    // A directory, a missing folder, and the run's other files are refused,
+    // under any spelling of their path.
+    let message = refusal(&["-o", arg(dir.path())], &[&page], Format::Text);
+    assert!(
+        message.contains("is a directory; --output-dir DIR writes one file per input"),
+        "{message}"
+    );
+    let missing = dir.path().join("absent/out.txt");
+    let message = refusal(&["-o", arg(&missing)], &[&page], Format::Text);
+    assert!(message.contains("the folder"), "{message}");
+    assert!(message.contains("does not exist"), "{message}");
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let records = dir.path().join("records.jsonl");
+    let spelled = dir.path().join("sub/../records.jsonl");
+    let message = refusal(
+        &["-o", arg(&spelled), "--records", arg(&records)],
+        &[&page],
+        Format::Json,
+    );
+    assert!(message.contains("is the --records file"), "{message}");
+    assert!(message.contains("which -o would replace"), "{message}");
+    let message = refusal(&["-o", arg(&page)], &[&page], Format::Text);
+    assert!(message.contains("is the input"), "{message}");
+    let list = dir.path().join("pages.txt");
+    let message = refusal(&["-o", arg(&list), "--list", arg(&list)], &[&page], Format::Text);
+    assert!(message.contains("is the --list file"), "{message}");
+    // Neither flag: stdout.
+    assert!(matches!(target(&[], &[&page], Format::Text).unwrap(), Target::Stdout));
+}
+
+#[test]
+fn the_records_file_gets_every_record_whatever_the_display_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.jsonl");
+    let records = || Some(open_output(&path).unwrap().0);
+    // Text on the display, records in the file, the failed page's too.
+    let mut sink = Sink::new(stream(true), Format::Text, records(), None);
+    pages(&mut sink, &[Some("A"), None]).unwrap();
+    assert_eq!(shown(sink), "A\n\x0c\n");
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(scan_output(&text).done, HashSet::from(["a.png".to_owned()]));
+    assert!(
+        text.ends_with("{\"path\":\"b.png\",\"page\":1,\"error\":\"corrupt\"}\n"),
+        "{text}"
+    );
+    // A display that fails beside the records file is a warning: every page
+    // is done once its record is in the file.
+    fs::remove_file(&path).unwrap();
+    let closed = Out::Write {
+        w: Closed,
+        name: "stdout".to_owned(),
+        form_feeds: true,
+    };
+    let mut sink = Sink::new(closed, Format::Text, records(), None);
+    pages(&mut sink, &[Some("A"), Some("B")]).unwrap();
+    assert!(sink.closed);
+    let done = scan_output(&fs::read_to_string(&path).unwrap()).done;
+    assert_eq!(done, HashSet::from(["a.png".to_owned(), "b.png".to_owned()]));
+    // So is an --output-dir file that cannot be written.
+    fs::remove_file(&path).unwrap();
+    let unwritable: Out<Vec<u8>> = Out::Dir(vec![dir.path().join("absent/a.txt")]);
+    let mut sink = Sink::new(unwritable, Format::Text, records(), None);
+    pages(&mut sink, &[Some("A")]).unwrap();
+    assert_eq!(
+        scan_output(&fs::read_to_string(&path).unwrap()).done,
+        HashSet::from(["a.png".to_owned()])
+    );
+}
+
+#[test]
+fn a_closed_pipe_without_records_stops_the_run_with_stdout_closed() {
+    for format in [Format::Text, Format::Json] {
+        for texts in [&[Some("A")][..], &[None]] {
+            let closed = Out::Write {
+                w: Closed,
+                name: "stdout".to_owned(),
+                form_feeds: true,
+            };
+            let mut sink = Sink::new(closed, format, None, None);
+            let Err(error) = pages(&mut sink, texts) else {
+                // A text page that failed shows nothing on its first page.
+                assert_eq!((format, texts), (Format::Text, &[None][..]));
+                continue;
+            };
+            assert!(StdoutClosed::caused(&error), "{error:#}");
+            // `cli::main` recognises it under the run's context too.
+            assert!(StdoutClosed::caused(&error.context("write the output")));
+        }
+    }
+    // Any other failure is an ordinary error, naming the display.
+    let failing = Out::Write {
+        w: Failing,
+        name: "out.txt".to_owned(),
+        form_feeds: true,
+    };
+    let mut sink = Sink::new(failing, Format::Text, None, None);
+    let error = pages(&mut sink, &[Some("A")]).unwrap_err();
+    assert!(!StdoutClosed::caused(&error));
+    assert_eq!(format!("{error:#}"), "out.txt: device failed");
+}

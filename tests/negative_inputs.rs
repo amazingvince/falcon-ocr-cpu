@@ -239,7 +239,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     let output = cli()
         .arg("--model")
         .arg(model)
-        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q16", "doctor"])
+        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q16", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -250,7 +250,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     let output = cli()
         .arg("--model")
         .arg(model)
-        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q8r", "doctor"])
+        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q8r", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -299,7 +299,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
             .arg(temporary.path())
             .arg("--model-file")
             .arg(&file)
-            .args(["--profile", profile, "doctor"])
+            .args(["--profile", profile, "doctor", "--json"])
             .output()
             .unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -366,7 +366,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         .arg(temporary.path())
         .arg("--model-file")
         .arg(&w4_file)
-        .arg("doctor")
+        .args(["doctor", "--json"])
         .output()
         .unwrap();
     assert!(
@@ -391,7 +391,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
     let w4_rtn_doc_out = cli()
         .args(["eval", "--model"])
         .arg(temporary.path())
-        .args(["--profile", "w4-body-kv-q4r", "doctor"])
+        .args(["--profile", "w4-body-kv-q4r", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(w4_rtn_doc_out.status.success());
