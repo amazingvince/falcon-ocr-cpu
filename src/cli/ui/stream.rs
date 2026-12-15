@@ -415,7 +415,7 @@ mod tests {
     fn a_failed_page_ends_its_line_and_releases_the_diagnostics() {
         let (mut writer, ui, screen) = writer(&["page 1/2  a.png", "page 2/2  b.png"]);
         writer.push(&[1, 2]);
-        diag::Writer::write(ui, Level::Error, "page 1 (a.png) failed: out of memory");
+        diag::Writer::write(ui, Level::Error, " failed  1/2  a.png: out of memory");
         writer.abort().unwrap();
         // A page that failed before any token ends nothing, but counts.
         writer.abort().unwrap();
@@ -423,7 +423,7 @@ mod tests {
         writer.finish("ld").unwrap();
         assert_eq!(
             screen.text(),
-            "page 1/2  a.png\nHello\npage 1 (a.png) failed: out of memory\nld\n"
+            "page 1/2  a.png\nHello\n failed  1/2  a.png: out of memory\nld\n"
         );
     }
 

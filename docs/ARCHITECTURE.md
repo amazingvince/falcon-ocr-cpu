@@ -211,15 +211,18 @@ sum.
 
 **On stderr.** Each page gets a line once it is written: `done`, `stopped`
 with the reason or `failed`, then its number, output tokens, time, decode
-rate and path. A run of several pages ends with a summary of the pages
-done, failed, skipped and not run, the elapsed time and pages per hour; a
-run of one page ends with that page's line alone, which adds the time to
-its first token. While a run goes on, a terminal shows a status line above
-which every other line prints: the load, then each page's prefill and
-decode with its tokens and rate. It is not drawn under `-q` or when stderr
-is not a terminal, and Ctrl-C clears it. While a page's text streams, the
-line is cleared and every other line waits for the page's end; each page
-of several gets a dim header first, and the pages' lines are dim.
+rate and path. A page that failed under `--keep-going` has one line of its
+own, an error that `-q` still shows: `failed`, its number, its path and
+the reason after it. A run of several pages ends with a summary of the
+pages done, failed, skipped and not run, the elapsed time and pages per
+hour; a run of one page ends with that page's line alone, which adds the
+time to its first token. While a run goes on, a terminal shows a status
+line above which every other line prints: the load, then each page's
+prefill and decode with its tokens and rate. It is not drawn under `-q` or
+when stderr is not a terminal, and Ctrl-C clears it. While a page's text
+streams, the line is cleared and every other line waits for the page's
+end; each page of several gets a dim header first, and the pages' lines
+are dim, except a failed page's, which keeps its red `failed`.
 
 **The records file.** `--records FILE` appends the records to FILE,
 flushed after every page, whatever the display shows. Checked with the

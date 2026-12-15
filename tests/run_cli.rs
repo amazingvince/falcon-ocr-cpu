@@ -901,6 +901,11 @@ fn keep_going_records_a_failing_page_and_runs_the_rest() {
     assert_eq!(code, Some(1), "{stderr}");
     assert!(stderr.contains("pages: 2 done, 1 failed, 0 skipped"), "{stderr}");
     assert!(stderr.contains("1 of 3 pages failed"), "{stderr}");
+    // The failed page has one line, which counts the pages finished (2 of 3)
+    // and gives the reason after the path, and no line beside it that counts
+    // from 0.
+    assert_eq!(stderr.matches(&format!(" failed  2/3  {cut}: ")).count(), 1, "{stderr}");
+    assert!(!stderr.contains(&format!("page 1 ({cut})")), "{stderr}");
     let pages: Vec<_> = records.iter().map(|record| record["page"].as_u64()).collect();
     assert_eq!(pages, [Some(0), Some(1), Some(2)]);
     assert!(records[1]["error"].is_string() && records[1].get("token_ids").is_none());

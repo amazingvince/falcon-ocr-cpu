@@ -10,7 +10,8 @@ use crate::{Mode, OcrResult, book::Summary};
 
 /// How a run reports the pages it writes on stderr: a line per page
 /// ([`ui::page_line`]), or for a run of one page, that page's line alone at
-/// the end in place of the summary ([`ui::single_line`]).
+/// the end in place of the summary ([`ui::single_line`]). A page that fails
+/// has its line at once in either, as an error ([`emit_result`]).
 #[derive(Default)]
 pub(crate) struct Report {
     /// Whether the run has one page, whose line waits for the run's end.
@@ -45,7 +46,8 @@ pub(crate) enum PageSlot {
 }
 
 /// Write one completed or failed page to `sink`, update `summary`, and emit any
-/// escalation warning and the page's line on stderr, as `report` says.
+/// escalation warning and the page's line on stderr: as `report` says, or for a
+/// page that failed, at once, as an error.
 pub(crate) fn emit_result<W: std::io::Write>(
     sink: &mut Sink<W>,
     summary: &mut Summary,
@@ -71,7 +73,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
                         report.line = Some(ui::single_line(result));
                     } else {
                         let number = summary.done + summary.failed;
-                        report.say(&ui::page_line(number, total_pages, path, Some(result)));
+                        report.say(&ui::page_line(number, total_pages, path, Ok(result)));
                     }
                     Ok(())
                 }
@@ -83,14 +85,13 @@ pub(crate) fn emit_result<W: std::io::Write>(
         }
         Err(error) => {
             summary.failed += 1;
-            if !report.single {
-                let number = summary.done + summary.failed;
-                report.say(&ui::page_line(number, total_pages, path, None));
-            }
-            // A failed page is an error whatever the line's prefix.
+            let number = summary.done + summary.failed;
+            // The one line of a failed page, in a run of one page too. It is
+            // an error whatever the line's prefix, so `-q` shows it, and it
+            // is never dim: its `failed` stays red when the text streams.
             crate::diag::emit(
                 crate::diag::Level::Error,
-                format_args!("page {page} ({}) failed: {error:#}", path.display()),
+                format_args!("{}", ui::page_line(number, total_pages, path, Err(error))),
             );
             sink.error(path, page, error)
         }

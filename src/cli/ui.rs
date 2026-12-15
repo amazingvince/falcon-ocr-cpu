@@ -343,11 +343,18 @@ fn reason_or_rate(result: &OcrResult) -> Option<String> {
 /// The line of page `number` of `total` in a run of several, read from
 /// `path`: `   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  p001.png`,
 /// `stopped  2/12  4,096 tokens  3m 12s  repetition  p002.png`, or for a
-/// page that failed (`None`) ` failed  3/12  p003.png`. The word is right
-/// aligned, so the columns after it line up; the path is never shortened.
-pub(crate) fn page_line(number: usize, total: usize, path: &Path, result: Option<&OcrResult>) -> String {
+/// page that failed, with its error as the whole chain
+/// ([`anyhow::Error`]'s `{:#}`) after the path: ` failed  3/12  p003.png:
+/// unexpected end of file`. The word is right aligned, so the columns after
+/// it line up; the path is never shortened.
+pub(crate) fn page_line(
+    number: usize,
+    total: usize,
+    path: &Path,
+    result: Result<&OcrResult, &anyhow::Error>,
+) -> String {
     let (word, mut counts) = match result {
-        Some(result) => (
+        Ok(result) => (
             outcome(result.finish_reason).0,
             format!(
                 "{} tokens  {}  ",
@@ -355,13 +362,17 @@ pub(crate) fn page_line(number: usize, total: usize, path: &Path, result: Option
                 duration(result.timings.total_ms / 1000.0)
             ),
         ),
-        None => ("failed", String::new()),
+        Err(_) => ("failed", String::new()),
     };
-    if let Some(tail) = result.and_then(reason_or_rate) {
+    if let Some(tail) = result.ok().and_then(reason_or_rate) {
         counts.push_str(&tail);
         counts.push_str("  ");
     }
-    format!("{word:>7}  {number}/{total}  {counts}{}", path.display())
+    let line = format!("{word:>7}  {number}/{total}  {counts}{}", path.display());
+    match result {
+        Ok(_) => line,
+        Err(error) => format!("{line}: {error:#}"),
+    }
 }
 
 /// The header of page `number` of `total`, read from `path`, before its
@@ -501,7 +512,7 @@ mod tests {
         for (level, line) in [
             (Level::Note, "error: no model"),
             (Level::Note, "warning: page 1 stopped"),
-            (Level::Error, "page 2 (b.png) failed: unreadable"),
+            (Level::Error, " failed  2/3  b.png: unreadable"),
             (Level::Note, "pages: 1 done"),
             (Level::Note, "tip: a similar subcommand exists"),
             (Level::Detail, "decode threads: 8"),
@@ -552,7 +563,7 @@ mod tests {
             every_level(&ui);
             out.text()
         };
-        let errors = "error: no model\nwarning: page 1 stopped\npage 2 (b.png) failed: unreadable\n";
+        let errors = "error: no model\nwarning: page 1 stopped\n failed  2/3  b.png: unreadable\n";
         let notes = format!("{errors}pages: 1 done\ntip: a similar subcommand exists\n");
         let details = format!("{notes}decode threads: 8\n");
         assert_eq!(shown(false, false, false), notes);
@@ -575,10 +586,16 @@ mod tests {
             colored.contains("\u{1b}[1m\u{1b}[31merror:\u{1b}[0m no model\n"),
             "{colored}"
         );
+        // A failed page's line is an error, whose word is red.
+        assert!(
+            colored.contains(" \u{1b}[31mfailed\u{1b}[0m  2/3  b.png: unreadable\n"),
+            "{colored}"
+        );
         let stripped = colored
             .replace("\u{1b}[1m\u{1b}[31m", "")
             .replace("\u{1b}[1m\u{1b}[33m", "")
             .replace("\u{1b}[1m", "")
+            .replace("\u{1b}[31m", "")
             .replace("\u{1b}[0m", "");
         assert_eq!(stripped, plain_out.text());
     }
@@ -673,24 +690,26 @@ mod tests {
         let path = Path::new("scans/p001.png");
         let done = page("eos", 1_204, 58.1, 15.6, 42.5);
         assert_eq!(
-            page_line(1, 12, path, Some(&done)),
+            page_line(1, 12, path, Ok(&done)),
             "   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  scans/p001.png"
         );
         let looped = page("repetition", 4_096, 192.0, 2.0, 190.0);
         assert_eq!(
-            page_line(2, 12, Path::new("scans/p002.png"), Some(&looped)),
+            page_line(2, 12, Path::new("scans/p002.png"), Ok(&looped)),
             "stopped  2/12  4,096 tokens  3m 12s  repetition  scans/p002.png"
         );
+        // A page that failed says why on its one line, the whole chain.
+        let broken = anyhow::anyhow!("unexpected end of file").context("preparing the page");
         assert_eq!(
-            page_line(3, 12, Path::new("scans/p003.png"), None),
-            " failed  3/12  scans/p003.png"
+            page_line(3, 12, Path::new("scans/p003.png"), Err(&broken)),
+            " failed  3/12  scans/p003.png: preparing the page: unexpected end of file"
         );
         let capped = page("length", 8_192, 3600.0, 1.0, 0.0);
-        assert!(page_line(10, 12, path, Some(&capped)).contains("  1h 00m  token limit  "));
+        assert!(page_line(10, 12, path, Ok(&capped)).contains("  1h 00m  token limit  "));
         // A page that ended at its first token has no rate.
         let blank = page("eos", 1, 1.0, 1.0, 0.0);
         assert_eq!(
-            page_line(4, 12, path, Some(&blank)),
+            page_line(4, 12, path, Ok(&blank)),
             "   done  4/12  1 tokens  1.0 s  scans/p001.png"
         );
 
@@ -703,17 +722,48 @@ mod tests {
             "stopped  64 tokens in 3.0 s · first token 1.2 s · low confidence"
         );
         // The word is styled, after the alignment and before the counts.
+        let unreadable = anyhow::anyhow!("unreadable");
         assert_eq!(
-            styled(&page_line(3, 12, path, None), true),
-            " \u{1b}[31mfailed\u{1b}[0m  3/12  scans/p001.png"
+            styled(&page_line(3, 12, path, Err(&unreadable)), true),
+            " \u{1b}[31mfailed\u{1b}[0m  3/12  scans/p001.png: unreadable"
         );
         assert_eq!(
             styled(&single_line(&done), true),
             "\u{1b}[32mdone\u{1b}[0m  1,204 tokens in 58.1 s · first token 15.6 s · 28.3 tok/s"
         );
-        assert!(styled(&page_line(2, 12, path, Some(&looped)), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  2/12"));
+        assert!(styled(&page_line(2, 12, path, Ok(&looped)), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  2/12"));
         // A row under the banner is no page line.
         assert_eq!(styled(&row("done.png -> stdout"), true), "      done.png -> stdout");
+    }
+
+    #[test]
+    fn a_failed_page_line_is_an_error_and_not_dim_among_the_dim_lines_of_a_streamed_run() {
+        let path = Path::new("scans/p001.png");
+        let done = page_line(1, 2, path, Ok(&page("eos", 17, 0.4, 0.1, 0.3)));
+        let unreadable = anyhow::anyhow!("unreadable");
+        let failed = page_line(2, 2, path, Err(&unreadable));
+        // A streamed run's page lines are dim notes ([`Ui::dim`]); the failed
+        // page's is written as an error: only its word is styled, in red.
+        let (colored, out) = ui(true, Level::Note);
+        colored.dim(&done);
+        colored.write(Level::Error, &failed);
+        assert_eq!(
+            out.text(),
+            format!("\u{1b}[2m{done}\u{1b}[0m\n \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n")
+        );
+        // Without colour the lines are themselves, and under `-q` only the
+        // failure remains.
+        let (plain, out) = ui(false, Level::Note);
+        plain.dim(&done);
+        plain.write(Level::Error, &failed);
+        assert_eq!(out.text(), format!("{done}\n{failed}\n"));
+        let (quiet, out) = ui(true, Level::Warning);
+        quiet.dim(&done);
+        quiet.write(Level::Error, &failed);
+        assert_eq!(
+            out.text(),
+            " \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n"
+        );
     }
 
     #[test]

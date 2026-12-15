@@ -9,7 +9,8 @@ use super::{
     run::{
         RunSettings, run_settings,
         slots::{
-            PageSlot, Report, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held,
+            PageSlot, Report, count_buffered_pass1, emit_result, flush_leading_slots, keep_writable_escalations,
+            take_over_held,
         },
     },
     sink::{Out, Sink},
@@ -18,6 +19,7 @@ use crate::{
     AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline, RunnerConfig,
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
     book::Summary,
+    diag::{self, Level},
     model::WeightsSource,
     quant::Profile,
 };
@@ -520,6 +522,63 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     let (one, two) = (out_str.find("p1.png").unwrap(), out_str.find("p2.png").unwrap());
     assert!(one < two && !out_str.contains("p3.png"), "{out_str}");
     assert_eq!(count_buffered_pass1(&slots, next_emit), 0);
+}
+
+#[test]
+fn a_failed_page_prints_one_error_line_whatever_the_run() {
+    let path = PathBuf::from("/tmp/x/broken.png");
+    let error = anyhow::anyhow!("unexpected end of file");
+    // The page is the second of three finished, in a run that shows a line
+    // per page, whose text streams to the terminal, or in a run of one.
+    for (single, streamed, done, total, line) in [
+        (
+            false,
+            false,
+            1,
+            3,
+            " failed  2/3  /tmp/x/broken.png: unexpected end of file",
+        ),
+        (
+            false,
+            true,
+            1,
+            3,
+            " failed  2/3  /tmp/x/broken.png: unexpected end of file",
+        ),
+        (
+            true,
+            false,
+            0,
+            1,
+            " failed  1/1  /tmp/x/broken.png: unexpected end of file",
+        ),
+    ] {
+        let mut shown = Vec::new();
+        let mut summary = Summary {
+            done,
+            ..Summary::default()
+        };
+        let mut report = Report {
+            single,
+            streamed,
+            line: None,
+        };
+        let (written, lines) = diag::capture(|| {
+            let mut sink = json_sink(&mut shown, None);
+            emit_result(&mut sink, &mut summary, &mut report, &path, 1, total, Err(&error))
+        });
+        written.unwrap();
+        // One line, an error (so `-q` shows it), not the old `page 1 (…)
+        // failed: …` besides it.
+        assert_eq!(lines, [(Level::Error, line.to_owned())], "{single} {streamed}");
+        assert_eq!((summary.done, summary.failed), (done, 1));
+        assert!(report.line.is_none());
+        // The record counts pages from 0 and names the same failure.
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            "{\"path\":\"/tmp/x/broken.png\",\"page\":1,\"error\":\"unexpected end of file\"}\n"
+        );
+    }
 }
 
 #[test]

@@ -57,6 +57,13 @@ pub(crate) fn set_writer(writer: &'static dyn Writer) -> bool {
 /// Write the line `args` at `level`: to the installed writer, or else to
 /// stderr, ignoring a write error.
 pub(crate) fn emit(level: Level, args: fmt::Arguments<'_>) {
+    #[cfg(test)]
+    if CAPTURED.with_borrow(Option::is_some) {
+        let line = fmt::format(args);
+        let level = Level::of_line(level, &line);
+        CAPTURED.with_borrow_mut(|lines| lines.get_or_insert_default().push((level, line)));
+        return;
+    }
     match WRITER.get() {
         Some(writer) => {
             let line = fmt::format(args);
@@ -66,6 +73,21 @@ pub(crate) fn emit(level: Level, args: fmt::Arguments<'_>) {
             let _ = writeln!(std::io::stderr().lock(), "{args}");
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The lines this thread emits while a test captures them ([`capture`]).
+    static CAPTURED: std::cell::RefCell<Option<Vec<(Level, String)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` and return its result with the lines it emitted on this thread,
+/// each with its level, which are not written.
+#[cfg(test)]
+pub(crate) fn capture<R>(f: impl FnOnce() -> R) -> (R, Vec<(Level, String)>) {
+    CAPTURED.with_borrow_mut(|lines| *lines = Some(Vec::new()));
+    let result = f();
+    (result, CAPTURED.with_borrow_mut(Option::take).unwrap_or_default())
 }
 
 #[cfg(test)]
