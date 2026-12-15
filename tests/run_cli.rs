@@ -64,10 +64,11 @@ impl Case {
     }
 }
 
-/// The command-line program under test, which never downloads the model.
+/// The command-line program under test, which reads no config file and
+/// never downloads the model.
 fn focr() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command.arg("--offline");
+    command.args(["--no-config", "--offline"]);
     command
 }
 
@@ -79,7 +80,11 @@ fn arg(path: &Path) -> &str {
 /// same version line, and help that names `focr`.
 #[test]
 fn falcon_ocr_is_focr_under_its_former_name() {
-    let falcon_ocr = || Command::new(env!("CARGO_BIN_EXE_falcon-ocr"));
+    let falcon_ocr = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_falcon-ocr"));
+        command.arg("--no-config");
+        command
+    };
     let focr_version = focr().arg("--version").output().unwrap();
     let falcon_version = falcon_ocr().arg("--version").output().unwrap();
     assert!(focr_version.status.success() && falcon_version.status.success());

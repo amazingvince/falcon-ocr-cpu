@@ -8,6 +8,7 @@ use anyhow::{Result, bail, ensure};
 
 use super::{
     args::{Cli, Format, ProductCommand, RunArgs, TraceArgs},
+    config::Settings,
     escalate::{deferred_escalation, escalation_plans},
     lookup::{LOCAL, Lookup},
     print_doctor,
@@ -87,8 +88,10 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
 }
 
 /// Run the product command `command` with the flags of `cli`, as
-/// [`parse`](super::args::parse) checked them.
-pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
+/// [`parse`](super::args::parse) checked them, and the output format,
+/// model folder and offline setting of `settings` (the flags over the
+/// config file).
+pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) -> Result<()> {
     let start = Instant::now();
     let (can_split_exact, split_exact) = compute_split_exact(cli, command);
     let mode = command_mode(cli, command)?;
@@ -100,7 +103,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     // run that cannot start; the draft head, the weights and the escalation
     // plans are looked up in the folder found (or downloaded into).
     let job = match command {
-        ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, cli.ui.format(Format::Text))?)),
+        ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
         _ => None,
     };
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
@@ -133,7 +136,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(&cli.model, &local, escalate);
+    let mut lookup = Lookup::of(settings, &local, escalate);
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
     }
@@ -177,8 +180,9 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
                 );
                 request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
-            let format = cli.ui.format(Format::Text);
-            return print_doctor(&request, &config, format, doctor.load, doctor.probe, Some(&lookup));
+            let format = settings.format(Format::Text);
+            let product = Some((&lookup, &settings.report(format)));
+            return print_doctor(&request, &config, format, doctor.load, doctor.probe, product);
         }
         ProductCommand::Inspect => Work::Inspect,
         ProductCommand::Pack(pack) => Work::Pack(&pack.output),

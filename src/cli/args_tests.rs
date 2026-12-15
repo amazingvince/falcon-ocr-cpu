@@ -172,7 +172,7 @@ fn recognition_options_before_a_subcommand_are_refused_by_name() {
 #[test]
 fn text_and_json_are_one_global_pair() {
     let format = |arguments: &[&str], default: Format| match focr(arguments) {
-        Ok((cli, _)) => cli.ui.format(default),
+        Ok((cli, _)) => cli.ui.given().unwrap_or(default),
         Err(error) => panic!("{arguments:?}: {error}"),
     };
     for (arguments, expected) in [
@@ -224,7 +224,7 @@ fn display(arguments: &[&str]) -> (bool, bool, Format, Option<PathBuf>) {
         } => run.output,
         _ => None,
     };
-    let format = cli.ui.format(Format::Text);
+    let format = cli.ui.given().unwrap_or(Format::Text);
     (cli.display.quiet, cli.display.verbose, format, output)
 }
 
@@ -302,6 +302,63 @@ fn the_model_folder_and_offline_go_on_either_side_of_a_subcommand() {
     }
     let (cli, _) = focr(&["doctor"]).unwrap();
     assert_eq!((cli.model.explicit_dir(), cli.model.offline), (None, false));
+    assert_eq!(cli.model.dir, None);
+}
+
+/// `--offline` and `--no-offline`, and `--config FILE` and `--no-config`,
+/// are pairs whose later flag wins on one side of a subcommand or across
+/// it; the file named by `--config` is no flag to the scan.
+#[test]
+fn the_later_of_offline_and_no_offline_and_of_config_and_no_config_wins() {
+    let offline = |arguments: &[&str]| {
+        let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        assert!(!(cli.model.offline && cli.model.no_offline), "{arguments:?}");
+        (cli.model.offline, cli.model.no_offline)
+    };
+    for (arguments, expected) in [
+        (&["doctor"][..], (false, false)),
+        (&["--offline", "--no-offline", "doctor"], (false, true)),
+        (&["--no-offline", "--offline", "doctor"], (true, false)),
+        (&["--offline", "doctor", "--no-offline"], (false, true)),
+        (&["--no-offline", "doctor", "--offline"], (true, false)),
+        (&["--no-offline", "run", "p.png", "--offline"], (true, false)),
+        (&["--offline", "run", "--no-offline", "--", "--offline"], (false, true)),
+    ] {
+        assert_eq!(offline(arguments), expected, "{arguments:?}");
+    }
+    let config = |arguments: &[&str]| {
+        let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        assert!(!(cli.config.config.is_some() && cli.config.no_config), "{arguments:?}");
+        (cli.config.config, cli.config.no_config)
+    };
+    let file = |name: &str| Some(PathBuf::from(name));
+    for (arguments, expected) in [
+        (&["doctor"][..], (None, false)),
+        (&["--config", "a.toml", "doctor"], (file("a.toml"), false)),
+        (&["--config", "a.toml", "--no-config", "doctor"], (None, true)),
+        (
+            &["--no-config", "--config", "a.toml", "doctor"],
+            (file("a.toml"), false),
+        ),
+        (&["--config", "a.toml", "doctor", "--no-config"], (None, true)),
+        (&["--no-config", "doctor", "--config=a.toml"], (file("a.toml"), false)),
+        (
+            &["--no-config", "run", "--config", "a.toml", "p.png"],
+            (file("a.toml"), false),
+        ),
+        // A file named like the other flag is the value, not the flag.
+        (
+            &["--no-config", "eval", "--config=--no-config", "doctor"],
+            (file("--no-config"), false),
+        ),
+        (
+            &["--config", "x", "run", "--no-config", "--config", "y", "p.png"],
+            (file("y"), false),
+        ),
+        (&["--config=b.toml", "run", "--no-config", "p.png"], (None, true)),
+    ] {
+        assert_eq!(config(arguments), expected, "{arguments:?}");
+    }
 }
 
 /// [`given_last`] treats a short that takes a value in any command as

@@ -1,5 +1,6 @@
 //! The `focr` command line: its arguments (`args.rs`) and runner flags
-//! (`runner_args.rs`), the commands that load a model (`product.rs`) from
+//! (`runner_args.rs`), the config file that sets defaults for five of them
+//! (`config.rs`), the commands that load a model (`product.rs`) from
 //! the folder the lookup finds (`lookup.rs`, which downloads the published
 //! files through `fetch.rs`), page recognition (`run.rs`), its inputs
 //! (`input.rs`), where it writes each page (`sink.rs`) and its deferred
@@ -19,6 +20,7 @@ use crate::{
 mod args;
 #[cfg(test)]
 mod args_tests;
+mod config;
 mod escalate;
 mod eval;
 mod fetch;
@@ -33,26 +35,36 @@ mod tests;
 mod ui;
 
 use args::{Action, Format};
+use config::Settings;
 pub(crate) use runner_args::RunnerArgs;
 
 /// Run the `focr` command line on the process arguments and return
 /// its exit status. Help and version exit 0 and a usage error exits 2, both
 /// through clap; a command that fails prints one `error:` line on stderr,
 /// with the causes of the failure after it (and, for page images alone
-/// that look like a mistyped subcommand, a `tip:` line), and exits 1. A
+/// that look like a mistyped subcommand, a `tip:` line), and exits 1, as
+/// does every command but `doctor` when the config file is broken. A
 /// command whose stdout pipe was closed ([`sink::StdoutClosed`]) exits 1
 /// quietly.
 /// Every other line on stderr goes through the writer that `ui.rs`
-/// installs after parsing, which honours --color, -q and -v.
+/// installs once the config file is read, which honours --color, -q and -v
+/// and the file's `color` and `quiet`.
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let (cli, action) = args::parse(std::env::args_os()).unwrap_or_else(|error| error.exit());
-    ui::install(&cli.display, matches!(action, Action::Eval(_)));
+    // The config file is read before anything is printed, so that its
+    // colour and quiet hold from the first line on.
+    let settings = Settings::new(&cli, &action, config::load(&cli.config));
+    ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
+    if let Some(error) = settings.error().filter(|_| !action.is_doctor()) {
+        note!("error: {error:#}");
+        return ExitCode::FAILURE;
+    }
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
     let result = match &action {
-        Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, cli.ui.format(Format::Json), eval),
-        Action::Product { command, .. } => product::execute(&cli, command),
+        Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, settings.format(Format::Json), eval),
+        Action::Product { command, .. } => product::execute(&cli, &settings, command),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -68,18 +80,20 @@ pub fn main() -> ExitCode {
 }
 
 /// Print the doctor report for `request` and `config` in `format`; `load`
-/// and `probe` as in [`auto::doctor`]. The product command's `lookup` adds
-/// where it looked for the model and what the cache folder holds (rows, or
-/// the JSON field `model_lookup`), and explains a missing model.
+/// and `probe` as in [`auto::doctor`]. The product command adds its
+/// `lookup`, where it looked for the model and what the cache folder holds
+/// (rows, or the JSON field `model_lookup`), which explains a missing
+/// model, and its config file and settings (rows, or the field `config`).
 pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
     format: Format,
     load: bool,
     probe: bool,
-    lookup: Option<&lookup::Lookup>,
+    product: Option<(&lookup::Lookup, &config::Report)>,
 ) -> Result<()> {
     let mut report = auto::doctor(request, config, load, probe)?;
+    let lookup = product.map(|(lookup, _)| lookup);
     if let Some(lookup) = lookup
         && report.plan.is_none()
         && let Err(error) = auto::resolve_weights(request)
@@ -87,13 +101,15 @@ pub(crate) fn print_doctor(
         report.error = Some(format!("{:#}", lookup.explain(error)));
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
+    let settings = product.map(|(_, settings)| settings);
     match format {
-        Format::Text => match &model_lookup {
-            Some(model_lookup) => sink::print(format_args!("{report}{model_lookup}")),
-            None => sink::print(&report),
+        Format::Text => match (&model_lookup, settings) {
+            (Some(model_lookup), Some(settings)) => sink::print(format_args!("{report}{model_lookup}{settings}")),
+            _ => sink::print(&report),
         },
         Format::Json => {
-            /// The JSON record: the report, and the product command's lookup.
+            /// The JSON record: the report, and the product command's lookup
+            /// and config file.
             #[derive(Serialize)]
             struct Record<'a> {
                 /// The report.
@@ -102,10 +118,14 @@ pub(crate) fn print_doctor(
                 /// Where the model was looked for.
                 #[serde(skip_serializing_if = "Option::is_none")]
                 model_lookup: Option<&'a lookup::Report>,
+                /// The config file and the settings in force.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                config: Option<&'a config::Report>,
             }
             let record = Record {
                 report: &report,
                 model_lookup: model_lookup.as_ref(),
+                config: settings,
             };
             sink::print_line(serde_json::to_string_pretty(&record)?)
         }

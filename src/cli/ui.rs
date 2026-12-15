@@ -22,7 +22,7 @@ use std::{
 use anstyle::{AnsiColor, Style};
 use clap::{Args, ColorChoice};
 
-use super::args::given_last;
+use super::{args::given_last, config::Settings};
 use crate::{
     FinishReason, OcrResult, Resolved,
     config::Drafter,
@@ -40,21 +40,24 @@ pub(crate) use stream::{Stream, Tokens};
 #[derive(Args)]
 pub(crate) struct DisplayArgs {
     /// Colour the error, warning, note and tip prefixes on stderr: `auto`
-    /// when stderr is a terminal and NO_COLOR is unset, `always` or `never`.
-    /// The text on stdout is never coloured.
-    #[arg(
-        long,
-        value_enum,
-        value_name = "WHEN",
-        default_value_t = ColorChoice::Auto,
-        global = true,
-        help_heading = "Display"
-    )]
-    pub(crate) color: ColorChoice,
+    /// when stderr is a terminal and NO_COLOR is unset, `always` or `never`
+    /// [default: auto]. The text on stdout is never coloured.
+    #[arg(long, value_enum, value_name = "WHEN", global = true, help_heading = "Display")]
+    pub(crate) color: Option<ColorChoice>,
     /// Print only warnings and errors on stderr: no banner, progress or
     /// summary.
-    #[arg(short, long, global = true, overrides_with = "verbose", help_heading = "Display")]
+    #[arg(
+        short,
+        long,
+        global = true,
+        overrides_with_all = ["verbose", "no_quiet"],
+        help_heading = "Display"
+    )]
     pub(crate) quiet: bool,
+    /// Print the notes too, overriding `quiet = true` in the config file
+    /// (as -v does).
+    #[arg(long, global = true, overrides_with = "quiet", help_heading = "Display")]
+    pub(crate) no_quiet: bool,
     /// Also print the resolved plan, one fact per row, and what the
     /// automatic configuration chose (decode threads, batch size, pipeline
     /// split). `focr eval` always prints them.
@@ -63,27 +66,44 @@ pub(crate) struct DisplayArgs {
 }
 
 impl DisplayArgs {
-    /// Settle `-q` and `-v` given on both sides of a subcommand of
-    /// `command`, `args` being the parsed command line: the later one wins
-    /// ([`given_last`]), as clap's override settles them on one side.
+    /// Settle `-q` against `-v` and `--no-quiet` given on both sides of a
+    /// subcommand of `command`, `args` being the parsed command line, as
+    /// clap's overrides settle them on one side ([`given_last`]): `-q`
+    /// stays when it is the last of the three, and `-v` when no `-q` comes
+    /// after it. `-v` is checked even without `-q` in force: in `-v run -q
+    /// --no-quiet` the later `-q` cleared it before `--no-quiet` cleared
+    /// that `-q`.
     pub(crate) fn settle(&mut self, command: &clap::Command, args: &[OsString]) {
-        if self.quiet && self.verbose {
-            let quiet = given_last(command, args, &["quiet", "verbose"]) == Some(0);
-            self.quiet = quiet;
-            self.verbose = !quiet;
+        if self.verbose {
+            self.verbose = given_last(command, args, &["quiet", "verbose"]) == Some(1);
+        }
+        if self.quiet {
+            self.quiet = given_last(command, args, &["quiet", "verbose", "no_quiet"]) == Some(0);
         }
     }
 
-    /// The least important level shown: `eval` shows every level unless
-    /// `-q`.
-    fn shown(&self, eval: bool) -> Level {
+    /// Whether the command line says whether to be quiet: `-q`, or
+    /// `-v` or `--no-quiet`, which clear it.
+    pub(crate) fn quiet_given(&self) -> Option<bool> {
         if self.quiet {
-            Level::Warning
-        } else if self.verbose || eval {
-            Level::Detail
+            Some(true)
+        } else if self.verbose || self.no_quiet {
+            Some(false)
         } else {
-            Level::Note
+            None
         }
+    }
+}
+
+/// The least important level shown under `quiet` (-q or the config file)
+/// and `verbose` (-v): `eval` shows every level unless quiet.
+fn shown(quiet: bool, verbose: bool, eval: bool) -> Level {
+    if quiet {
+        Level::Warning
+    } else if verbose || eval {
+        Level::Detail
+    } else {
+        Level::Note
     }
 }
 
@@ -236,12 +256,13 @@ impl diag::Writer for Ui {
 /// The installed writer.
 static UI: OnceLock<Ui> = OnceLock::new();
 
-/// Install the writer for `display` as the diagnostics writer, right after
-/// parsing; `eval` shows every level unless `-q`. A second call changes
+/// Install the writer for the colour and quiet of `settings` and `-v`
+/// (`verbose`) as the diagnostics writer, right after the config file is
+/// read; `eval` shows every level unless quiet. A second call changes
 /// nothing.
-pub(crate) fn install(display: &DisplayArgs, eval: bool) {
+pub(crate) fn install(settings: &Settings, verbose: bool, eval: bool) {
     let ui = UI.get_or_init(|| {
-        let color = stderr_colors(display.color);
+        let color = stderr_colors(settings.color.value);
         let out: Box<dyn Write + Send> = if color {
             // Passes the escapes through; on an old Windows console it
             // turns them into console calls.
@@ -249,7 +270,7 @@ pub(crate) fn install(display: &DisplayArgs, eval: bool) {
         } else {
             Box::new(std::io::stderr())
         };
-        Ui::new(color, display.shown(eval), out)
+        Ui::new(color, shown(settings.quiet.value, verbose, eval), out)
     });
     diag::set_writer(ui);
 }
@@ -553,26 +574,21 @@ mod tests {
 
     #[test]
     fn the_levels_shown_follow_the_flags() {
-        let display = |quiet, verbose| DisplayArgs {
-            color: ColorChoice::Never,
-            quiet,
-            verbose,
-        };
-        let shown = |quiet, verbose, eval| {
-            let (ui, out) = ui(false, display(quiet, verbose).shown(eval));
+        let lines = |quiet, verbose, eval| {
+            let (ui, out) = ui(false, shown(quiet, verbose, eval));
             every_level(&ui);
             out.text()
         };
         let errors = "error: no model\nwarning: page 1 stopped\n failed  2/3  b.png: unreadable\n";
         let notes = format!("{errors}pages: 1 done\ntip: a similar subcommand exists\n");
         let details = format!("{notes}decode threads: 8\n");
-        assert_eq!(shown(false, false, false), notes);
-        assert_eq!(shown(true, false, false), errors);
-        assert_eq!(shown(false, true, false), details);
+        assert_eq!(lines(false, false, false), notes);
+        assert_eq!(lines(true, false, false), errors);
+        assert_eq!(lines(false, true, false), details);
         // `focr eval` shows every level, and -q still silences notes there.
-        assert_eq!(shown(false, false, true), details);
-        assert_eq!(shown(false, true, true), details);
-        assert_eq!(shown(true, false, true), errors);
+        assert_eq!(lines(false, false, true), details);
+        assert_eq!(lines(false, true, true), details);
+        assert_eq!(lines(true, false, true), errors);
     }
 
     #[test]
@@ -860,5 +876,19 @@ mod tests {
         assert_eq!(display(&["focr", "-q", "run", "-qv", "a.png"]), (false, true));
         // After `--` a `-v` is a page image.
         assert_eq!(display(&["focr", "-v", "run", "-q", "--", "-v"]), (true, false));
+        // --no-quiet clears -q as -v does, and leaves -v alone.
+        assert_eq!(display(&["focr", "-q", "--no-quiet", "a.png"]), (false, false));
+        assert_eq!(display(&["focr", "--no-quiet", "-q", "a.png"]), (true, false));
+        assert_eq!(display(&["focr", "-q", "run", "--no-quiet", "a.png"]), (false, false));
+        assert_eq!(display(&["focr", "--no-quiet", "run", "-q", "a.png"]), (true, false));
+        assert_eq!(
+            display(&["focr", "-v", "run", "-q", "--no-quiet", "a.png"]),
+            (false, false)
+        );
+        assert_eq!(
+            display(&["focr", "-q", "run", "-v", "--no-quiet", "a.png"]),
+            (false, true)
+        );
+        assert_eq!(display(&["focr", "--no-quiet", "-v", "doctor"]), (false, true));
     }
 }

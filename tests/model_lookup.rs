@@ -51,7 +51,7 @@ impl Sandbox {
     }
 
     /// `focr` run from the working directory with the sandbox's cache
-    /// folder and the refusing proxy, stdin `/dev/null`.
+    /// folder and the refusing proxy, no config file, stdin `/dev/null`.
     fn focr(&self, arguments: &[&str]) -> Output {
         self.command(arguments).output().unwrap()
     }
@@ -89,7 +89,7 @@ impl Sandbox {
         ] {
             command.env(proxy, "http://127.0.0.1:9");
         }
-        command.args(arguments);
+        command.arg("--no-config").args(arguments);
         command
     }
 

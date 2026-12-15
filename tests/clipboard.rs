@@ -9,13 +9,15 @@ use std::{
 };
 
 /// `focr --model <absent dir> <arguments>`, run from `directory`, with no
-/// display in its environment and a stdin that never ends: a run that read
-/// stdin would never finish. Killed (and the test failed) after a minute.
+/// display in its environment, no config file and a stdin that never ends:
+/// a run that read stdin would never finish. Killed (and the test failed)
+/// after a minute.
 fn focr(directory: &Path, arguments: &[&str]) -> Output {
     let mut child: Child = Command::new(env!("CARGO_BIN_EXE_focr"))
         .current_dir(directory)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
+        .arg("--no-config")
         .arg("--model")
         .arg(directory.join("no-model"))
         .args(arguments)

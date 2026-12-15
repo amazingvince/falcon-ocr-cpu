@@ -123,6 +123,12 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 program under its former name and takes the same flags. Recognition needs
 no subcommand: `focr page.png --text` is `focr run page.png --text`.
 
+A config file can set the defaults of `--text`/`--json`, `--color`, `-q`,
+`--model` and `--offline`; a flag still overrides it for one run.
+[config/config_reference.toml](config/config_reference.toml) lists its keys
+and where `focr` reads it, and [config/example.toml](config/example.toml) is
+a minimal one.
+
 | Flag | Meaning |
 |---|---|
 | `--model DIR` | Checkpoint and/or packed files (default `artifacts/model`) |

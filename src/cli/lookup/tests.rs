@@ -172,9 +172,9 @@ fn only_a_missing_model_is_downloaded() {
     let folders = Folders::new();
     let (mut lookup, _) = look(&folders, true, &[]);
     assert!(lookup.downloads());
-    lookup.offline = true;
+    lookup.offline = Some("--offline".to_owned());
     assert!(!lookup.downloads(), "--offline");
-    lookup.offline = false;
+    lookup.offline = None;
     lookup.published = false;
     assert!(!lookup.downloads(), "weights named by a flag");
     // ./artifacts/model fails over a flag or a file it holds: downloading
@@ -209,7 +209,7 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
         )),
         "{automatic}"
     );
-    lookup.offline = true;
+    lookup.offline = Some("--offline".to_owned());
     let offline = lookup.explain(missing_model(&local)).to_string();
     assert!(
         offline.starts_with(&format!(
@@ -220,6 +220,17 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
             cache.display()
         )),
         "{offline}"
+    );
+    // Offline from the config file names the file and the flag that
+    // overrides it.
+    lookup.offline = Some("offline = true in c/config.toml (--no-offline overrides it)".to_owned());
+    let configured = lookup.explain(missing_model(&local)).to_string();
+    assert!(
+        configured.contains(
+            ", and offline = true in c/config.toml (--no-offline overrides it) rules out downloading 2 files (0 kB); \
+             fetch them with: "
+        ),
+        "{configured}"
     );
     // Errors other than a missing model, and requests that name their
     // weights, are left as they are.

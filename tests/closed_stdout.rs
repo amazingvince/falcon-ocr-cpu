@@ -9,13 +9,14 @@ use std::{
 
 use image::{ImageFormat, Rgb, RgbImage};
 
-/// `focr` with `args`, run from `directory`, whose stdout is a pipe that
-/// nobody reads any more: every write to it fails.
+/// `focr` with `args` and no config file, run from `directory`, whose
+/// stdout is a pipe that nobody reads any more: every write to it fails.
 fn closed_stdout(directory: &Path, args: &[&str]) -> Output {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
     Command::new(env!("CARGO_BIN_EXE_focr"))
         .current_dir(directory)
+        .arg("--no-config")
         .args(args)
         .stdin(Stdio::null())
         .stdout(writer)

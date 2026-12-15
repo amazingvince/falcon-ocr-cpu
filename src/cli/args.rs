@@ -13,8 +13,11 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
+use serde::Deserialize;
+
 use super::{
     RunnerArgs,
+    config::ConfigArgs,
     eval::EvalArgs,
     input::{self, StdinKind},
     ui::DisplayArgs,
@@ -48,6 +51,9 @@ pub(crate) struct Cli {
     /// How the lines on stderr show: --color, -q and -v.
     #[command(flatten)]
     pub(crate) display: DisplayArgs,
+    /// The config file: --config and --no-config.
+    #[command(flatten)]
+    pub(crate) config: ConfigArgs,
     /// Recognition without the `run` subcommand: `Some` when one of its
     /// arguments was given.
     #[command(flatten)]
@@ -73,6 +79,30 @@ pub(crate) enum Action {
 }
 
 impl Action {
+    /// Whether this is `doctor` (not `eval doctor`).
+    pub(crate) fn is_doctor(&self) -> bool {
+        matches!(
+            self,
+            Action::Product {
+                command: ProductCommand::Doctor(_),
+                ..
+            }
+        )
+    }
+
+    /// Whether the config file's `model` and `offline` apply: to
+    /// recognition and `doctor`, and to no other command.
+    pub(crate) fn reads_model_settings(&self) -> bool {
+        self.is_doctor()
+            || matches!(
+                self,
+                Action::Product {
+                    command: ProductCommand::Run(_),
+                    ..
+                }
+            )
+    }
+
     /// A line to print after a failure: for a bare `run` whose only input
     /// is missing and reads like a mistyped subcommand ([`subcommand_tip`]).
     pub(crate) fn tip(&self) -> Option<String> {
@@ -92,8 +122,9 @@ impl Action {
 /// outside `run` and `doctor`, and recognition with no input). Every error
 /// here is a usage error, which exits 2; help and version come back as
 /// errors that exit 0. Of two opposite flags given on both sides of a
-/// subcommand (`-q` and `-v`, `--text` and `--json`) the later one wins, as
-/// it does on one side.
+/// subcommand (`-q` and `-v` or `--no-quiet`, `--text` and `--json`,
+/// `--offline` and `--no-offline`, `--config` and `--no-config`) the later
+/// one wins, as it does on one side.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -122,6 +153,8 @@ where
     let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
     cli.display.settle(&command, &args);
     cli.ui.settle(&command, &args);
+    cli.model.settle(&command, &args);
+    cli.config.settle(&command, &args);
     let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(
@@ -213,8 +246,9 @@ fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
 /// They are read as clap reads them, up to a `--`: a short cluster ends at
 /// its first short that takes a value (`-oq` names the file `q`), and an
 /// option that takes its value from the next argument (`-o q`, `--output
-/// q`) skips that argument. Which options take values is asked of `command`
-/// and its subcommands.
+/// q`, `--config q` among `ids` too) skips that argument, unless the value
+/// follows `=`. Which options take values is asked of `command` and its
+/// subcommands.
 pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str]) -> Option<usize> {
     let mut valued = Valued::default();
     valued.add(command);
@@ -238,12 +272,15 @@ pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str
             break;
         }
         if let Some(long) = arg.strip_prefix("--") {
+            // `--name=value` carries its value.
+            let (long, inline) = long.split_once('=').map_or((long, false), |(name, _)| (name, true));
             if let Some(index) = flags
                 .iter()
                 .position(|(longs, _)| longs.iter().any(|name| name == long))
             {
                 last = Some(index);
-            } else if valued.longs.contains(long) {
+            }
+            if !inline && valued.longs.contains(long) {
                 args.next();
             }
             continue;
@@ -358,21 +395,20 @@ pub(crate) struct ModelArgs {
     /// with the tokenizer and the GPTQ overlay; used as it is. `auto` uses
     /// ./artifacts/model when the mode's model is there, else the per-user
     /// cache folder (`doctor` names it), where recognition downloads the
-    /// mode's published files on first use (a folder named auto: ./auto).
-    /// `eval` reads ./artifacts/model unless given a directory.
-    #[arg(
-        id = "model",
-        long = "model",
-        value_name = "DIR|auto",
-        default_value = "auto",
-        global = true
-    )]
-    pub(crate) dir: ModelDir,
+    /// mode's published files on first use (a folder named auto: ./auto)
+    /// [default: auto, or for recognition and doctor the config file's
+    /// `model`]. `eval` reads ./artifacts/model unless given a directory.
+    #[arg(id = "model", long = "model", value_name = "DIR|auto", global = true)]
+    pub(crate) dir: Option<ModelDir>,
     /// Never download: when recognition needs the published model files and
     /// neither ./artifacts/model nor the cache folder holds them, fail and
     /// print the command that fetches them.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, overrides_with = "no_offline")]
     pub(crate) offline: bool,
+    /// Let recognition download the model it needs, overriding `offline =
+    /// true` in the config file.
+    #[arg(long, global = true, overrides_with = "offline")]
+    pub(crate) no_offline: bool,
     /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
     /// experimental w4; the file decides the mode). Mapped and used in place:
     /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
@@ -417,11 +453,24 @@ impl std::str::FromStr for ModelDir {
 }
 
 impl ModelArgs {
-    /// The directory `--model` names, unless it asks for the lookup.
+    /// The directory `--model` names, unless it asks for the lookup or is
+    /// not given.
     pub(crate) fn explicit_dir(&self) -> Option<&Path> {
         match &self.dir {
-            ModelDir::Auto => None,
-            ModelDir::Dir(dir) => Some(dir),
+            Some(ModelDir::Dir(dir)) => Some(dir),
+            Some(ModelDir::Auto) | None => None,
+        }
+    }
+
+    /// Settle `--offline` and `--no-offline` given on both sides of a
+    /// subcommand of `command`, `args` being the parsed command line: the
+    /// later one wins ([`given_last`]), as clap's override settles them on
+    /// one side.
+    pub(crate) fn settle(&mut self, command: &clap::Command, args: &[OsString]) {
+        if self.offline && self.no_offline {
+            let offline = given_last(command, args, &["offline", "no_offline"]) == Some(0);
+            self.offline = offline;
+            self.no_offline = !offline;
         }
     }
 
@@ -491,7 +540,9 @@ impl ProductArgs {
 }
 
 /// What every command prints on stdout: text or JSON. Each command has its
-/// own default ([`UiArgs::format`]); of the two flags the later one wins.
+/// own default, which the config file's `output` replaces
+/// ([`Settings::format`](super::config::Settings::format)); of the two
+/// flags the later one wins.
 #[derive(Args)]
 pub(crate) struct UiArgs {
     /// Print text: each page's recognized text (the default) and the
@@ -516,23 +567,35 @@ impl UiArgs {
         }
     }
 
-    /// The format `--text` or `--json` asks for, else `default`.
-    pub(crate) fn format(&self, default: Format) -> Format {
+    /// The format `--text` or `--json` asks for, if either is given.
+    pub(crate) fn given(&self) -> Option<Format> {
         match (self.text, self.json) {
-            (_, true) => Format::Json,
-            (true, false) => Format::Text,
-            (false, false) => default,
+            (_, true) => Some(Format::Json),
+            (true, false) => Some(Format::Text),
+            (false, false) => None,
         }
     }
 }
 
-/// What a command prints for a page or a report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What a command prints for a page or a report: the config file's
+/// `output`, `"text"` or `"json"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Format {
     /// Plain text: a page's recognized text, or the report for people.
     Text,
     /// JSON: a page's record, or the report as an object.
     Json,
+}
+
+impl Format {
+    /// The name the flags and the config file use: `text` or `json`.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Format::Text => "text",
+            Format::Json => "json",
+        }
+    }
 }
 
 /// Subcommands supported by `focr`.
