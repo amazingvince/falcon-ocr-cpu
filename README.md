@@ -139,6 +139,7 @@ no subcommand: `focr page.png --text` is `focr run page.png --text`.
 | `--head screened\|full` | Both select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192` | Image size bounds, output cap |
+| `-`, `--list -` | Read stdin: one PNG or JPEG image, or a list of image paths; with no other input, piped or redirected stdin is read (`focr < page.png`, `ls *.png \| focr`) |
 | `--json`, `--text` | Print each page's JSON record, or its text (the default); text pages on a pipe or file are separated by a form-feed line |
 | `run -o F`, `run --output-dir D` | Write what stdout would get to F (replacing it), or each page to `D/<input name>.txt` (`.json` with `--json`) |
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |

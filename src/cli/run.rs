@@ -12,6 +12,7 @@ use anyhow::{Result, bail, ensure};
 use super::{
     args::{Format, RunArgs},
     escalate::DeferredEscalation,
+    input::{self, Inputs, PipedPage},
     sink::{self, Sink, StdoutClosed, Target},
 };
 use crate::{
@@ -86,6 +87,8 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
 pub(crate) struct RunJob {
     /// Ordered input image paths.
     pub(crate) inputs: Vec<PathBuf>,
+    /// The image read from stdin, decoded: then the only input.
+    page: Option<PipedPage>,
     /// Number of inputs remaining after `--resume` skips completed records.
     pub(crate) todo_count: usize,
     /// Validated per-page generation options.
@@ -111,15 +114,15 @@ pub(crate) struct RunJob {
 }
 
 impl RunJob {
-    /// The job of `run`, showing each page in `format`, after checking the
-    /// flags, the display ([`Target::new`]) and that every input it will
-    /// read (under `--resume`, those without a successful record) is a
-    /// readable PNG or JPEG file. Nothing is written.
+    /// The job of `run`, showing each page in `format`, after reading the
+    /// inputs ([`input::collect`], which reads stdin for `-` and decodes an
+    /// image there) and checking the flags, the display ([`Target::new`])
+    /// and that every input file it will read (under `--resume`, those
+    /// without a successful record) is a readable PNG or JPEG file. Nothing
+    /// is written.
     pub(crate) fn new(run: &RunArgs, config: &RunnerConfig, format: Format) -> Result<Self> {
         let (options, pipeline, adaptive) = run_settings(run)?;
         let RunArgs {
-            images,
-            list,
             records,
             resume,
             keep_going,
@@ -159,12 +162,18 @@ impl RunJob {
                 path.display()
             );
         }
-        let mut inputs = images.clone();
-        if let Some(list) = list {
-            inputs.extend(book::read_list(list)?);
-            ensure!(!inputs.is_empty(), "no input images: {} lists none", list.display());
+        let Inputs { paths: inputs, page } = input::collect(run)?;
+        if let Some(origin) = page.as_ref().map(|page| page.origin) {
+            ensure!(
+                !*escalate,
+                "--escalate rereads a page from its file, and the image on {origin} has none; save it to a file"
+            );
+            ensure!(
+                !*resume,
+                "--resume matches records by input path, and the image on {origin} has none; save it to a file"
+            );
         }
-        let target = Target::new(run, &inputs, format)?;
+        let target = Target::new(run, &inputs, page.as_ref().map(|page| page.origin), format)?;
         // A record names its input by its path, as text: a path that is not
         // UTF-8 would lose bytes, and could then share a record with another
         // (which a resumed run would skip).
@@ -215,7 +224,8 @@ impl RunJob {
         let mut todo_count = 0_usize;
         for input in &inputs {
             if !done.contains(input.to_string_lossy().as_ref()) {
-                if !(*resume && held.as_ref().is_some_and(|h| h.contains(input))) {
+                // A page from stdin was decoded already, and is no file.
+                if page.is_none() && !(*resume && held.as_ref().is_some_and(|h| h.contains(input))) {
                     book::check_input(input)?;
                 }
                 todo_count += 1;
@@ -223,6 +233,7 @@ impl RunJob {
         }
         Ok(Self {
             inputs,
+            page,
             todo_count,
             options,
             format,
@@ -371,7 +382,7 @@ impl RunJob {
         let mut error_records = std::collections::HashSet::new();
         summary.not_run = remaining.len();
         let run_result = {
-            let on_page = |index: usize, result: Result<OcrResult>| {
+            let mut on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&index) = remaining.get(index) else {
                     return ControlFlow::Continue(());
                 };
@@ -482,16 +493,23 @@ impl RunJob {
                     held.hold(path, page, result, Some(options));
                 }
             };
-            match (&self.adaptive, &self.pipeline) {
+            match (&self.adaptive, &self.pipeline, self.page) {
+                // The one page, from stdin: the options carry the routing and
+                // adaptive choices, and one page has nothing to overlap or
+                // batch. Whether to go on after it does not arise.
+                (_, _, Some(page)) => {
+                    let _ = on_page(0, runner.recognize_source(page.source, page.decode_ms, options));
+                    Ok(())
+                }
                 // Every page was taken over from the held file.
                 _ if paths.is_empty() => Ok(()),
                 // run_settings already applied the adaptive routing options.
-                (_, pipeline) if save_waiting => {
+                (_, pipeline, None) if save_waiting => {
                     runner.recognize_files_saving_waiting(&paths, options, pipeline.as_ref(), on_page, on_waiting)
                 }
-                (Some(adaptive), _) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
-                (None, Some(pipeline)) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
-                (None, None) => runner.recognize_files_streaming(&paths, options, on_page),
+                (Some(adaptive), _, None) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
+                (None, Some(pipeline), None) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
+                (None, None, None) => runner.recognize_files_streaming(&paths, options, on_page),
             }
         };
         // A run that stopped outside a page's callback still has its finished

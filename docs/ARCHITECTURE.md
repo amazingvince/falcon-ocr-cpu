@@ -165,6 +165,16 @@ read must exist, be a regular file and start like a PNG or JPEG. A JPEG
 above the pinned Pillow's limit (178,956,970 pixels) fails its page when it
 is decoded.
 
+**Stdin** (`cli/input.rs`) is read, once and at most 256 MiB, for `-` as an
+image or as `--list -`, and for a run with no input at all when it is a
+regular file, a FIFO or a socket; a terminal, `/dev/null` or a closed stdin
+is then a usage error (exit 2), so a run from cron or CI never waits on it.
+Bytes that start with the PNG or JPEG signature are one image, decoded
+before the model loads, named `<stdin>` and recognized alone through
+`Runner::recognize_source`; `--escalate`, `--resume` and `--output-dir`
+need a file and refuse it. Other bytes must be UTF-8 and are a list of
+paths, read as `--list` reads one, in the place of `-`.
+
 **Records.** Each page gives one JSON record, in input order: `path` (the
 input as given) and `page` (its 0-based index among the inputs), the
 `OcrResult` fields, then the generation `options` the run asked for. A page
@@ -327,7 +337,7 @@ explain the repetition-only policy and its measured effect.
 |---|---|
 | `lib.rs`, `config.rs` | Public re-exports; `ModelConfig`, `GenerationOptions` (with `fit_budget`, `route` and `crop_margins`), `MaxDimension`, `RunnerConfig` (`Default` = automatic, `reference()` = CPU traces and numerical gates), `Backend`, `HeadMode`, `ExpMode`, `Speculation`, `Drafter`, `DecodeThreads`; `config/tuning.rs` (`Tuning`, the `--tune` knobs, with their value types `PrefillBf16`, `PrefillProjections`, `PrefillSoftmax` and `DraftKv`) |
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
-| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which `eval` shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `sink.rs` (the display, stdout, `-o` or `--output-dir`, and the `--records` file each page goes to), `escalate.rs` (the deferred `--escalate` rereads), `eval/` (the research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree`) |
+| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which `eval` shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `input.rs` (the inputs, with stdin read for `-` or when piped in), `sink.rs` (the display, stdout, `-o` or `--output-dir`, and the `--records` file each page goes to), `escalate.rs` (the deferred `--escalate` rereads), `eval/` (the research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree`) |
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
 | `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |

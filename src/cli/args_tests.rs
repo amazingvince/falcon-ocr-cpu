@@ -5,12 +5,20 @@ use std::path::PathBuf;
 
 use clap::{CommandFactory, error::ErrorKind};
 
-use super::args::{Action, Cli, Format, ProductCommand, RunArgs, parse, subcommand_tip};
+use super::{
+    args::{Action, Cli, Format, ProductCommand, RunArgs, parse, parse_with, subcommand_tip},
+    input::StdinKind,
+};
 use crate::Mode;
 
-/// [`parse`] of `focr` followed by `arguments`.
+/// [`parse_with`] of `focr` followed by `arguments`, with `stdin` as stdin.
+fn focr_with(arguments: &[&str], stdin: StdinKind) -> Result<(Cli, Action), clap::Error> {
+    parse_with(std::iter::once("focr").chain(arguments.iter().copied()), || stdin)
+}
+
+/// [`parse`] of `focr` followed by `arguments`, run from a terminal.
 fn focr(arguments: &[&str]) -> Result<(Cli, Action), clap::Error> {
-    parse(std::iter::once("focr").chain(arguments.iter().copied()))
+    focr_with(arguments, StdinKind::Terminal)
 }
 
 /// The flags, `run` arguments and bareness of a recognition command line.
@@ -265,11 +273,54 @@ fn product_flags_under_eval_and_kv_cache_outside_run_and_doctor_are_refused() {
 }
 
 #[test]
-fn no_input_names_the_missing_images() {
-    for arguments in [&[][..], &["--model", "m"], &["--mode", "fast", "--threads", "2"]] {
-        let (kind, message) = usage_error(arguments);
-        assert_eq!(kind, ErrorKind::MissingRequiredArgument, "{arguments:?}");
-        assert!(message.contains("<IMAGES>"), "{message}");
+fn no_input_reads_a_piped_stdin_and_is_a_usage_error_otherwise() {
+    let bare = [
+        &[][..],
+        &["--model", "m"],
+        &["--mode", "fast", "--threads", "2"],
+        &["--json"],
+    ];
+    for arguments in bare
+        .into_iter()
+        .chain([&["run"][..], &["run", "--max-new-tokens", "8"]])
+    {
+        // A terminal, `/dev/null` or a closed stdin is never read unasked.
+        for stdin in [StdinKind::Terminal, StdinKind::Nothing] {
+            let error = match focr_with(arguments, stdin) {
+                Ok(_) => panic!("{arguments:?} parsed with {stdin:?}"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{arguments:?}");
+            let message = error.to_string();
+            assert!(
+                message.contains("no input: give page images or --list FILE"),
+                "{message}"
+            );
+            assert!(message.contains("`focr < page.png`"), "{message}");
+        }
+        // Piped or redirected data stands for `-`.
+        let Ok((
+            _,
+            Action::Product {
+                command: ProductCommand::Run(run),
+                ..
+            },
+        )) = focr_with(arguments, StdinKind::Data)
+        else {
+            panic!("{arguments:?} is not recognition");
+        };
+        assert_eq!(run.images, paths(&["-"]), "{arguments:?}");
+    }
+    // Stdin is asked about only when no input is given.
+    let never = || -> StdinKind { panic!("stdin was asked about") };
+    for arguments in [
+        &["p.png"][..],
+        &["-"],
+        &["--list", "-"],
+        &["run", "--list", "l.txt"],
+        &["doctor"],
+    ] {
+        assert!(parse_with(std::iter::once("focr").chain(arguments.iter().copied()), never).is_ok());
     }
     // A subcommand needs no images.
     assert!(matches!(

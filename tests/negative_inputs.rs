@@ -206,9 +206,10 @@ fn assert_cli_error(output: Output, expected: &str) {
 fn cli_requires_an_image_before_attempting_model_load() {
     let temporary = tempfile::tempdir().unwrap();
     let absent_model = temporary.path().join("no-model");
+    // `output()` gives the child `/dev/null` as stdin, which is not read.
     let output = cli().arg("--model").arg(absent_model).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
-    assert_cli_error(output, "<IMAGES>");
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert_cli_error(output, "no input: give page images or --list FILE");
 }
 
 #[test]

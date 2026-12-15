@@ -4,6 +4,7 @@
 //! generation, resume, failure recovery and model-file asset discovery.
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -188,10 +189,85 @@ fn list_inputs_follow_the_positional_ones_and_are_checked() {
     assert_error(&case.run(&[], &["--list", "comments.txt"]), "no input images");
     assert_error(&case.run(&[], &[valid, "--list", "comments.txt"]), NO_MODEL);
     assert_error(&case.run(&[], &["--list", "absent.txt"]), "reading the input list");
-    // Without --list an image is still required, before the model loads.
+    // No input, and stdin `/dev/null` (`output()`'s): a usage error.
     let output = case.run(&[], &[]);
-    assert_eq!(output.status.code(), Some(2), "clap rejects the arguments");
-    assert_error(&output, "<IMAGES>");
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert_error(&output, "no input: give page images or --list FILE");
+}
+
+/// `focr --model <absent dir> [args]` from the case's directory, with
+/// `stdin` written to its stdin pipe (a write focr no longer reads fails).
+fn piped(case: &Case, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = focr()
+        .current_dir(case.directory.path())
+        .arg("--model")
+        .arg(case.path("no-model"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// Stdin is read for `-`, and for no input at all when it is piped or
+/// redirected: one PNG or JPEG image, decoded before the model loads, or a
+/// list of image paths in `-`'s place. `/dev/null` is read only for `-`.
+#[test]
+fn stdin_holds_one_image_or_a_list_and_is_read_when_piped_or_named() {
+    let case = Case::new();
+    let png = fs::read(&case.valid).unwrap();
+    for args in [&[][..], &["-"], &["run"], &["run", "-", "-o", "out.txt", "--json"]] {
+        assert_error(&piped(&case, args, &png), NO_MODEL);
+    }
+    assert!(!case.path("out.txt").exists(), "-o is written after the model loads");
+    assert_error(&piped(&case, &[], &png[..40]), "decoding the image on stdin");
+    let refusals: [(&[&str], &str); 4] = [
+        (&["--output-dir", "pages"], "stdin has no file name; use -o FILE"),
+        (
+            &["--mode", "fast", "--escalate"],
+            "--escalate rereads a page from its file",
+        ),
+        (
+            &["--records", "r.jsonl", "--resume"],
+            "--resume matches records by input path",
+        ),
+        (&["valid.png", "-"], "an image on stdin must be the only input"),
+    ];
+    for (args, message) in refusals {
+        assert_error(&piped(&case, args, &png), message);
+    }
+    // A list, whose files are checked as --list's are.
+    assert_error(&piped(&case, &[], b"valid.png\n"), NO_MODEL);
+    assert_error(&piped(&case, &["--list", "-"], b"# pages\nvalid.png\n"), NO_MODEL);
+    assert_error(
+        &piped(&case, &["valid.png", "-"], b"BMW.png\n"),
+        "reading image BMW.png",
+    );
+    // Nothing, twice, and `/dev/null`.
+    let empty = "stdin is empty; pipe a PNG or JPEG image or a list of image paths";
+    assert_error(&piped(&case, &[], b""), empty);
+    assert_error(&piped(&case, &["-", "-"], &png), "stdin can be read only once");
+    assert_error(
+        &piped(&case, &["-", "--list", "-"], &png),
+        "stdin can be read only once",
+    );
+    let null = |args: &[&str]| {
+        let mut command = focr();
+        command
+            .current_dir(case.directory.path())
+            .args(args)
+            .stdin(Stdio::null());
+        command.output().unwrap()
+    };
+    let output = null(&[]);
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert_error(&output, "no input: give page images or --list FILE");
+    let output = null(&["-"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_error(&output, empty);
 }
 
 #[test]

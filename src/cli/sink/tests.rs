@@ -34,7 +34,7 @@ fn target(arguments: &[&str], inputs: &[&Path], format: Format) -> Result<Target
     let mut command_line = arguments.to_vec();
     command_line.extend(inputs.iter().map(|input| arg(input)));
     let inputs: Vec<PathBuf> = inputs.iter().map(|input| input.to_path_buf()).collect();
-    Target::new(&run_args(&command_line), &inputs, format)
+    Target::new(&run_args(&command_line), &inputs, None, format)
 }
 
 /// The message of the error `target` gives for these arguments.
@@ -281,6 +281,19 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     assert!(message.contains("is the --list file"), "{message}");
     // Neither flag: stdout.
     assert!(matches!(target(&[], &[&page], Format::Text).unwrap(), Target::Stdout));
+}
+
+#[test]
+fn a_page_from_stdin_goes_to_stdout_or_to_dash_o_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let stdin = [PathBuf::from("<stdin>")];
+    let piped = |arguments: &[&str]| Target::new(&run_args(arguments), &stdin, Some("stdin"), Format::Text);
+    assert!(matches!(piped(&["-"]).unwrap(), Target::Stdout));
+    assert!(matches!(piped(&["-", "-o", arg(&out)]).unwrap(), Target::File(_)));
+    let pages = dir.path().join("pages");
+    let error = piped(&["-", "--output-dir", arg(&pages)]).err().unwrap();
+    assert_eq!(error.to_string(), "stdin has no file name; use -o FILE");
 }
 
 #[test]

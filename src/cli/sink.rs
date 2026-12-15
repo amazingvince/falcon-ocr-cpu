@@ -59,17 +59,23 @@ impl Target {
     /// `-o` names a file, in a folder that exists, that is none of the
     /// run's other files (an input, the `--list` file, the `--records`
     /// file); `--output-dir` is a directory or missing, and gives every
-    /// input a file of its own that is none of those either.
-    pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], format: Format) -> Result<Self> {
+    /// input a file of its own that is none of those either. `piped` names
+    /// where the one input came from when it is a page held in memory
+    /// (`stdin`), which has no file name for `--output-dir`.
+    pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], piped: Option<&str>, format: Format) -> Result<Self> {
         if run.output.is_none() && run.output_dir.is_none() {
             return Ok(Self::Stdout);
+        }
+        if let Some(origin) = piped {
+            ensure!(run.output_dir.is_none(), "{origin} has no file name; use -o FILE");
         }
         // The files the display must not replace, by `identity`.
         let mut others: HashMap<PathBuf, String> = inputs
             .iter()
+            .filter(|_| piped.is_none())
             .map(|input| (identity(input), format!("the input {}", input.display())))
             .collect();
-        if let Some(list) = &run.list {
+        if let Some(list) = run.list.as_ref().filter(|list| list.as_os_str() != "-") {
             others.insert(identity(list), format!("the --list file {}", list.display()));
         }
         if let Some(records) = &run.records {

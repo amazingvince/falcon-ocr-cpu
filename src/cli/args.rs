@@ -10,7 +10,11 @@ use clap::{
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
-use super::{RunnerArgs, eval::EvalArgs};
+use super::{
+    RunnerArgs,
+    eval::EvalArgs,
+    input::{self, StdinKind},
+};
 use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
@@ -78,10 +82,23 @@ impl Action {
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
 /// flags before a subcommand, `--text` and `--json` on both sides of one, a
-/// product-only flag under `eval`, and `--kv-cache` outside `run` and
-/// `doctor`). Every error here is a usage error, which exits 2; help and
-/// version come back as errors that exit 0.
+/// product-only flag under `eval`, `--kv-cache` outside `run` and `doctor`,
+/// and recognition with no input). Every error here is a usage error, which
+/// exits 2; help and version come back as errors that exit 0.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    parse_with(args, input::stdin_kind)
+}
+
+/// [`parse`], with `stdin` saying what the process's stdin is. It is asked
+/// only for recognition with neither images nor `--list`, which then reads
+/// stdin as `-` does when it is piped or redirected ([`StdinKind::Data`])
+/// and is a usage error otherwise, so that a run whose stdin is a
+/// terminal, `/dev/null` or closed never waits on it.
+pub(crate) fn parse_with<I, T>(args: I, stdin: impl FnOnce() -> StdinKind) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -89,7 +106,7 @@ where
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
     let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
-    let action = match (cli.run.take(), cli.command.take()) {
+    let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(
                 "{} is a recognition option and cannot precede the {} subcommand; recognize with \
@@ -99,21 +116,23 @@ where
             );
             return Err(command.error(ErrorKind::ArgumentConflict, message));
         }
-        (Some(run), None) => Action::Product {
-            command: ProductCommand::Run(run),
-            bare: true,
-        },
+        // Recognition without the subcommand: with arguments of its own, or
+        // with none at all (then with their defaults).
+        (run, None) => {
+            let run = match run {
+                Some(run) => run,
+                None => RunArgs::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?,
+            };
+            Action::Product {
+                command: ProductCommand::Run(run),
+                bare: true,
+            }
+        }
         (None, Some(Command::Product(product))) => Action::Product {
             command: product,
             bare: false,
         },
         (None, Some(Command::Eval(eval))) => Action::Eval(eval),
-        (None, None) => {
-            return Err(command.error(
-                ErrorKind::MissingRequiredArgument,
-                "give page images (or --list FILE), or a subcommand",
-            ));
-        }
     };
     // Within one side the last of the two wins (`overrides_with_all`);
     // clap copies a global flag across the subcommand, so both are set only
@@ -137,10 +156,26 @@ where
                 "--kv-cache applies to run and doctor; trace, pack and inspect use the mode's own cache".into()
             }),
         };
-    match scope {
-        Some(message) => Err(command.error(ErrorKind::ArgumentConflict, message)),
-        None => Ok((cli, action)),
+    if let Some(message) = scope {
+        return Err(command.error(ErrorKind::ArgumentConflict, message));
     }
+    if let Action::Product {
+        command: ProductCommand::Run(run),
+        ..
+    } = &mut action
+        && run.images.is_empty()
+        && run.list.is_none()
+    {
+        if stdin() != StdinKind::Data {
+            return Err(command.error(
+                ErrorKind::MissingRequiredArgument,
+                "no input: give page images or --list FILE, pipe in an image or a list of image paths \
+                 (`focr < page.png`), or name a subcommand",
+            ));
+        }
+        run.images.push(PathBuf::from("-"));
+    }
+    Ok((cli, action))
 }
 
 /// The first recognition argument given at the top level, as the command
@@ -171,7 +206,8 @@ pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
         return None;
     };
     let word = image.to_str()?;
-    if run.list.is_some() || word.contains(['/', '\\']) || image.extension().is_some() || image.exists() {
+    if run.list.is_some() || word == "-" || word.contains(['/', '\\']) || image.extension().is_some() || image.exists()
+    {
         return None;
     }
     let cli = Cli::command();
@@ -390,12 +426,14 @@ pub(crate) struct PackArgs {
 #[derive(Args)]
 #[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
 pub(crate) struct RunArgs {
-    /// Page images, in order [required unless --list].
-    #[arg(required_unless_present = "list")]
+    /// Page images, in order. `-` reads stdin: one PNG or JPEG image (then
+    /// the only input), or a list of image paths as --list reads. With
+    /// neither images nor --list, a piped or redirected stdin is read as
+    /// `-` (`focr < page.png`, `ls *.png | focr`).
     pub(crate) images: Vec<PathBuf>,
-    /// Also read input paths from FILE, after the positional images: one
-    /// per line; blank lines and lines starting with `#` are skipped;
-    /// relative paths resolve against the current directory.
+    /// Also read input paths from FILE (`-`: stdin), after the positional
+    /// images: one per line; blank lines and lines starting with `#` are
+    /// skipped; relative paths resolve against the current directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) list: Option<PathBuf>,
     /// Output token cap [default: 8192, lowered with a warning when the

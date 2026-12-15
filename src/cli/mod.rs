@@ -1,9 +1,9 @@
 //! The `focr` command line: its arguments (`args.rs`) and runner flags
 //! (`runner_args.rs`), the commands that load a model (`product.rs`), page
-//! recognition (`run.rs`), where it writes each page (`sink.rs`) and its
-//! deferred escalation (`escalate.rs`), and the research commands under
-//! `focr eval` (`eval/`). The `focr` and `falcon-ocr` executables are each
-//! one call to [`main`].
+//! recognition (`run.rs`), its inputs (`input.rs`), where it writes each
+//! page (`sink.rs`) and its deferred escalation (`escalate.rs`), and the
+//! research commands under `focr eval` (`eval/`). The `focr` and
+//! `falcon-ocr` executables are each one call to [`main`].
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -18,6 +18,7 @@ mod args;
 mod args_tests;
 mod escalate;
 mod eval;
+mod input;
 mod product;
 mod run;
 mod runner_args;
