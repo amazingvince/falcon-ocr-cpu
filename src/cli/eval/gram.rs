@@ -18,13 +18,13 @@ pub(crate) struct CaptureGramArgs {
     #[arg(required = true)]
     images: Vec<PathBuf>,
     /// Maximum generated output tokens per calibration page.
-    #[arg(long, default_value_t = 512)]
+    #[arg(long, value_name = "N", default_value_t = 512)]
     max_new_tokens: usize,
     /// Maximum longer-side pixel bound.
-    #[arg(long, default_value_t = 1536)]
+    #[arg(long, value_name = "PX", default_value_t = 1536)]
     max_dimension: u32,
     /// Directory for `<tensor>.gram.npy`; must not already exist.
-    #[arg(long)]
+    #[arg(long, value_name = "DIR")]
     output: PathBuf,
 }
 

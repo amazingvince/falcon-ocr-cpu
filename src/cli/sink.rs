@@ -13,10 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::{
-    args::{Format, RunArgs},
-    ui,
-};
+use super::{args::Format, run_args::RunArgs, ui};
 use crate::{
     FinishReason, GenerationOptions, OcrResult,
     book::{append, record_line},

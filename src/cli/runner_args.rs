@@ -10,28 +10,31 @@ use crate::{
 
 /// Runner flags of every command. Every flag is optional: an unset flag keeps
 /// the base configuration's value ([`RunnerConfig::default`] for
-/// recognition, [`RunnerConfig::reference`] for traces and `eval`).
+/// recognition, [`RunnerConfig::reference`] for traces and `eval`). Help
+/// heading: Performance, except `--stop-repetition` under Recognition, as it
+/// changes the output; none shows under `-h`.
 #[derive(Args, Clone, Debug, Default)]
+#[command(next_help_heading = "Performance")]
 pub(crate) struct RunnerArgs {
     /// Prefill and pool threads [default: all logical CPUs; 16 under `eval`].
-    #[arg(long, global = true)]
+    #[arg(long, value_name = "N", global = true, hide_short_help = true)]
     pub(crate) threads: Option<usize>,
     /// Kernels: `auto` takes the fastest this CPU runs (AVX-512F / AVX2 decode,
     /// AVX-512 prefill tiles, BF16 prefill attention and VNNI INT16 projections
     /// where present, NEON on aarch64). `avx2` selects 8-lane FP32 attention and
     /// AVX2 panels. `scalar` is for debugging [default: auto].
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) backend: Option<Backend>,
     /// Requests decoded jointly: `1..=12`, or `auto` to size concurrency from
     /// this host's CPU cores, available RAM, and model footprint [default: 1;
     /// `auto` under `run --adaptive`].
-    #[arg(long, global = true)]
+    #[arg(long, value_name = "N|auto", global = true, hide_short_help = true)]
     pub(crate) batch_size: Option<BatchSize>,
     /// FP32 greedy head [default: screened for recognition, full for traces
     /// and `eval`]: `screened` selects the same tokens as `full`
     /// through an exact INT8 screen (53 MB extra); traces always record full
     /// logits.
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) head: Option<HeadMode>,
     /// Stop a page once it repeats a cycle of at most 128 tokens for at
     /// least max(256, 4 * cycle) tokens, or a cycle of at most 128 tokens (a
@@ -40,7 +43,17 @@ pub(crate) struct RunnerArgs {
     /// (finish_reason "repetition"); output up to that step is unchanged
     /// [default: on for recognition, off for traces and `eval`].
     /// `--stop-repetition=false` lets loops run to --max-new-tokens.
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set, global = true)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+        global = true,
+        help_heading = "Recognition",
+        hide_short_help = true
+    )]
     pub(crate) stop_repetition: Option<bool>,
     /// Decode threads: a number, `pool` (as many as --threads) or `auto`
     /// [default: auto for recognition, pool for traces and `eval`]. Decode is
@@ -50,28 +63,38 @@ pub(crate) struct RunnerArgs {
     /// never depend on it). Prefill uses every thread in --threads, except
     /// that `run --pipeline` prefills the next page on a second pool
     /// (--prefill-threads, by default the threads the team leaves).
-    #[arg(long, global = true)]
+    #[arg(long, value_name = "N|pool|auto", global = true, hide_short_help = true)]
     pub(crate) decode_threads: Option<DecodeThreads>,
     /// Speculative decoding: verify up to N tokens drafted from earlier output
     /// in one step (0 = off, at most 7) [default: 4 for recognition, off for
     /// traces and `eval`]. Every verified token is the model's own greedy
     /// choice, so outputs are unchanged. Drafting switches itself off while
     /// drafts are rejected too often to pay (normal text) and on for
-    /// repetitive output (tables, loops). Single pages with a split KV cache.
-    #[arg(long, global = true)]
+    /// repetitive output (tables, loops). Pages decoded together share the
+    /// 12 rows of each step between their tokens and drafts.
+    #[arg(long, value_name = "N", global = true, hide_short_help = true)]
     pub(crate) speculate: Option<usize>,
     /// Minimum n-gram match in the earlier output for a draft [default: 2].
-    #[arg(long, global = true)]
+    #[arg(long, value_name = "N", global = true, hide_short_help = true)]
     pub(crate) speculate_min_match: Option<usize>,
     /// Treat the images of one run as pages of one document: drafts may also
     /// continue full 4-token matches from earlier pages (running headers,
     /// names, repeated table headers). Outputs are unchanged [default: on for
     /// recognition, off for traces and `eval`].
-    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set, global = true)]
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+        global = true,
+        hide_short_help = true
+    )]
     pub(crate) document_drafts: Option<bool>,
     /// A trained draft head file for speculative decoding
     /// (`research/draft-head`); selects `--drafter head` unless set.
-    #[arg(long, global = true)]
+    #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
     pub(crate) draft_head: Option<std::path::PathBuf>,
     /// Draft source: `ngram` (matches in earlier output), `head` (the
     /// --draft-head model) or `both` (n-gram matches first) [default: head
@@ -79,11 +102,12 @@ pub(crate) struct RunnerArgs {
     /// head found beside the weights when neither --drafter nor --draft-head
     /// is set. Explicit `head` or `both` requires --draft-head. Outputs are
     /// unchanged.
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) drafter: Option<Drafter>,
     /// The draft head drafts while its top token's probability is at least
-    /// this [default: 0.35, the best of 0.25-0.6 on calibration pages].
-    #[arg(long, global = true)]
+    /// this [default: 0.35, the best of 0.25-0.6 on calibration pages; 0.45
+    /// in w4 mode].
+    #[arg(long, value_name = "P", global = true, hide_short_help = true)]
     pub(crate) draft_confidence: Option<f32>,
     /// Online prefill exp on x86: `fast` (polynomial, the recognition
     /// default) or `exact` (platform expf, which traces use). Static softmax

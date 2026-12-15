@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-use super::args::RunArgs;
+use super::run_args::RunArgs;
 use crate::{
     book,
     preprocess::{SourceImage, decode_bytes},

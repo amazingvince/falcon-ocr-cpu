@@ -36,32 +36,34 @@ mod stream;
 pub(crate) use status::{Status, Streamed};
 pub(crate) use stream::{Stream, Tokens};
 
-/// The display flags, global to every command.
+/// The display flags, global to every command. Help heading: Display.
 #[derive(Args)]
+#[command(next_help_heading = "Display")]
 pub(crate) struct DisplayArgs {
-    /// Colour the error, warning, note and tip prefixes on stderr: `auto`
-    /// when stderr is a terminal and NO_COLOR is unset, `always` or `never`
-    /// [default: auto]. The text on stdout is never coloured.
-    #[arg(long, value_enum, value_name = "WHEN", global = true, help_heading = "Display")]
+    /// Colour the messages on stderr [default: auto].
+    ///
+    /// Colour styles the error, warning, note and tip prefixes, the
+    /// banner's program name and how each page ended (done, stopped or
+    /// failed), and dims a page's lines around its text on the terminal.
+    /// `auto` colours when stderr is a terminal and NO_COLOR is unset. The
+    /// text on stdout is never coloured.
+    #[arg(long, value_enum, value_name = "WHEN", global = true)]
     pub(crate) color: Option<ColorChoice>,
-    /// Print only warnings and errors on stderr: no banner, progress or
-    /// summary.
-    #[arg(
-        short,
-        long,
-        global = true,
-        overrides_with_all = ["verbose", "no_quiet"],
-        help_heading = "Display"
-    )]
+    /// Print only warnings and errors on stderr.
+    ///
+    /// No banner, status line, page lines or summary.
+    #[arg(short, long, global = true, overrides_with_all = ["verbose", "no_quiet"])]
     pub(crate) quiet: bool,
     /// Print the notes too, overriding `quiet = true` in the config file
     /// (as -v does).
-    #[arg(long, global = true, overrides_with = "quiet", help_heading = "Display")]
+    #[arg(long, global = true, overrides_with = "quiet", hide_short_help = true)]
     pub(crate) no_quiet: bool,
-    /// Also print the resolved plan, one fact per row, and what the
-    /// automatic configuration chose (decode threads, batch size, pipeline
-    /// split). `focr eval` always prints them.
-    #[arg(short, long, global = true, overrides_with = "quiet", help_heading = "Display")]
+    /// Also print the plan and the automatic choices.
+    ///
+    /// The resolved plan one fact per row, and the decode threads, batch
+    /// size and pipeline split the automatic configuration chose. `focr
+    /// eval` always prints them.
+    #[arg(short, long, global = true, overrides_with = "quiet")]
     pub(crate) verbose: bool,
 }
 

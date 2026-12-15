@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use super::{
-    args::{self, Action, Cli, Format, ProductCommand, RunArgs},
+    args::{self, Action, Cli, Format, ProductCommand},
     escalate::deferred_escalation,
     product,
     run::{
@@ -13,6 +13,7 @@ use super::{
             take_over_held,
         },
     },
+    run_args::RunArgs,
     sink::{Out, Sink},
 };
 use crate::{

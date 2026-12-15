@@ -1,8 +1,9 @@
 //! The arguments of the command line: the model files every command reads
 //! (`ModelArgs`), the weight and cache choices of the product commands
-//! (`ProductArgs`), the runner flags, recognition without a subcommand, and
-//! the subcommands with their own flags. [`parse`] turns them into an
-//! [`Action`] and makes the checks the parser cannot.
+//! (`ProductArgs`), the runner flags, recognition without a subcommand
+//! (`RunArgs`, in `run_args.rs`), and the subcommands with their own flags.
+//! [`parse`] turns them into an [`Action`] and makes the checks the parser
+//! cannot.
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -20,47 +21,84 @@ use super::{
     config::ConfigArgs,
     eval::EvalArgs,
     input::{self, StdinKind},
+    run_args::RunArgs,
     ui::DisplayArgs,
 };
-use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
+use crate::{CacheLayout, Mode, WeightLayout, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
 /// either executable name. Page images without a subcommand run `run`.
+///
+/// `-h` shows the everyday options under the headings Input, Output, Model,
+/// Mode and Display, and the examples; `--help` adds Recognition, Long runs
+/// and Performance. A struct's heading comes from its fields, and the
+/// headings appear in the order of their first argument here, which is why
+/// recognition's arguments come first.
 #[derive(Parser)]
 #[command(
     name = "focr",
     bin_name = "focr",
     version,
-    about = "Falcon-OCR v1.5 CPU runner",
+    about = "Read the text of PNG and JPEG pages with Falcon-OCR v1.5, on the CPU",
+    long_about = None,
     subcommand_negates_reqs = true,
-    override_usage = "focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>"
+    override_usage = "focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>",
+    after_help = examples_help(),
+    max_term_width = 100
 )]
 pub(crate) struct Cli {
+    /// Recognition without the `run` subcommand: `Some` when one of its
+    /// arguments was given.
+    #[command(flatten)]
+    pub(crate) run: Option<RunArgs>,
+    /// What every command prints on stdout.
+    #[command(flatten)]
+    pub(crate) ui: UiArgs,
     /// The model files, for every command.
     #[command(flatten)]
     pub(crate) model: ModelArgs,
     /// The weights and cache of the product commands.
     #[command(flatten)]
     pub(crate) product: ProductArgs,
-    /// Shared runner thread, backend, speculation, and tuning flags.
-    #[command(flatten)]
-    pub(crate) runner: RunnerArgs,
-    /// What every command prints on stdout.
-    #[command(flatten)]
-    pub(crate) ui: UiArgs,
     /// How the lines on stderr show: --color, -q and -v.
     #[command(flatten)]
     pub(crate) display: DisplayArgs,
+    /// Shared runner thread, backend, speculation, and tuning flags.
+    #[command(flatten)]
+    pub(crate) runner: RunnerArgs,
     /// The config file: --config and --no-config.
     #[command(flatten)]
     pub(crate) config: ConfigArgs,
-    /// Recognition without the `run` subcommand: `Some` when one of its
-    /// arguments was given.
-    #[command(flatten)]
-    pub(crate) run: Option<RunArgs>,
     /// Subcommand to execute.
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
+}
+
+/// The examples at the end of `focr -h` and `focr --help`, as `(command,
+/// what it does)`: commands that work as written (the unit tests parse
+/// each one).
+pub(crate) const EXAMPLES: [(&str, &str); 7] = [
+    ("focr page.png", "Print the text of a page"),
+    ("focr < page.png", "Read the page from stdin"),
+    ("focr -c", "Read the image or files on the clipboard"),
+    ("focr page.png -o page.txt", "Write the text to page.txt"),
+    (
+        "focr scans/*.png --output-dir text",
+        "Write one text file per page, in text/",
+    ),
+    ("focr page.png --json", "Print the page's JSON record instead"),
+    ("focr doctor", "Check the host, model files and plan"),
+];
+
+/// [`EXAMPLES`] under a heading styled as clap styles its own.
+fn examples_help() -> String {
+    let header = clap::builder::Styles::default().get_header().to_owned();
+    let width = EXAMPLES.iter().map(|(command, _)| command.len()).max().unwrap_or(0);
+    let mut text = format!("{header}Examples:{header:#}");
+    for (command, what) in EXAMPLES {
+        text.push_str(&format!("\n  {command:width$}  {what}"));
+    }
+    text
 }
 
 /// What the command line asks for, once its two forms of recognition are
@@ -387,46 +425,57 @@ pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
 }
 
 /// The model files: where every command, `eval` included, reads the
-/// weights and the tokenizer.
+/// weights and the tokenizer. Help heading: Model.
 #[derive(Args)]
+#[command(next_help_heading = "Model")]
 pub(crate) struct ModelArgs {
-    /// Model directory: the FP32 checkpoint and/or the published kernel-ready
-    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32),
-    /// with the tokenizer and the GPTQ overlay; used as it is. `auto` uses
-    /// ./artifacts/model when the mode's model is there, else the per-user
+    /// The model folder, or `auto` [default: auto].
+    ///
+    /// A folder is used as it is: it holds the published kernel-ready files (fp32, int16-g64,
+    /// int8-gptq-g64 or experimental int4-qat-g32) and/or the FP32
+    /// checkpoint, with the tokenizer and the GPTQ overlay. `auto` uses
+    /// ./artifacts/model when it holds the mode's model, else the per-user
     /// cache folder (`doctor` names it), where recognition downloads the
-    /// mode's published files on first use (a folder named auto: ./auto)
-    /// [default: auto, or for recognition and doctor the config file's
-    /// `model`]. `eval` reads ./artifacts/model unless given a directory.
+    /// mode's published files on first use; a folder named auto is ./auto.
+    /// For recognition and doctor, the config file's `model` replaces the
+    /// default. `eval` reads ./artifacts/model unless given a folder.
     #[arg(id = "model", long = "model", value_name = "DIR|auto", global = true)]
     pub(crate) dir: Option<ModelDir>,
-    /// Never download: when recognition needs the published model files and
-    /// neither ./artifacts/model nor the cache folder holds them, fail and
-    /// print the command that fetches them.
+    /// Never download the model.
+    ///
+    /// When recognition needs the published model files and neither
+    /// ./artifacts/model nor the cache folder holds them, it fails and
+    /// prints the command that fetches them.
     #[arg(long, global = true, overrides_with = "no_offline")]
     pub(crate) offline: bool,
     /// Let recognition download the model it needs, overriding `offline =
     /// true` in the config file.
-    #[arg(long, global = true, overrides_with = "offline")]
+    #[arg(long, global = true, overrides_with = "offline", hide_short_help = true)]
     pub(crate) no_offline: bool,
-    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
-    /// experimental w4; the file decides the mode). Mapped and used in place:
-    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
-    /// file's folder when it holds tokenizer.json, otherwise from --model.
-    /// Under `eval`, the file's weights run with the KV cache of --profile
-    /// when one is given (it must name the file's weights).
-    #[arg(long, global = true)]
+    /// A kernel-ready model file written by `pack`, which decides the mode.
+    ///
+    /// The file (exact, near-exact, fast or experimental w4) is mapped and
+    /// used in place: fast startup, no FP32 checkpoint needed. The tokenizer
+    /// is read from the file's folder when it holds tokenizer.json, otherwise
+    /// from the model folder. Under `eval`, the file's weights run with the
+    /// KV cache of --profile when one is given (it must name the file's
+    /// weights).
+    #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
     pub(crate) model_file: Option<PathBuf>,
-    /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
-    /// built by tools/make_gptq_overlay.sh]. Applied to the FP32 checkpoint;
-    /// given explicitly, it is used even when --model holds a packed fast file.
-    /// Under `eval`, the overlay of an 8-bit --profile, which otherwise
-    /// quantizes round-to-nearest (custom overlays: tools/convert_w8.py).
-    #[arg(long, global = true)]
+    /// The W8 overlay for `--mode fast` [default:
+    /// `<model folder>/w8-gptq.safetensors`].
+    ///
+    /// Built by tools/make_gptq_overlay.sh and applied to the FP32
+    /// checkpoint; given explicitly, it is used even when the model folder
+    /// holds a packed fast file. Under `eval`, the overlay of an 8-bit
+    /// --profile, which otherwise quantizes round-to-nearest (custom
+    /// overlays: tools/convert_w8.py).
+    #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
     pub(crate) w8_artifact: Option<PathBuf>,
     /// Check every tensor of the kernel-ready file that loads (--model-file,
-    /// or the mode's file in --model) against its recorded digest first.
-    #[arg(long, global = true)]
+    /// or the mode's file in the model folder) against its recorded digest
+    /// first.
+    #[arg(long, global = true, hide_short_help = true)]
     pub(crate) verify_model_file: bool,
 }
 
@@ -482,19 +531,24 @@ impl ModelArgs {
 }
 
 /// The weight and cache choices of the product commands; `eval` refuses
-/// them ([`parse`]) and takes `--profile` instead.
+/// them ([`parse`]) and takes `--profile` instead. Help heading: Mode (not
+/// for eval), which says so under `focr eval --help` too, where clap lists
+/// every global flag.
 #[derive(Args)]
+#[command(next_help_heading = "Mode (not for eval)")]
 pub(crate) struct ProductArgs {
-    /// What to optimize for [default: near-exact]. Loads the kernel-ready
-    /// file for the mode from --model when present, otherwise the FP32
-    /// checkpoint. Near-exact and fast quantize at load (fast needs the
-    /// GPTQ overlay); experimental `w4` requires the packed QAT file
-    /// (`falcon-ocr-v1.5-int4-qat-g32.safetensors`).
+    /// Fidelity against speed [default: near-exact].
+    ///
+    /// Loads the mode's kernel-ready file from the model folder when it is
+    /// there, otherwise the FP32 checkpoint: near-exact and fast quantize it
+    /// at load (fast needs the GPTQ overlay). Experimental `w4` requires the
+    /// packed QAT file (`falcon-ocr-v1.5-int4-qat-g32.safetensors`). `pack`
+    /// writes near-exact by default, and `trace` runs in exact mode.
     #[arg(long, value_enum, global = true)]
     pub(crate) mode: Option<Mode>,
     /// Let `--mode fast` quantize round-to-nearest at load when no GPTQ
     /// overlay exists (about three times the changed tokens of GPTQ).
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     pub(crate) allow_rtn: bool,
     /// KV cache layout [default: compact].
     #[arg(long, value_enum, global = true, hide = true)]
@@ -544,13 +598,20 @@ impl ProductArgs {
 /// ([`Settings::format`](super::config::Settings::format)); of the two
 /// flags the later one wins.
 #[derive(Args)]
+#[command(next_help_heading = "Output")]
 pub(crate) struct UiArgs {
-    /// Print text: each page's recognized text (the default) and the
-    /// doctor's report (the default of `doctor`, not of `eval doctor`).
+    /// Print pages and doctor reports as text.
+    ///
+    /// Each page's text, and the doctor's report as rows. Recognition and
+    /// `doctor` print text unless the config file's `output` says
+    /// otherwise; `eval doctor` prints JSON unless given --text. The other
+    /// commands print the same whatever --text and --json say.
     #[arg(long, global = true, overrides_with_all = ["text", "json"])]
     pub(crate) text: bool,
-    /// Print JSON: one record per page (its text, token ids, stop reason,
-    /// timings and plan) and the doctor's report.
+    /// Print pages and doctor reports as JSON.
+    ///
+    /// Each page's record is one line holding its text, token ids, stop
+    /// reason, timings and plan; the doctor's report is one JSON object.
     #[arg(long, global = true, overrides_with_all = ["text", "json"])]
     pub(crate) json: bool,
 }
@@ -604,23 +665,32 @@ pub(crate) enum Command {
     /// A product command.
     #[command(flatten)]
     Product(ProductCommand),
-    /// Research commands (UNQUALIFIED): any weights x KV profile, timed
-    /// benchmarks, teacher-forced agreement, traces and GPTQ calibration.
+    /// Research commands, not qualified for OCR quality.
     ///
-    /// The runner flags start from the reference configuration (16 threads,
-    /// full head, exact exp, a pool-sized decode team, no speculation and no
-    /// repetition stop), and --model-file keeps the file's weights with the
-    /// KV cache of --profile.
+    /// Any weights x KV profile, timed benchmarks, teacher-forced agreement,
+    /// traces and GPTQ calibration. The runner flags start from the
+    /// reference configuration (16 threads, full head, exact exp, a
+    /// pool-sized decode team, no speculation and no repetition stop), and
+    /// --model-file keeps the file's weights with the KV cache of --profile.
+    /// The flags under "Mode (not for eval)" are refused here.
     Eval(EvalArgs),
 }
 
 /// The product commands: the ones that recognize pages, report the plan
-/// and handle the model files.
+/// and handle the model files. `run` comes first in the list of commands.
 #[derive(Subcommand)]
 pub(crate) enum ProductCommand {
-    /// What `auto` does here: the host, the model files found and the plan
-    /// the other flags produce, as a report (--json: as JSON). Reads no
-    /// tensors unless --load.
+    /// Recognize page images (`focr page.png` runs it too).
+    ///
+    /// Prints each page's text (--json: its JSON record), in input order,
+    /// each as soon as its page and every earlier one are done.
+    Run(RunArgs),
+    /// Show the host, the model files, the plan and the config file.
+    ///
+    /// Reports what `auto` does here: the host, where the model was looked
+    /// for and the files found, the plan the other flags produce, and the
+    /// config file with each setting's source. Prints rows, or JSON with
+    /// --json. Reads no tensors unless --load, and never downloads.
     Doctor(DoctorArgs),
     /// Load and verify the model the flags select, then print what it is.
     ///
@@ -628,23 +698,21 @@ pub(crate) enum ProductCommand {
     /// kernel-ready file, and prints the model config, weights digest, source,
     /// profile and mode as JSON.
     Inspect,
-    /// Write a kernel-ready model file for --mode exact, near-exact (default),
-    /// fast or w4.
+    /// Write a kernel-ready model file for a mode (near-exact by default).
     Pack(PackArgs),
-    /// Recognize full-page PNG/JPEG images: each page's text (--json: its
-    /// JSON record), in input order, each printed as soon as its page and
-    /// every earlier one are done.
+    /// Capture tensors from a GPU-exported fixture, in exact mode.
     ///
-    /// Page images without the subcommand (`focr page.png`) run it too.
-    Run(RunArgs),
-    /// Capture tensors using canonical GPU-exported input patches.
+    /// Runs the fixture's canonical input patches with the reference
+    /// configuration (on every logical CPU unless --threads), and writes
+    /// the tensors and a JSON sidecar of the result.
     Trace(TraceArgs),
 }
 
 /// The flags of `doctor` and `eval doctor`.
 #[derive(Args)]
 pub(crate) struct DoctorArgs {
-    /// Load the model (timed) and build the screened head.
+    /// Load the model (timed), and build the screened head when the plan
+    /// uses it.
     #[arg(long)]
     pub(crate) load: bool,
     /// Measure memory read bandwidth (up to 512 MB, five passes) and the
@@ -656,128 +724,22 @@ pub(crate) struct DoctorArgs {
 /// The flags of `pack`.
 #[derive(Args)]
 pub(crate) struct PackArgs {
-    /// Output path for the kernel-ready `.safetensors` file.
-    #[arg(long)]
+    /// Where to write the kernel-ready `.safetensors` file.
+    #[arg(long, value_name = "FILE")]
     pub(crate) output: PathBuf,
-}
-
-/// The inputs and flags of `run`, and of recognition without the
-/// subcommand.
-#[derive(Args)]
-#[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
-pub(crate) struct RunArgs {
-    /// Page images, in order. `-` reads stdin: one PNG or JPEG image (then
-    /// the only input), or a list of image paths as --list reads. With
-    /// neither images nor --list, a piped or redirected stdin is read as
-    /// `-` (`focr < page.png`, `ls *.png | focr`).
-    pub(crate) images: Vec<PathBuf>,
-    /// Also read input paths from FILE (`-`: stdin), after the positional
-    /// images: one per line; blank lines and lines starting with `#` are
-    /// skipped; relative paths resolve against the current directory.
-    #[arg(long, value_name = "FILE")]
-    pub(crate) list: Option<PathBuf>,
-    /// Read the input from the clipboard instead: the files copied there
-    /// (their paths are the inputs), else the image copied there. It is the
-    /// only input, and stdin is not read. Needs a graphical session; on
-    /// Linux the clipboard is reached through X11 (XWayland on Wayland).
-    #[arg(short = 'c', long, conflicts_with_all = ["images", "list"])]
-    pub(crate) clipboard: bool,
-    /// Output token cap [default: 8192, lowered with a warning when the
-    /// page's input tokens leave less room in the 16384-token context; an
-    /// explicit value that does not fit is an error].
-    #[arg(long)]
-    pub(crate) max_new_tokens: Option<usize>,
-    /// Smallest side in pixels: the first resize scales a page with a
-    /// side below it so that its shorter side is this, then caps its
-    /// longer side at --max-dimension.
-    #[arg(long, default_value_t = 64)]
-    pub(crate) min_dimension: u32,
-    /// Resolution cap in pixels, `auto` (standard 3-tier `{768, 1024, 1536}`
-    /// router), or `adaptive` (4-tier `{768, 1024, 1280, 1536}` resolution +
-    /// per-page blank-patch pruning router with crop-first scale awareness)
-    /// [default: 1536, or `adaptive` under `--adaptive`].
-    /// Routed pages rerun at dense 1536 on repetition or length stops.
-    #[arg(long)]
-    pub(crate) max_dimension: Option<MaxDimension>,
-    /// Adaptive throughput pipeline: enables `--max-dimension adaptive`,
-    /// `--crop-margins=24` (unless `--crop-margins` or `--no-crop-margins`
-    /// was given), and `--pipeline` overlapped prefill/decode in one flag.
-    #[arg(long)]
-    pub(crate) adaptive: bool,
-    /// Cut blank page margins after the first resize, keeping PAD pixels
-    /// around the content: `--crop-margins` keeps 24, `--crop-margins=PAD`
-    /// (with `=`) sets PAD. Fewer image tokens, text at the same size.
-    /// Changes the model input, so off by default; each result reports
-    /// its crop (docs/MODES.md).
-    #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
-    pub(crate) crop_margins: Option<u32>,
-    /// Disable margin cropping even when `--adaptive` is active.
-    #[arg(long, conflicts_with = "crop_margins")]
-    pub(crate) no_crop_margins: bool,
-    /// Prune blank-background 16x16 patches while keeping exact 2D spatial
-    /// RoPE positions: `safe`, `aggressive` or `scan-safe` (for tinted,
-    /// colored or vignetted scans). Changes the model input and output,
-    /// so off by default; each result reports `pruned_patches`.
-    #[arg(long, value_enum)]
-    pub(crate) prune_patches: Option<BlankPatchPrune>,
-    /// Write what stdout would get to FILE instead, replacing FILE once the
-    /// model has loaded. Text pages are separated by a form-feed line, as
-    /// on a pipe.
-    #[arg(short = 'o', long, value_name = "FILE", conflicts_with = "output_dir")]
-    pub(crate) output: Option<PathBuf>,
-    /// Write each page to its own file in DIR (created if missing), named
-    /// after its input: `<name>.txt` holds its text, or `<name>.json` its
-    /// record with --json. Inputs must have distinct names.
-    #[arg(long, value_name = "DIR")]
-    pub(crate) output_dir: Option<PathBuf>,
-    /// Also append each page's JSON record to FILE, flushed after every
-    /// page, whatever stdout shows. An existing FILE must hold only
-    /// records; a last record cut short by a crash is removed first.
-    #[arg(long, value_name = "FILE")]
-    pub(crate) records: Option<PathBuf>,
-    /// Skip inputs that already have a successful record in the --records
-    /// file (a page whose record was cut short by a crash runs again),
-    /// and take over the finished pages that an interrupted --escalate
-    /// run saved in FILE.held instead of reading them again.
-    #[arg(long, requires = "records")]
-    pub(crate) resume: bool,
-    /// Go on past a page that fails: its error goes to stderr, and its
-    /// {"path", "page", "error"} record to the --records file and, with
-    /// --json, to stdout (a text page on a pipe or file stays as an empty
-    /// page). The exit code is non-zero at the end if any page failed.
-    /// Without it the run stops at the first failing page. Either way an
-    /// input the run reads (any but those --resume skips) that is missing
-    /// or not a PNG or JPEG stops the run before the model loads.
-    #[arg(long)]
-    pub(crate) keep_going: bool,
-    /// Read, prepare and prefill the next page while the current pages
-    /// decode (tokens unchanged).
-    #[arg(long)]
-    pub(crate) pipeline: bool,
-    /// Threads that prefill the next page with --pipeline or --adaptive, at most
-    /// --threads [default: --threads minus the decode team, an automatic
-    /// team then taking at most half of 3 or more --threads; when that
-    /// leaves fewer than 2, pages prefill between decodes instead]. Given
-    /// explicitly, it leaves an automatic team unlimited.
-    #[arg(long, requires = "pipelined")]
-    pub(crate) prefill_threads: Option<usize>,
-    /// Reread fast-mode or w4-mode pages that the repetition stop ended
-    /// with the near-exact model (loaded when first needed; the packed
-    /// near-exact file, else the checkpoint).
-    #[arg(long)]
-    pub(crate) escalate: bool,
 }
 
 /// The flags of `trace`.
 #[derive(Args)]
 pub(crate) struct TraceArgs {
-    /// Canonical `.safetensors` patch/token fixture path.
-    #[arg(long)]
+    /// The canonical `.safetensors` fixture of input patches and tokens.
+    #[arg(long, value_name = "FILE")]
     pub(crate) fixture: PathBuf,
-    /// Output `.safetensors` tensor-trace path.
-    #[arg(long)]
+    /// Where to write the `.safetensors` tensor trace; the result goes
+    /// beside it, with the extension `.json`.
+    #[arg(long, value_name = "FILE")]
     pub(crate) output: PathBuf,
     /// Number of output decode steps to trace.
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = 4)]
     pub(crate) max_new_tokens: usize,
 }

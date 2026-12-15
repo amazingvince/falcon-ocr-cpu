@@ -1,12 +1,12 @@
-//! The `focr` command line: its arguments (`args.rs`) and runner flags
-//! (`runner_args.rs`), the config file that sets defaults for five of them
-//! (`config.rs`), the commands that load a model (`product.rs`) from
-//! the folder the lookup finds (`lookup.rs`, which downloads the published
-//! files through `fetch.rs`), page recognition (`run.rs`), its inputs
-//! (`input.rs`), where it writes each page (`sink.rs`) and its deferred
-//! escalation (`escalate.rs`), and the research commands under `focr eval`
-//! (`eval/`). The `focr` and `falcon-ocr` executables are each one call to
-//! [`main`].
+//! The `focr` command line: its arguments (`args.rs`), recognition's flags
+//! (`run_args.rs`) and the runner flags (`runner_args.rs`), the config file
+//! that sets defaults for five of them (`config.rs`), the commands that
+//! load a model (`product.rs`) from the folder the lookup finds
+//! (`lookup.rs`, which downloads the published files through `fetch.rs`),
+//! page recognition (`run.rs`), its inputs (`input.rs`), where it writes
+//! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), and
+//! the research commands under `focr eval` (`eval/`). The `focr` and
+//! `falcon-ocr` executables are each one call to [`main`].
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -28,6 +28,7 @@ mod input;
 mod lookup;
 mod product;
 mod run;
+mod run_args;
 mod runner_args;
 mod sink;
 #[cfg(test)]

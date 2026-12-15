@@ -11,9 +11,10 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Format, RunArgs},
+    args::Format,
     escalate::DeferredEscalation,
     input::{self, Inputs, PipedPage},
+    run_args::RunArgs,
     sink::{self, Out, Sink, StdoutClosed, Target},
     ui::{self, Status, Stream, Tokens},
 };

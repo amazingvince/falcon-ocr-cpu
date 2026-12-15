@@ -3,11 +3,12 @@
 //! errors clap cannot detect by itself.
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, error::ErrorKind};
+use clap::{CommandFactory, Parser, error::ErrorKind};
 
 use super::{
-    args::{Action, Cli, Format, ProductCommand, RunArgs, given_last, parse, parse_with, subcommand_tip},
+    args::{Action, Cli, EXAMPLES, Format, ProductCommand, given_last, parse, parse_with, subcommand_tip},
     input::StdinKind,
+    run_args::RunArgs,
 };
 use crate::Mode;
 
@@ -56,6 +57,150 @@ fn paths(names: &[&str]) -> Vec<PathBuf> {
 #[test]
 fn the_definition_passes_clap_debug_asserts() {
     Cli::command().debug_assert();
+}
+
+/// The help `arguments` print (`-h` or `--help`, after a subcommand or not),
+/// without styles.
+fn help(arguments: &[&str]) -> String {
+    match focr(arguments) {
+        Ok(_) => panic!("{arguments:?} parsed"),
+        Err(error) if error.kind() == ErrorKind::DisplayHelp => error.to_string(),
+        Err(error) => panic!("{arguments:?}: {error}"),
+    }
+}
+
+/// The section headings of `help`, in order: the lines that start a section.
+fn headings(help: &str) -> Vec<&str> {
+    help.lines()
+        .filter(|line| !line.starts_with(' ') && line.ends_with(':'))
+        .collect()
+}
+
+/// The long flags `help` lists as options (not those its sentences name).
+fn listed(help: &str) -> Vec<&str> {
+    help.lines()
+        .map(str::trim_start)
+        .filter(|line| line.starts_with('-'))
+        .filter_map(|line| line.split([' ', ',', '[', '=']).find(|word| word.starts_with("--")))
+        .collect()
+}
+
+#[test]
+fn help_groups_the_options_under_pinned_headings() {
+    let short = [
+        "Commands:",
+        "Arguments:",
+        "Options:",
+        "Input:",
+        "Output:",
+        "Model:",
+        "Mode (not for eval):",
+        "Display:",
+        "Examples:",
+    ];
+    assert_eq!(headings(&help(&["-h"])), short);
+    let long = [
+        "Commands:",
+        "Arguments:",
+        "Options:",
+        "Input:",
+        "Output:",
+        "Recognition:",
+        "Long runs:",
+        "Performance:",
+        "Model:",
+        "Mode (not for eval):",
+        "Display:",
+        "Config file:",
+        "Examples:",
+    ];
+    assert_eq!(headings(&help(&["--help"])), long);
+    // Under `eval`, its own options first; the flags it refuses say so.
+    let eval = [
+        "Commands:",
+        "Options:",
+        "Profile:",
+        "Output:",
+        "Model:",
+        "Mode (not for eval):",
+        "Display:",
+        "Performance:",
+        "Recognition:",
+        "Config file:",
+    ];
+    assert_eq!(headings(&help(&["eval", "--help"])), eval);
+    assert_eq!(
+        headings(&help(&["run", "-h"])),
+        [
+            "Arguments:",
+            "Options:",
+            "Input:",
+            "Output:",
+            "Model:",
+            "Mode (not for eval):",
+            "Display:"
+        ]
+    );
+}
+
+#[test]
+fn short_help_leaves_the_tuning_options_to_long_help() {
+    let (short, long) = (help(&["-h"]), help(&["--help"]));
+    let (short, long) = (listed(&short), listed(&long));
+    for everyday in [
+        "--list",
+        "--clipboard",
+        "--output",
+        "--output-dir",
+        "--json",
+        "--model",
+        "--mode",
+        "--quiet",
+    ] {
+        assert!(short.contains(&everyday), "{everyday} not in -h: {short:?}");
+    }
+    for tuning in [
+        "--threads",
+        "--speculate",
+        "--max-dimension",
+        "--records",
+        "--keep-going",
+        "--escalate",
+        "--model-file",
+        "--no-quiet",
+        "--config",
+    ] {
+        assert!(!short.contains(&tuning), "{tuning} in -h");
+        assert!(long.contains(&tuning), "{tuning} not in --help: {long:?}");
+    }
+    for hidden in ["--exp", "--tune", "--cache-layout", "--kv-cache"] {
+        assert!(!long.contains(&hidden), "{hidden} in --help");
+    }
+}
+
+#[test]
+fn every_example_in_the_help_parses_and_is_shown() {
+    for (example, _) in EXAMPLES {
+        // `< FILE` is the shell's: stdin then holds data.
+        let mut words: Vec<&str> = example.split_whitespace().collect();
+        let stdin = match words.iter().position(|word| *word == "<") {
+            Some(at) => {
+                words.drain(at..at + 2);
+                StdinKind::Data
+            }
+            None => StdinKind::Terminal,
+        };
+        assert!(Cli::try_parse_from(words.iter().copied()).is_ok(), "{example}");
+        assert!(focr_with(&words[1..], stdin).is_ok(), "{example}");
+    }
+    for help in [help(&["-h"]), help(&["--help"])] {
+        let examples = help.split_once("\nExamples:\n").map(|(_, examples)| examples);
+        let examples = examples.expect("an Examples section");
+        assert_eq!(examples.lines().count(), EXAMPLES.len());
+        for ((example, what), line) in EXAMPLES.iter().zip(examples.lines()) {
+            assert!(line.trim_start().starts_with(example) && line.ends_with(what), "{line}");
+        }
+    }
 }
 
 #[test]
@@ -544,7 +689,7 @@ fn a_missing_bare_word_gets_a_subcommand_tip() {
     );
     let other = tip(&["frobnicate"]).unwrap();
     assert!(
-        other.contains("subcommands are doctor, inspect, pack, run, trace, eval"),
+        other.contains("subcommands are run, doctor, inspect, pack, trace, eval"),
         "{other}"
     );
     // A path, a file name with an extension, a second input or --list: none.

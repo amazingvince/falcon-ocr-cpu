@@ -44,7 +44,9 @@ pub(crate) struct EvalArgs {
 }
 
 /// The options only `eval` takes; each of its subcommands accepts them.
+/// Help heading: Profile.
 #[derive(Args)]
+#[command(next_help_heading = "Profile")]
 pub(crate) struct EvalOptions {
     /// Weights x KV profile [default: reference, or the --model-file's own].
     #[arg(long, value_enum, global = true)]
@@ -52,7 +54,7 @@ pub(crate) struct EvalOptions {
     /// Body matrices kept in FP32 whatever the W8 overlay holds, by name
     /// (comma-separated; `*` matches any characters), e.g.
     /// `layers.3.feed_forward.w2.weight` or `layers.3.*`.
-    #[arg(long, value_delimiter = ',', global = true)]
+    #[arg(long, value_name = "NAMES", value_delimiter = ',', global = true)]
     pub(crate) keep_fp32: Vec<String>,
     /// Round every checkpoint tensor to BF16 precision first (production
     /// serves BF16); arithmetic stays FP32.
@@ -63,22 +65,31 @@ pub(crate) struct EvalOptions {
 /// The research commands.
 #[derive(Subcommand)]
 pub(crate) enum EvalCommand {
-    /// Report the host, model files and resolved research profile.
+    /// Report the host, model files and resolved research profile (JSON
+    /// unless --text).
     Doctor(DoctorArgs),
-    /// The resolution router's choice for each image (no model): JSON lines
-    /// with the route and, with --statistics, the 26 image statistics.
+    /// Print the resolution router's choice for each image (no model).
+    ///
+    /// One JSON line per image with the route and, with --statistics, the
+    /// 26 image statistics.
     Route(RouteArgs),
     /// Time recognition on page images and write a telemetry report.
     Bench(bench::BenchArgs),
     /// Capture tensors from a GPU-exported fixture under this profile.
     Trace(TraceArgs),
-    /// Free-running pages with the FP32 reference profile, accumulating the
-    /// mean `XᵀX` of every body projection input (GPTQ calibration).
+    /// Accumulate the GPTQ calibration Grams over free-running pages.
+    ///
+    /// Runs the pages with the FP32 reference profile (the only one it
+    /// accepts) and accumulates the mean `XᵀX` of every body projection
+    /// input.
     CaptureGram(gram::CaptureGramArgs),
-    /// Teacher-force each page's reference tokens (from a `bench` report of
-    /// the same pages) and count the steps where this profile's greedy choice
-    /// differs: a per-step fidelity measure that one early divergence cannot
-    /// inflate.
+    /// Count the steps where this profile's greedy choice differs from a
+    /// reference.
+    ///
+    /// Teacher-forces each page's reference tokens (from a `bench` report of
+    /// the same pages) and counts the steps where this profile's greedy
+    /// choice differs: a per-step fidelity measure that one early divergence
+    /// cannot inflate.
     Agree(agree::AgreeArgs),
 }
 
@@ -96,14 +107,15 @@ pub(crate) struct RouteArgs {
 /// The flags of `eval trace`.
 #[derive(Args)]
 pub(crate) struct TraceArgs {
-    /// Canonical `.safetensors` input fixture path.
-    #[arg(long)]
+    /// The canonical `.safetensors` fixture of input patches and tokens.
+    #[arg(long, value_name = "FILE")]
     fixture: PathBuf,
-    /// Output `.safetensors` trace path.
-    #[arg(long)]
+    /// Where to write the `.safetensors` tensor trace, with a JSON sidecar
+    /// of the result beside it; neither may exist yet.
+    #[arg(long, value_name = "FILE")]
     output: PathBuf,
     /// Number of output decode steps to trace.
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, value_name = "N", default_value_t = 4)]
     max_new_tokens: usize,
 }
 

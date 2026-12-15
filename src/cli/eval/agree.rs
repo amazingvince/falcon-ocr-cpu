@@ -16,27 +16,27 @@ pub(crate) struct AgreeArgs {
     #[arg(required = true)]
     images: Vec<PathBuf>,
     /// `bench` report whose outputs supply the forced tokens.
-    #[arg(long)]
+    #[arg(long, value_name = "FILE")]
     reference: PathBuf,
     /// Forced steps per page (the reference output is truncated to this).
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, value_name = "N", default_value_t = 1024)]
     max_steps: usize,
     /// Maximum longer-side pixel bound.
-    #[arg(long, default_value_t = 1536)]
+    #[arg(long, value_name = "PX", default_value_t = 1536)]
     max_dimension: u32,
     /// Minimum shorter-side pixel bound.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, value_name = "PX", default_value_t = 64)]
     min_dimension: u32,
-    /// Must not already exist.
-    #[arg(long)]
+    /// Where to write the JSON agreement report, which must not exist yet.
+    #[arg(long, value_name = "FILE")]
     report: PathBuf,
     /// Write this run's top-K next-token log-probabilities per step
     /// (JSON), to score other profiles against (run it with FP32).
-    #[arg(long)]
+    #[arg(long, value_name = "FILE")]
     dump_topk: Option<PathBuf>,
     /// Score KL(reference || this profile) per step against a
     /// `--dump-topk` file of the same pages and steps.
-    #[arg(long)]
+    #[arg(long, value_name = "FILE")]
     reference_topk: Option<PathBuf>,
 }
 

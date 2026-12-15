@@ -29,19 +29,30 @@ mod tests;
 /// The keys a config file may hold, in the order the reference lists them.
 pub(crate) const KEYS: [&str; 5] = ["output", "color", "quiet", "model", "offline"];
 
-/// The config file flags, global to every command.
+/// The config file flags, global to every command. Help heading: Config
+/// file, under `--help` only: the file is set up once, not passed each run.
 #[derive(Args)]
+#[command(next_help_heading = "Config file")]
 pub(crate) struct ConfigArgs {
-    /// Read the config file FILE, which must exist, instead of
-    /// <config folder>/falcon-ocr/config.toml (`doctor` names it), which
-    /// may be absent. Its keys replace the built-in defaults of flags: of
-    /// --text/--json, --color and -q for every command, and of --model and
-    /// --offline for recognition and doctor.
-    #[arg(long, value_name = "FILE", global = true, overrides_with = "no_config")]
+    /// Read the settings from FILE instead of the default config file.
+    ///
+    /// FILE must exist; the default file, <config
+    /// folder>/falcon-ocr/config.toml (`doctor` names it), may be absent.
+    /// Its keys replace the built-in defaults of flags: of --text/--json,
+    /// --color and -q for every command, and of --model and --offline for
+    /// recognition and doctor (config/config_reference.toml in the source
+    /// lists them).
+    #[arg(
+        long,
+        value_name = "FILE",
+        global = true,
+        overrides_with = "no_config",
+        hide_short_help = true
+    )]
     pub(crate) config: Option<PathBuf>,
     /// Read no config file: every flag not given takes its built-in
     /// default.
-    #[arg(long, global = true, overrides_with = "config")]
+    #[arg(long, global = true, overrides_with = "config", hide_short_help = true)]
     pub(crate) no_config: bool,
 }
 

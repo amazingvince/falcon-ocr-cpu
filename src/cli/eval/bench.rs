@@ -15,22 +15,23 @@ pub(crate) struct BenchArgs {
     #[arg(required = true)]
     images: Vec<PathBuf>,
     /// Maximum generated output tokens per page.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, value_name = "N", default_value_t = 4096)]
     max_new_tokens: usize,
     /// Resolution cap in pixels, or `auto` (the resolution router).
-    #[arg(long, default_value = "1536")]
+    #[arg(long, value_name = "PX|auto", default_value = "1536")]
     max_dimension: MaxDimension,
     /// Minimum shorter-side pixel bound.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, value_name = "PX", default_value_t = 64)]
     min_dimension: u32,
-    /// Untimed warm-up iterations over `images`.
-    #[arg(long, default_value_t = 1)]
+    /// Untimed warm-up iterations over the images.
+    #[arg(long, value_name = "N", default_value_t = 1)]
     warmup: usize,
-    /// Timed sample iterations recorded in `report`.
-    #[arg(long, default_value_t = 3)]
+    /// Timed sample iterations recorded in the report.
+    #[arg(long, value_name = "N", default_value_t = 3)]
     samples: usize,
-    /// Must not already exist; raw reports are never silently replaced.
-    #[arg(long)]
+    /// Where to write the JSON report, which must not exist yet: raw
+    /// reports are never silently replaced.
+    #[arg(long, value_name = "FILE")]
     report: PathBuf,
 }
 

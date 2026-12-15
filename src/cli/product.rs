@@ -7,12 +7,13 @@ use std::{path::Path, sync::Arc, time::Instant};
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Cli, Format, ProductCommand, RunArgs, TraceArgs},
+    args::{Cli, Format, ProductCommand, TraceArgs},
     config::Settings,
     escalate::{deferred_escalation, escalation_plans},
     lookup::{LOCAL, Lookup},
     print_doctor,
     run::RunJob,
+    run_args::RunArgs,
     sink, ui,
 };
 use crate::{

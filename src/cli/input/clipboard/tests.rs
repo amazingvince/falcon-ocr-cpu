@@ -4,8 +4,9 @@ use clap::error::ErrorKind;
 
 use super::*;
 use crate::cli::{
-    args::{Action, ProductCommand, RunArgs, parse_with},
+    args::{Action, ProductCommand, parse_with},
     input::StdinKind,
+    run_args::RunArgs,
 };
 
 /// What a [`Fake`] clipboard answers to one kind of request.
