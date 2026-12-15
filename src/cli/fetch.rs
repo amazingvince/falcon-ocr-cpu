@@ -21,6 +21,8 @@ mod store;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use store::Lock;
+
 /// The Hugging Face repository that publishes the kernel-ready files.
 pub(crate) const REPO: &str = "BEE-spoke-data/falcon-ocr-v1.5-cpu";
 /// The revision of [`REPO`] that every download reads; [`PUBLISHED`] pins
@@ -240,24 +242,37 @@ pub(crate) fn check_source() -> Result<()> {
     hub::Hub::new().map(drop)
 }
 
-/// Download into `dir` the `files` it lacks (see [`missing`]) from [`REPO`]
-/// at [`REVISION`], reporting through `progress`. One process downloads
-/// into a folder at a time; another waits for it ([`Event::Waiting`]) and
-/// then fetches only what is still missing. An error ends with the
-/// [`manual_command`] for what is still missing; a build without the
-/// `download` feature, whose lookup never calls this, returns one at once,
-/// saying it has no downloader.
-pub(crate) fn fetch(dir: &Path, files: &[&Published], progress: &mut dyn FnMut(&Event)) -> Result<()> {
+/// Create `dir` and take its download [`Lock`], which one process holds at
+/// a time: while another holds it, report the wait ([`Event::Waiting`])
+/// through `progress` and wait. What `dir` lacks of `files` is then for the
+/// caller to decide again and [`fetch`] under the lock. An error ends with
+/// the [`manual_command`] for what `dir` lacks of `files`.
+pub(crate) fn lock(dir: &Path, files: &[&Published], progress: &mut dyn FnMut(&Event)) -> Result<Lock> {
+    store::lock(dir, progress).map_err(|error| by_hand(error, dir, files))
+}
+
+/// Download into the folder that `lock` holds the `files` it lacks (see
+/// [`missing`]) from [`REPO`] at [`REVISION`], reporting through
+/// `progress`. An error ends with the [`manual_command`] for what is still
+/// missing; a build without the `download` feature, whose lookup never
+/// calls this, returns one at once, saying it has no downloader.
+pub(crate) fn fetch(lock: &Lock, files: &[&Published], progress: &mut dyn FnMut(&Event)) -> Result<()> {
+    let dir = lock.dir();
     if missing(dir, files).is_empty() {
         return Ok(());
     }
     hub::Hub::new()
-        .and_then(|mut hub| store::fetch_all(dir, files, &mut hub, &mut std::thread::sleep, progress))
-        .map_err(|error| {
-            let still = missing(dir, files);
-            let command = manual_command(dir, if still.is_empty() { files } else { &still });
-            anyhow!("{error:#}; to fetch the files yourself, run: {command}")
-        })
+        .and_then(|mut hub| store::fetch_all(lock, files, &mut hub, &mut std::thread::sleep, progress))
+        .map_err(|error| by_hand(error, dir, files))
+}
+
+/// `error`, from fetching `files` into `dir`, ending with the
+/// [`manual_command`] for what `dir` still lacks of them (all of them when
+/// it lacks none).
+fn by_hand(error: anyhow::Error, dir: &Path, files: &[&Published]) -> anyhow::Error {
+    let still = missing(dir, files);
+    let command = manual_command(dir, if still.is_empty() { files } else { &still });
+    anyhow!("{error:#}; to fetch the files yourself, run: {command}")
 }
 
 /// The stand-in for the network source in a build without the `download`

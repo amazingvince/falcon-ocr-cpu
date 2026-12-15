@@ -73,33 +73,36 @@ pub(super) trait Source {
     fn open(&mut self, file: &Published, offset: u64) -> Result<Body, Failure>;
 }
 
-/// Download into `dir` the `files` it lacks from `source`, holding the
-/// folder's lock throughout and announcing a wait for it once. What is
-/// missing is decided again once the lock is held, since the process that
-/// held it may have fetched some. `sleep` waits out the backoff.
-pub(super) fn fetch_all(
-    dir: &Path,
-    files: &[&Published],
-    source: &mut dyn Source,
-    sleep: &mut dyn FnMut(Duration),
-    progress: &mut dyn FnMut(&Event),
-) -> Result<()> {
-    if missing(dir, files).is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-    let _lock = lock(dir, progress)?;
-    for file in missing(dir, files) {
-        // A file listed twice is fetched once.
-        if !missing(dir, &[file]).is_empty() {
-            fetch_file(dir, file, source, sleep, progress)?;
-        }
-    }
-    Ok(())
+/// The exclusive lock on a folder's [`LOCK_FILE`], which keeps two
+/// processes from downloading into the folder at once ([`lock`]). Dropping
+/// it releases the lock, so no way out of a download leaves it held.
+pub(crate) struct Lock {
+    /// The folder it locks.
+    dir: PathBuf,
+    /// The open lock file, locked.
+    file: File,
 }
 
-/// Take the exclusive lock on `dir`'s [`LOCK_FILE`], reporting a wait.
-fn lock(dir: &Path, progress: &mut dyn FnMut(&Event)) -> Result<File> {
+impl Lock {
+    /// The folder it locks.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for Lock {
+    /// Release the lock; closing the file would release it too, and a
+    /// failure to unlock changes nothing that closing does not.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Create `dir` and take the exclusive lock on its [`LOCK_FILE`], waiting
+/// while another process holds it and reporting that wait once
+/// ([`Event::Waiting`]).
+pub(super) fn lock(dir: &Path, progress: &mut dyn FnMut(&Event)) -> Result<Lock> {
+    fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(LOCK_FILE);
     let file = OpenOptions::new()
         .create(true)
@@ -117,7 +120,31 @@ fn lock(dir: &Path, progress: &mut dyn FnMut(&Event)) -> Result<File> {
             return Err(error).with_context(|| format!("locking {}", path.display()));
         }
     }
-    Ok(file)
+    Ok(Lock {
+        dir: dir.to_path_buf(),
+        file,
+    })
+}
+
+/// Download into the folder that `lock` holds the `files` it lacks, from
+/// `source`. What is missing is decided here, under the lock, since the
+/// process that held it before may have fetched some. `sleep` waits out the
+/// backoff.
+pub(super) fn fetch_all(
+    lock: &Lock,
+    files: &[&Published],
+    source: &mut dyn Source,
+    sleep: &mut dyn FnMut(Duration),
+    progress: &mut dyn FnMut(&Event),
+) -> Result<()> {
+    let dir = lock.dir();
+    for file in missing(dir, files) {
+        // A file listed twice is fetched once.
+        if !missing(dir, &[file]).is_empty() {
+            fetch_file(dir, file, source, sleep, progress)?;
+        }
+    }
+    Ok(())
 }
 
 /// Download `file` into `dir` through its part, then check the digest,

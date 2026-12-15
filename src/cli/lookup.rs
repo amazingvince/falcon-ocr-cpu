@@ -150,7 +150,10 @@ pub(crate) struct Lookup {
     command: Command,
     /// Whether this build downloads (Cargo feature `download`).
     downloader: bool,
-    /// Whether [`Lookup::download`] downloaded files.
+    /// Whether [`Lookup::download`] completed the cache folder: it
+    /// downloaded what the folder lacked, or found it all there once
+    /// another process's download let go of the lock. The load time starts
+    /// after it.
     pub(crate) downloaded: bool,
 }
 
@@ -348,30 +351,39 @@ impl Lookup {
     }
 
     /// Recognition's step before its weights resolve: when the lookup
-    /// [`downloads`](Lookup::downloads), download what the cache folder
-    /// lacks of the mode's files (a line says so first, and [`Notes`]
-    /// follow, with a bytes bar on `status` where it is drawn), then read
-    /// the model from the cache folder.
+    /// [`downloads`](Lookup::downloads), take the cache folder's download
+    /// lock, waiting with a warning while another process holds it; then
+    /// download what the folder still lacks of the mode's files, if
+    /// anything (a line says so first, and [`Notes`] follow, with a bytes
+    /// bar on `status` where it is drawn); then read the model from the
+    /// cache folder. The lock is released on the way out, error or not.
     pub(crate) fn download(&mut self, status: &Status) -> Result<()> {
         let Some(cache) = self.cache.clone().filter(|_| self.downloads()) else {
             return Ok(());
         };
         fetch::check_source()?;
-        note!(
-            "{}; downloading {} from https://huggingface.co/{REPO} at revision {} into {}",
-            self.lacking(),
-            count(&self.missing),
-            &REVISION[..12],
-            cache.display()
-        );
         let mut notes = Notes::new(NOTE_EVERY, status.drawn());
-        fetch::fetch(&cache, &self.missing, &mut |event| {
+        let mut show = |event: &Event| {
             if let Some((level, line)) = notes.line(event, Instant::now()) {
                 diag::emit(level, format_args!("{line}"));
             }
             notes.draw(event, status);
-        })?;
-        self.missing.clear();
+        };
+        // A process that held the lock may have fetched some or all of
+        // the files: what is missing is decided again under it.
+        let lock = fetch::lock(&cache, &self.missing, &mut show)?;
+        self.missing = fetch::missing(&cache, &self.files);
+        if !self.missing.is_empty() {
+            note!(
+                "{}; downloading {} from https://huggingface.co/{REPO} at revision {} into {}",
+                self.lacking(),
+                count(&self.missing),
+                &REVISION[..12],
+                cache.display()
+            );
+            fetch::fetch(&lock, &self.missing, &mut show)?;
+            self.missing.clear();
+        }
         self.downloaded = true;
         self.dir = cache;
         self.found = Found::Cache;

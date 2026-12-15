@@ -640,6 +640,51 @@ fn a_path_that_is_not_utf8_is_written_lossily() {
     assert_eq!(json["download"]["into"], serde_json::json!(lossy));
 }
 
+/// A run that waits for another process's download into the cache folder
+/// and then finds every file there announces no download and fetches
+/// nothing: its only line is the wait, and it reads the cache folder. A
+/// lookup that lacks nothing takes no lock.
+#[cfg(feature = "download")]
+#[test]
+fn a_run_that_waited_for_another_download_announces_none_of_its_own() {
+    let temp = Temp::new();
+    let cache = temp.cache();
+    fs::create_dir_all(&cache).unwrap();
+    let lock = cache.join(".focr-download.lock");
+    let (mut lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
+    assert!(lookup.downloads());
+    let held = fs::File::create(&lock).unwrap();
+    held.lock().unwrap();
+    let worker = std::thread::spawn(move || {
+        let status = Status::start();
+        let (result, lines) = crate::diag::capture(|| lookup.download(&status));
+        result.map(|()| (lookup, lines))
+    });
+    // The other process fills the folder, then lets go; the worker reaches
+    // the lock well within the pause, so it waits for it.
+    std::thread::sleep(Duration::from_millis(500));
+    temp.fill();
+    drop(held);
+    let (lookup, lines) = worker.join().unwrap().unwrap();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, Level::Warning);
+    assert!(
+        lines[0]
+            .1
+            .starts_with(&format!("another focr is downloading into {}; ", cache.display())),
+        "{lines:?}"
+    );
+    assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
+    assert!(lookup.downloaded && lookup.missing.is_empty());
+    // Nothing missing: no lock, no line.
+    fs::remove_file(&lock).unwrap();
+    let (mut lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
+    let status = Status::start();
+    let (result, lines) = crate::diag::capture(|| lookup.download(&status));
+    result.unwrap();
+    assert!(lines.is_empty() && !lookup.downloaded && !lock.exists(), "{lines:?}");
+}
+
 /// The lines of `events`, each at its offset from one start, as the
 /// writers print them: with the label of their level.
 fn lines(notes: &mut Notes, events: &[(u64, Event)]) -> Vec<Option<String>> {

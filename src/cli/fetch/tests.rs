@@ -16,7 +16,7 @@ use clap::ValueEnum;
 use sha2::{Digest, Sha256};
 
 use super::{
-    store::{Body, Failure, LOCK_FILE, Source, fetch_all},
+    store::{Body, Failure, LOCK_FILE, Source, fetch_all, lock},
     *,
 };
 use crate::{auto::with_default_draft_head, config::RunnerConfig};
@@ -115,7 +115,7 @@ impl Source for Memory {
     }
 }
 
-/// What one [`fetch_all`] call did.
+/// What one [`fetch_all`] call did, with the lock taken before it.
 struct Run {
     result: anyhow::Result<()>,
     events: Vec<Event>,
@@ -123,19 +123,22 @@ struct Run {
     offsets: Vec<u64>,
 }
 
-/// Fetch `file` into `dir` from a [`Memory`] source of `data` that answers
-/// with `replies`, every one of which must be used.
+/// Take the lock on `dir` and fetch `file` into it from a [`Memory`] source
+/// of `data` that answers with `replies`, every one of which must be used.
 fn fetch_memory(dir: &Path, file: &Published, data: &[u8], replies: &[Reply]) -> Run {
     let mut source = Memory::new(data, replies);
     let mut events = Vec::new();
     let mut sleeps = Vec::new();
-    let result = fetch_all(
-        dir,
-        &[file],
-        &mut source,
-        &mut |delay| sleeps.push(delay),
-        &mut |event| events.push(event.clone()),
-    );
+    let mut progress = |event: &Event| events.push(event.clone());
+    let result = lock(dir, &mut progress).and_then(|lock| {
+        fetch_all(
+            &lock,
+            &[file],
+            &mut source,
+            &mut |delay| sleeps.push(delay),
+            &mut progress,
+        )
+    });
     assert!(source.replies.is_empty(), "unused replies: {:?}", source.replies);
     Run {
         result,
@@ -454,15 +457,28 @@ fn a_file_of_the_wrong_size_is_missing_and_replaced() {
     assert_in_place(dir.path(), &file, &data);
 }
 
+/// Nothing missing once the lock is held: no request and no event.
 #[test]
-fn nothing_missing_means_no_request_and_no_lock() {
+fn nothing_missing_means_no_request() {
     let dir = tempfile::tempdir().unwrap();
     let (data, file) = sample("model.bin", 1_000);
     fs::write(dir.path().join(file.name), &data).unwrap();
     let run = fetch_memory(dir.path(), &file, &data, &[]);
     run.result.unwrap();
     assert!(run.events.is_empty());
-    assert!(!dir.path().join(LOCK_FILE).exists());
+}
+
+/// The lock creates its folder, and dropping it lets another take it.
+#[test]
+fn the_lock_creates_its_folder_and_dropping_it_releases_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("a/b");
+    let held = lock(&dir, &mut |_| panic!("no wait")).unwrap();
+    assert_eq!(held.dir(), dir);
+    let file = fs::File::open(dir.join(LOCK_FILE)).unwrap();
+    assert!(matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    drop(held);
+    file.try_lock().unwrap();
 }
 
 #[test]
@@ -480,12 +496,14 @@ fn waits_for_the_lock_then_fetches_only_what_is_still_missing() {
         // Only `other` may be requested once the lock is free.
         let mut source = Memory::new(&other_data, &[Reply::Range]);
         let mut events = Vec::new();
-        let result = fetch_all(&folder, &[file, other], &mut source, &mut |_| {}, &mut |event| {
+        let mut progress = |event: &Event| {
             if matches!(event, Event::Waiting { .. }) {
                 waiting.send(()).unwrap();
             }
             events.push(event.clone());
-        });
+        };
+        let result = lock(&folder, &mut progress)
+            .and_then(|lock| fetch_all(&lock, &[file, other], &mut source, &mut |_| {}, &mut progress));
         (result, events, source.offsets)
     });
     waited.recv().expect("the worker waits for the lock");
@@ -702,10 +720,15 @@ fn a_socks_proxy_is_refused_naming_its_variable() {
 fn a_build_without_download_support_says_so_with_the_manual_command() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_for(Mode::NearExact, false);
-    let error = fetch(dir.path(), &files, &mut |_| {}).unwrap_err().to_string();
+    let held = super::lock(dir.path(), &files, &mut |_| {}).unwrap();
+    let error = fetch(&held, &files, &mut |_| {}).unwrap_err().to_string();
     assert!(error.contains("no downloader"), "{error}");
     assert!(error.ends_with(&manual_command(dir.path(), &files)), "{error}");
-    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [LOCK_FILE]);
 }
 
 /// Downloads three published files (about 20 MB) through the real network
@@ -719,8 +742,9 @@ fn live_download_resumes_and_verifies() {
     let names = ["tokenizer_config.json", "tokenizer.json", DRAFT_HEAD_W4_FILE];
     let files: Vec<&Published> = names.iter().map(|name| published(name).unwrap()).collect();
     let digest = |file: &Published| format!("{:x}", Sha256::digest(fs::read(dir.join(file.name)).unwrap()));
+    let held = super::lock(&dir, &files, &mut |_| {}).unwrap();
     let mut events = Vec::new();
-    fetch(&dir, &files, &mut |event| events.push(event.clone())).unwrap();
+    fetch(&held, &files, &mut |event| events.push(event.clone())).unwrap();
     assert!(missing(&dir, &files).is_empty());
     for file in &files {
         assert_eq!(digest(file), file.sha256, "{}", file.name);
@@ -733,7 +757,7 @@ fn live_download_resumes_and_verifies() {
     fs::remove_file(dir.join(head.name)).unwrap();
     fs::write(dir.join(format!("{}.part", head.name)), &bytes[..half as usize]).unwrap();
     events.clear();
-    fetch(&dir, &files, &mut |event| events.push(event.clone())).unwrap();
+    fetch(&held, &files, &mut |event| events.push(event.clone())).unwrap();
     report("resumed fetch", &events);
     assert_eq!(events.first(), Some(&start(head, half)));
     assert_eq!(events.last(), Some(&Event::Done { name: head.name }));

@@ -147,7 +147,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
     }
-    // The load time leaves out a download.
+    // The load time leaves out a download, and a wait for another
+    // process's.
     let start = if lookup.downloaded { Instant::now() } else { start };
     let mut request = ModelRequest {
         model_dir: &lookup.dir,

@@ -796,11 +796,11 @@ request (no `--model-file`, `--w8-artifact` or `--w4-artifact`; `pack` reads
 the checkpoint), the platform names a cache folder, and neither `--offline`
 nor the config file's `offline = true` rules it out. Recognition first
 checks its flags, outputs and inputs, reading and decoding an image on stdin
-or the clipboard, so that a run that cannot start downloads nothing; then it
-downloads what the cache folder lacks; then it looks up the draft head, the
-weights and the escalation plans there. In every other case a missing model
-is an error that names the command to fetch it: the
-`hf download … --revision … --local-dir …` command for the published files
+or the clipboard, so that a run that cannot start downloads nothing and
+takes no lock; then it downloads what the cache folder lacks; then it looks
+up the draft head, the weights and the escalation plans there. In every
+other case a missing model is an error that names the command to fetch it:
+the `hf download … --revision … --local-dir …` command for the published files
 (also at the end of a failed download; on Unix the folder is single-quoted,
 so the shell expands nothing in it), or `scripts/fetch_reference.py` for the
 checkpoint that `pack` and `eval` read. `inspect`, `pack` and `trace` say
@@ -820,9 +820,12 @@ server that ignores the range restarts the file). A failed attempt is
 retried after 1, 2, 4 and 8 s, at once after an attempt that made progress,
 and the download gives up after five attempts in a row without progress. An
 exclusive lock on `.focr-download.lock` in the folder lets concurrent
-processes share it: a waiting process prints a warning that `-q` still shows,
-then fetches only what is still missing. A status line shows each file as a
-bytes bar; elsewhere a progress line follows at most every 30 s.
+processes share it. Recognition takes it before it announces a download: a
+waiting process prints a warning that `-q` still shows, then announces and
+fetches only what is still missing, and nothing when the other process
+fetched it all; the wait, like the download, stays out of the load time. A
+status line shows each file as a bytes bar; elsewhere a progress line
+follows at most every 30 s.
 
 Requests go through `ureq` with rustls and the Mozilla root certificates
 bundled in the binary (`webpki-roots`; the system's certificate store is not
