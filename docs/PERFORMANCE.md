@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-09. Host, unless a section says otherwise:
+Status: current as of 2026-12-15. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -14,7 +14,7 @@ measurement commands and timing protocol.
 
 Decode streams every body weight, the vocabulary head (or its INT8 screen)
 and the whole KV cache once per token, so its floor is bytes per token
-divided by achievable read bandwidth; `falcon-ocr doctor --probe` measures
+divided by achievable read bandwidth; `focr doctor --probe` measures
 that bandwidth (about 50-54 GB/s here) and prints the floor for the plan.
 Prefill is compute-bound (about 6.1 TFLOP per full page).
 
@@ -65,6 +65,7 @@ measurements are on the Ryzen 7 7700X
 | INT16 prefill projections and static softmax (fast mode; Ryzen 7 7700X, [below](#int16-projections-and-static-softmax)) | transformer prefill 5.28 → 3.65 s, flips 67 → 66 |
 | Static softmax in the FP32 prefill tiles (near-exact; Ryzen 7 7700X, [below](#near-exact-prefill-attention)) | transformer prefill 7.91 → 7.16 s, flips 1 → 1 |
 | Each layer's KV sealed right after its prefill attention, lazily zeroed forward buffers and split tail, fixed glibc thresholds (Ryzen 7 7700X, 300 tokens, [below](#peak-memory)) | Peak RSS 1,864 → 1,095 MB near-exact, 1,699 → 754 MB fast, 2,216 → 1,918 MB exact; tokens identical |
+| Every big core counts as a performance core on multi-tier Arm hosts (Radxa Orion O6, 2026-12-15, sample page, [below](#on-a-radxa-orion-o6)) | Automatic decode team: near-exact 12 → 8 threads, decode 29.3 → 23.9 s; exact 2 → 8 threads, decode 70.0 → 30.8 s; tokens identical |
 
 ## Decode exponential
 
@@ -714,6 +715,65 @@ What each comparison shows:
   of the 256×128 smoke page, all producing identical 16-token outputs.
   Flags were `--mode w4 --head full --threads 16 --decode-threads 8
   --batch-size 8 --speculate 0` with a 256-pixel cap.
+
+## On a Radxa Orion O6
+
+Host, 2026-12-15: Radxa Orion O6 (8 Cortex-A720 and 4 Cortex-A520 cores,
+29 GiB RAM), Ubuntu 26.04, aarch64 Linux, a native build with the default
+features ([PORTABILITY.md](PORTABILITY.md#what-has-run-on-aarch64) has the
+core tiers and what was verified). Single runs with nothing else running on
+the board, automatic settings unless stated; the tokens match the 7700X's on
+these pages. Raw records are local under `artifacts/board-2026-12-15/` and
+`artifacts/x86-pass-2026-12-15/`.
+
+The 10 validation pages (67,072 input tokens and 10,344 output tokens in
+near-exact) in near-exact, after the core-count fix below: prefill 314 s,
+decode 195 s (53.2 tokens/s), 511 s wall, peak resident memory 1,601 MB,
+automatic decode team of 8. On the Ryzen 7 7700X at the same commit (one run
+on a desktop in use): prefill 73 s, decode 82 s (125.9 tokens/s), 157 s in
+total, team of 6. The board is 4.3 times slower in prefill and 2.4 times
+slower in decode on these pages.
+
+The three modes on the board at `955733e`, before the core-count fix below:
+
+| Mode | Prefill | Decode | Tokens/s | Peak resident memory |
+|---|---:|---:|---:|---:|
+| near-exact | 317 s | 228 s | 45.4 | 1,593 MB |
+| fast | 315 s | 220 s | 47.0 | 1,243 MB |
+| exact | 427 s | 570 s | 18.2 | 2,438 MB |
+
+Fast mode is no faster than near-exact on aarch64: its INT16 projections and
+BF16 attention are x86-only, so its prefill is the same FP32 path, and its
+8-bit decode gains 4% here. Its one advantage on this host is 350 MB less
+memory. Exact mode's 18.2 tokens/s was the two-thread team described next.
+
+**Decode team and the core-count fix.** `cpu::performance_cores()` counted
+only the CPUs at the largest `cpu_capacity`. This SoC's big cores sit at four
+capacities, so it reported 2 performance cores of 12, and the decode team
+candidates were 2, 6, 9 and 12, never the 8 A720 cores. Counting the CPUs
+whose capacity is at least half the largest (commit `9b603a2`) gives 8 here.
+The sweep, on the sample page (6,780 input tokens, 1,295 output tokens) in
+near-exact at `955733e`:
+
+| Decode team | 2 | 4 | 6 | 8 | 9 | 10 | 12 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Decode (s) | 77.7 | 39.7 | 29.3 | 23.6 | 29.9 | 28.6 | 28.0 |
+| Tokens/s | 16.7 | 32.7 | 44.1 | 54.9 | 43.3 | 45.3 | 46.3 |
+
+Eight, the A720 cores, is the fastest; a team of 9, 10 or 12, which adds A520
+cores, decodes 16 to 21% slower. Prefill is 30 to 32 s for every setting (it
+uses all 12 threads), and the tokens are the same for every team size. On the
+same page the fix moved near-exact's automatic team from 12 threads to 8 and
+decode from 29.3 to 23.9 s (44.2 to 54.2 tokens/s), and exact's from 2
+threads to 8 and decode from 70.0 to 30.8 s (18.5 to 42.1 tokens/s); prefill
+is unchanged (31.3 s near-exact, 43.1 s exact). After the fix near-exact
+takes 55.3 s in total (prefill 31.3 s, decode 23.9 s), against 17.4 s on the
+7700X in one run (prefill 7.3 s, decode 10.1 s, 128.7 tokens/s). A streamed
+terminal run of the page measured 54.0 tokens/s against 54.1 piped.
+
+**Two processes at once.** Two `focr` processes on the 12 cores decoded the
+17-token smoke page at 6.5 tokens/s each, against 91 alone: the decode team
+busy-waits, so oversubscribed runs starve each other.
 
 ## Measuring
 

@@ -1,6 +1,6 @@
 # Next steps
 
-Status: current as of 2026-11-11. Unresolved qualification and hardware
+Status: current as of 2026-12-15. Unresolved qualification and hardware
 work, followed by research proposals.
 
 ## Still open
@@ -34,10 +34,16 @@ work, followed by research proposals.
 - **Windows and aarch64.** The book runs, the page pipeline, the KV-cache
   timings and peak memory
   ([PERFORMANCE.md](PERFORMANCE.md#on-a-ryzen-7-7700x)) were measured on one
-  Linux desktop; no aarch64 machine has run the model with weights
-  ([PORTABILITY.md](PORTABILITY.md)). The generic static-softmax NEON tiles
-  are test instantiations, not recognition defaults; enabling them needs
-  native token qualification.
+  Linux desktop. One aarch64 Linux machine, a Radxa Orion O6, has run the
+  model with weights (2026-12-15): its tokens match the 7700X's on 11 pages
+  ([PORTABILITY.md](PORTABILITY.md#what-has-run-on-aarch64), speeds in
+  [PERFORMANCE.md](PERFORMANCE.md#on-a-radxa-orion-o6)). Still open:
+  the first weights run on Apple Silicon (an M4) and on Windows on Arm; the
+  weight-backed ignored gates (`tests/modes.rs` and the others), `focr eval`
+  and w4 mode on aarch64; and a comparison of the trace-hash baselines, which
+  are Windows ones. The generic static-softmax NEON tiles are test
+  instantiations, not recognition defaults; enabling them needs native token
+  qualification.
 
 ## Proposals (not implemented)
 
@@ -85,7 +91,13 @@ journal page's projection time from 2.4 to 1.2 s on the 7700X for +1.2% KL,
 where BF16 projections cost +19%
 ([PERFORMANCE.md](PERFORMANCE.md#int16-projections-and-static-softmax)).
 One piece is left: a NEON kernel, since aarch64 keeps the FP32 panels for
-fast mode.
+fast mode. The measurement on a Radxa Orion O6 shows what it would buy: fast
+mode's prefill there is the same FP32 path as near-exact's (315 s against
+317 s on the 10 validation pages), its 8-bit decode gains only 4% (47.0
+against 45.4 tokens/s) and its one advantage is 350 MB less memory
+([PERFORMANCE.md](PERFORMANCE.md#on-a-radxa-orion-o6)). A NEON INT16
+projection kernel and a NEON static softmax are what would make fast mode
+faster than near-exact on Arm.
 
 INT8 activations, which would double the MAC rate again with `vpdpbusd`,
 were simulated exactly and rejected: on two anchor pages they raise fast

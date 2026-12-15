@@ -74,7 +74,10 @@ mode failed its held-out budgets.
 Exact mode matched FP32's tokens on every page measured. Its default
 kernels can change the last bits of logits; `RunnerConfig::reference()` is
 the configuration used for CPU tensor traces. Fast-mode tokens can differ
-with the CPU's BF16 support, and x86 and aarch64 can differ in every mode.
+with the CPU's BF16 support, and x86 and aarch64 can differ in any mode,
+though on 11 pages a Radxa Orion O6 (aarch64 Linux) matched a Ryzen 7 7700X
+token for token in every mode measured
+([PORTABILITY.md](docs/PORTABILITY.md#what-has-run-on-aarch64)).
 An experimental `--mode w4` tier runs QAT-retrained mixed 4/8-bit weights
 with a 4-bit rotated KV cache; its text differs from the three production
 modes above and no registered held-out gate qualifies it. See
@@ -378,7 +381,7 @@ accepted and rejected changes.
 | | Windows x86-64 | Linux x86-64 | macOS / Linux aarch64 |
 |---|---|---|---|
 | Builds and tests in CI | yes | yes (plus an aarch64 cross check) | macOS arm64: library tests |
-| Runs the model | measured | measured (under WSL, and natively on a Ryzen 7 7700X) | not yet run |
+| Runs the model | measured | measured (under WSL, and natively on a Ryzen 7 7700X) | Linux: measured on a Radxa Orion O6; macOS: not yet run |
 | Kernels | AVX2, AVX-512 tiles, AVX512-BF16 and INT16 projections (fast) | same | NEON (fast mode's BF16 and INT16 kernels are x86-only) |
 
 ## Repository layout
