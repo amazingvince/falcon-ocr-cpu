@@ -145,9 +145,10 @@ fn warm_fp32_decode_has_no_heap_allocations() {
         let p1 = dir.path().join("p1.png");
         image.save(&p0).unwrap();
         image.save(&p1).unwrap();
-        // Use 1 prefill thread + 1 decode thread for batched streaming so Rayon's
-        // work-stealing prefill does not introduce random cross-thread `for_each_init`
-        // buffer splits while testing deterministic `Rows::step()` allocations.
+        // Every runner below has a pool of four threads and a decode team of
+        // two. The pool hands a page to any of its threads, so the warm-up
+        // page and a measured one may decode on different threads: the
+        // runner reserves each thread's scratch before its decode window.
         let make_spec_runner = |draft_confidence: f32, threads: usize| {
             let cfg = falcon_ocr::auto::with_default_draft_head(
                 RunnerConfig {
