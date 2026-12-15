@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # One-shot portability check for Apple Silicon (M-series) and other aarch64
-# machines. Run from the repository root on the phase4-attempt3 branch:
+# machines. Run from the repository root:
 #
 #   bash tools/m4_check.sh    # build, tests, model gates and short benches
 #
