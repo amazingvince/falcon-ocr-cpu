@@ -1,6 +1,6 @@
 # Portability
 
-Status: current as of 2026-12-04. Runs and is measured on x86-64 (Windows,
+Status: current as of 2026-12-15. Runs and is measured on x86-64 (Windows,
 Linux under WSL, native Linux). aarch64 compiles (CI cross-checks Linux and
 runs the NEON unit tests on macOS runners); the NEON kernels are bitwise the
 portable ones in those tests, but no aarch64 machine has yet run the model
@@ -33,8 +33,14 @@ bottleneck moves to dequantization: those need integer dot products
 (SDOT/I8MM on ARM, VNNI on x86) with per-token activation quantization, a
 lossy step that would be validated by token agreement like the others.
 Thread handoffs must be cheap everywhere (the spin team); dynamic task
-claiming already tolerates heterogeneous cores, and `HostInfo` counts
-performance cores so the decode tuner can try a team of only those.
+claiming already tolerates heterogeneous cores. `HostInfo` counts
+performance cores: Intel's P-cores (`/sys/devices/cpu_core`), Apple's
+`perflevel0` cores, Windows' highest efficiency class, and on other Linux
+hosts the cores whose `cpu_capacity` is at least half the largest, so an
+Arm SoC with several big-core tiers counts all of them and leaves out only
+its little cores. The decode tuner adds a team of that size to its
+candidates, and the automatic batch size counts those cores instead of all
+physical ones.
 
 ## Code structure
 

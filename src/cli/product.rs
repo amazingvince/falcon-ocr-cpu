@@ -186,9 +186,13 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
             || "unknown RAM".to_owned(),
             |b| format!("{:.1} GiB available RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)),
         );
+        // The count `recommend_batch_size` sizes from, named for what it is.
+        let (cores, kind) = match host.performance_cores {
+            Some(cores) => (cores, "performance"),
+            None => (host.physical_cores, "physical"),
+        };
         note!(
-            "auto batch size: {chosen} ({} physical cores, {ram_note}, mode {}, {} pages)",
-            host.performance_cores.unwrap_or(host.physical_cores),
+            "auto batch size: {chosen} ({cores} {kind} cores, {ram_note}, mode {}, {} pages)",
             plan.mode.map_or("research", Mode::label),
             pages.unwrap_or(0)
         );
