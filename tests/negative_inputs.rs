@@ -630,36 +630,31 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
     let cases = FileCases::new();
     let valid = cases.valid.to_str().unwrap();
     let no_model = temporary.path().join("no-model");
-    for (global, run_args, code, expected) in [
+    for (global, run_args, expected) in [
         (
             &["--batch-size", "13"][..],
             &[valid][..],
-            2,
             "invalid value '13' for '--batch-size <N|auto>'",
         ),
         (
             &[],
             &[valid, "--adaptive", "--max-dimension", "auto"],
-            2,
             "--adaptive already selects --max-dimension adaptive",
         ),
         (
             &[],
             &[valid, "--adaptive", "--crop-margins=768"],
-            2,
             "--crop-margins=768 must be below 768",
         ),
         (
             &[],
             &[valid, "--adaptive", "--escalate"],
-            1,
-            "this run is near-exact already",
+            "in near-exact mode, not to --mode near-exact (the default)",
         ),
         (
             &["--mode", "exact"],
             &[valid, "--adaptive", "--escalate"],
-            1,
-            "this run is exact already",
+            "in near-exact mode, not to --mode exact",
         ),
     ] {
         let out = cli()
@@ -670,7 +665,7 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
             .args(run_args)
             .output()
             .unwrap();
-        assert_eq!(out.status.code(), Some(code), "{global:?} {run_args:?}");
+        assert_eq!(out.status.code(), Some(2), "{global:?} {run_args:?}");
         assert_cli_error(out, expected);
     }
     let doc_over = cli()

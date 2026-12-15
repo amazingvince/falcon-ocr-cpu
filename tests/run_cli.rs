@@ -119,6 +119,9 @@ fn assert_error(output: &Output, expected: &str) -> String {
 
 /// The error of a run that got as far as loading the (absent) model.
 const NO_MODEL: &str = "no near-exact model in";
+/// The usage error of `--escalate` in another mode, up to the mode.
+const ESCALATE_MODES: &str =
+    "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to --mode ";
 
 /// Page images without `run` are recognition: the same checks and the same
 /// failure without a model. A missing bare word, which reads like a
@@ -313,14 +316,11 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
     let output = case.run(&[], &[valid, "--adaptive", "--crop-margins=768"]);
     assert_eq!(output.status.code(), Some(2), "a usage error");
     assert_error(&output, "--crop-margins=768 must be below 768");
-    assert_error(
-        &case.run(&[], &[valid, "--adaptive", "--escalate"]),
-        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
-    );
-    assert_error(
-        &case.run(&["--mode", "exact"], &[valid, "--adaptive", "--escalate"]),
-        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is exact already",
-    );
+    for (global, mode) in [(&[][..], "near-exact (the default)"), (&["--mode", "exact"], "exact")] {
+        let output = case.run(global, &[valid, "--adaptive", "--escalate"]);
+        assert_eq!(output.status.code(), Some(2), "a usage error");
+        assert_error(&output, &format!("{ESCALATE_MODES}{mode}"));
+    }
     // The second pool has at least one thread and at most the runner's.
     for threads in ["0", "5"] {
         let output = case.run(
@@ -431,10 +431,9 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     fs::write(models.join("tokenizer.json"), b"{}").unwrap();
     // The records file is neither created nor repaired when the check fails.
     let output = case.path("out.jsonl");
-    assert_error(
-        &case.run_with(&models, &[], &[valid, "--escalate", "--records", arg(&output)]),
-        "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
-    );
+    let failed = case.run_with(&models, &[], &[valid, "--escalate", "--records", arg(&output)]);
+    assert_eq!(failed.status.code(), Some(2), "a usage error");
+    assert_error(&failed, &format!("{ESCALATE_MODES}near-exact (the default)"));
     assert!(!output.exists());
     // A research KV cache makes fast mode a research profile, which is not
     // escalated; the fast mode's own cache is still fast mode (the check

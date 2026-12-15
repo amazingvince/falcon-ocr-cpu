@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc, time::Instant};
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Cli, Format, ProductCommand, TraceArgs},
+    args::{Cli, Format, ProductCommand, TraceArgs, Usage},
     config::Settings,
     escalate::{deferred_escalation, escalation_plans},
     lookup::{LOCAL, Lookup},
@@ -109,6 +109,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
+    // The mode of a --model-file, and the profile a --kv-cache makes, are
+    // checked once the weights resolve (`escalation_plans`).
     if escalate
         && cli.model.model_file.is_none()
         && product.w4_artifact.is_none()
@@ -117,10 +119,11 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             .or(Some(Mode::NearExact))
             .filter(|m| !matches!(m, Mode::Fast | Mode::W4))
     {
-        bail!(
-            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
-            m.label()
-        );
+        bail!(Usage(format!(
+            "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to \
+             --mode {m}{}",
+            if mode.is_none() { " (the default)" } else { "" }
+        )));
     }
     // A resumed run that has a record of every input reads no page.
     if let Some(job) = job.as_ref().filter(|job| job.reads_nothing()) {
