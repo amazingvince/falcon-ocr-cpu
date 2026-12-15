@@ -324,19 +324,25 @@ impl Status {
     pub(crate) fn bytes(&self, words: impl Into<Cow<'static, str>>, total: u64, from: u64) {
         *lock(&self.shared.phase) = Phase::Bytes;
         if self.drawn() {
-            let style = ProgressStyle::with_template(
-                "{spinner} {msg} [{bar:24}] {bytes}/{total_bytes} · {bytes_per_sec} · {eta}",
-            )
-            .expect("the bytes template is valid")
-            .tick_chars(SPINNER)
-            .progress_chars("=> ");
-            let bar = self.shared.show(style, words.into());
+            // Each of these setters draws a frame, so the bar keeps the
+            // spinner's style until it has its length and position: a bytes
+            // frame before then would read `0 B/0 B`. The jump to `from` is
+            // recorded, then forgotten, so that the rate counts from there.
+            let bar = self.shared.show(spinner(), words.into());
             bar.set_length(total);
             bar.set_position(from);
-            // The rate counts from `from`: a jump there from the last
-            // position is no transfer.
             bar.tick();
             bar.reset_eta();
+            // Setting a style draws nothing; the tick draws the first frame.
+            bar.set_style(
+                ProgressStyle::with_template(
+                    "{spinner} {msg} [{bar:24}] {bytes}/{total_bytes} · {bytes_per_sec} · {eta}",
+                )
+                .expect("the bytes template is valid")
+                .tick_chars(SPINNER)
+                .progress_chars("=> "),
+            );
+            bar.tick();
         }
     }
 
@@ -647,6 +653,47 @@ mod tests {
         let frames = screen.frames();
         assert_eq!(frames.len(), 7, "{frames:?}");
         assert!(frames[6].ends_with(" page 1/2 · decode · 1 tokens"));
+    }
+
+    /// A spinner that turns into a transfer's bar draws no bytes frame
+    /// before the bar has its length and position, and its first bytes
+    /// frame shows the resume point at no rate: the jump there from the
+    /// spinner's position is no transfer.
+    #[test]
+    fn a_transfer_starts_at_its_resume_point_with_no_rate() {
+        let screen = Screen::default();
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::term_like(Box::new(screen.clone())))
+            .with_style(spinner())
+            .with_message("load");
+        bar.tick();
+        let status = Status {
+            shared: Arc::new(Shared {
+                ui: None,
+                drawn: true,
+                stream: Mutex::new(None),
+                bar: Mutex::new(Some(bar)),
+                phase: Mutex::new(Phase::Fixed(Cow::Borrowed("load"))),
+                stop: AtomicBool::new(false),
+            }),
+            ticker: None,
+        };
+        // The spinner has been up a while before the download starts.
+        std::thread::sleep(Duration::from_millis(20));
+        let (total, from) = (10 << 20, 3 << 20);
+        status.bytes("download", total, from);
+        let frames = screen.frames();
+        assert!(!frames.iter().any(|frame| frame.contains("0 B/0 B")), "{frames:?}");
+        let first = frames
+            .iter()
+            .find(|frame| frame.contains("download ["))
+            .unwrap_or_else(|| panic!("no bytes frame in {frames:?}"));
+        let expected = format!(
+            "{}/{} · 0 B/s",
+            indicatif::HumanBytes(from),
+            indicatif::HumanBytes(total)
+        );
+        assert!(first.contains(&expected), "{expected:?} not in {frames:?}");
+        drop(status);
     }
 
     #[test]
