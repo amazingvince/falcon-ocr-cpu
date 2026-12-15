@@ -34,6 +34,13 @@ use crate::{CacheLayout, Mode, WeightLayout, quant::Kv};
 /// and Performance. A struct's heading comes from its fields, and the
 /// headings appear in the order of their first argument here, which is why
 /// recognition's arguments come first.
+///
+/// A flag may be given more than once, and an option that takes one value
+/// takes its last (`args_override_self`, which every subcommand inherits),
+/// so that `alias focr='focr -q'` still takes `-q`. clap's own check makes
+/// only `Set`, `SetTrue` and `SetFalse` arguments override themselves: the
+/// ones that collect values (`Append`: --tune, --keep-fp32, the images)
+/// keep collecting.
 #[derive(Parser)]
 #[command(
     name = "focr",
@@ -41,6 +48,7 @@ use crate::{CacheLayout, Mode, WeightLayout, quant::Kv};
     version,
     about = "Read the text of PNG and JPEG pages with Falcon-OCR v1.5, on the CPU",
     long_about = None,
+    args_override_self = true,
     subcommand_negates_reqs = true,
     override_usage = "focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>",
     after_help = examples_help(),
@@ -159,10 +167,12 @@ impl Action {
 /// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`
 /// outside `run` and `doctor`, and recognition with no input). Every error
 /// here is a usage error, which exits 2; help and version come back as
-/// errors that exit 0. Of two opposite flags given on both sides of a
-/// subcommand (`-q` and `-v` or `--no-quiet`, `--text` and `--json`,
-/// `--offline` and `--no-offline`, `--config` and `--no-config`) the later
-/// one wins, as it does on one side.
+/// errors that exit 0. A flag given twice counts once, and of an option
+/// given twice the later value wins, on one side of a subcommand or across
+/// it. Of two opposite flags given on both sides of a subcommand (`-q` and
+/// `-v` or `--no-quiet`, `--text` and `--json`, `--offline` and
+/// `--no-offline`, `--config` and `--no-config`) the later one wins, as it
+/// does on one side.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -286,7 +296,8 @@ fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
 /// option that takes its value from the next argument (`-o q`, `--output
 /// q`, `--config q` among `ids` too) skips that argument, unless the value
 /// follows `=`. Which options take values is asked of `command` and its
-/// subcommands.
+/// subcommands. Names are matched on an argument's encoded bytes, so a
+/// value that is not UTF-8 (`--config=<path>`) leaves its flag readable.
 pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str]) -> Option<usize> {
     let mut valued = Valued::default();
     valued.add(command);
@@ -302,16 +313,18 @@ pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str
     let mut last = None;
     let mut args = args.iter().skip(1);
     while let Some(arg) = args.next() {
-        // Not UTF-8: no flag, and no option that takes a value.
-        let Some(arg) = arg.to_str() else {
-            continue;
-        };
-        if arg == "--" {
+        let arg = arg.as_encoded_bytes();
+        if arg == b"--" {
             break;
         }
-        if let Some(long) = arg.strip_prefix("--") {
-            // `--name=value` carries its value.
-            let (long, inline) = long.split_once('=').map_or((long, false), |(name, _)| (name, true));
+        if let Some(long) = arg.strip_prefix(b"--") {
+            // `--name=value` carries its value. A name that is not UTF-8
+            // names no flag.
+            let (long, inline) = match long.iter().position(|&byte| byte == b'=') {
+                Some(at) => (&long[..at], true),
+                None => (long, false),
+            };
+            let long = std::str::from_utf8(long).unwrap_or_default();
             if let Some(index) = flags
                 .iter()
                 .position(|(longs, _)| longs.iter().any(|name| name == long))
@@ -324,10 +337,16 @@ pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str
             continue;
         }
         // A value, a page image, or `-` (stdin).
-        let Some(cluster) = arg.strip_prefix('-') else {
+        let Some(cluster) = arg.strip_prefix(b"-") else {
             continue;
         };
-        for (at, short) in cluster.char_indices() {
+        // The shorts are the cluster's UTF-8 start; a value after one that
+        // takes it may be in any encoding (`-o<path>`).
+        let shorts = match std::str::from_utf8(cluster) {
+            Ok(shorts) => shorts,
+            Err(error) => std::str::from_utf8(&cluster[..error.valid_up_to()]).unwrap_or_default(),
+        };
+        for (at, short) in shorts.char_indices() {
             if let Some(index) = flags.iter().position(|(_, shorts)| shorts.contains(&short)) {
                 last = Some(index);
             } else if let Some(&from_next) = valued.shorts.get(&short) {
@@ -606,13 +625,13 @@ pub(crate) struct UiArgs {
     /// `doctor` print text unless the config file's `output` says
     /// otherwise; `eval doctor` prints JSON unless given --text. The other
     /// commands print the same whatever --text and --json say.
-    #[arg(long, global = true, overrides_with_all = ["text", "json"])]
+    #[arg(long, global = true, overrides_with = "json")]
     pub(crate) text: bool,
     /// Print pages and doctor reports as JSON.
     ///
     /// Each page's record is one line holding its text, token ids, stop
     /// reason, timings and plan; the doctor's report is one JSON object.
-    #[arg(long, global = true, overrides_with_all = ["text", "json"])]
+    #[arg(long, global = true, overrides_with = "text")]
     pub(crate) json: bool,
 }
 

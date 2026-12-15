@@ -3,10 +3,10 @@
 //! errors clap cannot detect by itself.
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, Parser, error::ErrorKind};
+use clap::{ColorChoice, CommandFactory, Parser, error::ErrorKind};
 
 use super::{
-    args::{Action, Cli, EXAMPLES, Format, ProductCommand, given_last, parse, parse_with, subcommand_tip},
+    args::{Action, Cli, EXAMPLES, Format, ModelDir, ProductCommand, given_last, parse, parse_with, subcommand_tip},
     input::StdinKind,
     run_args::RunArgs,
 };
@@ -504,6 +504,178 @@ fn the_later_of_offline_and_no_offline_and_of_config_and_no_config_wins() {
     ] {
         assert_eq!(config(arguments), expected, "{arguments:?}");
     }
+}
+
+/// What the global flags of a command line come to once parsed and
+/// settled: quiet as the command line gives it, -v, the format, --offline
+/// and --no-offline, --config and --no-config, and three plain options.
+#[derive(Debug, PartialEq)]
+struct Settled {
+    quiet: Option<bool>,
+    verbose: bool,
+    format: Option<Format>,
+    offline: (bool, bool),
+    config: (Option<PathBuf>, bool),
+    color: Option<ColorChoice>,
+    threads: Option<usize>,
+    model: Option<ModelDir>,
+}
+
+/// The [`Settled`] flags of `focr ARGUMENTS`.
+fn settled(arguments: &[&str]) -> Settled {
+    let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+    Settled {
+        quiet: cli.display.quiet_given(),
+        verbose: cli.display.verbose,
+        format: cli.ui.given(),
+        offline: (cli.model.offline, cli.model.no_offline),
+        config: (cli.config.config, cli.config.no_config),
+        color: cli.display.color,
+        threads: cli.runner.threads,
+        model: cli.model.dir,
+    }
+}
+
+/// A flag given twice counts once, and an option given twice takes its
+/// later value (`alias focr='focr -q'`, then `focr -q page.png`). Each
+/// sequence is cut at every flag and put on both sides of `doctor`, of
+/// `run p.png` and of a page image, and around both words of `eval doctor`:
+/// wherever the cuts fall, the flags settle as on one side, the later of
+/// two opposite flags winning.
+#[test]
+fn a_repeated_flag_counts_once_and_a_repeated_option_takes_its_later_value() {
+    let set = |change: &dyn Fn(&mut Settled)| {
+        let mut settled = settled(&["doctor"]);
+        change(&mut settled);
+        settled
+    };
+    let file = |name: &str| Some(PathBuf::from(name));
+    let sequences: Vec<(&[&str], Settled)> = vec![
+        (&["-q", "-q"], set(&|s| s.quiet = Some(true))),
+        (&["-v", "-v"], set(&|s| (s.quiet, s.verbose) = (Some(false), true))),
+        (&["--no-quiet", "--no-quiet"], set(&|s| s.quiet = Some(false))),
+        (&["-q", "-v", "-q"], set(&|s| s.quiet = Some(true))),
+        (
+            &["-v", "-q", "-q", "--no-quiet", "-v"],
+            set(&|s| (s.quiet, s.verbose) = (Some(false), true)),
+        ),
+        (
+            &["--no-quiet", "-v", "--no-quiet", "-q"],
+            set(&|s| s.quiet = Some(true)),
+        ),
+        (&["--json", "--json"], set(&|s| s.format = Some(Format::Json))),
+        (
+            &["--text", "--json", "--json", "--text"],
+            set(&|s| s.format = Some(Format::Text)),
+        ),
+        (&["--offline", "--offline"], set(&|s| s.offline = (true, false))),
+        (
+            &["--offline", "--no-offline", "--no-offline"],
+            set(&|s| s.offline = (false, true)),
+        ),
+        (&["--no-config", "--no-config"], set(&|s| s.config = (None, true))),
+        (
+            &["--config", "a", "--no-config", "--no-config"],
+            set(&|s| s.config = (None, true)),
+        ),
+        (
+            &["--no-config", "--config=a", "--config", "b"],
+            set(&|s| s.config = (file("b"), false)),
+        ),
+        (
+            &["--config", "a", "--config", "b", "--no-config", "--config=c"],
+            set(&|s| s.config = (file("c"), false)),
+        ),
+        (
+            &["--color", "never", "--color", "always"],
+            set(&|s| s.color = Some(ColorChoice::Always)),
+        ),
+        (&["--threads", "2", "--threads", "3"], set(&|s| s.threads = Some(3))),
+        (
+            &["--model", "a", "--model=b"],
+            set(&|s| s.model = Some(ModelDir::Dir("b".into()))),
+        ),
+        (
+            &["-q", "--json", "--offline", "-q", "--text", "--offline"],
+            set(&|s| (s.quiet, s.format, s.offline) = (Some(true), Some(Format::Text), (true, false))),
+        ),
+    ];
+    for (sequence, expected) in sequences {
+        // Where a flag starts, and the end.
+        let cuts: Vec<usize> = (0..=sequence.len())
+            .filter(|&at| sequence.get(at).is_none_or(|word| word.starts_with('-')))
+            .collect();
+        for &at in &cuts {
+            let (before, after) = sequence.split_at(at);
+            for middle in [&["doctor"][..], &["run", "p.png"], &["p.png"]] {
+                let arguments = [before, middle, after].concat();
+                assert_eq!(settled(&arguments), expected, "{arguments:?}");
+            }
+            for &until in cuts.iter().filter(|&&until| until >= at) {
+                let (between, after) = after.split_at(until - at);
+                let arguments = [before, &["eval"], between, &["doctor"], after].concat();
+                assert_eq!(settled(&arguments), expected, "{arguments:?}");
+            }
+        }
+    }
+}
+
+/// The options that collect values keep every one: --tune and the page
+/// images, and --keep-fp32 under `eval`; --list and -o take one.
+#[test]
+fn options_that_collect_values_keep_collecting() {
+    let (cli, run, _) = recognition(&["--tune", "phases=1", "a.png", "--tune=prefill-profile=1", "b.png"]);
+    assert_eq!(cli.runner.tune, ["phases=1", "prefill-profile=1"]);
+    assert_eq!(run.images, paths(&["a.png", "b.png"]));
+    let (cli, run, _) = recognition(&["run", "a.png", "--tune", "phases=1", "b.png", "--tune", "phases=1"]);
+    assert_eq!(cli.runner.tune, ["phases=1", "phases=1"]);
+    assert_eq!(run.images, paths(&["a.png", "b.png"]));
+    match focr(&["eval", "--keep-fp32", "a", "--keep-fp32", "b,c", "doctor"]) {
+        Ok((_, Action::Eval(eval))) => assert_eq!(eval.opts.keep_fp32, ["a", "b", "c"]),
+        Ok(_) => panic!("not eval"),
+        Err(error) => panic!("{error}"),
+    }
+    let (_, run, _) = recognition(&["--list", "a.txt", "--list", "b.txt", "-o", "x", "--output", "y"]);
+    assert_eq!((run.list, run.output), (Some("b.txt".into()), Some("y".into())));
+}
+
+/// An argument that is not UTF-8 is read as clap reads it: a value after
+/// `--config=` leaves the flag readable to the scan of opposite flags, as
+/// the separate value does, and a short's value ends its cluster.
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_utf8_leaves_its_flag_readable() {
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+    let word = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+    let parsed = |arguments: &[OsString]| {
+        let arguments = std::iter::once(word(b"focr")).chain(arguments.iter().cloned());
+        parse_with(arguments, || StdinKind::Terminal).unwrap_or_else(|error| panic!("{error}"))
+    };
+    let file = word(b"\xffa.toml");
+    for arguments in [
+        [word(b"--no-config"), word(b"doctor"), word(b"--config=\xffa.toml")].as_slice(),
+        &[word(b"--no-config"), word(b"doctor"), word(b"--config"), file.clone()],
+        &[
+            word(b"--no-config"),
+            word(b"eval"),
+            word(b"--config=\xffa.toml"),
+            word(b"doctor"),
+        ],
+    ] {
+        let (cli, _) = parsed(arguments);
+        assert_eq!(cli.config.config, Some(PathBuf::from(&file)), "{arguments:?}");
+        assert!(!cli.config.no_config, "{arguments:?}");
+    }
+    let (cli, action) = parsed(&[word(b"-q"), word(b"run"), word(b"p.png"), word(b"-v"), word(b"-o\xffq")]);
+    assert!(cli.display.verbose && !cli.display.quiet);
+    let Action::Product {
+        command: ProductCommand::Run(run),
+        ..
+    } = action
+    else {
+        panic!("not recognition");
+    };
+    assert_eq!(run.output, Some(PathBuf::from(word(b"\xffq"))));
 }
 
 /// [`given_last`] treats a short that takes a value in any command as
