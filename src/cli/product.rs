@@ -247,16 +247,18 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // `inspect` verifies whatever it loads; a checkpoint load always does.
     let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
     let model = Arc::new(load_model(&plan, verify).map_err(|error| lookup.unloadable(error))?);
-    let load_ms = start.elapsed().as_secs_f64() * 1000.;
     let work = match work {
         Work::Pack(output) => return pack(&model, output),
-        Work::Inspect => return inspect(&model, &plan, load_ms),
+        Work::Inspect => return inspect(&model, &plan, start.elapsed().as_secs_f64() * 1000.),
         Work::Runner(work) => work,
     };
     // The runner loads the tokenizer and the draft head from beside the
     // weights; a file of the lookup's folder that does not load says so.
     let tokenizer_dir = plan.source.tokenizer_dir(&lookup.dir);
     let runner = Runner::new(model, &tokenizer_dir, config).map_err(|error| lookup.unloadable(error))?;
+    // The load the banner and the trace line report: the weights, the
+    // tokenizer and the draft head the banner names.
+    let load_ms = start.elapsed().as_secs_f64() * 1000.;
     let escalation = escalation_plan.map(|(fast, near_exact)| {
         deferred_escalation(
             fast,

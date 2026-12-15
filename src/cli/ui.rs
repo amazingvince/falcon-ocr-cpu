@@ -453,7 +453,9 @@ pub(crate) fn duration(seconds: f64) -> String {
 /// The line printed once a recognition run's model has loaded, all from
 /// its resolved `plan`: the mode (a research run's profile), the kernels'
 /// instruction set ([`kernel_family`]), the prefill threads, the drafter,
-/// and the `load_seconds` the load took.
+/// and the `load_seconds` the load took, in whole milliseconds under a
+/// second (a memory-mapped file loads in tens of them), else as
+/// [`duration`] writes it.
 pub(crate) fn banner(plan: &Resolved, load_seconds: f64) -> String {
     let mode = match plan.mode {
         Some(_) => plan.mode_label(),
@@ -465,11 +467,16 @@ pub(crate) fn banner(plan: &Resolved, load_seconds: f64) -> String {
         (Some(_), Some(_), _) => "n-gram then draft head",
         (Some(_), None, _) => "n-gram drafts",
     };
+    // Rounded to whole milliseconds, 999.5 and above reads as a second.
+    let loaded = if load_seconds < 0.9995 {
+        format!("{:.0} ms", load_seconds * 1000.0)
+    } else {
+        duration(load_seconds)
+    };
     format!(
-        "{PROGRAM}  {mode} · {} · {} threads · {drafts} · loaded in {}",
+        "{PROGRAM}  {mode} · {} · {} threads · {drafts} · loaded in {loaded}",
         kernel_family(plan),
         plan.threads.prefill,
-        duration(load_seconds)
     )
 }
 
@@ -887,8 +894,12 @@ mod tests {
         let mut w4 = plan_fixtures::w4_research_plan();
         assert_eq!(
             banner(&w4, 0.4),
-            "focr  w4 [experimental] · avx2 · 8 threads · no drafts · loaded in 0.4 s"
+            "focr  w4 [experimental] · avx2 · 8 threads · no drafts · loaded in 400 ms"
         );
+        // A memory-mapped file loads in tens of milliseconds; a second is
+        // where the seconds start.
+        assert!(banner(&w4, 0.04).ends_with(" · loaded in 40 ms"));
+        assert!(banner(&w4, 0.9996).ends_with(" · loaded in 1.0 s"));
         w4.prefill.projection = PrefillProjection::PanelI16Vnni;
         assert!(banner(&w4, 0.4).contains(" · avx512 · "));
         w4.prefill = crate::kernels::PrefillPlan {
