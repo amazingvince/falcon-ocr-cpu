@@ -184,12 +184,7 @@ impl Shared {
         };
         let slot = lock(&self.bar);
         match (&*slot, words) {
-            (Some(bar), words) => {
-                if let Some(words) = words {
-                    bar.set_message(words);
-                }
-                bar.tick();
-            }
+            (Some(bar), words) => redraw(bar, words),
             (None, Some(words)) => {
                 drop(slot);
                 self.show(spinner(), words);
@@ -233,6 +228,18 @@ impl Shared {
             interrupt::drawn(false);
         }
     }
+}
+
+/// Advance the spinner of `bar`, showing `words` if there are any. Setting
+/// the message draws a frame of its own, so it is set only when the words
+/// differ from the ones shown, and an unchanged line is drawn once per tick.
+fn redraw(bar: &ProgressBar, words: Option<Cow<'static, str>>) {
+    if let Some(words) = words
+        && bar.message() != words
+    {
+        bar.set_message(words);
+    }
+    bar.tick();
 }
 
 /// The spinner style: the spinner, then the words.
@@ -548,6 +555,85 @@ mod tests {
         // The page count never passes the total.
         sequential.finished = 3;
         assert_eq!(sequential.words(began, 0), "page 3/3 · prefill");
+    }
+
+    /// A terminal to draw on that keeps the text of each frame drawn.
+    #[derive(Clone, Debug, Default)]
+    struct Screen(Arc<Mutex<(String, Vec<String>)>>);
+
+    impl Screen {
+        /// The frames drawn so far, without their padding.
+        fn frames(&self) -> Vec<String> {
+            lock(&self.0).1.iter().map(|frame| frame.trim().to_owned()).collect()
+        }
+    }
+
+    impl indicatif::TermLike for Screen {
+        fn width(&self) -> u16 {
+            40
+        }
+
+        fn move_cursor_up(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_down(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_right(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn move_cursor_left(&self, _: usize) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn write_line(&self, line: &str) -> io::Result<()> {
+            self.write_str(line)
+        }
+
+        fn write_str(&self, text: &str) -> io::Result<()> {
+            lock(&self.0).0.push_str(text);
+            Ok(())
+        }
+
+        fn clear_line(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn flush(&self) -> io::Result<()> {
+            let mut screen = lock(&self.0);
+            let frame = std::mem::take(&mut screen.0);
+            screen.1.push(frame);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_message_is_set_only_when_the_words_change() {
+        let screen = Screen::default();
+        let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::term_like(Box::new(screen.clone())))
+            .with_style(spinner())
+            .with_message("page 1/2 · prefill");
+        bar.tick();
+        assert_eq!(screen.frames().len(), 1);
+        // The same words: a frame per tick, so the spinner moves, and no more.
+        for _ in 0..3 {
+            redraw(&bar, Some(Cow::Borrowed("page 1/2 · prefill")));
+        }
+        let frames = screen.frames();
+        assert_eq!(frames.len(), 4, "{frames:?}");
+        assert!(frames.iter().all(|frame| frame.ends_with(" page 1/2 · prefill")));
+        assert!(frames.windows(2).all(|pair| pair[0] != pair[1]), "{frames:?}");
+        // No words (a bytes bar) is a tick alone.
+        redraw(&bar, None);
+        assert_eq!(screen.frames().len(), 5);
+        // New words: set, and the tick that moves the spinner.
+        redraw(&bar, Some(Cow::Borrowed("page 1/2 · decode · 1 tokens")));
+        let frames = screen.frames();
+        assert_eq!(frames.len(), 7, "{frames:?}");
+        assert!(frames[6].ends_with(" page 1/2 · decode · 1 tokens"));
     }
 
     #[test]
