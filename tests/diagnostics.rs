@@ -1,0 +1,124 @@
+//! The lines on stderr: colour from --color (or, with `auto`, from the
+//! environment and the stream), -q and -v, and `focr eval`'s output. All
+//! without a model: a missing page image fails before any model loads.
+use std::process::{Command, Output};
+
+/// The command-line program under test, run from an empty directory with
+/// no colour preference in its environment.
+fn focr(directory: &tempfile::TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+    command
+        .current_dir(directory.path())
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
+    command
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+/// The page image that does not exist; as the only input it also reads
+/// like a mistyped `doctor`, so the error has a `tip:` line after it.
+const TYPO: &str = "doctr";
+
+/// The error line of [`TYPO`], as it is printed without colour.
+const ERROR: &str = "error: reading image doctr: ";
+
+/// The tip line of [`TYPO`].
+const TIP: &str = "tip: no file named 'doctr'; a similar subcommand exists: 'doctor'\n";
+
+#[test]
+fn an_error_is_coloured_only_when_colour_is_asked_for() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str], env: &[(&str, &str)]| {
+        let output = focr(&directory)
+            .args(flags)
+            .arg(TYPO)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+        stderr(&output)
+    };
+    let colored = run(&["--color", "always"], &[]);
+    assert!(
+        colored.starts_with("\u{1b}[1m\u{1b}[31merror:\u{1b}[0m reading image doctr: "),
+        "{colored:?}"
+    );
+    assert!(
+        colored.contains("\n\u{1b}[1mtip:\u{1b}[0m no file named 'doctr'"),
+        "{colored:?}"
+    );
+    // Into a pipe by default, with --color never, and under NO_COLOR even
+    // where `auto` would colour (CLICOLOR_FORCE), the lines are plain.
+    let plain = run(&[], &[]);
+    assert!(plain.starts_with(ERROR) && plain.ends_with(TIP), "{plain:?}");
+    assert_eq!(run(&["--color", "never"], &[]), plain);
+    assert_eq!(run(&[], &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]), plain);
+    assert_eq!(run(&["--color", "auto"], &[("CLICOLOR_FORCE", "1")]), colored);
+    // Only the prefixes are styled: without the escapes, the same bytes.
+    let stripped = colored
+        .replace("\u{1b}[1m\u{1b}[31m", "")
+        .replace("\u{1b}[1m", "")
+        .replace("\u{1b}[0m", "");
+    assert_eq!(stripped, plain);
+}
+
+#[test]
+fn quiet_still_prints_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    for quiet in ["-q", "--quiet"] {
+        let output = focr(&directory).args([quiet, TYPO]).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = stderr(&output);
+        // The error, and not the tip, which is a note.
+        assert!(stderr.starts_with(ERROR), "{stderr:?}");
+        assert_eq!(stderr.lines().count(), 1, "{stderr:?}");
+    }
+}
+
+#[test]
+fn quiet_and_verbose_parse_in_either_order_and_the_later_wins() {
+    let directory = tempfile::tempdir().unwrap();
+    let run = |flags: &[&str]| {
+        let output = focr(&directory).args(flags).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        stderr(&output)
+    };
+    assert!(run(&["-q", "-v", TYPO]).ends_with(TIP));
+    assert!(!run(&["-v", "-q", TYPO]).contains("tip:"));
+    assert!(run(&["--quiet", TYPO, "--verbose"]).ends_with(TIP));
+    assert!(!run(&["--verbose", TYPO, "-q"]).contains("tip:"));
+}
+
+#[test]
+fn eval_doctor_prints_the_same_whatever_the_display_flags() {
+    let directory = tempfile::tempdir().unwrap();
+    let doctor = |flags: &[&str]| {
+        let output = focr(&directory)
+            .args(["--model", "absent", "eval", "doctor", "--text"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        (String::from_utf8(output.stdout.clone()).unwrap(), stderr(&output))
+    };
+    let (report, errors) = doctor(&[]);
+    assert!(report.starts_with("host: "), "{report}");
+    assert!(
+        report.contains("\nplan: none (no checkpoint model in absent"),
+        "{report}"
+    );
+    assert_eq!(errors, "");
+    for flags in [
+        &["-v"][..],
+        &["-q"],
+        &["--color", "always"],
+        &["-v", "--color", "always"],
+    ] {
+        assert_eq!(doctor(flags), (report.clone(), errors.clone()), "{flags:?}");
+    }
+}

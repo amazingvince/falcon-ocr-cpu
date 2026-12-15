@@ -50,7 +50,6 @@ static WRITER: OnceLock<&'static dyn Writer> = OnceLock::new();
 
 /// Install `writer` for the rest of the process. Only the first call
 /// installs; a later one returns false and changes nothing.
-#[expect(dead_code, reason = "the command line installs its writer in the next commit")]
 pub(crate) fn set_writer(writer: &'static dyn Writer) -> bool {
     WRITER.set(writer).is_ok()
 }

@@ -14,6 +14,7 @@ use super::{
     RunnerArgs,
     eval::EvalArgs,
     input::{self, StdinKind},
+    ui::DisplayArgs,
 };
 use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
 
@@ -41,6 +42,9 @@ pub(crate) struct Cli {
     /// What every command prints on stdout.
     #[command(flatten)]
     pub(crate) ui: UiArgs,
+    /// How the lines on stderr show: --color, -q and -v.
+    #[command(flatten)]
+    pub(crate) display: DisplayArgs,
     /// Recognition without the `run` subcommand: `Some` when one of its
     /// arguments was given.
     #[command(flatten)]
@@ -103,9 +107,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let mut command = Cli::command();
-    let matches = command.try_get_matches_from_mut(args)?;
+    let matches = command.try_get_matches_from_mut(&args)?;
+    // The errors from here on follow --color; clap's own parse errors, help
+    // and version cannot, as --color is unknown until the parse succeeds.
+    let color = matches.get_one::<clap::ColorChoice>("color").copied();
+    let mut command = command.color(color.unwrap_or_default());
     let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
+    cli.display.settle(&args);
     let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(

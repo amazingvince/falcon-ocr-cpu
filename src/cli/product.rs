@@ -11,6 +11,7 @@ use super::{
     escalate::{deferred_escalation, escalation_plans},
     print_doctor,
     run::RunJob,
+    ui,
 };
 use crate::{
     BatchSize, CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
@@ -237,10 +238,19 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
             cli.runner.draft_confidence.is_none(),
         )
     });
-    detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
     match work {
-        RunnerWork::Recognize(job) => job.run(runner, escalation, auto_batch),
-        RunnerWork::Trace(trace) => trace_reference(&runner, trace),
+        RunnerWork::Recognize(job) => {
+            // The banner, and under -v the plan a row per fact.
+            note!("{}", ui::banner(runner.resolved(), load_ms / 1000.));
+            for line in ui::plan_lines(runner.resolved()) {
+                detail!("{line}");
+            }
+            job.run(runner, escalation, auto_batch)
+        }
+        RunnerWork::Trace(trace) => {
+            detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
+            trace_reference(&runner, trace)
+        }
     }
 }
 

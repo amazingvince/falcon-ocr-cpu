@@ -416,9 +416,40 @@ pub(super) fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, out
     }
 }
 
-impl std::fmt::Display for Resolved {
-    /// One line for the terminal (the JSON form is `serde`).
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+/// One labelled fact of a [`Resolved`] plan, as [`Resolved::rows`] lists
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanRow {
+    /// What the fact is about: `mode`, `weights`, `prefill`, `decode`, ...
+    pub label: &'static str,
+    /// The fact, as the one-line form prints it after the label.
+    pub value: String,
+    /// What joins the label and the value in the one-line form: a space,
+    /// or `=` in `batch_size=4`.
+    pub join: char,
+}
+
+impl Resolved {
+    /// The mode as the plan names it: its label, `w4 [experimental]`, or
+    /// `research` for a research profile.
+    pub fn mode_label(&self) -> &'static str {
+        match self.mode {
+            Some(Mode::W4) => "w4 [experimental]",
+            Some(mode) => mode.label(),
+            None => "research",
+        }
+    }
+
+    /// The plan as labelled rows, one fact each, in the order of the
+    /// one-line form; the `Display` form joins them with ` | `. The batch
+    /// size, the routed margin floor and the strict digits appear only when
+    /// set.
+    pub fn rows(&self) -> Vec<PlanRow> {
+        let row = |label, value| PlanRow {
+            label,
+            value,
+            join: ' ',
+        };
         let decode = match &self.threads.decode {
             DecodePlan::Fixed(n) => n.to_string(),
             DecodePlan::Auto {
@@ -461,37 +492,221 @@ impl std::fmt::Display for Resolved {
             }
             _ => String::new(),
         };
-        let mode_label = match self.mode {
-            Some(Mode::W4) => "w4 [experimental]",
-            Some(mode) => mode.label(),
-            None => "research",
-        };
         let unverified = if self.unverified_weights { " [unverified]" } else { "" };
-        write!(
-            f,
-            "mode {mode_label} ({}) | weights {weights}{unverified} | prefill {} threads, projections {}, attention {} | decode {decode} \
-             threads, {} kernels{}, kv {}{q8_layers} | head {:?} | speculation {speculation} | repetition stop {} | \
-             exp {:?}",
-            self.profile.label(),
-            self.threads.prefill,
-            self.prefill.projection,
-            self.prefill.attention,
-            self.decode_isa,
-            if self.wide_rows { " (avx512 decode)" } else { "" },
-            self.kv_cache,
-            self.head,
-            if self.repetition_stop { "on" } else { "off" },
-            self.exp,
-        )?;
+        let mut rows = vec![
+            row("mode", format!("{} ({})", self.mode_label(), self.profile.label())),
+            row("weights", format!("{weights}{unverified}")),
+            row(
+                "prefill",
+                format!(
+                    "{} threads, projections {}, attention {}",
+                    self.threads.prefill, self.prefill.projection, self.prefill.attention
+                ),
+            ),
+            row(
+                "decode",
+                format!(
+                    "{decode} threads, {} kernels{}, kv {}{q8_layers}",
+                    self.decode_isa,
+                    if self.wide_rows { " (avx512 decode)" } else { "" },
+                    self.kv_cache
+                ),
+            ),
+            row("head", format!("{:?}", self.head)),
+            row("speculation", speculation),
+            row(
+                "repetition stop",
+                if self.repetition_stop { "on" } else { "off" }.to_owned(),
+            ),
+            row("exp", format!("{:?}", self.exp)),
+        ];
         if let Some(size) = self.batch_size {
-            write!(f, " | batch_size={size}")?;
+            rows.push(PlanRow {
+                join: '=',
+                ..row("batch_size", size.to_string())
+            });
         }
         if let Some(floor) = self.tuning.routed_margin_floor.filter(|&v| v.is_finite() && v > 0.0) {
-            write!(f, " | routed margin floor {floor}")?;
+            rows.push(row("routed margin floor", floor.to_string()));
         }
         if let Some(digits) = self.tuning.strict_digits.filter(|&n| n > 0) {
-            write!(f, " | strict digits {digits}")?;
+            rows.push(row("strict digits", digits.to_string()));
+        }
+        rows
+    }
+}
+
+impl std::fmt::Display for Resolved {
+    /// One line for the terminal, [`Resolved::rows`] joined with ` | ` (the
+    /// JSON form is `serde`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, row) in self.rows().iter().enumerate() {
+            let separator = if index == 0 { "" } else { " | " };
+            write!(f, "{separator}{}{}{}", row.label, row.join, row.value)?;
         }
         Ok(())
+    }
+}
+
+/// Plans with every host-dependent field fixed, and the one-line form of
+/// each pinned.
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::kernels::{PrefillAttention, PrefillProjection};
+
+    /// A plan with every host-dependent field fixed: near-exact from the
+    /// packed file, a draft head, an automatic decode team with a pipeline
+    /// reserve, and AVX2 decode kernels widened to AVX-512 verification.
+    pub(crate) fn near_exact_plan() -> Resolved {
+        let config = RunnerConfig {
+            speculation: Some(Speculation {
+                max_draft: 6,
+                min_match: 2,
+            }),
+            drafter: Drafter::Head,
+            draft_head: Some(PathBuf::from("models/falcon-ocr-v1.5-draft-head.safetensors")),
+            head: HeadMode::Screened,
+            exp: ExpMode::Fast,
+            batch_size: 1,
+            ..RunnerConfig::default()
+        };
+        let facts = ModelFacts {
+            source: WeightsSource::Packed {
+                path: PathBuf::from("models/falcon-ocr-v1.5-int16-g64.safetensors"),
+            },
+            profile: Profile::W16_BODY_KV_Q16,
+            config: serde_json::from_str(include_str!("../../tests/fixtures/model-config.json")).unwrap(),
+            body_bits: Some(16),
+            qat_overlay: None,
+            weights_sha256: None,
+            packed_tensors_sha256: None,
+            unverified_weights: false,
+            overlay_sha256: None,
+            exception_bytes: 0,
+            i16_misfit: false,
+            output_bf16: false,
+        };
+        Resolved {
+            decode_isa: "avx2".to_owned(),
+            wide_rows: true,
+            prefill: PrefillPlan {
+                projection: PrefillProjection::PanelAvx2,
+                attention: PrefillAttention::Avx2Static,
+            },
+            threads: ThreadPlan {
+                prefill: 16,
+                decode: DecodePlan::Auto {
+                    candidates: vec![8, 12, 16],
+                    start: 1,
+                    reserve: Some(6),
+                },
+            },
+            ..Resolved::new(HostInfo::detect(), &config, &facts, Path::new("models"))
+        }
+    }
+
+    /// A plan that sets every optional part of the line: an experimental
+    /// w4 checkpoint with an overlay and Q8 layers, unverified, no
+    /// speculation, a fixed decode team, a batch size and the routed
+    /// escalation's margin floor and strict digits.
+    pub(crate) fn w4_research_plan() -> Resolved {
+        let mut plan = near_exact_plan();
+        plan.mode = Some(Mode::W4);
+        plan.profile = Profile::new(Weights::Int4, Kv::Q4Rot);
+        plan.kv_cache = "q4r".to_owned();
+        plan.weights = WeightsSource::Checkpoint {
+            dir: PathBuf::from("models"),
+            overlay: Some(PathBuf::from("models/w4.safetensors")),
+            rtn: false,
+        };
+        plan.unverified_weights = true;
+        plan.wide_rows = false;
+        plan.speculation = None;
+        plan.draft_head = None;
+        plan.threads = ThreadPlan {
+            prefill: 8,
+            decode: DecodePlan::Fixed(6),
+        };
+        plan.batch_size = Some(4);
+        plan.head = HeadMode::Full;
+        plan.exp = ExpMode::Exact;
+        plan.repetition_stop = false;
+        plan.tuning.kv_q8_layers = (1 << 0) | (1 << 21);
+        plan.tuning.routed_margin_floor = Some(3.0);
+        plan.tuning.strict_digits = Some(10);
+        plan
+    }
+
+    #[test]
+    fn the_plan_line_is_pinned() {
+        assert_eq!(
+            near_exact_plan().to_string(),
+            "mode near-exact (w16-body-kv-q16) | weights packed models/falcon-ocr-v1.5-int16-g64.safetensors | \
+             prefill 16 threads, projections panel-avx2, attention avx2-static | decode auto {8,12,16; 6 with \
+             --pipeline} threads, avx2 kernels (avx512 decode), kv q16 | head Screened | speculation 6 drafts (min \
+             match 2), draft head models/falcon-ocr-v1.5-draft-head.safetensors | repetition stop on | exp Fast | \
+             batch_size=1"
+        );
+        assert_eq!(
+            w4_research_plan().to_string(),
+            "mode w4 [experimental] (w4-body-kv-q4r) | weights checkpoint models + overlay models/w4.safetensors \
+             [unverified] | prefill 8 threads, projections panel-avx2, attention avx2-static | decode 6 threads, \
+             avx2 kernels, kv q4r (q8 layers 0,21) | head Full | speculation off | repetition stop off | exp Exact | \
+             batch_size=4 | routed margin floor 3 | strict digits 10"
+        );
+        assert_eq!(
+            research_plan().to_string(),
+            "mode research (w8-body-kv-q8r) | weights checkpoint models (round-to-nearest) | prefill 16 threads, \
+             projections panel-avx2, attention avx2-static | decode auto {8,12,16; 6 with --pipeline} threads, avx2 \
+             kernels (avx512 decode), kv q8r | head Screened | speculation 6 drafts (min match 2), n-gram then draft \
+             head models/falcon-ocr-v1.5-draft-head.safetensors | repetition stop on | exp Fast"
+        );
+    }
+
+    #[test]
+    fn the_rows_are_the_facts_of_the_plan_line() {
+        let plan = near_exact_plan();
+        let rows = plan.rows();
+        let labels: Vec<&str> = rows.iter().map(|row| row.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "mode",
+                "weights",
+                "prefill",
+                "decode",
+                "head",
+                "speculation",
+                "repetition stop",
+                "exp",
+                "batch_size"
+            ]
+        );
+        assert_eq!(rows[0].value, "near-exact (w16-body-kv-q16)");
+        assert_eq!(
+            rows[3].value,
+            "auto {8,12,16; 6 with --pipeline} threads, avx2 kernels (avx512 decode), kv q16"
+        );
+        assert_eq!((rows[8].join, rows[8].value.as_str()), ('=', "1"));
+        assert_eq!(w4_research_plan().rows().len(), 11);
+        assert_eq!(research_plan().rows().len(), 8);
+    }
+
+    /// A research profile from a checkpoint quantized round-to-nearest,
+    /// drafting n-gram first, without a batch size.
+    fn research_plan() -> Resolved {
+        let mut plan = near_exact_plan();
+        plan.mode = None;
+        plan.profile = Profile::W8_BODY_KV_Q8R;
+        plan.kv_cache = "q8r".to_owned();
+        plan.weights = WeightsSource::Checkpoint {
+            dir: PathBuf::from("models"),
+            overlay: None,
+            rtn: true,
+        };
+        plan.drafter = Drafter::Both;
+        plan.batch_size = None;
+        plan
     }
 }

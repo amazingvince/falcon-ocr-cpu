@@ -25,6 +25,7 @@ mod runner_args;
 mod sink;
 #[cfg(test)]
 mod tests;
+mod ui;
 
 use args::{Action, Format};
 pub(crate) use runner_args::RunnerArgs;
@@ -35,9 +36,12 @@ pub(crate) use runner_args::RunnerArgs;
 /// with the causes of the failure after it (and, for page images alone
 /// that look like a mistyped subcommand, a `tip:` line), and exits 1. A run
 /// whose stdout pipe was closed ([`sink::StdoutClosed`]) exits 1 quietly.
+/// Every other line on stderr goes through the writer that `ui.rs`
+/// installs after parsing, which honours --color, -q and -v.
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let (cli, action) = args::parse(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    ui::install(&cli.display, matches!(action, Action::Eval(_)));
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
     let result = match &action {
