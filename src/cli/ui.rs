@@ -479,7 +479,10 @@ pub(crate) fn banner(plan: &Resolved, load_seconds: f64) -> String {
 fn kernel_family(plan: &Resolved) -> &str {
     let projection = match plan.prefill.projection {
         PrefillProjection::PanelAvx512 | PrefillProjection::PanelI16Vnni => true,
-        PrefillProjection::GemmF32 | PrefillProjection::PanelAvx2 | PrefillProjection::PanelI16Avx2 => false,
+        PrefillProjection::GemmF32
+        | PrefillProjection::PanelAvx2
+        | PrefillProjection::PanelNeon
+        | PrefillProjection::PanelI16Avx2 => false,
     };
     let attention = match plan.prefill.attention {
         PrefillAttention::Avx512Wide
@@ -889,7 +892,7 @@ mod tests {
         w4.prefill.projection = PrefillProjection::PanelI16Vnni;
         assert!(banner(&w4, 0.4).contains(" · avx512 · "));
         w4.prefill = crate::kernels::PrefillPlan {
-            projection: PrefillProjection::PanelAvx2,
+            projection: PrefillProjection::PanelNeon,
             attention: PrefillAttention::Neon,
         };
         w4.decode_isa = "neon".to_owned();

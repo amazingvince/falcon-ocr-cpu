@@ -681,6 +681,41 @@ fn a_resume_tells_a_stop_without_counting_loops_apart() {
     assert!(warning(plan(true, Some(true)), plan(false, Some(false))).is_some());
 }
 
+/// Records written on aarch64 by a build that labelled the NEON FP32
+/// panels `panel-avx2` resume under `panel-neon` without a warning: both are
+/// the FP32 projection kind.
+#[test]
+fn an_aarch64_record_with_the_older_fp32_panel_label_resumes_quietly() {
+    use crate::kernels::PrefillProjection::{self, PanelAvx2, PanelNeon};
+    let options = GenerationOptions::default();
+    let plan = |projection: PrefillProjection| {
+        let prefill = serde_json::json!({"projection": projection, "attention": "neon"});
+        serde_json::json!({
+            "repetition_stop": true, "repetition_counting": true, "exp": "fast",
+            "prefill": prefill, "escalation_prefill": prefill, "tuning": {"decode_fast_exp": null}
+        })
+    };
+    let (saved, current) = (plan(PanelAvx2), plan(PanelNeon));
+    assert_eq!(current["prefill"]["projection"], "panel-neon");
+    let kernels = Kernels::from_plan(&current);
+    assert_eq!(Kernels::from_plan(&saved), kernels);
+    for (mode, precision) in [(Mode::NearExact, "w16-body-kv-q16"), (Mode::Fast, "w8-body-kv-q8")] {
+        let record = serde_json::json!({
+            "path": "a.png", "text": "t", "mode": mode.label(), "precision": precision, "plan": saved
+        });
+        let existing = scan_output(&line_with_options(&record, &options));
+        let this = this_run(
+            Some(mode),
+            precision,
+            None,
+            &options,
+            kernels.clone(),
+            mode == Mode::Fast,
+        );
+        assert_eq!(resume_warning(&existing, &this), None, "{precision}");
+    }
+}
+
 /// Records' plans hold the runner's token-changing choices: a resume
 /// with another repetition stop, exp or prefill rounding warns, and the
 /// AVX2 and AVX-512 FP32 tiles, which agree bitwise, count as one.

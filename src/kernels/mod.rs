@@ -169,8 +169,10 @@ pub enum PrefillProjection {
     /// Quantized codes dequantized into FP32 panels, 16-lane AVX-512F tiles
     /// (bitwise identical to [`Self::PanelAvx2`]).
     PanelAvx512,
-    /// Quantized codes dequantized into FP32 panels, AVX2/FMA (or NEON) tiles.
+    /// Quantized codes dequantized into FP32 panels, AVX2/FMA tiles.
     PanelAvx2,
+    /// The same 8-lane FP32 panels on AArch64 NEON.
+    PanelNeon,
     /// 8-bit or 4-bit codes into INT16 panels, INT16 activations, AVX512-VNNI
     /// (`panel_i16`).
     PanelI16Vnni,
@@ -258,6 +260,7 @@ impl std::fmt::Display for PrefillProjection {
             Self::GemmF32 => "gemm-f32",
             Self::PanelAvx512 => "panel-avx512",
             Self::PanelAvx2 => "panel-avx2",
+            Self::PanelNeon => "panel-neon",
             Self::PanelI16Vnni => "panel-i16-vnni",
             Self::PanelI16Avx2 => "panel-i16-avx2",
         })
@@ -336,6 +339,8 @@ pub fn prefill_plan(
         isa
     } else if wide_attention(simd) {
         PrefillProjection::PanelAvx512
+    } else if simd.resolved() == Simd::Neon {
+        PrefillProjection::PanelNeon
     } else {
         PrefillProjection::PanelAvx2
     };

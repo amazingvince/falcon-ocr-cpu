@@ -92,7 +92,7 @@ always uses the polynomial exp.
 | Prefill attention tiles (`attention/prefill64.rs`) | prefill | generic | 16-lane `wide` tiles, bitwise | generic | tiled GEMM (`gemm` crate) |
 | Static-shift softmax of those tiles (`prefill64/static_shift.rs`; near-exact by default, 8-bit bodies on request) | prefill | generic 8-lane tiles | 16-lane tiles (AVX-512F), bitwise | oracle only | oracle only |
 | BF16 prefill attention (`prefill64/bf16.rs`, fast and `w4` modes) with the static-shift softmax (`prefill64/bf16/static_shift.rs`) | prefill | - | AVX512-BF16; the static softmax also AVX512BW, otherwise the online one | - | - |
-| Panel GEMM for quantized projections (`panels/panel.rs`) | prefill | generic (`panel-avx2`) | 16-lane 512-bit tiles (`panel-avx512`) | generic (`panel-avx2` label) | `gemm` crate |
+| Panel GEMM for quantized projections (`panels/panel.rs`) | prefill | generic (`panel-avx2`) | 16-lane 512-bit tiles (`panel-avx512`) | generic (`panel-neon`) | `gemm` crate |
 | INT16-activation panel GEMM (`panels/panel_i16.rs`; cached once per matrix, 8-bit bodies in groups of 64 and 4-bit asymmetric group-32 bodies repacked via AVX2/scalar to signed 10-bit `[-1020, 1020]` codes, FP32 exception columns added after integer groups) | prefill | `vpmaddwd` | AVX512-VNNI `vpdpwssd` | - | test oracle only |
 | FP32 projections of exact mode | prefill | `gemm` crate | `gemm` crate | `gemm` crate (NEON) | `gemm` crate |
 | Fused prefill QKV row (`model/fused.rs`) | prefill | generic | same as AVX2 | generic | portable row |
@@ -186,10 +186,12 @@ prefill kernels) still stand. Speeds and memory are in
 
 On this host fast mode runs near-exact's FP32 prefill path, since its INT16
 projections and BF16 attention are x86-only. The plan row and the records
-name the FP32 projection kernel `panel-avx2` on aarch64 too, as in
-`plan: … projections panel-avx2, attention neon`: it is the 8-lane FP32
-panel kernel running its NEON instantiation, and the label stays because
-records carry it and `--resume` matching reads it.
+name the FP32 projection kernel `panel-neon` here, as in
+`plan: … projections panel-neon, attention neon`: the 8-lane FP32 panel
+kernel in its NEON instantiation. `--resume` compares projections by kind,
+and `panel-neon` is the same FP32 kind as `panel-avx2` and `panel-avx512`,
+so records that earlier builds wrote here with `panel-avx2` resume without
+a warning.
 
 Not run on aarch64: the weight-backed ignored gates (`tests/modes.rs` and
 the others), `focr eval`, w4 mode, Apple Silicon and Windows on Arm. The

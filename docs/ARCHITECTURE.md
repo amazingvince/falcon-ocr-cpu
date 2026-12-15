@@ -624,8 +624,7 @@ every matrix the panels hold (`QuantLinear::fits_i16_panels`: 8-bit codes in
 groups of 64 or asymmetric 4-bit codes in groups of 32 repacked into signed
 10-bit `[-1020, 1020]` codes per 64-input group, with or without exception
 columns, whole 32-row panels and whole input groups), and keeps the FP32 panels
-(`panel-avx512`, or `panel-avx2`, which covers both x86 AVX2 and aarch64 NEON
-FP32 tiles) otherwise.
+(`panel-avx512`, `panel-avx2`, or `panel-neon` on aarch64) otherwise.
 `Model::i16_misfit` asks that of a loaded body; the plan `doctor` builds from
 file headers (`ModelFacts::from_plan`) uses the same code-width, group-size
 and dimension predicate with the configuration and overlay or packed metadata.
