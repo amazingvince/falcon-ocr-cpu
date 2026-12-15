@@ -162,14 +162,21 @@ pub(crate) fn manual_command(dir: &Path, files: &[&Published]) -> String {
 }
 
 /// `path` as a shell word: bare when it holds only characters no shell
-/// treats specially, else in double quotes.
+/// treats specially; else on Unix in single quotes, inside which nothing
+/// expands (a `'` in it written `'\''`), and on Windows in double quotes.
 fn quoted(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/\\:._-+,@=".contains(c));
-    if plain { text } else { format!("\"{text}\"") }
+    if plain {
+        text
+    } else if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
 }
 
 /// Where `file` downloads from:

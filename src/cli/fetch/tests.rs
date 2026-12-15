@@ -604,14 +604,32 @@ fn the_manual_command_names_the_repo_files_revision_and_folder() {
          falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json tokenizer_config.json \
          --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir /home/u/.cache/falcon-ocr/8a9f909dd6f7"
     );
-    let spaced = manual_command(
-        Path::new(r"C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7"),
-        &files[2..3],
-    );
+    #[cfg(windows)]
+    {
+        let spaced = manual_command(
+            Path::new(r"C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7"),
+            &files[2..3],
+        );
+        assert!(
+            spaced.ends_with(r#"tokenizer.json --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir "C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7""#),
+            "{spaced}"
+        );
+    }
+}
+
+/// On Unix the folder is single-quoted, so that `$`, backticks, `"` and
+/// `\` stay literal in a POSIX shell; a `'` closes the quote, is escaped,
+/// and reopens it.
+#[cfg(unix)]
+#[test]
+fn the_manual_command_quotes_a_folder_so_that_nothing_in_it_expands() {
+    let files = files_for(Mode::NearExact, false);
+    let command = manual_command(Path::new(r#"/tmp/a b$HOME`id`"q"\n's"#), &files[2..3]);
     assert!(
-        spaced.ends_with(r#"tokenizer.json --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir "C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7""#),
-        "{spaced}"
+        command.ends_with(r#"--local-dir '/tmp/a b$HOME`id`"q"\n'\''s'"#),
+        "{command}"
     );
+    assert!(manual_command(Path::new("/home/u/.cache/x"), &files[2..3]).ends_with("--local-dir /home/u/.cache/x"));
 }
 
 #[test]
@@ -638,6 +656,45 @@ fn content_range_gives_the_first_byte_and_the_total() {
     assert_eq!(parse("bytes */2000"), None);
     assert_eq!(parse("items 1-2/3"), None);
     assert_eq!(content_range(&HeaderMap::new()), None);
+}
+
+/// The agent refuses a plain `http://` URL before it connects, which is
+/// what a redirect to one asks for: each hop is checked as a request.
+#[cfg(feature = "download")]
+#[test]
+fn the_agent_requests_and_follows_https_only() {
+    let error = super::hub::config()
+        .new_agent()
+        .get("http://127.0.0.1:9/tokenizer.json")
+        .call()
+        .unwrap_err();
+    assert!(matches!(error, ureq::Error::RequireHttpsOnly(_)), "{error}");
+}
+
+/// A SOCKS proxy fails the download before any connection, naming the
+/// variable it came from (the first valid one, in ureq's order) but not its
+/// URL, which can hold a password; an HTTP proxy or none is used.
+#[cfg(feature = "download")]
+#[test]
+fn a_socks_proxy_is_refused_naming_its_variable() {
+    use super::hub::refuse_socks;
+    use ureq::Proxy;
+    let socks = "socks5://user:secret@127.0.0.1:1080";
+    let error = refuse_socks(Some(&Proxy::new(socks).unwrap()), |name| match name {
+        "ALL_PROXY" => Some("not a url".to_owned()),
+        "all_proxy" => Some(socks.to_owned()),
+        _ => None,
+    })
+    .unwrap_err()
+    .to_string();
+    assert_eq!(
+        error,
+        "all_proxy names a socks5 proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): set \
+         all_proxy to an HTTP proxy, or unset it"
+    );
+    let http = Proxy::new("http://127.0.0.1:3128").unwrap();
+    assert!(refuse_socks(Some(&http), |_| Some("http://127.0.0.1:3128".to_owned())).is_ok());
+    assert!(refuse_socks(None, |_| None).is_ok());
 }
 
 #[cfg(not(feature = "download"))]

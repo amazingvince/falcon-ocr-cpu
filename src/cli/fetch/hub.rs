@@ -3,18 +3,21 @@
 //! (`webpki-roots`; the system's own roots are not read).
 //!
 //! The Hub answers a `resolve` URL of a large file with a redirect to its
-//! storage host. ureq follows up to 10 redirects and keeps every request
-//! header but `Authorization`, `Cookie` and `Content-Length`, so the `Range`
+//! storage host. ureq follows up to 10 redirects, HTTPS ones only (a
+//! redirect to `http://` fails the request), and keeps every request header
+//! but `Authorization`, `Cookie` and `Content-Length`, so the `Range`
 //! header of a resumed request reaches the storage host. The agent takes a
 //! proxy from the first valid one of `ALL_PROXY`, `HTTPS_PROXY` and
 //! `HTTP_PROXY` (each also in lower case) for every request, and honours
-//! `NO_PROXY`. Only HTTP and HTTPS proxies are supported.
+//! `NO_PROXY`. Only HTTP and HTTPS proxies are supported: a SOCKS one fails
+//! before any connection is made.
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, bail};
 use ureq::{
-    Agent, ResponseExt,
-    http::{HeaderMap, header},
+    Agent, Proxy, ProxyProtocol, ResponseExt,
+    config::Config,
+    http::{HeaderMap, Uri, header},
 };
 
 use super::{
@@ -29,6 +32,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Limit on each read from a connection, response headers and body alike.
 /// No limit applies to a whole request, since a file can be over 1 GB.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// The variables ureq takes its proxy from, in its order
+/// (`Proxy::try_from_env`): the first whose value is a valid proxy URL.
+const PROXY_VARIABLES: [&str; 6] = [
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+];
 
 /// HTTPS requests through one agent, which reuses its connections.
 pub(super) struct Hub {
@@ -37,18 +50,53 @@ pub(super) struct Hub {
 }
 
 impl Hub {
-    /// An agent that reports statuses instead of failing on them and
-    /// identifies itself only as `focr/<version>`.
+    /// An agent configured by [`config`], unless the proxy it would use
+    /// for the Hub is a SOCKS one ([`refuse_socks`]).
     pub(super) fn new() -> anyhow::Result<Self> {
-        let agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .user_agent(concat!("focr/", env!("CARGO_PKG_VERSION")))
-            .timeout_connect(Some(CONNECT_TIMEOUT))
-            .timeout_per_read(Some(READ_TIMEOUT))
-            .build()
-            .new_agent();
+        let agent = config().new_agent();
+        refuse_socks(agent.config().proxy(), |name| std::env::var(name).ok())?;
         Ok(Self { agent })
     }
+}
+
+/// The agent's configuration: statuses reported instead of failing,
+/// requests and redirects over HTTPS only, the timeouts, and `focr/<version>`
+/// as the only identification.
+pub(super) fn config() -> Config {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .https_only(true)
+        .user_agent(concat!("focr/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .build()
+}
+
+/// Fail when `proxy`, the agent's, is a SOCKS proxy that requests to the Hub
+/// would use: this build has no SOCKS support, and ureq would only log a
+/// warning and connect without it. The error names the variable it came
+/// from, the first of [`PROXY_VARIABLES`] whose value (as `variable` reads
+/// it) is a valid proxy URL, and not the URL, which can hold a password.
+pub(super) fn refuse_socks(proxy: Option<&Proxy>, variable: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
+    let Some(proxy) = proxy else {
+        return Ok(());
+    };
+    let socks = matches!(
+        proxy.protocol(),
+        ProxyProtocol::Socks4 | ProxyProtocol::Socks4A | ProxyProtocol::Socks5 | ProxyProtocol::Socks5h
+    );
+    if !socks || proxy.is_no_proxy(&Uri::from_static("https://huggingface.co/")) {
+        return Ok(());
+    }
+    let name = PROXY_VARIABLES
+        .into_iter()
+        .find(|name| variable(name).is_some_and(|value| Proxy::new(&value).is_ok()))
+        .unwrap_or("the proxy variable");
+    bail!(
+        "{name} names a {} proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): set {name} to \
+         an HTTP proxy, or unset it",
+        proxy.uri().scheme_str().unwrap_or("SOCKS")
+    )
 }
 
 impl Source for Hub {
