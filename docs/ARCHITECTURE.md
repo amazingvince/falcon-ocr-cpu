@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-12-09.
+Status: current as of 2026-12-15.
 
 ## Model contract
 
@@ -313,7 +313,7 @@ explain the repetition-only policy and its measured effect.
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
 | `cli.rs` | `RunnerArgs` shared by both binaries and `print_doctor` |
 | `main.rs`, `bin/falcon-ocr-eval/` | The CLI; the research binary (profiles, bench, agree, trace, Gram capture) with its telemetry |
-| `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
+| `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
 | `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
 | `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit group-64 and asymmetric 4-bit group-32 codes, FP32 or BF16 scales, optional FP32 exception columns, `OnceLock`-cached INT16 prefill panels; `linear/dot.rs` its bitwise ISA-matched `1..=12`-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the rotated Q8R and Q4R ones; `kv/codec.rs` its `BlockCodec` codes and scales, `kv/seal.rs` its vector/portable sealing and tail append, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |

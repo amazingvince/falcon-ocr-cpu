@@ -175,15 +175,33 @@ enum SourcePixels {
 pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
     let decode_started = std::time::Instant::now();
     let bytes = std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
-    let format = image::guess_format(&bytes)?;
+    let source = decode(&bytes)?;
+    let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+    Ok((source, decode_ms))
+}
+
+/// Decode a PNG or JPEG held in memory (standard input, a download), as
+/// [`decode_file`] decodes a file's contents; also returns the milliseconds
+/// spent.
+pub fn decode_bytes(bytes: &[u8]) -> Result<(SourceImage, f64)> {
+    let decode_started = std::time::Instant::now();
+    let source = decode(bytes)?;
+    let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
+    Ok((source, decode_ms))
+}
+
+/// Decode PNG or JPEG bytes into their source mode, keeping a PNG's IHDR bit
+/// depth and colour type for the first resize.
+fn decode(bytes: &[u8]) -> Result<SourceImage> {
+    let format = image::guess_format(bytes)?;
     ensure!(
         matches!(format, ImageFormat::Png | ImageFormat::Jpeg),
         "only PNG and JPEG files are supported"
     );
     let pixels = if format == ImageFormat::Jpeg {
-        decode_jpeg(&bytes)?
+        decode_jpeg(bytes)?
     } else {
-        SourcePixels::Dynamic(image::load_from_memory_with_format(&bytes, format)?)
+        SourcePixels::Dynamic(image::load_from_memory_with_format(bytes, format)?)
     };
     let png = if format == ImageFormat::Png {
         ensure!(bytes.len() >= 29 && &bytes[12..16] == b"IHDR", "missing PNG IHDR");
@@ -191,11 +209,22 @@ pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
     } else {
         None
     };
-    let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    Ok((SourceImage { pixels, png }, decode_ms))
+    Ok(SourceImage { pixels, png })
 }
 
 impl SourceImage {
+    /// 8-bit RGBA pixels (from a clipboard, say) as a source image: exactly
+    /// what [`decode_bytes`] returns for the same pixels saved as an 8-bit
+    /// RGBA PNG (IHDR colour type 6). The first resize therefore treats the
+    /// alpha as Pillow does for such a PNG: premultiplied when resizing,
+    /// dropped (not composited) by the RGB conversion.
+    pub fn from_rgba8(image: RgbaImage) -> Self {
+        Self {
+            pixels: SourcePixels::Dynamic(DynamicImage::ImageRgba8(image)),
+            png: Some((8, 6)),
+        }
+    }
+
     /// Original decoded width and height in pixels.
     pub fn dimensions(&self) -> (u32, u32) {
         match &self.pixels {

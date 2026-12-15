@@ -184,6 +184,94 @@ fn jpeg_source_modes_match_pillow() {
     }
 }
 
+/// First-resize bounds for the 33 x 49 fixtures and the 97 x 61 synthetic
+/// images below: one that shrinks, one that keeps and one that grows them.
+const FIRST_RESIZE_BOUNDS: [(u32, u32); 3] = [(16, 32), (16, 1536), (64, 1536)];
+
+#[test]
+fn decoded_bytes_match_the_decoded_file() {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut checked = [0; 2];
+    for entry in std::fs::read_dir(&images).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("png") => 0,
+            Some("jpg") => 1,
+            _ => continue,
+        };
+        let (from_file, _) = decode_file(&path).unwrap();
+        let (from_bytes, _) = decode_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+            // tall-17x1800.png cannot shrink to 32 rows: both refuse it alike.
+            let first = |source: &SourceImage| source.first_resize(minimum, maximum).map_err(|e| e.to_string());
+            assert_eq!(
+                first(&from_bytes),
+                first(&from_file),
+                "{} at {minimum}..={maximum}",
+                path.display()
+            );
+        }
+        checked[kind] += 1;
+    }
+    assert!(
+        checked[0] > 0 && checked[1] > 0,
+        "PNG and JPEG files checked: {checked:?}"
+    );
+}
+
+/// The pixels `raw` encoded as an 8-bit PNG of `color` (`Rgb8` or `Rgba8`).
+fn png_bytes(raw: &[u8], width: u32, height: u32, color: image::ExtendedColorType) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(raw, width, height, color)
+        .unwrap();
+    png
+}
+
+#[test]
+fn rgba8_pixels_are_the_source_of_their_rgba_png() {
+    // Partial alpha everywhere, with fully transparent and opaque pixels.
+    let rgb = pattern(97, 61);
+    let rgba = RgbaImage::from_fn(97, 61, |x, y| {
+        let [r, g, b] = rgb.get_pixel(x, y).0;
+        image::Rgba([r, g, b, ((x * 37 + y * 11) % 256) as u8])
+    });
+    let png = png_bytes(rgba.as_raw(), 97, 61, image::ExtendedColorType::Rgba8);
+    assert_eq!(png[24..26], [8, 6], "an 8-bit RGBA PNG");
+    let (decoded, _) = decode_bytes(&png).unwrap();
+    let direct = SourceImage::from_rgba8(rgba);
+    for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+        let expected = decoded.first_resize(minimum, maximum).unwrap();
+        // Only 16..=1536 keeps the size; the others take the premultiplied resize.
+        assert_eq!(expected.dimensions() == (97, 61), maximum > 97 && minimum < 61);
+        assert_eq!(
+            direct.first_resize(minimum, maximum).unwrap(),
+            expected,
+            "{minimum}..={maximum}"
+        );
+    }
+}
+
+#[test]
+fn opaque_rgba8_pixels_read_like_their_rgb_png() {
+    let rgb = pattern(97, 61);
+    let rgba = RgbaImage::from_fn(97, 61, |x, y| {
+        let [r, g, b] = rgb.get_pixel(x, y).0;
+        image::Rgba([r, g, b, 255])
+    });
+    let png = png_bytes(rgb.as_raw(), 97, 61, image::ExtendedColorType::Rgb8);
+    let (decoded, _) = decode_bytes(&png).unwrap();
+    let direct = SourceImage::from_rgba8(rgba);
+    for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+        assert_eq!(
+            direct.first_resize(minimum, maximum).unwrap(),
+            decoded.first_resize(minimum, maximum).unwrap(),
+            "{minimum}..={maximum}"
+        );
+    }
+}
+
 #[test]
 fn pixel_exact_pillow_resize_fixtures() {
     let fixtures: serde_json::Value =
