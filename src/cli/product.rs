@@ -5,6 +5,7 @@
 use std::{path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Result, bail, ensure};
+use clap::ValueEnum;
 
 use super::{
     args::{Cli, Format, ProductCommand, TraceArgs, Usage},
@@ -24,6 +25,7 @@ use crate::{
     },
     config::Drafter,
     model::WeightsSource,
+    quant::Profile,
     trace::TensorTrace,
 };
 
@@ -104,21 +106,30 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
-    // The mode of a --model-file, and the profile a --kv-cache makes, are
-    // checked once the weights resolve (`escalation_plans`).
-    if escalate
-        && cli.model.model_file.is_none()
-        && product.w4_artifact.is_none()
-        && product.kv_cache.is_none()
-        && let Some(m) = mode
-            .or(Some(Mode::NearExact))
-            .filter(|m| !matches!(m, Mode::Fast | Mode::W4))
-    {
-        bail!(Usage(format!(
-            "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to \
-             --mode {m}{}",
-            if mode.is_none() { " (the default)" } else { "" }
-        )));
+    // The mode of a --model-file is known once the file is read, and
+    // `escalation_plans` checks it then. Without one the flags name the
+    // profile: the mode's weights, and its cache unless --kv-cache replaces it.
+    if escalate && cli.model.model_file.is_none() {
+        let named = mode.or(product.w4_artifact.as_ref().map(|_| Mode::W4));
+        let base = named.unwrap_or(Mode::NearExact);
+        let own = base.profile(false);
+        let profile = product.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv));
+        let resolved = Mode::of_profile(profile);
+        if !matches!(resolved, Some(Mode::Fast | Mode::W4)) {
+            let cache = match (product.kv_cache, resolved) {
+                (Some(kv), None) => format!(
+                    " with --kv-cache {}, which runs the research profile {profile}",
+                    kv.to_possible_value()
+                        .map_or_else(String::new, |value| value.get_name().to_owned())
+                ),
+                _ => String::new(),
+            };
+            bail!(Usage(format!(
+                "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to \
+                 --mode {base}{}{cache}",
+                if named.is_none() { " (the default)" } else { "" }
+            )));
+        }
     }
     // A resumed run that has a record of every input reads no page.
     if let Some(job) = job.as_ref().filter(|job| job.reads_nothing()) {

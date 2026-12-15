@@ -656,6 +656,33 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
             &[valid, "--adaptive", "--escalate"],
             "in near-exact mode, not to --mode exact",
         ),
+        // A `--kv-cache` that leaves no mode is refused by the flags alone,
+        // whichever weights they name.
+        (
+            &["--mode", "fast", "--kv-cache", "q16"],
+            &[valid, "--escalate"],
+            "not to --mode fast with --kv-cache q16, which runs the research profile w8-body-kv-q16",
+        ),
+        (
+            &["--mode", "w4", "--kv-cache", "q8"],
+            &[valid, "--escalate"],
+            "not to --mode w4 with --kv-cache q8, which runs the research profile w4-body-kv-q8",
+        ),
+        (
+            &["--kv-cache", "q8"],
+            &[valid, "--escalate"],
+            "not to --mode near-exact (the default) with --kv-cache q8, which runs the research profile w16-body-kv-q8",
+        ),
+        (
+            &["--mode", "exact", "--kv-cache", "q16"],
+            &[valid, "--escalate"],
+            "not to --mode exact with --kv-cache q16, which runs the research profile kv-q16",
+        ),
+        (
+            &["--w4-artifact", "overlay.safetensors", "--kv-cache", "q8"],
+            &[valid, "--escalate"],
+            "not to --mode w4 with --kv-cache q8, which runs the research profile w4-body-kv-q8",
+        ),
     ] {
         let out = cli()
             .arg("--model")
@@ -667,6 +694,21 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{global:?} {run_args:?}");
         assert_cli_error(out, expected);
+    }
+    // A mode's own cache leaves its mode: the flags pass and the absent
+    // model fails the run.
+    for global in [
+        &["--mode", "fast", "--kv-cache", "q8"],
+        &["--mode", "w4", "--kv-cache", "q4r"],
+    ] {
+        let out = cli()
+            .arg("--model")
+            .arg(&no_model)
+            .args(global)
+            .args(["run", valid, "--escalate"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{global:?}");
     }
     let doc_over = cli()
         .arg("--model")
