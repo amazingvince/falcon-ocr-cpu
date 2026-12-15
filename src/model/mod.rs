@@ -41,14 +41,17 @@ pub enum WeightsSource {
     /// A kernel-ready file written by `pack`.
     Packed {
         /// Path to the packed safetensors file.
+        #[serde(serialize_with = "crate::lossy::path")]
         path: std::path::PathBuf,
     },
     /// The FP32 checkpoint directory; quantized profiles are built at load
     /// from the GPTQ `overlay`, or round-to-nearest (`rtn`).
     Checkpoint {
         /// Checkpoint directory containing `config.json` and `model.safetensors`.
+        #[serde(serialize_with = "crate::lossy::path")]
         dir: std::path::PathBuf,
         /// Optional quantized weight overlay safetensors path.
+        #[serde(serialize_with = "crate::lossy::option")]
         overlay: Option<std::path::PathBuf>,
         /// Whether body weights were quantized round-to-nearest at load without an overlay.
         rtn: bool,

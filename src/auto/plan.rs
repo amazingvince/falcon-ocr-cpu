@@ -230,6 +230,7 @@ pub struct Resolved {
     /// SHA-256 of the quantization overlay when present.
     pub overlay_sha256: Option<String>,
     /// Directory containing `tokenizer.json`.
+    #[serde(serialize_with = "crate::lossy::path")]
     pub tokenizer_dir: PathBuf,
     /// Instruction set of the decode GEMV and attention kernels.
     pub decode_isa: String,
@@ -254,7 +255,11 @@ pub struct Resolved {
     #[serde(default)]
     pub drafter: Drafter,
     /// Active draft head file path when a head-based drafter is enabled.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::lossy::option"
+    )]
     pub draft_head: Option<PathBuf>,
     /// Cross-page n-gram document drafting toggle.
     pub document_drafts: bool,

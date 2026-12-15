@@ -44,6 +44,8 @@ mod draft_head;
 mod head_screen;
 /// CPU projection, normalization and attention dispatch.
 pub mod kernels;
+/// Paths in JSON records that need not be valid UTF-8.
+mod lossy;
 mod median;
 /// Checkpoint loading, packed files and forward execution.
 pub mod model;

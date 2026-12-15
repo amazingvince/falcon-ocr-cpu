@@ -703,7 +703,7 @@ fn a_build_without_download_support_says_so_with_the_manual_command() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_for(Mode::NearExact, false);
     let error = fetch(dir.path(), &files, &mut |_| {}).unwrap_err().to_string();
-    assert!(error.contains("no download support"), "{error}");
+    assert!(error.contains("no downloader"), "{error}");
     assert!(error.ends_with(&manual_command(dir.path(), &files)), "{error}");
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }

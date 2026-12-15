@@ -1,26 +1,37 @@
-//! Where the product commands read the model when `--model` is `auto`:
-//! ./artifacts/model when the model resolves there for the requested mode,
-//! else the per-user cache folder when it holds the mode's published files.
-//! Recognition downloads what the cache folder lacks into it
-//! ([`Lookup::download`]); `doctor` reports the lookup ([`Lookup::report`]);
-//! and a missing model is explained with what recognition does about it or
-//! the command that fetches it ([`Lookup::explain`]).
+//! Where the product commands read the model when `--model` is `auto`: the
+//! first folder that can serve the command, as the loader decides it (the
+//! weights and overlay [`resolve_weights`] finds, a checkpoint's
+//! `config.json`, and the tokenizer files a run reads). That is
+//! ./artifacts/model, else the per-user cache folder when it holds the
+//! mode's published files; with `--model-file`, whose file names the
+//! weights, first the file's own folder for the tokenizer. Recognition
+//! downloads what the cache folder lacks into it ([`Lookup::download`]);
+//! `doctor` reports the lookup ([`Lookup::report`]); and a model no folder
+//! serves is explained with what recognition does about it or the command
+//! that fetches it ([`Lookup::resolve`]).
 use std::{
     fmt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 
 use super::{
-    args::ModelDir,
+    args::{ModelDir, ProductCommand},
     config::{Settings, Source},
     fetch::{self, ATTEMPTS, Event, Published, REPO, REVISION},
     ui::Status,
 };
-use crate::auto::{MissingModel, Mode, ModelRequest, resolve_weights};
+use crate::{
+    auto::{
+        MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer, model_files_dir,
+        request_mode, resolve_weights,
+    },
+    runner::escalate::near_exact_weights,
+    tokenizer::OcrTokenizer,
+};
 
 #[cfg(test)]
 mod tests;
@@ -36,12 +47,62 @@ const NOTE_EVERY: Duration = Duration::from_secs(30);
 pub(crate) enum Found {
     /// `--model DIR` names it.
     Explicit,
-    /// ./artifacts/model holds the model.
+    /// The folder of `--model-file`'s file holds the tokenizer files.
+    #[serde(rename = "model_file")]
+    ModelFile,
+    /// ./artifacts/model serves the command.
     Local,
-    /// The per-user cache folder holds the mode's published files.
+    /// The per-user cache folder serves the command.
     Cache,
-    /// Neither folder holds the model.
+    /// No folder serves the command.
     None,
+}
+
+/// What serves a request, besides `--model DIR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// The mode's published files, which recognition downloads: from
+    /// ./artifacts/model, else the cache folder once it holds them all.
+    Published,
+    /// `--model-file`'s weights and a folder's tokenizer files: the file's
+    /// own folder, ./artifacts/model, else the cache folder.
+    ModelFile,
+    /// The FP32 checkpoint (`pack`, `--w8-artifact`, `--w4-artifact`), which
+    /// only ./artifacts/model can hold.
+    Checkpoint,
+}
+
+/// What the command does with the model the lookup finds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    /// Recognition, which downloads what the cache folder lacks.
+    Recognize,
+    /// `doctor`, which reports what recognition would do.
+    Doctor,
+    /// A command that never downloads, by name: `inspect`, `pack`, `trace`.
+    Other(&'static str),
+}
+
+/// A folder the lookup passed over, and why.
+#[derive(Debug, Serialize)]
+pub(crate) struct Passed {
+    /// The folder.
+    #[serde(serialize_with = "crate::lossy::path")]
+    pub(crate) dir: PathBuf,
+    /// Why it cannot serve the command: the loader's error there.
+    pub(crate) reason: String,
+}
+
+/// The folders the lookup can try.
+pub(crate) struct Folders<'a> {
+    /// `--model DIR` (or the config file's folder), used as it is.
+    pub(crate) explicit: Option<&'a Path>,
+    /// The folder of `--model-file`'s file.
+    pub(crate) beside: Option<&'a Path>,
+    /// ./artifacts/model.
+    pub(crate) local: &'a Path,
+    /// The per-user cache folder; `None` when the platform names none.
+    pub(crate) cache: Option<&'a Path>,
 }
 
 /// Where a product command reads the model, how that folder was chosen,
@@ -49,7 +110,7 @@ pub(crate) enum Found {
 #[derive(Debug)]
 pub(crate) struct Lookup {
     /// The folder the command reads: the one found, `--model`'s, or
-    /// ./artifacts/model when no folder holds the model.
+    /// ./artifacts/model when no folder serves the command.
     pub(crate) dir: PathBuf,
     /// How `dir` was chosen.
     pub(crate) found: Found,
@@ -57,6 +118,8 @@ pub(crate) struct Lookup {
     pub(crate) looked_in: Vec<PathBuf>,
     /// The per-user cache folder; `None` when the platform names none.
     pub(crate) cache: Option<PathBuf>,
+    /// ./artifacts/model, for messages.
+    local: PathBuf,
     /// The mode `files` serve.
     mode: Mode,
     /// The mode's published files (and those `--escalate` adds).
@@ -64,87 +127,180 @@ pub(crate) struct Lookup {
     /// The `files` the cache folder lacks (every one without a cache
     /// folder).
     missing: Vec<&'static Published>,
-    /// Whether ./artifacts/model failed for want of a model
-    /// ([`MissingModel`]), not over a flag or a file it holds, when no
-    /// folder holds the model.
-    absent: bool,
+    /// What serves the request.
+    reads: Reads,
+    /// Whether the request passes the checks that do not depend on the
+    /// folder, so that a folder that fails it fails over its own files.
+    valid: bool,
+    /// The folders that exist but cannot serve the command, with why
+    /// (only for a `valid` request, and not a folder that holds no model
+    /// at all).
+    passed: Vec<Passed>,
+    /// When no folder serves the command: why the first one looked in
+    /// does not.
+    failure: Option<anyhow::Error>,
     /// What named the folder with [`Found::Explicit`], as the report says
     /// it: `--model`, or the config file's key.
     named_by: String,
     /// What rules out downloading, as the error says it: `--offline`, or
     /// the config file's key; `None` when downloading is allowed.
     offline: Option<String>,
-    /// Whether the published files serve the request: no `--model-file`,
-    /// `--w8-artifact` or `--w4-artifact` names the weights, and the command
-    /// does not read the FP32 checkpoint (`pack`).
-    published: bool,
+    /// The command.
+    command: Command,
+    /// Whether this build downloads (Cargo feature `download`).
+    downloader: bool,
     /// Whether [`Lookup::download`] downloaded files.
     pub(crate) downloaded: bool,
 }
 
-/// The lookup over the candidate folders: `explicit` (`--model DIR`) as it
-/// is; else `local` when `resolve` succeeds there (the model resolves for
-/// the requested mode, from a packed file or the checkpoint); else `cache`
-/// when it holds every one of `files` at its published size and `resolve`
-/// succeeds there too; else no folder, and the command reads `local`, whose
-/// error says what is missing.
+/// The lookup over `folders`: `explicit` as it is; else the first of the
+/// folders `reads` allows that `check` accepts (the cache folder for the
+/// published files only once it holds every one of `files` at its
+/// published size); else no folder, and the command reads `local`. A
+/// folder that exists and fails `check` for another reason than holding no
+/// model at all is passed over, with the error, when the request is
+/// `valid`.
 pub(crate) fn find(
-    explicit: Option<&Path>,
-    local: &Path,
-    cache: Option<&Path>,
+    folders: Folders<'_>,
     mode: Mode,
     files: Vec<&'static Published>,
-    resolve: impl Fn(&Path) -> Result<()>,
+    reads: Reads,
+    valid: bool,
+    check: impl Fn(&Path) -> Result<()>,
 ) -> Lookup {
+    let Folders {
+        explicit,
+        beside,
+        local,
+        cache,
+    } = folders;
     let missing = cache.map_or_else(|| files.clone(), |cache| fetch::missing(cache, &files));
-    let mut looked_in = vec![explicit.unwrap_or(local).to_path_buf()];
-    let (dir, found, absent) = match explicit {
-        Some(dir) => (dir, Found::Explicit, false),
-        None => match resolve(local) {
-            Ok(()) => (local, Found::Local, false),
-            Err(error) => {
-                looked_in.extend(cache.map(Path::to_path_buf));
-                match cache.filter(|cache| missing.is_empty() && resolve(cache).is_ok()) {
-                    Some(cache) => (cache, Found::Cache, false),
-                    None => (local, Found::None, error.is::<MissingModel>()),
-                }
-            }
-        },
-    };
-    Lookup {
-        dir: dir.to_path_buf(),
-        found,
-        looked_in,
+    let mut lookup = Lookup {
+        dir: local.to_path_buf(),
+        found: Found::None,
+        looked_in: Vec::new(),
         cache: cache.map(Path::to_path_buf),
+        local: local.to_path_buf(),
         mode,
         files,
         missing,
-        absent,
+        reads,
+        valid,
+        passed: Vec::new(),
+        failure: None,
         named_by: "--model".to_owned(),
         offline: None,
-        published: true,
+        command: Command::Recognize,
+        downloader: cfg!(feature = "download"),
         downloaded: false,
+    };
+    if let Some(dir) = explicit {
+        lookup.dir = dir.to_path_buf();
+        lookup.found = Found::Explicit;
+        lookup.looked_in.push(dir.to_path_buf());
+        return lookup;
     }
+    let candidates = [
+        (beside.filter(|_| reads == Reads::ModelFile), Found::ModelFile),
+        (Some(local), Found::Local),
+        (cache.filter(|_| reads != Reads::Checkpoint), Found::Cache),
+    ];
+    for (dir, found) in candidates {
+        let Some(dir) = dir else { continue };
+        lookup.looked_in.push(dir.to_path_buf());
+        // Recognition completes a cache folder that lacks some of the
+        // mode's files before it reads the model there.
+        if found == Found::Cache && reads == Reads::Published && !lookup.missing.is_empty() {
+            continue;
+        }
+        match check(dir) {
+            Ok(()) => {
+                lookup.dir = dir.to_path_buf();
+                lookup.found = found;
+                return lookup;
+            }
+            Err(error) => {
+                let empty = error
+                    .downcast_ref::<MissingModel>()
+                    .is_some_and(|missing| missing.mode == Some(mode));
+                if valid && found != Found::ModelFile && dir.is_dir() && !empty {
+                    lookup.passed.push(Passed {
+                        dir: dir.to_path_buf(),
+                        reason: format!("{error:#}"),
+                    });
+                }
+                lookup.failure.get_or_insert(error);
+            }
+        }
+    }
+    lookup
 }
 
 impl Lookup {
-    /// The lookup of a product command whose model folder and offline
-    /// setting are those of `settings` and whose weights `request` names
-    /// (its folder is not used); `escalate` adds the files `--escalate`
+    /// The lookup of the product command `command`, whose model folder and
+    /// offline setting are those of `settings` and whose weights `request`
+    /// names (its folder is not used); `escalate` adds what `--escalate`
     /// reads. A folder from the config file is used as one from `--model`.
-    pub(crate) fn of(settings: &Settings, request: &ModelRequest<'_>, escalate: bool) -> Self {
-        let mode = request.mode.unwrap_or(Mode::NearExact);
-        let cache = fetch::cache_dir();
-        let resolve = |dir: &Path| {
-            resolve_weights(&ModelRequest {
+    pub(crate) fn of(
+        settings: &Settings,
+        request: &ModelRequest<'_>,
+        command: &ProductCommand,
+        escalate: bool,
+    ) -> Self {
+        // The file names the weights whatever the folder, and its profile
+        // the mode.
+        let file_plan = request.model_file.map(|_| resolve_weights(request));
+        let file_mode = file_plan
+            .as_ref()
+            .and_then(|plan| plan.as_ref().ok())
+            .and_then(|plan| Mode::of_profile(plan.profile));
+        let mode = file_mode.or(request.mode).unwrap_or(Mode::NearExact);
+        let reads = if request.model_file.is_some() {
+            Reads::ModelFile
+        } else if request.w8_artifact.is_some() || request.w4_artifact.is_some() || request.from_checkpoint {
+            Reads::Checkpoint
+        } else {
+            Reads::Published
+        };
+        let command = match command {
+            ProductCommand::Run(_) => Command::Recognize,
+            ProductCommand::Doctor(_) => Command::Doctor,
+            ProductCommand::Inspect => Command::Other("inspect"),
+            ProductCommand::Pack(_) => Command::Other("pack"),
+            ProductCommand::Trace(_) => Command::Other("trace"),
+        };
+        // `inspect` and `pack` load no tokenizer; doctor reports a run.
+        let tokenizer = !matches!(command, Command::Other("inspect" | "pack"));
+        let check = |dir: &Path| -> Result<()> {
+            let request = ModelRequest {
                 model_dir: dir,
                 ..request.clone()
-            })
-            .map(drop)
+            };
+            let plan = resolve_weights(&request)?;
+            if tokenizer {
+                check_tokenizer(&plan.source, dir)?;
+            }
+            if escalate {
+                near_exact_weights(&request)?;
+            }
+            Ok(())
         };
+        let valid = match reads {
+            Reads::Published => request_mode(request).is_ok(),
+            Reads::ModelFile => file_plan.is_some_and(|plan| plan.is_ok()),
+            Reads::Checkpoint => false,
+        };
+        let cache = fetch::cache_dir();
+        let beside = request.model_file.map(|_| model_files_dir(request));
         let explicit = match &settings.model.value {
             ModelDir::Dir(dir) => Some(dir.as_path()),
             ModelDir::Auto => None,
+        };
+        let folders = Folders {
+            explicit,
+            beside: beside.as_deref(),
+            local: Path::new(LOCAL),
+            cache: cache.as_deref(),
         };
         let offline = &settings.offline;
         Self {
@@ -156,26 +312,37 @@ impl Lookup {
                 ),
                 Source::Default | Source::CommandLine => "--offline".to_owned(),
             }),
-            published: request.model_file.is_none()
-                && request.w8_artifact.is_none()
-                && request.w4_artifact.is_none()
-                && !request.from_checkpoint,
-            ..find(
-                explicit,
-                Path::new(LOCAL),
-                cache.as_deref(),
-                mode,
-                fetch::files_for(mode, escalate),
-                resolve,
-            )
+            command,
+            ..find(folders, mode, fetch::files_for(mode, escalate), reads, valid, check)
         }
     }
 
-    /// Whether recognition downloads the model: no folder holds it because
-    /// ./artifacts/model lacks it, the published files serve the request,
-    /// the platform names a cache folder, and not offline.
+    /// Whether recognition downloads the model: no folder serves it, the
+    /// published files would (a valid request that names no weights), this
+    /// build downloads, the platform names a cache folder that lacks some
+    /// of them, and not offline. `doctor` reports what recognition would do.
     fn downloads(&self) -> bool {
-        self.found == Found::None && self.absent && self.published && self.offline.is_none() && self.cache.is_some()
+        self.found == Found::None
+            && self.reads == Reads::Published
+            && self.valid
+            && !matches!(self.command, Command::Other(_))
+            && self.downloader
+            && self.offline.is_none()
+            && self.cache.is_some()
+            && !self.missing.is_empty()
+    }
+
+    /// Name each folder the lookup passed over, with why, in a note, when
+    /// the command reads the model from another one (found, or downloaded
+    /// into). `doctor` reports them instead, and a command that no folder
+    /// serves says why in its error.
+    pub(crate) fn announce(&self) {
+        if self.command == Command::Doctor || (self.found == Found::None && !self.downloads()) {
+            return;
+        }
+        for passed in &self.passed {
+            note!("passed over {}: {}", passed.dir.display(), passed.reason);
+        }
     }
 
     /// Recognition's step before its weights resolve: when the lookup
@@ -187,83 +354,241 @@ impl Lookup {
         let Some(cache) = self.cache.clone().filter(|_| self.downloads()) else {
             return Ok(());
         };
-        if !self.missing.is_empty() {
-            note!(
-                "no {} model in {}; downloading {} from https://huggingface.co/{REPO} at revision {} into {}",
-                self.mode.label(),
-                self.places(),
-                count(&self.missing),
-                &REVISION[..12],
-                cache.display()
-            );
-            let mut notes = Notes::new(NOTE_EVERY, status.drawn());
-            fetch::fetch(&cache, &self.missing, &mut |event| {
-                if let Some(line) = notes.line(event, Instant::now()) {
-                    note!("{line}");
-                }
-                notes.draw(event, status);
-            })?;
-            self.missing.clear();
-            self.downloaded = true;
-        }
+        fetch::check_source()?;
+        note!(
+            "{}; downloading {} from https://huggingface.co/{REPO} at revision {} into {}",
+            self.lacking(),
+            count(&self.missing),
+            &REVISION[..12],
+            cache.display()
+        );
+        let mut notes = Notes::new(NOTE_EVERY, status.drawn());
+        fetch::fetch(&cache, &self.missing, &mut |event| {
+            if let Some(line) = notes.line(event, Instant::now()) {
+                note!("{line}");
+            }
+            notes.draw(event, status);
+        })?;
+        self.missing.clear();
+        self.downloaded = true;
         self.dir = cache;
         self.found = Found::Cache;
         Ok(())
     }
 
-    /// `error` with what to do about a missing model, when it is one
-    /// ([`MissingModel`]) the published files would fix. With no folder
-    /// found: what recognition downloads, and from where, or when offline
-    /// that it does not and what made it so (`--offline` or the config
-    /// file); either way the command that fetches the files by hand. With `--model DIR` or the config file's folder (or no
-    /// cache folder): the command that fetches them into that folder. Any
-    /// other error is unchanged.
-    pub(crate) fn explain(&self, error: anyhow::Error) -> anyhow::Error {
-        let Some(MissingModel { mode, dir }) = error.downcast_ref::<MissingModel>().filter(|_| self.published) else {
-            return error;
-        };
-        let label = mode.map_or("checkpoint", Mode::label);
-        let cache = self
-            .cache
-            .as_ref()
-            .filter(|_| self.found == Found::None && !self.missing.is_empty());
-        let Some(cache) = cache else {
-            let lacks = fetch::missing(dir, &self.files);
-            return anyhow!(
-                "no {label} model in {}: download the packed files: {} (or pass --model-file); or download the \
-                 FP32 checkpoint: python scripts/fetch_reference.py --output {}",
-                dir.display(),
-                fetch::manual_command(dir, if lacks.is_empty() { &self.files } else { &lacks }),
-                dir.display()
+    /// The weights of `request`, whose folder is this lookup's. When no
+    /// folder serves the command: why, and what to do about it ([`Lookup::
+    /// unserved`]). With `--model DIR`: a folder that is a file is refused,
+    /// and a missing model is explained ([`Lookup::explain`]).
+    pub(crate) fn resolve(&self, request: &ModelRequest<'_>) -> Result<WeightsPlan> {
+        if self.found == Found::None {
+            return Err(self.unserved());
+        }
+        if self.found == Found::Explicit && self.dir.exists() && !self.dir.is_dir() {
+            bail!(
+                "{} ({}) is not a folder: name the folder that holds the model files",
+                self.dir.display(),
+                self.named_by
             );
-        };
-        let by_hand = fetch::manual_command(cache, &self.missing);
-        let them = if self.missing.len() == 1 { "it" } else { "them" };
-        if let Some(offline) = &self.offline {
-            anyhow!(
-                "no {label} model in {}, and {offline} rules out downloading {}; fetch {them} with: {by_hand}",
-                self.places(),
-                count(&self.missing)
-            )
-        } else {
-            let recognition = match self.mode {
-                Mode::NearExact => "focr <image>".to_owned(),
-                mode => format!("focr --mode {mode} <image>"),
-            };
-            anyhow!(
-                "no {label} model in {}: recognition ({recognition}) downloads {} from https://huggingface.co/{REPO} \
-                 into {} on first use; or fetch {them} with: {by_hand}",
-                self.places(),
-                count(&self.missing),
-                cache.display()
-            )
+        }
+        resolve_weights(request).map_err(|error| self.explain(&error).unwrap_or(error))
+    }
+
+    /// Whether the weights are a `--model-file` that resolves, so that a
+    /// folder serves only the files beside the weights (the tokenizer).
+    pub(crate) fn names_its_weights(&self) -> bool {
+        self.reads == Reads::ModelFile && self.valid
+    }
+
+    /// `error`, from loading the model in the folder this lookup chose,
+    /// with that folder and how to choose another: `--model DIR`, or for
+    /// the cache folder, deleting the file that does not load so that it
+    /// downloads again. With `--model DIR` or `--model-file`, `error` as it
+    /// is: it names the file.
+    pub(crate) fn unloadable(&self, error: anyhow::Error) -> anyhow::Error {
+        let dir = self.dir.display();
+        match self.found {
+            Found::Local => anyhow!(
+                "loading the model from {dir}, the folder the automatic lookup chose: {error:#}; pass --model DIR to \
+                 read another folder"
+            ),
+            Found::Cache => anyhow!(
+                "loading the model from {dir}, focr's download folder: {error:#}; pass --model DIR to read another \
+                 folder, or {}",
+                self.refetch()
+            ),
+            Found::Explicit | Found::ModelFile | Found::None => error,
         }
     }
 
-    /// The folders looked in, as a phrase: `A or B`.
-    fn places(&self) -> String {
+    /// What to do about a file in the cache folder that has its published
+    /// size but does not load: delete it so that recognition downloads it
+    /// again, or, when it would not, fetch it again by hand.
+    fn refetch(&self) -> String {
+        match &self.cache {
+            Some(cache) if !self.downloader || self.offline.is_some() => format!(
+                "delete that file and fetch it again with: {}",
+                fetch::manual_command(cache, &self.files)
+            ),
+            _ => "delete that file so that recognition downloads it again".to_owned(),
+        }
+    }
+
+    /// `error` with what to do about it, when it is a missing model: `pack`
+    /// needs the FP32 checkpoint; the published files, with the command
+    /// that fetches them into the folder that lacks them. `None` for any
+    /// other error, which stays as it is.
+    fn explain(&self, error: &anyhow::Error) -> Option<anyhow::Error> {
+        let MissingModel { mode, dir } = error.downcast_ref::<MissingModel>()?;
+        let dir_text = dir.display();
+        if self.command == Command::Other("pack") {
+            return Some(anyhow!(
+                "pack reads the FP32 checkpoint (model.safetensors and config.json), which {dir_text} lacks: \
+                 download it with python scripts/fetch_reference.py --output {dir_text}"
+            ));
+        }
+        if self.reads != Reads::Published {
+            return None;
+        }
+        let lacks = fetch::missing(dir, &self.files);
+        let mut message = format!(
+            "no {} model in {dir_text}: download the packed files: {} (or pass --model-file)",
+            self.mode.label(),
+            fetch::manual_command(dir, if lacks.is_empty() { &self.files } else { &lacks })
+        );
+        // w4 reads its QAT weights, not the checkpoint.
+        if *mode != Some(Mode::W4) {
+            message.push_str(&format!(
+                "; or download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir_text}"
+            ));
+        }
+        Some(anyhow!(message))
+    }
+
+    /// Why no folder serves the command, and what to do about it. The
+    /// published files: the cache folder's files that have their sizes but
+    /// do not load; or what is missing and where, and what recognition
+    /// does about it (download it, unless offline or a build without a
+    /// downloader) or the command that fetches it, naming a folder passed
+    /// over and why. `--model-file`: the folders that lack the tokenizer,
+    /// and `--model DIR`. Otherwise the error of the first folder looked in.
+    fn unserved(&self) -> anyhow::Error {
+        let Some(failure) = &self.failure else {
+            return anyhow!("no folder holds the model");
+        };
+        if !self.valid {
+            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+        }
+        if self.reads == Reads::ModelFile {
+            return if failure.is::<MissingTokenizer>() {
+                self.no_tokenizer()
+            } else {
+                anyhow!("{failure:#}")
+            };
+        }
+        if self.reads == Reads::Checkpoint {
+            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+        }
+        let Some(cache) = &self.cache else {
+            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+        };
+        if self.missing.is_empty()
+            && let Some(broken) = self.passed.iter().find(|passed| passed.dir == *cache)
+        {
+            return anyhow!(
+                "the download folder {} holds the {} {} files at their published sizes, but they do not load ({}); {}",
+                cache.display(),
+                self.files.len(),
+                self.mode.label(),
+                broken.reason,
+                self.refetch()
+            );
+        }
+        let by_hand = fetch::manual_command(cache, &self.missing);
+        let them = if self.missing.len() == 1 { "it" } else { "them" };
+        let mut message = match (self.command, &self.offline) {
+            (Command::Other(name), _) => {
+                let first_use = if self.downloader && self.offline.is_none() {
+                    format!(" (recognition, focr <image>, downloads {them} on first use)")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}, and {name} does not download; fetch {them} with: {by_hand}{first_use}",
+                    self.lacking()
+                )
+            }
+            _ if !self.downloader => format!(
+                "{}, and this build of focr has no downloader (it was built without the `download` feature); fetch \
+                 {them} with: {by_hand}",
+                self.lacking()
+            ),
+            (_, Some(offline)) => format!(
+                "{}, and {offline} rules out downloading {}; fetch {them} with: {by_hand}",
+                self.lacking(),
+                count(&self.missing)
+            ),
+            (_, None) => {
+                let recognition = match self.mode {
+                    Mode::NearExact => "focr <image>".to_owned(),
+                    mode => format!("focr --mode {mode} <image>"),
+                };
+                format!(
+                    "{}: recognition ({recognition}) downloads {} from https://huggingface.co/{REPO} into {} on first \
+                     use; or fetch {them} with: {by_hand}",
+                    self.lacking(),
+                    count(&self.missing),
+                    cache.display()
+                )
+            }
+        };
+        for passed in &self.passed {
+            message.push_str(&format!("; passed over {}: {}", passed.dir.display(), passed.reason));
+        }
+        anyhow!(message)
+    }
+
+    /// No folder looked in, the first being `--model-file`'s own, holds the
+    /// tokenizer files for that file.
+    fn no_tokenizer(&self) -> anyhow::Error {
         let places: Vec<_> = self.looked_in.iter().map(|dir| dir.display().to_string()).collect();
-        places.join(" or ")
+        let tokenizer: Vec<_> = OcrTokenizer::FILES
+            .iter()
+            .filter_map(|name| fetch::published(name))
+            .collect();
+        let beside = self
+            .looked_in
+            .first()
+            .map_or_else(|| PathBuf::from("."), PathBuf::clone);
+        anyhow!(
+            "no folder holds the tokenizer files for the --model-file ({}): looked in {}; pass --model DIR naming a \
+             folder that holds them, or fetch them beside the file with: {}",
+            OcrTokenizer::FILES.join(" and "),
+            places.join(", "),
+            fetch::manual_command(&beside, &tokenizer)
+        )
+    }
+
+    /// What no folder holds, as the start of a message: `no <mode> model in
+    /// A or B` when the cache folder holds none of the mode's files, else
+    /// `no <mode> model in A; B lacks M of the N <mode> files (names)`.
+    fn lacking(&self) -> String {
+        let label = self.mode.label();
+        let local = self.local.display();
+        match &self.cache {
+            Some(cache) if self.missing.len() < self.files.len() => {
+                let names: Vec<_> = self.missing.iter().map(|file| file.name).collect();
+                format!(
+                    "no {label} model in {local}; {} lacks {} of the {} {label} files ({})",
+                    cache.display(),
+                    self.missing.len(),
+                    self.files.len(),
+                    names.join(", ")
+                )
+            }
+            Some(cache) => format!("no {label} model in {local} or {}", cache.display()),
+            None => format!("no {label} model in {local}"),
+        }
     }
 
     /// What `doctor` reports of the lookup.
@@ -283,7 +608,9 @@ impl Lookup {
         let download = self
             .cache
             .as_ref()
-            .filter(|_| self.found == Found::None && self.absent && self.published && !self.missing.is_empty())
+            .filter(|_| {
+                self.found == Found::None && self.reads == Reads::Published && self.valid && !self.missing.is_empty()
+            })
             .map(|cache| DownloadReport {
                 automatic: self.downloads(),
                 from: format!("https://huggingface.co/{REPO}"),
@@ -298,6 +625,14 @@ impl Lookup {
             found: self.found,
             named_by: self.named_by.clone(),
             looked_in: self.looked_in.clone(),
+            passed_over: self
+                .passed
+                .iter()
+                .map(|passed| Passed {
+                    dir: passed.dir.clone(),
+                    reason: passed.reason.clone(),
+                })
+                .collect(),
             mode: self.mode,
             cache,
             download,
@@ -308,23 +643,28 @@ impl Lookup {
 /// The lookup in the `doctor` report (field `model_lookup`).
 #[derive(Debug, Serialize)]
 pub(crate) struct Report {
-    /// The folder the command reads; `None` when no folder holds the model.
+    /// The folder the command reads; `None` when no folder serves it.
+    #[serde(serialize_with = "crate::lossy::option")]
     dir: Option<PathBuf>,
     /// How it was found: `explicit` (`--model` or the config file),
-    /// `local` (./artifacts/model), `cache` or `none`.
+    /// `model_file` (`--model-file`'s folder), `local` (./artifacts/model),
+    /// `cache` or `none`.
     found: Found,
     /// With `explicit`, what named the folder, for the text rows.
     #[serde(skip)]
     named_by: String,
     /// The folders looked in, in order.
+    #[serde(serialize_with = "crate::lossy::list")]
     looked_in: Vec<PathBuf>,
+    /// The folders that exist but cannot serve the command, with why.
+    passed_over: Vec<Passed>,
     /// The mode whose files the cache folder is checked for.
     mode: Mode,
     /// The per-user cache folder and the mode's published files in it;
     /// `None` when the platform names no cache folder.
     cache: Option<CacheReport>,
-    /// When no folder holds the model and the published files would serve
-    /// it: what recognition downloads.
+    /// When no folder serves the command and the published files would:
+    /// what recognition downloads.
     download: Option<DownloadReport>,
 }
 
@@ -332,6 +672,7 @@ pub(crate) struct Report {
 #[derive(Debug, Serialize)]
 struct CacheReport {
     /// The folder.
+    #[serde(serialize_with = "crate::lossy::path")]
     dir: PathBuf,
     /// The mode's published files.
     files: Vec<CacheFile>,
@@ -348,16 +689,18 @@ struct CacheFile {
     present: bool,
 }
 
-/// What recognition downloads when no folder holds the model.
+/// What recognition downloads when no folder serves it.
 #[derive(Debug, Serialize)]
 struct DownloadReport {
-    /// Whether recognition downloads them by itself (not when offline).
+    /// Whether recognition downloads them by itself (not when offline, nor
+    /// in a build without a downloader).
     automatic: bool,
     /// The repository they come from.
     from: String,
     /// Its pinned revision.
     revision: &'static str,
     /// The cache folder they go to.
+    #[serde(serialize_with = "crate::lossy::path")]
     into: PathBuf,
     /// The files the cache folder lacks.
     files: Vec<&'static str>,
@@ -369,16 +712,21 @@ struct DownloadReport {
 
 impl fmt::Display for Report {
     /// The text rows of `doctor --text`: the model folder and how it was
-    /// found, then the cache folder and each of the mode's files in it.
+    /// found, each folder passed over and why, then the cache folder and
+    /// each of the mode's files in it.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let looked_in: Vec<_> = self.looked_in.iter().map(|dir| dir.display().to_string()).collect();
         let how = match self.found {
             Found::Explicit => self.named_by.clone(),
+            Found::ModelFile => "the --model-file's folder".to_owned(),
             _ => format!("looked in {}", looked_in.join(", then ")),
         };
         match &self.dir {
             Some(dir) => writeln!(f, "model: {} ({how})", dir.display())?,
             None => writeln!(f, "model: none ({how})")?,
+        }
+        for passed in &self.passed_over {
+            writeln!(f, "model: passed over {}: {}", passed.dir.display(), passed.reason)?;
         }
         let Some(cache) = &self.cache else {
             return writeln!(f, "cache: none (this system names no per-user cache folder)");

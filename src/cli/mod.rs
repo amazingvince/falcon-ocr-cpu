@@ -86,9 +86,11 @@ pub fn main() -> ExitCode {
 
 /// Print the doctor report for `request` and `config` in `format`; `load`
 /// and `probe` as in [`auto::doctor`]. The product command adds its
-/// `lookup`, where it looked for the model and what the cache folder holds
-/// (rows, or the JSON field `model_lookup`), which explains a missing
-/// model, and its config file and settings (rows, or the field `config`).
+/// `lookup`, where it looked for the model, the folders it passed over and
+/// what the cache folder holds (rows, or the JSON field `model_lookup`):
+/// when no folder serves a run, the error says why, as a run's would, and
+/// the plan is none unless `--model-file` names the weights. It also adds
+/// its config file and settings (rows, or the field `config`).
 pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
@@ -97,13 +99,16 @@ pub(crate) fn print_doctor(
     probe: bool,
     product: Option<(&lookup::Lookup, &config::Report)>,
 ) -> Result<()> {
-    let mut report = auto::doctor(request, config, load, probe)?;
     let lookup = product.map(|(lookup, _)| lookup);
-    if let Some(lookup) = lookup
-        && report.plan.is_none()
-        && let Err(error) = auto::resolve_weights(request)
-    {
-        report.error = Some(format!("{:#}", lookup.explain(error)));
+    let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
+    let mut report = auto::doctor(request, config, load && unserved.is_none(), probe)?;
+    if let Some(error) = unserved {
+        // A --model-file's plan stands without the folder that would supply
+        // its tokenizer; the error then reads as a warning beside it.
+        if !lookup.is_some_and(lookup::Lookup::names_its_weights) {
+            report.plan = None;
+        }
+        report.error = Some(format!("{error:#}"));
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
     let settings = product.map(|(_, settings)| settings);

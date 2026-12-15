@@ -142,7 +142,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(settings, &local, escalate);
+    let mut lookup = Lookup::of(settings, &local, command, escalate);
+    lookup.announce();
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
     }
@@ -202,7 +203,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Work::Runner(RunnerWork::Recognize(job, _)) => Some(job),
         _ => None,
     };
-    let mut plan = resolve_weights(&request).map_err(|error| lookup.explain(error))?;
+    let mut plan = lookup.resolve(&request)?;
     let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
         || (cli.runner.batch_size.is_none() && job.is_some_and(|j| j.adaptive.is_some()));
     if auto_batch {
@@ -249,7 +250,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     }
     // `inspect` verifies whatever it loads; a checkpoint load always does.
     let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
-    let model = Arc::new(load_model(&plan, verify)?);
+    let model = Arc::new(load_model(&plan, verify).map_err(|error| lookup.unloadable(error))?);
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
     let work = match work {
         Work::Pack(output) => return pack(&model, output),

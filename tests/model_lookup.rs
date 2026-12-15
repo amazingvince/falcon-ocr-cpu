@@ -12,12 +12,20 @@
 use std::{
     fs,
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
 
+use falcon_ocr::{
+    model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
+    quant::Profile,
+};
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::Value;
+
+#[path = "support/packed_fixture.rs"]
+mod packed_fixture;
+use packed_fixture::fabricate_packed;
 
 /// The published near-exact files, in the order `focr` names them.
 const NEAR_EXACT: [&str; 4] = [
@@ -27,27 +35,54 @@ const NEAR_EXACT: [&str; 4] = [
     "tokenizer_config.json",
 ];
 
+/// The published sizes of [`NEAR_EXACT`].
+const NEAR_EXACT_SIZES: [u64; 4] = [806_440_736, 94_438_476, 5_063_163, 4_352];
+
 /// An empty working directory with a page in it, and a temporary home and
 /// cache folder.
 struct Sandbox {
     /// Holds everything.
     root: tempfile::TempDir,
+    /// `XDG_CACHE_HOME`, inside `root`.
+    xdg_cache: PathBuf,
 }
 
 impl Sandbox {
     fn new() -> Self {
+        Self::with_cache_home(Path::new("xdg-cache"))
+    }
+
+    /// A sandbox whose `XDG_CACHE_HOME` is `name` inside it.
+    fn with_cache_home(name: &Path) -> Self {
         let root = tempfile::tempdir().unwrap();
-        for dir in ["work", "home", "xdg-cache"] {
+        for dir in ["work", "home"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
+        let xdg_cache = root.path().join(name);
+        fs::create_dir(&xdg_cache).unwrap();
         RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
             .save_with_format(root.path().join("work/page.png"), ImageFormat::Png)
             .unwrap();
-        Self { root }
+        Self { root, xdg_cache }
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.root.path().join(name)
+    }
+
+    /// The near-exact files in `cache` at their published sizes, as sparse
+    /// files of zeros; with `header`, the packed file starts with a valid
+    /// kernel-ready header (whose tensors are not there).
+    fn fill_cache(&self, cache: &Path, header: bool) {
+        fs::create_dir_all(cache).unwrap();
+        for (name, size) in NEAR_EXACT.into_iter().zip(NEAR_EXACT_SIZES) {
+            let path = cache.join(name);
+            if header && name == NEAR_EXACT[0] {
+                fabricate_packed(&path, "w16-body-kv-q16");
+            }
+            let file = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            file.set_len(size).unwrap();
+        }
     }
 
     /// `focr` run from the working directory with the sandbox's cache
@@ -76,7 +111,7 @@ impl Sandbox {
         command
             .current_dir(self.path("work"))
             .env("HOME", self.path("home"))
-            .env("XDG_CACHE_HOME", self.path("xdg-cache"))
+            .env("XDG_CACHE_HOME", &self.xdg_cache)
             .env_remove("NO_PROXY")
             .env_remove("no_proxy");
         for proxy in [
@@ -108,7 +143,7 @@ impl Sandbox {
         let base = if cfg!(target_os = "macos") {
             self.path("home/Library/Caches")
         } else {
-            self.path("xdg-cache")
+            self.xdg_cache.clone()
         };
         assert!(cache.starts_with(&base), "{}", cache.display());
         cache
@@ -328,4 +363,285 @@ fn cache_files_of_the_right_names_and_wrong_sizes_count_as_missing() {
     for name in NEAR_EXACT {
         assert_eq!(fs::read(cache.join(name)).unwrap(), b"short");
     }
+}
+
+/// The reason ./artifacts/model holding a stray `model.safetensors` gets.
+const STRAY: &str = "passed over artifacts/model: artifacts/model holds model.safetensors but not its config.json; \
+                     python scripts/fetch_reference.py --output artifacts/model fetches both";
+
+/// A ./artifacts/model that holds only a stray `model.safetensors` cannot
+/// serve a run: it is passed over, with why, for the cache folder or the
+/// download, and doctor reports it instead of failing.
+#[test]
+fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    fs::create_dir_all(sandbox.path("work/artifacts/model")).unwrap();
+    fs::write(sandbox.path("work/artifacts/model/model.safetensors"), b"junk").unwrap();
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    assert!(
+        stderr.contains(&format!(
+            "error: no near-exact model in artifacts/model or {}, and --offline rules out downloading 4 files",
+            cache.display()
+        )) && stderr.trim_end().ends_with(STRAY),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    let record = sandbox.doctor(&["--offline"]);
+    let lookup = &record["model_lookup"];
+    assert_eq!(lookup["found"], "none");
+    assert_eq!(lookup["passed_over"][0]["dir"], "artifacts/model");
+    assert!(record["error"].as_str().unwrap().ends_with(STRAY), "{record}");
+    assert_eq!(sandbox.doctor(&[])["model_lookup"]["download"]["automatic"], true);
+    // With the cache folder complete, the run reads it and names the folder
+    // it passed over; a file there that does not load names the folder,
+    // the file and the way out.
+    sandbox.fill_cache(&cache, true);
+    let record = sandbox.doctor(&["--offline"]);
+    let lookup = &record["model_lookup"];
+    assert_eq!(
+        (&lookup["found"], &lookup["dir"]),
+        (&Value::from("cache"), &serde_json::json!(cache))
+    );
+    assert_eq!(lookup["passed_over"][0]["dir"], "artifacts/model");
+    let output = sandbox.focr(&["--offline", "doctor"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    for row in [
+        format!(
+            "model: {} (looked in artifacts/model, then {})\n",
+            cache.display(),
+            cache.display()
+        ),
+        format!("model: {STRAY}\n"),
+    ] {
+        assert!(text.contains(&row), "{row:?} not in {text}");
+    }
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let packed = cache.join(NEAR_EXACT[0]);
+    assert!(stderr.starts_with(&format!("{STRAY}\n")), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "error: loading the model from {}, focr's download folder: loading {}: ",
+            cache.display(),
+            packed.display()
+        )) && stderr.contains(
+            "; pass --model DIR to read another folder, or delete that file and fetch it again with: hf download "
+        ) && stderr.trim_end().ends_with(&format!("--local-dir {}", cache.display())),
+        "{stderr}"
+    );
+}
+
+/// A cache folder whose files have their published sizes but do not load
+/// keeps that error, names the file, and says to delete it.
+#[test]
+fn cache_files_that_do_not_load_are_named_with_the_way_out() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    sandbox.fill_cache(&cache, false);
+    let start = format!(
+        "the download folder {} holds the 4 near-exact files at their published sizes, but they do not load (read \
+         {}: ",
+        cache.display(),
+        cache.join(NEAR_EXACT[0]).display()
+    );
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    assert!(stderr.starts_with(&format!("error: {start}")), "{stderr}");
+    assert!(
+        stderr.contains("); delete that file and fetch it again with: hf download "),
+        "{stderr}"
+    );
+    let record = sandbox.doctor(&[]);
+    let lookup = &record["model_lookup"];
+    assert_eq!(lookup["found"], "none");
+    assert_eq!(lookup["passed_over"][0]["dir"], serde_json::json!(cache));
+    assert_eq!(lookup["download"], Value::Null);
+    let error = record["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(&start) && error.ends_with("); delete that file so that recognition downloads it again"),
+        "{error}"
+    );
+}
+
+/// A packed file without the tokenizer beside it cannot serve a run.
+#[test]
+fn a_packed_file_without_the_tokenizer_is_passed_over() {
+    let sandbox = Sandbox::new();
+    fs::create_dir_all(sandbox.path("work/artifacts/model")).unwrap();
+    fabricate_packed(
+        &sandbox.path("work/artifacts/model/falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+        "w8-body-kv-q8",
+    );
+    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "page.png"]));
+    assert!(
+        stderr.trim_end().ends_with(
+            "; passed over artifacts/model: artifacts/model lacks tokenizer.json and tokenizer_config.json, which \
+             recognition reads"
+        ),
+        "{stderr}"
+    );
+    let record = sandbox.doctor(&["--offline", "--mode", "fast"]);
+    assert_eq!(record["model_lookup"]["passed_over"][0]["dir"], "artifacts/model");
+    // inspect reads no tokenizer: the folder serves it, and its file that
+    // does not load names the folder, the file and the way out.
+    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "inspect"]));
+    assert!(
+        stderr.starts_with(
+            "error: loading the model from artifacts/model, the folder the automatic lookup chose: loading \
+             artifacts/model/falcon-ocr-v1.5-int8-gptq-g64.safetensors: "
+        ) && stderr.trim_end().ends_with("; pass --model DIR to read another folder"),
+        "{stderr}"
+    );
+}
+
+/// `--model-file`'s folder supplies the tokenizer, else the lookup's
+/// folders do, and doctor reports the one used.
+#[test]
+fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    let folder = sandbox.path("files");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("fast.safetensors");
+    fabricate_packed(&file, "w8-body-kv-q8");
+    let arguments = ["--model-file", file.to_str().unwrap()];
+    let record = sandbox.doctor(&arguments);
+    let lookup = &record["model_lookup"];
+    assert_eq!((&lookup["found"], &lookup["dir"]), (&Value::from("none"), &Value::Null));
+    assert_eq!(
+        lookup["looked_in"],
+        serde_json::json!([folder, "artifacts/model", cache])
+    );
+    // The file's plan stands; the missing tokenizer is the error beside it.
+    assert_eq!(record["plan"]["mode"], "fast");
+    assert_eq!(lookup["mode"], "fast");
+    let error = record["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("no folder holds the tokenizer files for the --model-file")
+            && error.contains("pass --model DIR naming a folder that holds them"),
+        "{error}"
+    );
+    fs::create_dir_all(&cache).unwrap();
+    for name in &NEAR_EXACT[2..] {
+        fs::write(cache.join(name), b"{}").unwrap();
+    }
+    let lookup = &sandbox.doctor(&arguments)["model_lookup"];
+    assert_eq!(
+        (&lookup["found"], &lookup["dir"]),
+        (&Value::from("cache"), &serde_json::json!(cache))
+    );
+    for name in &NEAR_EXACT[2..] {
+        fs::write(folder.join(name), b"{}").unwrap();
+    }
+    let lookup = &sandbox.doctor(&arguments)["model_lookup"];
+    assert_eq!(
+        (&lookup["found"], &lookup["dir"]),
+        (&Value::from("model_file"), &serde_json::json!(folder))
+    );
+}
+
+/// The commands that never download do not blame --offline, `pack` asks
+/// for the checkpoint, w4 is not pointed at it, and a `--model` that is a
+/// file is called one.
+#[test]
+fn each_command_says_what_it_needs() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    for command in ["inspect", "trace"] {
+        let mut arguments = vec!["--offline", command];
+        if command == "trace" {
+            arguments.extend(["--fixture", "f", "--output", "o"]);
+        }
+        let stderr = failure(&sandbox.focr(&arguments));
+        assert!(
+            stderr.contains(&format!(", and {command} does not download; fetch them with: "))
+                && !stderr.contains("rules out"),
+            "{stderr}"
+        );
+    }
+    let stderr = failure(&sandbox.focr(&["inspect"]));
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with("(recognition, focr <image>, downloads them on first use)"),
+        "{stderr}"
+    );
+    let packed = sandbox.path("packed");
+    fs::create_dir(&packed).unwrap();
+    fabricate_packed(&packed.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    let stderr = failure(&sandbox.focr(&["--model", packed.to_str().unwrap(), "pack", "--output", "x"]));
+    assert_eq!(
+        stderr.trim_end(),
+        format!(
+            "error: pack reads the FP32 checkpoint (model.safetensors and config.json), which {} lacks: download it \
+             with python scripts/fetch_reference.py --output {}",
+            packed.display(),
+            packed.display()
+        )
+    );
+    let stderr = failure(&sandbox.focr(&["--model", packed.to_str().unwrap(), "--mode", "w4", "page.png"]));
+    assert!(
+        stderr.contains("no w4 model in") && !stderr.contains("fetch_reference"),
+        "{stderr}"
+    );
+    let page = sandbox.path("work/page.png");
+    let stderr = failure(&sandbox.focr(&["--model", page.to_str().unwrap(), "page.png"]));
+    assert_eq!(
+        stderr.trim_end(),
+        format!(
+            "error: {} (--model) is not a folder: name the folder that holds the model files",
+            page.display()
+        )
+    );
+    assert!(!cache.exists());
+}
+
+/// A load from `--model DIR` names the file it could not read.
+#[test]
+fn an_explicit_folder_names_the_file_that_does_not_load() {
+    let sandbox = Sandbox::new();
+    let folder = sandbox.path("junk");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("model.safetensors"), b"junk").unwrap();
+    let stderr = failure(&sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]));
+    assert!(
+        stderr.contains(&format!(
+            "{} holds model.safetensors but not its config.json",
+            folder.display()
+        )),
+        "{stderr}"
+    );
+    fs::write(folder.join("config.json"), b"{}").unwrap();
+    let stderr = failure(&sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]));
+    assert!(
+        stderr.contains(&format!("{} SHA-256 mismatch", folder.join("config.json").display())),
+        "{stderr}"
+    );
+}
+
+/// The `hf download` command quotes a folder so that nothing in it expands
+/// in a POSIX shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_manual_command_quotes_the_cache_folder_for_the_shell() {
+    let sandbox = Sandbox::with_cache_home(Path::new("a b$HOME`id`'q"));
+    let cache = sandbox.cache();
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let quoted = format!("'{}'", cache.display().to_string().replace('\'', r"'\''"));
+    assert!(quoted.contains(r"`id`'\''q/"), "{quoted}");
+    assert!(
+        stderr.trim_end().ends_with(&format!("--local-dir {quoted}")),
+        "{stderr}"
+    );
+}
+
+/// A cache folder whose path is not UTF-8 appears in doctor's record
+/// lossily instead of failing it.
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_writes_a_cache_path_that_is_not_utf8_lossily() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let sandbox = Sandbox::with_cache_home(Path::new(OsStr::from_bytes(b"bad\xff")));
+    let record = sandbox.doctor(&["--offline"]);
+    let dir = record["model_lookup"]["cache"]["dir"].as_str().unwrap();
+    assert!(dir.ends_with("bad\u{fffd}/falcon-ocr/8a9f909dd6f7"), "{dir}");
 }

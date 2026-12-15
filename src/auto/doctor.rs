@@ -18,6 +18,7 @@ use crate::config::{HeadMode, RunnerConfig};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStatus {
     /// Checked file path.
+    #[serde(serialize_with = "crate::lossy::path")]
     pub path: PathBuf,
     /// Whether `path` exists as a regular file.
     pub present: bool,

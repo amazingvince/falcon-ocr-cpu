@@ -233,12 +233,20 @@ pub(crate) enum Event {
     },
 }
 
+/// Fail at once, before a download is announced, when the network source
+/// cannot be set up: the proxy it would use is a SOCKS one, or this build
+/// has no downloader.
+pub(crate) fn check_source() -> Result<()> {
+    hub::Hub::new().map(drop)
+}
+
 /// Download into `dir` the `files` it lacks (see [`missing`]) from [`REPO`]
 /// at [`REVISION`], reporting through `progress`. One process downloads
 /// into a folder at a time; another waits for it ([`Event::Waiting`]) and
 /// then fetches only what is still missing. An error ends with the
 /// [`manual_command`] for what is still missing; a build without the
-/// `download` feature returns one at once, saying it cannot download.
+/// `download` feature, whose lookup never calls this, returns one at once,
+/// saying it has no downloader.
 pub(crate) fn fetch(dir: &Path, files: &[&Published], progress: &mut dyn FnMut(&Event)) -> Result<()> {
     if missing(dir, files).is_empty() {
         return Ok(());
@@ -268,7 +276,7 @@ mod hub {
     impl Hub {
         /// Fail: this build cannot download.
         pub(super) fn new() -> anyhow::Result<Self> {
-            anyhow::bail!("this build of focr has no download support (it was built without the `download` feature)")
+            anyhow::bail!("this build of focr has no downloader (it was built without the `download` feature)")
         }
     }
 

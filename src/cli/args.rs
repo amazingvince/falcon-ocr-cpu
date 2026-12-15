@@ -506,10 +506,11 @@ pub(crate) struct ModelArgs {
     ///
     /// A folder is used as it is: it holds the published kernel-ready files (fp32, int16-g64,
     /// int8-gptq-g64 or experimental int4-qat-g32) and/or the FP32
-    /// checkpoint, with the tokenizer and the GPTQ overlay. `auto` uses
-    /// ./artifacts/model when it holds the mode's model, else the per-user
-    /// cache folder (`doctor` names it), where recognition downloads the
-    /// mode's published files on first use; a folder named auto is ./auto.
+    /// checkpoint, with the tokenizer and the GPTQ overlay. `auto` uses the
+    /// first of ./artifacts/model and the per-user cache folder that can
+    /// serve the command (`doctor` names both, and why it passed one over),
+    /// and recognition downloads the mode's published files into the cache
+    /// folder on first use; a folder named auto is ./auto.
     /// For recognition and doctor, the config file's `model` replaces the
     /// default. `eval` reads ./artifacts/model unless given a folder.
     #[arg(id = "model", long = "model", value_name = "DIR|auto", global = true)]
@@ -529,10 +530,12 @@ pub(crate) struct ModelArgs {
     ///
     /// The file (exact, near-exact, fast or experimental w4) is mapped and
     /// used in place: fast startup, no FP32 checkpoint needed. The tokenizer
-    /// is read from the file's folder when it holds tokenizer.json, otherwise
-    /// from the model folder. Under `eval`, the file's weights run with the
-    /// KV cache of --profile when one is given (it must name the file's
-    /// weights).
+    /// is read from the file's folder when it holds tokenizer.json and
+    /// tokenizer_config.json, otherwise from the model folder: with `auto`,
+    /// the first of ./artifacts/model and the cache folder that holds them,
+    /// which are not downloaded (`eval`: ./artifacts/model). Under `eval`,
+    /// the file's weights run with the KV cache of --profile when one is
+    /// given (it must name the file's weights).
     #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
     pub(crate) model_file: Option<PathBuf>,
     /// The W8 overlay for `--mode fast` [default:

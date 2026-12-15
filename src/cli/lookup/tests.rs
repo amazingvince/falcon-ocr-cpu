@@ -1,7 +1,7 @@
-//! Unit tests of the model lookup ([`find`]), what it says about a missing
-//! model ([`Lookup::explain`], [`Lookup::report`]) and the download lines
-//! ([`Notes`]). The candidate folders are temporary ones, never the real
-//! cache folder.
+//! Unit tests of the model lookup ([`find`]), what it says about a model no
+//! folder serves ([`Lookup::resolve`], [`Lookup::report`]) or one that does
+//! not load ([`Lookup::unloadable`]), and the download lines ([`Notes`]).
+//! The candidate folders are temporary ones, never the real cache folder.
 use std::{
     cell::RefCell,
     fs,
@@ -11,11 +11,11 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{Found, Lookup, Notes, find};
+use super::{Command, Folders, Found, Lookup, Notes, Reads, find};
 use crate::{
-    auto::{MissingModel, Mode},
+    auto::{MissingModel, MissingTokenizer, Mode, ModelRequest},
     cli::{
-        fetch::{Event, Published},
+        fetch::{Event, Published, REVISION},
         ui::Status,
     },
 };
@@ -38,14 +38,14 @@ fn files() -> Vec<&'static Published> {
     vec![&PACKED, &TOKENIZER]
 }
 
-/// A temporary folder with `local` and `cache` paths in it (neither
+/// A temporary folder with `local`, `cache` and `beside` paths in it (none
 /// created).
-struct Folders {
-    /// Holds both.
+struct Temp {
+    /// Holds them.
     root: tempfile::TempDir,
 }
 
-impl Folders {
+impl Temp {
     /// New, empty folders.
     fn new() -> Self {
         Self {
@@ -63,17 +63,29 @@ impl Folders {
         self.root.path().join("cache")
     }
 
+    /// The stand-in for the folder of `--model-file`'s file.
+    fn beside(&self) -> PathBuf {
+        self.root.path().join("beside")
+    }
+
     /// Put `bytes` in the cache folder as `name`.
     fn put(&self, name: &str, bytes: usize) {
         fs::create_dir_all(self.cache()).unwrap();
         fs::write(self.cache().join(name), vec![b'x'; bytes]).unwrap();
     }
+
+    /// Every stand-in file in the cache folder at its size.
+    fn fill(&self) {
+        self.put(PACKED.name, 3);
+        self.put(TOKENIZER.name, 2);
+    }
 }
 
-/// The lookup over `folders`, with a resolver that succeeds in the folders
-/// of `good` and lacks the model elsewhere; also the folders it asked about.
-fn look(folders: &Folders, cache: bool, good: &[PathBuf]) -> (Lookup, Vec<PathBuf>) {
-    look_with(folders, cache, |dir| {
+/// The lookup of the published files over `temp` (with a cache folder when
+/// `cache`) for a valid request, with a check that succeeds in the folders
+/// of `good` and finds no model elsewhere; also the folders it checked.
+fn look(temp: &Temp, cache: bool, good: &[PathBuf]) -> (Lookup, Vec<PathBuf>) {
+    look_with(temp, cache, Reads::Published, |dir| {
         if good.iter().any(|good| good == dir) {
             Ok(())
         } else {
@@ -82,22 +94,23 @@ fn look(folders: &Folders, cache: bool, good: &[PathBuf]) -> (Lookup, Vec<PathBu
     })
 }
 
-/// The lookup over `folders` with `resolve`; also the folders it asked
-/// about.
-fn look_with(folders: &Folders, cache: bool, resolve: impl Fn(&Path) -> Result<()>) -> (Lookup, Vec<PathBuf>) {
+/// The lookup over `temp` for a valid request that `reads`, with `check`;
+/// also the folders it checked.
+fn look_with(temp: &Temp, cache: bool, reads: Reads, check: impl Fn(&Path) -> Result<()>) -> (Lookup, Vec<PathBuf>) {
     let asked = RefCell::new(Vec::new());
-    let cache = cache.then(|| folders.cache());
-    let lookup = find(
-        None,
-        &folders.local(),
-        cache.as_deref(),
-        Mode::NearExact,
-        files(),
-        |dir: &Path| {
-            asked.borrow_mut().push(dir.to_path_buf());
-            resolve(dir)
-        },
-    );
+    let (local, cache, beside) = (temp.local(), cache.then(|| temp.cache()), temp.beside());
+    let folders = Folders {
+        explicit: None,
+        beside: Some(&beside),
+        local: &local,
+        cache: cache.as_deref(),
+    };
+    let mut lookup = find(folders, Mode::NearExact, files(), reads, true, |dir: &Path| {
+        asked.borrow_mut().push(dir.to_path_buf());
+        check(dir)
+    });
+    // The same in a build without the `download` feature.
+    lookup.downloader = true;
     (lookup, asked.into_inner())
 }
 
@@ -110,55 +123,82 @@ fn missing_model(dir: &Path) -> anyhow::Error {
     .into()
 }
 
+/// The manual command for the stand-in files into `dir`.
+fn command(dir: &Path) -> String {
+    format!(
+        "hf download BEE-spoke-data/falcon-ocr-v1.5-cpu packed.safetensors tokenizer.json --revision {REVISION} \
+         --local-dir {}",
+        dir.display()
+    )
+}
+
+/// What `lookup` says when no folder serves the command.
+fn unserved(lookup: &Lookup) -> String {
+    format!("{:#}", lookup.resolve(&ModelRequest::default()).unwrap_err())
+}
+
 #[test]
 fn an_explicit_folder_is_used_as_it_is() {
-    let folders = Folders::new();
-    let explicit = folders.root.path().join("explicit");
+    let temp = Temp::new();
+    let (explicit, local, cache) = (temp.root.path().join("explicit"), temp.local(), temp.cache());
+    let folders = Folders {
+        explicit: Some(&explicit),
+        beside: None,
+        local: &local,
+        cache: Some(&cache),
+    };
     let lookup = find(
-        Some(&explicit),
-        &folders.local(),
-        Some(&folders.cache()),
+        folders,
         Mode::NearExact,
         files(),
+        Reads::Published,
+        true,
         |dir: &Path| panic!("asked about {}", dir.display()),
     );
     assert_eq!((&lookup.dir, lookup.found), (&explicit, Found::Explicit));
-    assert_eq!(lookup.looked_in, [explicit]);
+    assert_eq!(lookup.looked_in, std::slice::from_ref(&explicit));
     assert_eq!(lookup.missing, files());
+    // A file is not a folder.
+    fs::write(&explicit, b"x").unwrap();
+    let error = format!("{:#}", lookup.resolve(&ModelRequest::default()).unwrap_err());
+    assert_eq!(
+        error,
+        format!(
+            "{} (--model) is not a folder: name the folder that holds the model files",
+            explicit.display()
+        )
+    );
 }
 
 #[test]
 fn the_lookup_tries_the_local_folder_then_the_cache_folder() {
-    let folders = Folders::new();
-    let (local, cache) = (folders.local(), folders.cache());
-    // The model resolves in ./artifacts/model: the cache is not asked.
-    let (lookup, asked) = look(&folders, true, std::slice::from_ref(&local));
+    let temp = Temp::new();
+    let (local, cache) = (temp.local(), temp.cache());
+    // The model is served from ./artifacts/model: the cache is not asked.
+    let (lookup, asked) = look(&temp, true, std::slice::from_ref(&local));
     assert_eq!((&lookup.dir, lookup.found), (&local, Found::Local));
     assert_eq!((lookup.looked_in, asked), (vec![local.clone()], vec![local.clone()]));
     // An empty cache: nothing found, the command reads ./artifacts/model.
-    let (lookup, asked) = look(&folders, true, std::slice::from_ref(&cache));
+    let (lookup, asked) = look(&temp, true, std::slice::from_ref(&cache));
     assert_eq!((&lookup.dir, lookup.found), (&local, Found::None));
     assert_eq!(lookup.looked_in, [local.clone(), cache.clone()]);
-    assert_eq!(asked, vec![local.clone()], "a cache without the files is not resolved");
+    assert_eq!(asked, vec![local.clone()], "a cache without the files is not checked");
     assert_eq!(lookup.missing, files());
     assert!(lookup.downloads());
     // Files of the right names and wrong sizes count as missing.
-    folders.put(PACKED.name, 3);
-    folders.put(TOKENIZER.name, 5);
-    let (lookup, _) = look(&folders, true, std::slice::from_ref(&cache));
+    temp.put(PACKED.name, 3);
+    temp.put(TOKENIZER.name, 5);
+    let (lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
     assert_eq!(lookup.found, Found::None);
     assert_eq!(lookup.missing, [&TOKENIZER]);
-    // Every file at its size, and the model resolves there: the cache.
-    folders.put(TOKENIZER.name, 2);
-    let (lookup, asked) = look(&folders, true, std::slice::from_ref(&cache));
+    // Every file at its size, and the cache serves the command: the cache.
+    temp.put(TOKENIZER.name, 2);
+    let (lookup, asked) = look(&temp, true, std::slice::from_ref(&cache));
     assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
     assert_eq!(asked, [local.clone(), cache.clone()]);
     assert!(lookup.missing.is_empty());
-    // Every file, but the model does not resolve there: nothing found.
-    let (lookup, _) = look(&folders, true, &[]);
-    assert_eq!((&lookup.dir, lookup.found), (&local, Found::None));
     // No cache folder on this platform: only ./artifacts/model is looked in.
-    let (lookup, asked) = look(&folders, false, &[]);
+    let (lookup, asked) = look(&temp, false, &[]);
     assert_eq!(
         (lookup.found, &lookup.looked_in, asked),
         (Found::None, &vec![local.clone()], vec![local])
@@ -167,119 +207,376 @@ fn the_lookup_tries_the_local_folder_then_the_cache_folder() {
     assert!(!lookup.downloads());
 }
 
+/// A folder that holds part of a model, or a file the loader cannot read,
+/// does not hold up the lookup: it is passed over, with the loader's error,
+/// for the cache folder or a download. One that is missing or holds no
+/// model at all is not named.
 #[test]
-fn only_a_missing_model_is_downloaded() {
-    let folders = Folders::new();
-    let (mut lookup, _) = look(&folders, true, &[]);
+fn a_folder_that_cannot_serve_the_command_is_passed_over_with_why() {
+    let temp = Temp::new();
+    let (local, cache) = (temp.local(), temp.cache());
+    let partial = |dir: &Path| -> Result<()> {
+        if dir == local {
+            Err(MissingTokenizer {
+                dir: dir.to_path_buf(),
+                files: vec!["tokenizer.json", "tokenizer_config.json"],
+            }
+            .into())
+        } else {
+            Ok(())
+        }
+    };
+    // ./artifacts/model does not exist: looked in, not passed over.
+    temp.fill();
+    let (lookup, _) = look_with(&temp, true, Reads::Published, partial);
+    assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
+    assert!(lookup.passed.is_empty());
+    // It exists and lacks the tokenizer: passed over, the cache serves.
+    fs::create_dir(&local).unwrap();
+    let (lookup, _) = look_with(&temp, true, Reads::Published, partial);
+    assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
+    assert_eq!(lookup.passed.len(), 1);
+    assert_eq!(lookup.passed[0].dir, local);
+    assert_eq!(
+        lookup.passed[0].reason,
+        format!(
+            "{} lacks tokenizer.json and tokenizer_config.json, which recognition reads",
+            local.display()
+        )
+    );
+    // It exists and holds no model at all: not named.
+    let (lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
+    assert!(lookup.passed.is_empty());
+    // The cache folder lacks a file: recognition downloads it, after the
+    // note that names ./artifacts/model, which the error also names.
+    fs::remove_file(cache.join(TOKENIZER.name)).unwrap();
+    let (mut lookup, _) = look_with(&temp, true, Reads::Published, |_| {
+        Err(anyhow!("read {}: EOF", local.join("packed.safetensors").display()))
+    });
+    assert_eq!(lookup.found, Found::None);
+    assert!(lookup.downloads());
+    assert_eq!(lookup.passed.len(), 1);
+    lookup.offline = Some("--offline".to_owned());
+    let message = unserved(&lookup);
+    assert!(
+        message.ends_with(&format!(
+            "; passed over {}: read {}: EOF",
+            local.display(),
+            local.join("packed.safetensors").display()
+        )),
+        "{message}"
+    );
+    // A request that fails whatever the folder passes nothing over and
+    // downloads nothing: its error is the message.
+    let folders = Folders {
+        explicit: None,
+        beside: None,
+        local: &local,
+        cache: Some(&cache),
+    };
+    let lookup = find(folders, Mode::W4, files(), Reads::Published, false, |_| {
+        Err(anyhow!("--allow-rtn applies to --mode fast"))
+    });
+    assert!(lookup.passed.is_empty() && !lookup.downloads());
+    assert_eq!(unserved(&lookup), "--allow-rtn applies to --mode fast");
+}
+
+#[test]
+fn only_what_the_published_files_serve_is_downloaded() {
+    let temp = Temp::new();
+    let (mut lookup, _) = look(&temp, true, &[]);
     assert!(lookup.downloads());
     lookup.offline = Some("--offline".to_owned());
     assert!(!lookup.downloads(), "--offline");
     lookup.offline = None;
-    lookup.published = false;
+    lookup.downloader = false;
+    assert!(!lookup.downloads(), "a build without a downloader");
+    lookup.downloader = true;
+    lookup.command = Command::Other("inspect");
+    assert!(!lookup.downloads(), "a command that never downloads");
+    lookup.command = Command::Doctor;
+    assert!(lookup.downloads(), "doctor reports what recognition does");
+    lookup.reads = Reads::ModelFile;
     assert!(!lookup.downloads(), "weights named by a flag");
-    // ./artifacts/model fails over a flag or a file it holds: downloading
-    // would not help.
-    let (lookup, _) = look_with(&folders, true, |_| {
-        Err(anyhow!("holds the w8 profile, not a near-exact model"))
-    });
-    assert_eq!(lookup.found, Found::None);
-    assert!(!lookup.downloads());
+    lookup.reads = Reads::Published;
+    lookup.valid = false;
+    assert!(!lookup.downloads(), "a request that fails whatever the folder");
     assert!(lookup.report().download.is_none());
 }
 
 #[test]
 fn a_missing_model_is_explained_with_the_download_or_the_command() {
-    let folders = Folders::new();
-    let (local, cache) = (folders.local(), folders.cache());
-    let (mut lookup, _) = look(&folders, true, &[]);
-    let command = format!(
-        "hf download BEE-spoke-data/falcon-ocr-v1.5-cpu packed.safetensors tokenizer.json --revision {} --local-dir",
-        crate::cli::fetch::REVISION
-    );
-    let automatic = lookup.explain(missing_model(&local)).to_string();
-    assert!(
-        automatic.starts_with(&format!(
+    let temp = Temp::new();
+    let (local, cache) = (temp.local(), temp.cache());
+    let (mut lookup, _) = look(&temp, true, &[]);
+    let by_hand = command(&cache);
+    assert_eq!(
+        unserved(&lookup),
+        format!(
             "no near-exact model in {} or {}: recognition (focr <image>) downloads 2 files (0 kB) from \
              https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu into {} on first use; or fetch them with: \
-             {command} {}",
+             {by_hand}",
             local.display(),
             cache.display(),
-            cache.display(),
             cache.display()
-        )),
-        "{automatic}"
+        )
     );
     lookup.offline = Some("--offline".to_owned());
-    let offline = lookup.explain(missing_model(&local)).to_string();
-    assert!(
-        offline.starts_with(&format!(
+    assert_eq!(
+        unserved(&lookup),
+        format!(
             "no near-exact model in {} or {}, and --offline rules out downloading 2 files (0 kB); fetch them with: \
-             {command} {}",
+             {by_hand}",
             local.display(),
-            cache.display(),
             cache.display()
-        )),
-        "{offline}"
+        )
     );
     // Offline from the config file names the file and the flag that
     // overrides it.
     lookup.offline = Some("offline = true in c/config.toml (--no-offline overrides it)".to_owned());
-    let configured = lookup.explain(missing_model(&local)).to_string();
     assert!(
-        configured.contains(
+        unserved(&lookup).contains(
             ", and offline = true in c/config.toml (--no-offline overrides it) rules out downloading 2 files (0 kB); \
              fetch them with: "
         ),
-        "{configured}"
+        "{}",
+        unserved(&lookup)
     );
-    // Errors other than a missing model, and requests that name their
-    // weights, are left as they are.
-    assert_eq!(lookup.explain(anyhow!("other")).to_string(), "other");
-    lookup.published = false;
-    assert_eq!(
-        lookup.explain(missing_model(&local)).to_string(),
-        missing_model(&local).to_string()
-    );
-    // `--model DIR`: the command fetches into that folder.
-    let explicit = folders.root.path().join("explicit");
-    let lookup = find(
-        Some(&explicit),
-        &local,
-        Some(&cache),
-        Mode::NearExact,
-        files(),
-        |_: &Path| Ok(()),
-    );
-    let message = lookup.explain(missing_model(&explicit)).to_string();
+    // A build without a downloader never promises a download.
+    lookup.downloader = false;
+    let message = unserved(&lookup);
     assert_eq!(
         message,
         format!(
-            "no near-exact model in {}: download the packed files: {command} {} (or pass --model-file); or download \
-             the FP32 checkpoint: python scripts/fetch_reference.py --output {}",
+            "no near-exact model in {} or {}, and this build of focr has no downloader (it was built without the \
+             `download` feature); fetch them with: {by_hand}",
+            local.display(),
+            cache.display()
+        )
+    );
+    // A command that never downloads is not blamed on --offline.
+    lookup.downloader = true;
+    lookup.command = Command::Other("inspect");
+    assert!(
+        unserved(&lookup).ends_with(&format!(", and inspect does not download; fetch them with: {by_hand}")),
+        "{}",
+        unserved(&lookup)
+    );
+    lookup.offline = None;
+    assert!(
+        unserved(&lookup).ends_with(&format!(
+            ", and inspect does not download; fetch them with: {by_hand} (recognition, focr <image>, downloads them \
+             on first use)"
+        )),
+        "{}",
+        unserved(&lookup)
+    );
+    // A cache folder holding some of the files: which, of how many.
+    temp.put(PACKED.name, 3);
+    let (mut lookup, _) = look(&temp, true, &[]);
+    lookup.offline = Some("--offline".to_owned());
+    assert_eq!(
+        unserved(&lookup),
+        format!(
+            "no near-exact model in {}; {} lacks 1 of the 2 near-exact files (tokenizer.json), and --offline rules \
+             out downloading 1 file (0 kB); fetch it with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
+             tokenizer.json --revision {REVISION} --local-dir {}",
+            local.display(),
+            cache.display(),
+            cache.display()
+        )
+    );
+    // Errors other than a missing model are left as they are.
+    assert!(lookup.explain(&anyhow!("other")).is_none());
+}
+
+#[test]
+fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
+    let temp = Temp::new();
+    let (explicit, local, cache) = (temp.root.path().join("explicit"), temp.local(), temp.cache());
+    let explain = |mode, reads, command| {
+        let folders = Folders {
+            explicit: Some(&explicit),
+            beside: None,
+            local: &local,
+            cache: Some(&cache),
+        };
+        let mut lookup = find(folders, mode, files(), reads, true, |_: &Path| Ok(()));
+        lookup.command = command;
+        let error: anyhow::Error = MissingModel {
+            mode: (reads != Reads::Checkpoint).then_some(mode),
+            dir: explicit.clone(),
+        }
+        .into();
+        lookup.explain(&error).map(|error| error.to_string())
+    };
+    assert_eq!(
+        explain(Mode::NearExact, Reads::Published, Command::Recognize).unwrap(),
+        format!(
+            "no near-exact model in {}: download the packed files: {} (or pass --model-file); or download the FP32 \
+             checkpoint: python scripts/fetch_reference.py --output {}",
             explicit.display(),
+            command(&explicit),
+            explicit.display()
+        )
+    );
+    // w4 cannot use the checkpoint alone.
+    let w4 = explain(Mode::W4, Reads::Published, Command::Recognize).unwrap();
+    assert!(
+        w4.ends_with(" (or pass --model-file)") && !w4.contains("fetch_reference"),
+        "{w4}"
+    );
+    // pack reads the checkpoint, never a packed file.
+    assert_eq!(
+        explain(Mode::NearExact, Reads::Checkpoint, Command::Other("pack")).unwrap(),
+        format!(
+            "pack reads the FP32 checkpoint (model.safetensors and config.json), which {} lacks: download it with \
+             python scripts/fetch_reference.py --output {}",
             explicit.display(),
             explicit.display()
         )
     );
-    assert!(!message.contains("recognition"), "{message}");
+    // Weights named by a flag are left as the library words them.
+    assert!(explain(Mode::NearExact, Reads::ModelFile, Command::Recognize).is_none());
+}
+
+/// A cache folder whose files have their published sizes is trusted to hold
+/// them; when they do not load, the error says so, keeps the loader's
+/// error (which names the file), and says to delete it.
+#[test]
+fn a_cache_folder_whose_files_do_not_load_says_to_delete_the_file() {
+    let temp = Temp::new();
+    let cache = temp.cache();
+    temp.fill();
+    let broken = cache.join(PACKED.name);
+    let (mut lookup, asked) = look_with(&temp, true, Reads::Published, |dir| {
+        if dir == cache {
+            Err(anyhow!("read {}: EOF while parsing", broken.display()))
+        } else {
+            Err(missing_model(dir))
+        }
+    });
+    assert_eq!(asked.len(), 2);
+    assert_eq!(lookup.found, Found::None);
+    assert!(!lookup.downloads(), "nothing is missing");
+    let report = serde_json::to_value(lookup.report()).unwrap();
+    assert_eq!(report["passed_over"][0]["dir"], serde_json::json!(cache));
+    assert_eq!(report["download"], serde_json::Value::Null);
+    let start = format!(
+        "the download folder {} holds the 2 near-exact files at their published sizes, but they do not load (read \
+         {}: EOF while parsing); ",
+        cache.display(),
+        broken.display()
+    );
+    assert_eq!(
+        unserved(&lookup),
+        format!("{start}delete that file so that recognition downloads it again")
+    );
+    lookup.offline = Some("--offline".to_owned());
+    assert_eq!(
+        unserved(&lookup),
+        format!("{start}delete that file and fetch it again with: {}", command(&cache))
+    );
+}
+
+/// `--model-file` names the weights; its own folder, then the lookup's,
+/// supply the tokenizer, and a missing one names `--model DIR`.
+#[test]
+fn the_model_file_s_folder_then_the_lookup_supply_the_tokenizer() {
+    let temp = Temp::new();
+    let (beside, local, cache) = (temp.beside(), temp.local(), temp.cache());
+    let holds = |good: Vec<PathBuf>| {
+        move |dir: &Path| -> Result<()> {
+            if good.iter().any(|good| good == dir) {
+                Ok(())
+            } else {
+                Err(MissingTokenizer {
+                    dir: dir.to_path_buf(),
+                    files: vec!["tokenizer.json", "tokenizer_config.json"],
+                }
+                .into())
+            }
+        }
+    };
+    let (lookup, _) = look_with(&temp, true, Reads::ModelFile, holds(vec![beside.clone()]));
+    assert_eq!((&lookup.dir, lookup.found), (&beside, Found::ModelFile));
+    assert!(
+        lookup
+            .report()
+            .to_string()
+            .starts_with(&format!("model: {} (the --model-file's folder)\n", beside.display()))
+    );
+    // The cache folder needs only the tokenizer, not the mode's files.
+    let (lookup, _) = look_with(&temp, true, Reads::ModelFile, holds(vec![cache.clone()]));
+    assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
+    assert!(!lookup.downloads());
+    let (lookup, _) = look_with(&temp, true, Reads::ModelFile, holds(vec![]));
+    assert_eq!(lookup.looked_in, [beside.clone(), local.clone(), cache.clone()]);
+    let json = serde_json::to_value(lookup.report()).unwrap();
+    assert_eq!(
+        (&json["found"], &json["dir"]),
+        (&serde_json::json!("none"), &serde_json::Value::Null)
+    );
+    assert_eq!(
+        unserved(&lookup),
+        format!(
+            "no folder holds the tokenizer files for the --model-file (tokenizer.json and tokenizer_config.json): \
+             looked in {}, {}, {}; pass --model DIR naming a folder that holds them, or fetch them beside the file \
+             with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu tokenizer.json tokenizer_config.json --revision \
+             {REVISION} --local-dir {}",
+            beside.display(),
+            local.display(),
+            cache.display(),
+            beside.display()
+        )
+    );
+}
+
+#[test]
+fn a_model_that_does_not_load_names_the_folder_and_how_to_choose_another() {
+    let temp = Temp::new();
+    let (local, cache) = (temp.local(), temp.cache());
+    let (lookup, _) = look(&temp, true, std::slice::from_ref(&local));
+    assert_eq!(
+        lookup
+            .unloadable(anyhow!("reading {}: denied", local.join("config.json").display()))
+            .to_string(),
+        format!(
+            "loading the model from {}, the folder the automatic lookup chose: reading {}: denied; pass --model DIR \
+             to read another folder",
+            local.display(),
+            local.join("config.json").display()
+        )
+    );
+    temp.fill();
+    let (lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
+    assert_eq!(
+        lookup.unloadable(anyhow!("bad")).to_string(),
+        format!(
+            "loading the model from {}, focr's download folder: bad; pass --model DIR to read another folder, or \
+             delete that file so that recognition downloads it again",
+            cache.display()
+        )
+    );
 }
 
 #[test]
 fn doctor_rows_name_the_folder_the_lookup_and_the_cache_files() {
-    let folders = Folders::new();
-    folders.put(PACKED.name, 3);
-    let (lookup, _) = look(&folders, true, &[]);
+    let temp = Temp::new();
+    temp.put(PACKED.name, 3);
+    let (lookup, _) = look(&temp, true, &[]);
     let report = lookup.report();
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(json["found"], "none");
     assert_eq!(json["dir"], serde_json::Value::Null);
+    assert_eq!(json["passed_over"], serde_json::json!([]));
     assert_eq!(json["cache"]["files"][0]["present"], true);
     assert_eq!(json["cache"]["files"][1]["present"], false);
     assert_eq!(json["download"]["automatic"], true);
     assert_eq!(json["download"]["files"], serde_json::json!(["tokenizer.json"]));
     assert_eq!(json["download"]["bytes"], 2);
     let text = report.to_string();
-    let (local, cache) = (folders.local(), folders.cache());
+    let (local, cache) = (temp.local(), temp.cache());
     assert_eq!(
         text,
         format!(
@@ -292,6 +589,54 @@ fn doctor_rows_name_the_folder_the_lookup_and_the_cache_files() {
             "tokenizer.json"
         )
     );
+    // A folder passed over gets a row after the folder used.
+    fs::create_dir(&local).unwrap();
+    temp.put(TOKENIZER.name, 2);
+    let (lookup, _) = look_with(&temp, true, Reads::Published, |dir| {
+        if dir == cache { Ok(()) } else { Err(anyhow!("why")) }
+    });
+    let text = lookup.report().to_string();
+    assert!(
+        text.starts_with(&format!(
+            "model: {} (looked in {}, then {})\nmodel: passed over {}: why\ncache: ",
+            cache.display(),
+            local.display(),
+            cache.display(),
+            local.display()
+        )),
+        "{text}"
+    );
+}
+
+/// A cache folder whose path is not UTF-8 is written lossily in the JSON
+/// record rather than failing it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_path_that_is_not_utf8_is_written_lossily() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let temp = Temp::new();
+    let cache = temp.root.path().join(OsStr::from_bytes(b"bad\xff"));
+    let local = temp.local();
+    let folders = Folders {
+        explicit: None,
+        beside: None,
+        local: &local,
+        cache: Some(&cache),
+    };
+    let lookup = find(
+        folders,
+        Mode::NearExact,
+        files(),
+        Reads::Published,
+        true,
+        |dir: &Path| Err(missing_model(dir)),
+    );
+    let json = serde_json::to_value(lookup.report()).unwrap();
+    let lossy = cache.to_string_lossy().into_owned();
+    assert!(lossy.ends_with("bad\u{fffd}"), "{lossy}");
+    assert_eq!(json["cache"]["dir"], serde_json::json!(lossy));
+    assert_eq!(json["looked_in"][1], serde_json::json!(lossy));
+    assert_eq!(json["download"]["into"], serde_json::json!(lossy));
 }
 
 /// The lines of `events`, each at its offset from one start.
