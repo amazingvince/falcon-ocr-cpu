@@ -219,7 +219,9 @@ each carrying its `plan`. `recognize_files_streaming` hands each page's
 result (or error) to a callback as soon as it and every earlier page are
 done, `recognize_files_pipelined` does the same with the page pipeline, and
 `recognize_files_adaptive` combines pipelined execution with `AdaptivePipeline`
-routing and margin cropping.
+routing and margin cropping. `recognize_bytes` reads a PNG or JPEG held in
+memory as `recognize_file` reads a file, and `recognize_source` a page
+decoded beforehand (`preprocess::decode_bytes`, `SourceImage::from_rgba8`).
 See [multi-page execution](docs/ARCHITECTURE.md#multi-page-execution) for
 streaming, fixed cohorts and pipeline behavior.
 

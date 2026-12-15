@@ -2,10 +2,10 @@
 use crate::{
     config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_resized_rgb_pruned},
+    preprocess::{Crop, PreparedImage, prepare_file_timed, prepare_resized_rgb_pruned},
     router::Route,
     tokenizer::OcrTokenizer,
-    trace::{NoTrace, Trace},
+    trace::Trace,
 };
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
@@ -19,6 +19,7 @@ pub mod escalate;
 mod generate;
 mod pipeline;
 mod routed;
+mod single;
 mod speculate;
 mod stream;
 #[cfg(test)]
@@ -500,35 +501,6 @@ impl Runner {
     pub fn resolved(&self) -> &crate::auto::Resolved {
         &self.resolved
     }
-    /// Recognize one PNG or JPEG, including file decode in its timings.
-    /// Returns image, option-validation or inference failures to the caller.
-    pub fn recognize_file(&self, path: impl AsRef<Path>, options: &GenerationOptions) -> Result<OcrResult> {
-        self.recognize_file_with_trace(path, options, &mut NoTrace)
-    }
-    /// [`Self::recognize_file`] with tensor and phase callbacks to `trace`.
-    /// A trace error aborts the page.
-    pub fn recognize_file_with_trace(
-        &self,
-        path: impl AsRef<Path>,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-    ) -> Result<OcrResult> {
-        options.validate()?;
-        let start = Instant::now();
-        let (source, decode_ms) = decode_file(path.as_ref())?;
-        let result = if options.route {
-            let first_at = |max| source.first_resize(options.min_dimension, max);
-            self.recognize_routed(&first_at, decode_ms, options, trace, start)?
-        } else {
-            let first = source.first_resize(options.min_dimension, options.max_dimension)?;
-            // Free the decoded page before generation; only its first resize is needed.
-            drop(source);
-            self.recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
-                .0
-        };
-        self.record_document_page(&result, trace);
-        Ok(result)
-    }
     /// Teacher-forced run over `teacher` (for example a reference run's
     /// token IDs): every step feeds the forced token, and a trace whose
     /// `scores_teacher` is true receives the greedy choice at each step.
@@ -553,32 +525,6 @@ impl Runner {
         Ok(self
             .run_attempt(prepared, tokens, options, 0.0, RoutedStop::Off, trace, teacher)?
             .0)
-    }
-    /// Recognize a decoded RGB image, reporting zero file-decode time.
-    /// Returns option-validation, preprocessing or inference failures.
-    pub fn recognize(&self, image: &RgbImage, options: &GenerationOptions) -> Result<OcrResult> {
-        self.recognize_with_trace(image, options, &mut NoTrace)
-    }
-    /// [`Self::recognize`] with tensor and phase callbacks sent to `trace`.
-    /// A trace error aborts the page.
-    pub fn recognize_with_trace(
-        &self,
-        image: &RgbImage,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-    ) -> Result<OcrResult> {
-        options.validate()?;
-        let start = Instant::now();
-        let result = if options.route {
-            let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
-            self.recognize_routed(&first_at, 0., options, trace, start)?
-        } else {
-            let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
-            self.recognize_first_with_crop(first, None, 0., options, RoutedStop::Off, trace, start)?
-                .0
-        };
-        self.record_document_page(&result, trace);
-        Ok(result)
     }
 
     /// Prepare and recognize a first-resized page. `pre_crop` records a crop

@@ -1,10 +1,11 @@
 //! Compare independent sequential requests against bounded mixed-batch
 //! execution: the fixed cohorts of `recognize_batch`, and the continuous
 //! batching and page pipeline that `falcon-ocr run --batch-size N` and
-//! `--pipeline` use.
+//! `--pipeline` use. A page's bytes in memory (`recognize_bytes`,
+//! `recognize_source`) also read like its file.
 use falcon_ocr::{
     Backend, DecodeThreads, GenerationOptions, Model, OcrResult, Pipeline, Runner, RunnerConfig,
-    preprocess::first_resize_rgb,
+    preprocess::{decode_bytes, first_resize_rgb},
     router::{self, Route},
     runner::ControlFlow,
 };
@@ -97,6 +98,44 @@ fn mixed_batches_preserve_tokens_order_stops_and_limits() {
             let expected = &expected[i % expected.len()];
             assert_eq!(result.token_ids, &expected.token_ids[..3.min(expected.token_ids.len())]);
             assert!(result.output_tokens <= 3);
+        }
+    }
+}
+
+/// `recognize_bytes` on a file's bytes, and `recognize_source` on those bytes
+/// decoded beforehand, read the page `recognize_file` reads from the file:
+/// the same tokens and text, at a fixed size and through the router.
+#[test]
+#[ignore = "requires pinned model and smoke input PNG"]
+fn a_files_bytes_and_its_decoded_source_read_like_the_file() {
+    let model = Arc::new(Model::load("artifacts/model").unwrap());
+    let config = RunnerConfig {
+        threads: 4,
+        ..RunnerConfig::reference()
+    };
+    let runner = Runner::new(model, "artifacts/model", config).unwrap();
+    let page = Path::new("artifacts/reference/smoke-fp32/canonical-rgb.png");
+    let bytes = std::fs::read(page).unwrap();
+    let fixed = GenerationOptions {
+        max_dimension: 256,
+        max_new_tokens: 24,
+        ..Default::default()
+    };
+    let routed = GenerationOptions {
+        route: true,
+        max_new_tokens: 24,
+        ..Default::default()
+    };
+    for (label, options) in [("fixed", &fixed), ("routed", &routed)] {
+        let from_file = runner.recognize_file(page, options).unwrap();
+        let from_bytes = runner.recognize_bytes(&bytes, options).unwrap();
+        let (source, decode_ms) = decode_bytes(&bytes).unwrap();
+        let from_source = runner.recognize_source(source, decode_ms, options).unwrap();
+        assert_eq!(from_source.timings.image_decode_ms, decode_ms, "{label}");
+        assert!(from_source.timings.total_ms >= decode_ms, "{label}");
+        for (name, result) in [("bytes", from_bytes), ("source", from_source)] {
+            assert_eq!(result.text, from_file.text, "{label}, {name}");
+            assert_same_pages(&format!("{label}, {name}"), &[result], std::slice::from_ref(&from_file));
         }
     }
 }
