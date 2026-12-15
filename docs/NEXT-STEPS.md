@@ -11,9 +11,10 @@ work, followed by research proposals.
 
 - **Reference-dependent gates.** The [fixture download](DEVELOPMENT.md#tests)
   supplies the original GPTQ overlay and GPU smoke record for local checks.
-  `tools/check.sh --smoke` and the bitwise trace test still use
-  [Windows baselines](DEVELOPMENT.md#the-check). The tokenizer-decode,
-  RoPE and draft-head parity checks need separate fixtures.
+  `tools/check.sh --smoke` and the bitwise trace test have
+  [pins](DEVELOPMENT.md#the-check) for x86-64 Windows and x86-64 Linux only;
+  aarch64 and macOS have none. The tokenizer-decode, RoPE and draft-head
+  parity checks need separate fixtures.
 - **The 55-page anchor.** The Ryzen 7 7700X agreement numbers in
   [MODES.md](MODES.md#the-metric) (exception columns, rotated caches, fast
   mode's prefill kernels, near-exact's static softmax) are on that host's
@@ -40,8 +41,8 @@ work, followed by research proposals.
   [PERFORMANCE.md](PERFORMANCE.md#on-a-radxa-orion-o6)). Still open:
   the first weights run on Apple Silicon (an M4) and on Windows on Arm; the
   weight-backed ignored gates (`tests/modes.rs` and the others), `focr eval`
-  and w4 mode on aarch64; and a comparison of the trace-hash baselines, which
-  are Windows ones. The generic static-softmax NEON tiles are test
+  and w4 mode on aarch64; and trace-hash pins for aarch64, which has none.
+  The generic static-softmax NEON tiles are test
   instantiations, not recognition defaults; enabling them needs native token
   qualification.
 

@@ -63,8 +63,9 @@ bash tools/check.sh
 installed), `cargo clippy --release --all-targets --locked -- -D warnings`,
 `cargo test --release --tests --locked`, and `python tools/check_links.py`.
 With `--smoke` it also rebuilds the
-binary and checks the exact-mode CPU smoke trace hash recorded on Windows
-(`e2dad223…`), requiring the pinned GPU smoke fixture. Lints: `Cargo.toml`
+binary and checks the exact-mode CPU smoke trace hash pinned for the platform
+(`e2dad223…` on x86-64 Windows, `659144c9…` on x86-64 Linux), requiring the
+pinned GPU smoke fixture. Lints: `Cargo.toml`
 sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn (denied in the check),
 `clippy.toml` allows eight arguments, `rustfmt.toml` sets a 120-column width.
 
@@ -86,13 +87,15 @@ rustdoc-checker src --strict --mode docs
 describe behavior, constraints and failures in prose, with `# Safety` for
 unsafe functions.
 
-The smoke hash and the three trace hashes in `tests/modes.rs` are Windows
-baselines. The
-[Linux receipt](../reference/projector-intervention-production.json) records
-a different AVX2 exact trace (`659144c9…`), so `--smoke` and
-`tensor_traces_are_bitwise_pinned` currently fail on Linux even with the
-published fixtures. [PORTABILITY.md](PORTABILITY.md#code-structure) describes
-the platform-dependent math; the token-parity gates are separate checks.
+The smoke hash and the three trace hashes in `tests/modes.rs` are pinned per
+C maths library, because the model takes `powf`, `sin`, `cos`, `exp` and `ln`
+from it ([PORTABILITY.md](PORTABILITY.md#code-structure)). There is one set
+for x86-64 Windows (the UCRT) and one for x86-64 Linux (glibc 2.39), whose
+exact-mode hash, `659144c9…`, is also the one in the
+[Linux receipt](../reference/projector-intervention-production.json). A
+change to the numerics re-pins both. No other target has pins: there
+`--smoke` and `tensor_traces_are_bitwise_pinned` fail and say so. The
+token-parity gates are separate checks.
 
 ## Tests
 

@@ -75,8 +75,9 @@ decode attention and traces use a vector exp that matches the platform's
 `f32::exp`, with scalar fallback for uncertain lanes. RoPE also uses `powf`
 and `sin_cos`. UCRT, glibc and Apple libm can differ, so platform-exact
 arithmetic is not a cross-platform bitwise guarantee. The
-[trace-hash gates](DEVELOPMENT.md#the-check) use Windows baselines. NEON
-always uses the polynomial exp.
+[trace-hash gates](DEVELOPMENT.md#the-check) are therefore pinned per
+platform, for x86-64 Windows and x86-64 Linux. NEON always uses the
+polynomial exp.
 
 ## Kernel inventory
 
@@ -194,8 +195,8 @@ so records that earlier builds wrote here with `panel-avx2` resume without
 a warning.
 
 Not run on aarch64: the weight-backed ignored gates (`tests/modes.rs` and
-the others), `focr eval`, w4 mode, Apple Silicon and Windows on Arm. The
-trace-hash baselines are Windows ones and were not compared.
+the others), `focr eval`, w4 mode, Apple Silicon and Windows on Arm. No
+trace hashes are pinned for aarch64.
 
 ## Running on Apple Silicon
 
