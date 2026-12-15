@@ -5,6 +5,10 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokenizers::Tokenizer;
 
+mod stream;
+
+pub use stream::TextStream;
+
 /// The full-page plain OCR instruction, with an image placeholder.
 pub const PLAIN_PROMPT: &str = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>";
 const IMAGE_TOKEN: &str = "<|image|>";
@@ -14,8 +18,13 @@ const IMAGE_END: u32 = 230;
 /// ID of the digit `0`; `1` to `9` follow it. The pre-tokenizer isolates
 /// every digit, so a number is always a run of these single-digit tokens.
 pub(crate) const DIGIT_ZERO: u32 = 539;
+/// Stop-token spellings removed from decoded text, each from the result of
+/// removing the one before it.
+const STOP_SPELLINGS: [&str; 2] = ["<|end_of_query|>", "<|end_of_text|>"];
 
-/// Pinned tokenizer and prompt tokens for full-page plain OCR.
+/// Pinned tokenizer and prompt tokens for full-page plain OCR. A clone copies
+/// the whole vocabulary.
+#[derive(Clone)]
 pub struct OcrTokenizer {
     tokenizer: Tokenizer,
     prompt_suffix: Vec<u32>,
@@ -119,21 +128,17 @@ impl OcrTokenizer {
 
     /// Decode IDs, remove stop-token spellings and trim Python whitespace.
     /// Other special tokens and interior spacing are preserved.
+    /// [`TextStream`] produces the same text incrementally.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        // The pinned Transformers 5.14.1 TokenizersBackend deliberately skips
-        // WordPiece-style space cleanup for this BPE tokenizer, even though the
-        // checkpoint config says clean_up_tokenization_spaces=true. Preserve
-        // punctuation spacing, special tokens and table markup; remove only the
-        // two stop-token spellings and apply the reference's Python str.strip.
-        let text = self
-            .tokenizer
+        self.decode_raw(ids).map(clean)
+    }
+
+    /// Decode IDs to the tokenizer's text, special tokens included, before
+    /// any clean-up.
+    fn decode_raw(&self, ids: &[u32]) -> Result<String> {
+        self.tokenizer
             .decode(ids, false)
-            .map_err(|e| anyhow!("decoding OCR output: {e}"))?;
-        Ok(text
-            .replace("<|end_of_query|>", "")
-            .replace("<|end_of_text|>", "")
-            .trim_matches(python_whitespace)
-            .to_owned())
+            .map_err(|e| anyhow!("decoding OCR output: {e}"))
     }
 
     /// Return the end-of-text and end-of-query token IDs.
@@ -153,6 +158,19 @@ fn pinned_file(path: &Path, expected: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The upstream clean-up of raw decoded text.
+fn clean(mut text: String) -> String {
+    // The pinned Transformers 5.14.1 TokenizersBackend deliberately skips
+    // WordPiece-style space cleanup for this BPE tokenizer, even though the
+    // checkpoint config says clean_up_tokenization_spaces=true. Preserve
+    // punctuation spacing, special tokens and table markup; remove only the
+    // two stop-token spellings and apply the reference's Python str.strip.
+    for spelling in STOP_SPELLINGS {
+        text = text.replace(spelling, "");
+    }
+    text.trim_matches(python_whitespace).to_owned()
+}
+
 // Python 3.12 str.isspace includes four ASCII information separators that Rust's
 // Unicode White_Space predicate excludes. Spell out the pinned set explicitly.
 fn python_whitespace(value: char) -> bool {
@@ -164,6 +182,13 @@ fn python_whitespace(value: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pinned model directory: `FALCON_OCR_MODEL`, else `artifacts/model`.
+    pub(super) fn model_dir() -> std::path::PathBuf {
+        std::env::var_os("FALCON_OCR_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/model"))
+    }
 
     #[test]
     fn python_strip_preserves_interior_spacing_and_zero_width_characters() {
@@ -185,10 +210,7 @@ mod tests {
     #[test]
     #[ignore = "requires the downloaded pinned model artifacts"]
     fn pinned_tokenizer_prompt_and_decode() {
-        let dir = std::env::var_os("FALCON_OCR_MODEL")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/model"));
-        let tokenizer = OcrTokenizer::load(&dir).unwrap();
+        let tokenizer = OcrTokenizer::load(&model_dir()).unwrap();
         let ids = tokenizer.prompt(4).unwrap();
         assert_eq!(&ids[..10], &[244, 245, 246, 247, 248, 227, 227, 227, 227, 230]);
         assert_eq!(ids.last(), Some(&257));
