@@ -1,7 +1,8 @@
 //! The terminal side of the diagnostics ([`crate::diag`]): the display
 //! flags, the writer the command line installs right after parsing them,
-//! the lines it prints about the model it loaded and about each page, and
-//! a run's live status line ([`Status`], `status.rs`).
+//! the lines it prints about the model it loaded and about each page, a
+//! run's live status line ([`Status`], `status.rs`) and the page text it
+//! streams to a terminal (`stream.rs`).
 //!
 //! The writer decides in one place whether a line's level is shown and how
 //! its prefix is styled. Under `-q` only errors and warnings show; by
@@ -30,8 +31,10 @@ use crate::{
 };
 
 mod status;
+mod stream;
 
-pub(crate) use status::Status;
+pub(crate) use status::{Status, Streamed};
+pub(crate) use stream::{Stream, Tokens};
 
 /// The display flags, global to every command.
 #[derive(Args)]
@@ -180,20 +183,7 @@ impl Ui {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the status line and the streamed text attach here in a later commit"
-    )
-)]
 impl Ui {
-    /// Whether this writer colours stderr, for a caller that styles more
-    /// than a prefix (the status line).
-    pub(crate) fn color(&self) -> bool {
-        self.color
-    }
-
     /// Hold back the lines shown from now on until [`Ui::release`], so
     /// that they do not cut into a page's text streaming to the terminal.
     pub(crate) fn hold(&self) {
@@ -207,6 +197,29 @@ impl Ui {
             state.write(&lines.concat());
         }
     }
+
+    /// Write `line` as a note, all of it dim when colour is on: the header
+    /// and the result line of a page whose text streams to the terminal,
+    /// which should not draw the eye from the text.
+    pub(crate) fn dim(&self, line: &str) {
+        if !self.shows(Level::Note) {
+            return;
+        }
+        let dim = Style::new().dimmed();
+        self.put(match self.color {
+            true => format!("{dim}{line}{dim:#}\n"),
+            false => format!("{line}\n"),
+        });
+    }
+
+    /// Write `text`, whole lines, unless lines are held back.
+    fn put(&self, text: String) {
+        let mut state = self.state();
+        match state.held.as_mut() {
+            Some(held) => held.push(text),
+            None => state.write(&text),
+        }
+    }
 }
 
 impl diag::Writer for Ui {
@@ -216,11 +229,7 @@ impl diag::Writer for Ui {
         }
         let mut text = styled(line, self.color).into_owned();
         text.push('\n');
-        let mut state = self.state();
-        match state.held.as_mut() {
-            Some(held) => held.push(text),
-            None => state.write(&text),
-        }
+        self.put(text);
     }
 }
 
@@ -353,6 +362,12 @@ pub(crate) fn page_line(number: usize, total: usize, path: &Path, result: Option
         counts.push_str("  ");
     }
     format!("{word:>7}  {number}/{total}  {counts}{}", path.display())
+}
+
+/// The header of page `number` of `total`, read from `path`, before its
+/// text streams to the terminal: `page 3/12  scans/p003.png`.
+pub(crate) fn page_header(number: usize, total: usize, path: &Path) -> String {
+    format!("page {number}/{total}  {}", path.display())
 }
 
 /// The line of a run of one page, in place of its page line and the
@@ -553,7 +568,6 @@ mod tests {
     fn colour_changes_only_the_prefixes() {
         let (plain, plain_out) = ui(false, Level::Detail);
         let (colored, colored_out) = ui(true, Level::Detail);
-        assert!(colored.color() && !plain.color());
         every_level(&plain);
         every_level(&colored);
         let colored = colored_out.text();
@@ -605,6 +619,22 @@ mod tests {
         ui.write(Level::Note, "four");
         // The held lines go through one suspend.
         assert_eq!(out.text(), "[one\n][two\nthree\n]four\n");
+    }
+
+    #[test]
+    fn a_dim_line_is_a_note_dimmed_whole() {
+        let (colored, out) = ui(true, Level::Note);
+        colored.dim("page 1/2  a.png");
+        assert_eq!(out.text(), "\u{1b}[2mpage 1/2  a.png\u{1b}[0m\n");
+        let (plain, out) = ui(false, Level::Note);
+        plain.hold();
+        plain.dim("held");
+        assert_eq!(out.text(), "");
+        plain.release();
+        assert_eq!(out.text(), "held\n");
+        let (quiet, out) = ui(false, Level::Warning);
+        quiet.dim("hidden");
+        assert_eq!(out.text(), "");
     }
 
     #[test]

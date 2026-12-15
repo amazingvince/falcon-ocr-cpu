@@ -14,8 +14,8 @@ use super::{
     args::{Format, RunArgs},
     escalate::DeferredEscalation,
     input::{self, Inputs, PipedPage},
-    sink::{self, Sink, StdoutClosed, Target},
-    ui::{self, Status},
+    sink::{self, Out, Sink, StdoutClosed, Target},
+    ui::{self, Status, Stream, Tokens},
 };
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
@@ -279,21 +279,38 @@ impl RunJob {
         };
         format!("{inputs} -> {}", self.target.name())
     }
+
+    /// Whether `runner` can write each page's text to the terminal as it
+    /// decodes: text on a terminal's stdout, from a run that never revises
+    /// a page's text or interleaves pages, so the tokens as they come are
+    /// the page's own. That rules out routing (its safety net reruns a
+    /// page), escalation (`escalates`; another runner rereads pages) and a
+    /// batch size above 1; `--pipeline` at batch size 1 only prefills the
+    /// next page while one decodes.
+    fn streams(&self, runner: &Runner, escalates: bool) -> bool {
+        self.format == Format::Text
+            && self.target.is_terminal()
+            && !self.options.route
+            && !escalates
+            && runner.config().batch_size == 1
+    }
 }
 
 impl RunJob {
     /// Recognize the inputs that still need it, writing each page as soon
     /// as it is done (or deferring escalation into batched Pass 2 / Pass 3 once
     /// Pass 1 finishes and drops the primary runner), then print the summary.
-    /// `status` shows the run as it goes, and is cleared before the summary.
-    /// Fails at the end when a page failed.
+    /// `status` shows the run as it goes, and is cleared before the summary;
+    /// on a terminal, the pages' text streams through it when the run
+    /// allows ([`RunJob::streams`]). Fails at the end when a page failed.
     pub(crate) fn run(
         self,
         mut runner: Runner,
         escalation: Option<DeferredEscalation>,
         auto_batch: bool,
-        status: Status,
+        mut status: Status,
     ) -> Result<()> {
+        let streams = self.streams(&runner, escalation.is_some());
         let resolved = runner.resolved();
         let mut this = book::this_run(
             resolved.mode,
@@ -358,9 +375,6 @@ impl RunJob {
             skipped: self.inputs.len() - todo.len(),
             ..Summary::default()
         };
-        // The display opens after the records file, whose checks can still
-        // refuse the run, and holds no lock on stdout between pages.
-        let mut sink = Sink::new(self.target.open()?, self.format, file, Some(self.options.clone()));
         let mut failure = None;
         let options = &self.options;
         let started = Instant::now();
@@ -402,16 +416,40 @@ impl RunJob {
         // An emitted error line does not settle a saved OCR result for that input.
         let mut error_records = std::collections::HashSet::new();
         summary.not_run = remaining.len();
+        // A page taken over from the held file is written without decoding,
+        // and the text streamed is that of the page decoding.
+        let streams = streams && remaining.len() == todo.len();
         let mut report = Report {
             single: self.inputs.len() == 1 && todo.len() == 1,
+            streamed: streams,
             line: None,
         };
-        if status.drawn() {
-            // Counting the accepted tokens never changes them.
-            let progress = Arc::new(Progress::counting());
-            runner.set_progress(Some(Arc::clone(&progress)));
-            status.pages(progress, remaining.len(), runner.config().batch_size == 1);
+        let progress = match streams {
+            true => Some(Progress::streaming()),
+            false => status.drawn().then(Progress::counting),
+        };
+        let progress = progress.map(Arc::new);
+        if let Some(progress) = &progress {
+            // Observing the accepted tokens never changes them.
+            runner.set_progress(Some(Arc::clone(progress)));
+            status.pages(Arc::clone(progress), remaining.len(), runner.config().batch_size == 1);
         }
+        // The display opens after the records file, whose checks can still
+        // refuse the run, and holds no lock on stdout between pages.
+        let out = match progress.filter(|_| streams) {
+            Some(progress) => {
+                let headers = match todo.len() {
+                    1 => Vec::new(),
+                    total => (todo.iter().enumerate())
+                        .map(|(index, (_, path))| ui::page_header(index + 1, total, path))
+                        .collect(),
+                };
+                let tokens = Tokens::new(runner.tokenizer().clone());
+                Out::Streamed(status.stream(Stream::new(progress, tokens, headers)))
+            }
+            None => self.target.open()?,
+        };
+        let mut sink = Sink::new(out, self.format, file, Some(self.options.clone()));
         let run_result = {
             let mut on_page = |index: usize, result: Result<OcrResult>| {
                 let Some(&index) = remaining.get(index) else {
@@ -645,8 +683,8 @@ impl RunJob {
         summary.seconds = started.elapsed().as_secs_f64();
         // A run of one page ends with that page's line (none when it
         // failed: the error says so); a run of several with the summary.
-        match report.line {
-            Some(line) => note!("{line}"),
+        match report.line.take() {
+            Some(line) => report.say(&line),
             None if report.single => {}
             None => note!("{summary}"),
         }

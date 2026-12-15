@@ -187,7 +187,11 @@ after the pages before it, and pages after it that `--batch-size N` or
 `--json` as its record on one line. On a pipe or in a file, a form-feed line
 (`\f`) goes before every text page but the first, so a one-page run prints
 exactly its text and a newline; a page that failed under `--keep-going`
-keeps its place as an empty page, and in JSON gives its error record.
+keeps its place as an empty page, and in JSON gives its error record. On a
+terminal, text streams as each page decodes when nothing can revise a page
+or interleave it with another: no routing (`--max-dimension auto` or
+`adaptive`, `--adaptive`), no `--escalate`, batch size 1 (`--pipeline` is
+fine). The terminal then gets the bytes a pipe would, less the form feeds.
 `-o FILE` receives what stdout would and replaces FILE once the model has
 loaded. `--output-dir DIR` writes each page to `DIR/<input name>.txt`, or
 `.json` with `--json`, and no file for a page that failed; DIR is created
@@ -213,7 +217,9 @@ run of one page ends with that page's line alone, which adds the time to
 its first token. While a run goes on, a terminal shows a status line above
 which every other line prints: the load, then each page's prefill and
 decode with its tokens and rate. It is not drawn under `-q` or when stderr
-is not a terminal, and Ctrl-C clears it.
+is not a terminal, and Ctrl-C clears it. While a page's text streams, the
+line is cleared and every other line waits for the page's end; each page
+of several gets a dim header first, and the pages' lines are dim.
 
 **The records file.** `--records FILE` appends the records to FILE,
 flushed after every page, whatever the display shows. Checked with the

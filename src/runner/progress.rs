@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 use super::Runner;
+use crate::tokenizer::OcrTokenizer;
 
 /// Tokens the tap of [`Progress::streaming`] holds before accepting one
 /// allocates.
@@ -74,6 +75,13 @@ impl Runner {
     /// escalating run rereads pages with) needs a handle of its own.
     pub fn set_progress(&mut self, progress: Option<Arc<Progress>>) {
         self.progress = progress;
+    }
+
+    /// The tokenizer this runner decodes its pages with: what turns the
+    /// tokens a streaming handle drains into a page's text
+    /// ([`crate::tokenizer::TextStream`]).
+    pub fn tokenizer(&self) -> &OcrTokenizer {
+        &self.tokenizer
     }
 }
 

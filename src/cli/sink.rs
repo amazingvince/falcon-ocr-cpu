@@ -189,6 +189,12 @@ impl Target {
         }
     }
 
+    /// Whether the display is stdout and stdout is a terminal, where a
+    /// page's text can stream as it decodes ([`Out::Streamed`]).
+    pub(crate) fn is_terminal(&self) -> bool {
+        matches!(self, Self::Stdout) && io::stdout().is_terminal()
+    }
+
     /// Open the display once the model has loaded: stdout as it is (with
     /// form feeds unless it is a terminal), the `-o` file created or
     /// emptied, the `--output-dir` folder created when missing.
@@ -304,6 +310,10 @@ pub(crate) enum Out<W> {
     },
     /// `--output-dir`: the file of each input, by input index.
     Dir(Vec<PathBuf>),
+    /// Stdout on a terminal, which got each page's text as it decoded:
+    /// writing a page completes its text, as a stream with no form feeds
+    /// would show it.
+    Streamed(ui::Streamed),
 }
 
 /// Where `focr run` puts each page: on the display ([`Out`]) in its
@@ -414,6 +424,13 @@ impl<W: Write> Sink<W> {
                 let written = std::fs::write(file, format!("{body}\n"));
                 written.err().map(|error| (error, file.display().to_string()))
             }
+            Out::Streamed(stream) => {
+                let written = match body {
+                    Some(body) => stream.finish(body),
+                    None => stream.abort(),
+                };
+                written.err().map(|error| (error, "stdout".to_owned()))
+            }
         };
         let Some((error, name)) = failed else {
             return Ok(());
@@ -423,7 +440,7 @@ impl<W: Write> Sink<W> {
             self.closed = true;
             return Ok(());
         }
-        if error.kind() == io::ErrorKind::BrokenPipe && matches!(self.out, Out::Write { .. }) {
+        if error.kind() == io::ErrorKind::BrokenPipe && matches!(self.out, Out::Write { .. } | Out::Streamed(_)) {
             return Err(StdoutClosed.into());
         }
         Err(anyhow::Error::new(error).context(name))

@@ -19,8 +19,14 @@
 //! page began. When several pages decode together (batched or pipelined
 //! runs), their tokens interleave, so the line shows the pages finished and
 //! the run's tokens and rate instead.
+//!
+//! When a run streams its text to the terminal ([`Status::stream`]), the
+//! same thread writes it: while a page's text goes out the line is cleared,
+//! since redrawing it would erase the text, and it comes back between
+//! pages. The thread runs for the stream alone when the line is not drawn.
 use std::{
     borrow::Cow,
+    io,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
@@ -31,7 +37,7 @@ use std::{
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 
-use super::{Ui, count, installed};
+use super::{Stream, Ui, count, installed};
 use crate::{diag::Level, runner::Progress};
 
 /// How often the line is redrawn.
@@ -46,7 +52,7 @@ const SPINNER: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ";
 pub(crate) struct Status {
     /// What the drawing thread shares with the run.
     shared: Arc<Shared>,
-    /// The drawing thread, while the line is drawn.
+    /// The drawing thread, while the line is drawn or text streams.
     ticker: Option<JoinHandle<()>>,
 }
 
@@ -54,6 +60,12 @@ pub(crate) struct Status {
 struct Shared {
     /// The installed writer, whose lines print above the bar.
     ui: Option<&'static Ui>,
+    /// Whether the line is drawn at all.
+    drawn: bool,
+    /// The text streaming to the terminal, if it does. Locked first: a
+    /// tick holds it throughout, so that a page's end, which clears the
+    /// bar before it writes, never meets a bar being drawn again.
+    stream: Mutex<Option<Stream>>,
     /// The bar, while it is drawn.
     bar: Mutex<Option<ProgressBar>>,
     /// What the line shows.
@@ -147,8 +159,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
-    /// Redraw the line with the current phase's words.
+    /// Write the text that streamed in since the last tick, with the line
+    /// cleared; else redraw the line with the current phase's words,
+    /// drawing it again if a page's text cleared it.
     fn tick(&self) {
+        let mut streaming = lock(&self.stream);
+        if let Some(stream) = streaming.as_mut()
+            && stream.pending()
+        {
+            self.clear();
+            stream.pump();
+            return;
+        }
+        if !self.drawn {
+            return;
+        }
         let words = match &mut *lock(&self.phase) {
             Phase::Fixed(words) => Some(words.clone()),
             Phase::Bytes => None,
@@ -157,11 +182,19 @@ impl Shared {
                 Some(Cow::Owned(pages.words(Instant::now(), tokens)))
             }
         };
-        if let Some(bar) = &*lock(&self.bar) {
-            if let Some(words) = words {
-                bar.set_message(words);
+        let slot = lock(&self.bar);
+        match (&*slot, words) {
+            (Some(bar), words) => {
+                if let Some(words) = words {
+                    bar.set_message(words);
+                }
+                bar.tick();
             }
-            bar.tick();
+            (None, Some(words)) => {
+                drop(slot);
+                self.show(spinner(), words);
+            }
+            (None, None) => {}
         }
     }
 
@@ -216,19 +249,33 @@ impl Status {
     pub(crate) fn start() -> Self {
         let ui = installed();
         let drawn = ui.is_some_and(|ui| ui.shows(Level::Note)) && !ProgressDrawTarget::stderr().is_hidden();
-        let shared = Arc::new(Shared {
-            ui,
-            bar: Mutex::new(None),
-            phase: Mutex::new(Phase::Fixed(Cow::Borrowed("load"))),
-            stop: AtomicBool::new(false),
-        });
-        if !drawn {
-            return Self { shared, ticker: None };
+        let mut status = Self {
+            shared: Arc::new(Shared {
+                ui,
+                drawn,
+                stream: Mutex::new(None),
+                bar: Mutex::new(None),
+                phase: Mutex::new(Phase::Fixed(Cow::Borrowed("load"))),
+                stop: AtomicBool::new(false),
+            }),
+            ticker: None,
+        };
+        if drawn {
+            interrupt::install();
+            status.shared.show(spinner(), Cow::Borrowed("load"));
+            status.tick_on();
         }
-        interrupt::install();
-        shared.show(spinner(), Cow::Borrowed("load"));
-        let ticking = Arc::clone(&shared);
-        let ticker = std::thread::Builder::new()
+        status
+    }
+
+    /// Start the thread that redraws the line and writes the streamed text,
+    /// unless it runs.
+    fn tick_on(&mut self) {
+        if self.ticker.is_some() {
+            return;
+        }
+        let ticking = Arc::clone(&self.shared);
+        self.ticker = std::thread::Builder::new()
             .name("focr-status".to_owned())
             .spawn(move || {
                 while !ticking.stop.load(Ordering::Relaxed) {
@@ -237,12 +284,21 @@ impl Status {
                 }
             })
             .ok();
-        Self { shared, ticker }
     }
 
     /// Whether the line is drawn.
     pub(crate) fn drawn(&self) -> bool {
-        self.ticker.is_some()
+        self.shared.drawn
+    }
+
+    /// Write the pages' text to the terminal as they decode, through
+    /// `stream`; the run ends each page through what this returns, in
+    /// place of writing the page to stdout.
+    pub(crate) fn stream(&mut self, stream: Stream) -> Streamed {
+        *lock(&self.shared.stream) = Some(stream);
+        interrupt::install();
+        self.tick_on();
+        Streamed(Arc::clone(&self.shared))
     }
 
     /// Show `words` with the spinner: `load`, `escalate · 3 pages`.
@@ -292,17 +348,19 @@ impl Status {
     /// page by page when `sequential` (one page decodes at a time), else
     /// as the run's pages and tokens.
     pub(crate) fn pages(&self, progress: Arc<Progress>, total: usize, sequential: bool) {
-        let began = (Instant::now(), progress.tokens());
-        *lock(&self.shared.phase) = Phase::Pages(Pages {
+        let (now, tokens) = (Instant::now(), progress.tokens());
+        let mut pages = Pages {
             progress,
             total,
             finished: 0,
             sequential,
-            began,
+            began: (now, tokens),
             first: None,
-        });
+        };
+        let words = pages.words(now, tokens);
+        *lock(&self.shared.phase) = Phase::Pages(pages);
         if self.drawn() {
-            self.shared.show(spinner(), Cow::Borrowed("prefill"));
+            self.shared.show(spinner(), Cow::Owned(words));
         }
     }
 
@@ -315,24 +373,53 @@ impl Status {
 }
 
 impl Drop for Status {
-    /// Stop the drawing thread and clear the line.
+    /// Stop the drawing thread, end a page's text that an error cut off,
+    /// and clear the line.
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         if let Some(ticker) = self.ticker.take() {
             ticker.thread().unpark();
             let _ = ticker.join();
         }
+        if let Some(stream) = lock(&self.shared.stream).as_mut() {
+            stream.close();
+        }
         self.shared.clear();
+    }
+}
+
+/// How a run that streams its text ends each page ([`Status::stream`]):
+/// the line is cleared, then the page's text is completed.
+pub(crate) struct Streamed(Arc<Shared>);
+
+impl Streamed {
+    /// End the page whose text is `text` ([`Stream::finish`]).
+    pub(crate) fn finish(&self, text: &str) -> io::Result<()> {
+        self.end(|stream| stream.finish(text))
+    }
+
+    /// End a page that failed ([`Stream::abort`]).
+    pub(crate) fn abort(&self) -> io::Result<()> {
+        self.end(Stream::abort)
+    }
+
+    /// Run `end` on the stream with the line cleared.
+    fn end(&self, end: impl FnOnce(&mut Stream) -> io::Result<()>) -> io::Result<()> {
+        let mut streaming = lock(&self.0.stream);
+        self.0.clear();
+        streaming.as_mut().map_or(Ok(()), end)
     }
 }
 
 /// What Ctrl-C leaves on the terminal. Killed by SIGINT, the program runs
 /// no destructor, so a drawn line would stay with the cursor at its end,
-/// and the shell's prompt would follow it there. A handler clears the line
-/// first when one is drawn, then lets the signal end the program as it
-/// would have (the cursor is never hidden, so nothing else needs undoing).
+/// and the shell's prompt would follow it there, as it would follow a
+/// page's text cut off in the middle of a line. A handler clears the line
+/// or ends the text's line first, then lets the signal end the program as
+/// it would have (the cursor is never hidden, so nothing else needs
+/// undoing).
 #[cfg(unix)]
-mod interrupt {
+pub(super) mod interrupt {
     use std::sync::{
         Once,
         atomic::{AtomicBool, Ordering},
@@ -341,20 +428,31 @@ mod interrupt {
     /// Whether a status line is drawn now.
     static DRAWN: AtomicBool = AtomicBool::new(false);
 
+    /// Whether streamed text left stdout in the middle of a line.
+    static MID_LINE: AtomicBool = AtomicBool::new(false);
+
     /// Record whether a status line is drawn now.
-    pub(super) fn drawn(drawn: bool) {
+    pub(in super::super) fn drawn(drawn: bool) {
         DRAWN.store(drawn, Ordering::Relaxed);
     }
 
-    /// The SIGINT handler: clear a drawn line, then end the program by the
-    /// signal, as its default action would.
+    /// Record whether streamed text left stdout in the middle of a line.
+    pub(in super::super) fn mid_line(mid_line: bool) {
+        MID_LINE.store(mid_line, Ordering::Relaxed);
+    }
+
+    /// The SIGINT handler: clear a drawn line or end a line of text, then
+    /// end the program by the signal, as its default action would.
     extern "C" fn on_interrupt(signal: libc::c_int) {
         let clear = b"\r\x1b[2K";
-        // SAFETY: an atomic load, write(2), signal(2) and raise(3) are
-        // async-signal-safe; `clear` outlives the call.
+        // SAFETY: atomic loads, write(2), signal(2) and raise(3) are
+        // async-signal-safe; the buffers outlive the calls.
         unsafe {
             if DRAWN.load(Ordering::Relaxed) {
                 libc::write(libc::STDERR_FILENO, clear.as_ptr().cast(), clear.len());
+            }
+            if MID_LINE.load(Ordering::Relaxed) {
+                libc::write(libc::STDOUT_FILENO, b"\n".as_ptr().cast(), 1);
             }
             libc::signal(signal, libc::SIG_DFL);
             libc::raise(signal);
@@ -363,7 +461,7 @@ mod interrupt {
 
     /// Install the handler once, unless SIGINT is ignored (a run started
     /// in the background by a shell without job control), which stays so.
-    pub(super) fn install() {
+    pub(in super::super) fn install() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
             let handler = on_interrupt as extern "C" fn(libc::c_int);
@@ -380,12 +478,15 @@ mod interrupt {
 
 /// Elsewhere Ctrl-C ends the program with the line as it was drawn.
 #[cfg(not(unix))]
-mod interrupt {
+pub(super) mod interrupt {
     /// Nothing to record.
-    pub(super) fn drawn(_: bool) {}
+    pub(in super::super) fn drawn(_: bool) {}
+
+    /// Nothing to record.
+    pub(in super::super) fn mid_line(_: bool) {}
 
     /// Nothing to install.
-    pub(super) fn install() {}
+    pub(in super::super) fn install() {}
 }
 
 #[cfg(test)]

@@ -64,7 +64,7 @@ fn stream(form_feeds: bool) -> Out<Vec<u8>> {
 fn shown(sink: Sink<Vec<u8>>) -> String {
     match sink.out {
         Out::Write { w, .. } => String::from_utf8(w).unwrap(),
-        Out::Dir(_) => panic!("not a stream"),
+        Out::Dir(_) | Out::Streamed(_) => panic!("not a stream"),
     }
 }
 

@@ -15,8 +15,22 @@ use crate::{Mode, OcrResult, book::Summary};
 pub(crate) struct Report {
     /// Whether the run has one page, whose line waits for the run's end.
     pub(crate) single: bool,
+    /// Whether the pages' text streams to the terminal, so their lines are
+    /// dim.
+    pub(crate) streamed: bool,
     /// That page's line, once it has been written.
     pub(crate) line: Option<String>,
+}
+
+impl Report {
+    /// Print `line`, a page's line: dim when the page's text streamed to
+    /// the terminal, where it should not draw the eye from the text.
+    pub(crate) fn say(&self, line: &str) {
+        match ui::installed().filter(|_| self.streamed) {
+            Some(ui) => ui.dim(line),
+            None => note!("{line}"),
+        }
+    }
 }
 
 /// Slot state in `RunJob::run` for in-order emission and deferred Pass 2 / Pass 3
@@ -57,7 +71,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
                         report.line = Some(ui::single_line(result));
                     } else {
                         let number = summary.done + summary.failed;
-                        note!("{}", ui::page_line(number, total_pages, path, Some(result)));
+                        report.say(&ui::page_line(number, total_pages, path, Some(result)));
                     }
                     Ok(())
                 }
@@ -71,7 +85,7 @@ pub(crate) fn emit_result<W: std::io::Write>(
             summary.failed += 1;
             if !report.single {
                 let number = summary.done + summary.failed;
-                note!("{}", ui::page_line(number, total_pages, path, None));
+                report.say(&ui::page_line(number, total_pages, path, None));
             }
             // A failed page is an error whatever the line's prefix.
             crate::diag::emit(
