@@ -283,6 +283,11 @@ fn a_value_of_the_wrong_type_or_choice_names_its_line_and_key() {
             "model = 3",
             "line 1, key model: invalid type: integer `3`, expected a string",
         ),
+        // An empty folder is refused as --model refuses it.
+        (
+            "quiet = true\nmodel = \"\"",
+            "line 2, key model: an empty path names no folder; give a folder or auto",
+        ),
         // A table is no value of these keys.
         (
             "[output]\nkind = \"json\"",

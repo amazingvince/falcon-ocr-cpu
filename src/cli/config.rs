@@ -187,9 +187,11 @@ pub(crate) fn parse(text: &str, path: &Path) -> Result<Values> {
             "output" => value.try_into().map(|output| values.output = Some(output)),
             "color" => value.try_into::<When>().map(|when| values.color = Some(when.into())),
             "quiet" => value.try_into().map(|quiet| values.quiet = Some(quiet)),
-            "model" => value
-                .try_into::<String>()
-                .map(|model| values.model = Some(model_dir(&model, path))),
+            "model" => value.try_into::<String>().and_then(|model| {
+                let dir = model_dir(&model, path).map_err(serde::de::Error::custom)?;
+                values.model = Some(dir);
+                Ok(())
+            }),
             "offline" => value.try_into().map(|offline| values.offline = Some(offline)),
             _ => {
                 let (last, rest) = KEYS.split_last().expect("KEYS is not empty");
@@ -214,14 +216,14 @@ fn line(text: &str, offset: usize) -> usize {
         + 1
 }
 
-/// The `model` value `value` of the config file at `path`: `auto`, or a
-/// folder, which is resolved against the file's folder when relative.
-fn model_dir(value: &str, path: &Path) -> ModelDir {
-    if value == "auto" {
-        ModelDir::Auto
-    } else {
-        ModelDir::Dir(path.parent().unwrap_or(Path::new("")).join(value))
-    }
+/// The `model` value `value` of the config file at `path`, read as
+/// `--model` reads its value: `auto`, or a folder, which is resolved
+/// against the file's folder when relative; an empty value is an error.
+fn model_dir(value: &str, path: &Path) -> Result<ModelDir, &'static str> {
+    Ok(match value.parse()? {
+        ModelDir::Dir(dir) => ModelDir::Dir(path.parent().unwrap_or(Path::new("")).join(dir)),
+        ModelDir::Auto => ModelDir::Auto,
+    })
 }
 
 /// Where a setting's value came from.

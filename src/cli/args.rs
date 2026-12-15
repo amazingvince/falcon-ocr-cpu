@@ -411,15 +411,19 @@ impl Valued {
 }
 
 /// A tip for `focr WORD` when `WORD`, the only input, does not exist and is
-/// a bare word (no path separator, no extension), so likely a mistyped
-/// subcommand: the subcommand clap would suggest for it, or else the list
-/// of subcommands.
+/// a bare word (no path separator, no extension, no leading `-`, which a
+/// subcommand never has), so likely a mistyped subcommand: the subcommand
+/// clap would suggest for it, or else the list of subcommands.
 pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
     let [image] = run.images.as_slice() else {
         return None;
     };
     let word = image.to_str()?;
-    if run.list.is_some() || word == "-" || word.contains(['/', '\\']) || image.extension().is_some() || image.exists()
+    if run.list.is_some()
+        || word.starts_with('-')
+        || word.contains(['/', '\\'])
+        || image.extension().is_some()
+        || image.exists()
     {
         return None;
     }
@@ -508,15 +512,17 @@ pub(crate) enum ModelDir {
 }
 
 impl std::str::FromStr for ModelDir {
-    type Err = std::convert::Infallible;
+    type Err = &'static str;
 
-    /// `auto`, or else a directory.
+    /// `auto`, or else a directory; an empty value names none, and is
+    /// refused (by clap for `--model`, by the config file's reader for
+    /// `model`).
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Ok(if value == "auto" {
-            Self::Auto
-        } else {
-            Self::Dir(value.into())
-        })
+        match value {
+            "" => Err("an empty path names no folder; give a folder or auto"),
+            "auto" => Ok(Self::Auto),
+            dir => Ok(Self::Dir(dir.into())),
+        }
     }
 }
 
@@ -550,11 +556,11 @@ impl ModelArgs {
 }
 
 /// The weight and cache choices of the product commands; `eval` refuses
-/// them ([`parse`]) and takes `--profile` instead. Help heading: Mode (not
-/// for eval), which says so under `focr eval --help` too, where clap lists
-/// every global flag.
+/// them ([`parse`]) and takes `--profile` instead, as its about text says
+/// of the Mode heading, under which `focr eval --help` lists them with
+/// every other global flag. Help heading: Mode.
 #[derive(Args)]
-#[command(next_help_heading = "Mode (not for eval)")]
+#[command(next_help_heading = "Mode")]
 pub(crate) struct ProductArgs {
     /// Fidelity against speed [default: near-exact].
     ///
@@ -691,7 +697,7 @@ pub(crate) enum Command {
     /// reference configuration (16 threads, full head, exact exp, a
     /// pool-sized decode team, no speculation and no repetition stop), and
     /// --model-file keeps the file's weights with the KV cache of --profile.
-    /// The flags under "Mode (not for eval)" are refused here.
+    /// The flags under Mode are refused here.
     Eval(EvalArgs),
 }
 

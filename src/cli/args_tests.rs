@@ -51,10 +51,15 @@ fn paths(names: &[&str]) -> Vec<PathBuf> {
 }
 
 /// clap's consistency checks of the definition (ids, groups, requirements,
-/// globals). clap compiles them out of release builds, so run the CLI tests
-/// once in a debug build (`cargo test --locked --lib cli::`) to exercise
-/// them.
+/// globals). clap compiles them only with debug assertions, so a release
+/// run (tools/check.sh, CI) reports this test as ignored rather than as
+/// passed; a debug run of the CLI tests (`cargo test --locked --lib cli::`)
+/// exercises it.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "clap checks its definition only with debug assertions: run `cargo test --locked --lib cli::`"
+)]
 fn the_definition_passes_clap_debug_asserts() {
     Cli::command().debug_assert();
 }
@@ -94,7 +99,7 @@ fn help_groups_the_options_under_pinned_headings() {
         "Input:",
         "Output:",
         "Model:",
-        "Mode (not for eval):",
+        "Mode:",
         "Display:",
         "Examples:",
     ];
@@ -109,26 +114,31 @@ fn help_groups_the_options_under_pinned_headings() {
         "Long runs:",
         "Performance:",
         "Model:",
-        "Mode (not for eval):",
+        "Mode:",
         "Display:",
         "Config file:",
         "Examples:",
     ];
     assert_eq!(headings(&help(&["--help"])), long);
-    // Under `eval`, its own options first; the flags it refuses say so.
+    // Under `eval`, its own options first; its about text says that it
+    // refuses the flags under Mode.
     let eval = [
         "Commands:",
         "Options:",
         "Profile:",
         "Output:",
         "Model:",
-        "Mode (not for eval):",
+        "Mode:",
         "Display:",
         "Performance:",
         "Recognition:",
         "Config file:",
     ];
-    assert_eq!(headings(&help(&["eval", "--help"])), eval);
+    let eval_help = help(&["eval", "--help"]);
+    assert_eq!(headings(&eval_help), eval);
+    // Words, as the terminal's width wraps the lines.
+    let words = eval_help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(words.contains("The flags under Mode are refused here."), "{eval_help}");
     assert_eq!(
         headings(&help(&["run", "-h"])),
         [
@@ -137,7 +147,7 @@ fn help_groups_the_options_under_pinned_headings() {
             "Input:",
             "Output:",
             "Model:",
-            "Mode (not for eval):",
+            "Mode:",
             "Display:"
         ]
     );
@@ -448,6 +458,24 @@ fn the_model_folder_and_offline_go_on_either_side_of_a_subcommand() {
     let (cli, _) = focr(&["doctor"]).unwrap();
     assert_eq!((cli.model.explicit_dir(), cli.model.offline), (None, false));
     assert_eq!(cli.model.dir, None);
+}
+
+/// An empty model folder names none: a usage error in either spelling,
+/// for every command.
+#[test]
+fn an_empty_model_folder_is_refused() {
+    for arguments in [
+        &["--model", "", "doctor"][..],
+        &["doctor", "--model="],
+        &["--model", "", "p.png"],
+        &["eval", "--model=", "doctor"],
+    ] {
+        let (kind, message) = usage_error(arguments);
+        assert_eq!(kind, ErrorKind::ValueValidation, "{arguments:?}");
+        let expected =
+            "invalid value '' for '--model <DIR|auto>': an empty path names no folder; give a folder or auto";
+        assert!(message.contains(expected), "{message}");
+    }
 }
 
 /// `--offline` and `--no-offline`, and `--config FILE` and `--no-config`,
@@ -864,12 +892,15 @@ fn a_missing_bare_word_gets_a_subcommand_tip() {
         other.contains("subcommands are run, doctor, inspect, pack, trace, eval"),
         "{other}"
     );
-    // A path, a file name with an extension, a second input or --list: none.
+    // A path, a file name with an extension, a second input, --list, or a
+    // word after `--` that starts like a flag (no subcommand does): none.
     for arguments in [
         &["scans/doctr"][..],
         &["doctr.png"],
         &["doctr", "page.png"],
         &["--list", "pages.txt", "doctr"],
+        &["--", "-o"],
+        &["--", "--doctor"],
     ] {
         assert_eq!(tip(arguments), None, "{arguments:?}");
     }
