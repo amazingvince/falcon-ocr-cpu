@@ -1,4 +1,4 @@
-//! Unit tests for `falcon-ocr` CLI configuration, `DeferredEscalation` isolation,
+//! Unit tests for `focr` CLI configuration, `DeferredEscalation` isolation,
 //! `split_exact` batch eligibility, and `PageSlot` error flushing.
 use std::{path::PathBuf, time::Instant};
 
@@ -22,7 +22,7 @@ use crate::{
 };
 
 fn parse(arguments: &[&str]) -> Cli {
-    Cli::try_parse_from(std::iter::once("falcon-ocr").chain(arguments.iter().copied())).unwrap()
+    Cli::try_parse_from(std::iter::once("focr").chain(arguments.iter().copied())).unwrap()
 }
 
 /// The `run` arguments of `cli`.

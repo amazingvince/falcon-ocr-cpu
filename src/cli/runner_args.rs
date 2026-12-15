@@ -1,4 +1,4 @@
-//! The runner flags shared by `falcon-ocr` and `falcon-ocr-eval`, and their
+//! The runner flags shared by `focr` and `falcon-ocr-eval`, and their
 //! layering over a base configuration.
 use anyhow::Result;
 use clap::{ArgAction, Args};

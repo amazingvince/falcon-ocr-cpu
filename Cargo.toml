@@ -1,11 +1,23 @@
 [package]
 name = "falcon-ocr"
-default-run = "falcon-ocr"
+default-run = "focr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 description = "A model-specific CPU inference runner for Falcon-OCR"
 license = "Apache-2.0"
+repository = "https://github.com/amazingvince/falcon-ocr-cpu"
+readme = "README.md"
+# What the crate needs to build, and the notices for the code it adapts.
+include = [
+    "/src",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/licenses",
+]
 
 [dependencies]
 anyhow = "1.0"
@@ -48,10 +60,6 @@ all = "warn"
 lto = "thin"
 codegen-units = 1
 debug = 1
-
-[[bin]]
-name = "falcon-ocr"
-path = "src/main.rs"
 
 [[bin]]
 name = "falcon-ocr-eval"

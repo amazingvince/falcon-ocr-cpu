@@ -18,8 +18,8 @@ pub mod auto;
 /// Long runs of `falcon-ocr run`: input lists, records, `--resume`.
 pub mod book;
 mod buf;
-/// The `falcon-ocr` command line, and the runner flags and doctor report
-/// that the evaluation binary shares with it.
+/// The `focr` command line, and the runner flags and doctor report that the
+/// evaluation binary shares with it.
 pub mod cli;
 /// Model identity and validated inference options.
 pub mod config;

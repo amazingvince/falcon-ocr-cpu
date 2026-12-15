@@ -7,9 +7,10 @@ use clap::{Args, Parser, Subcommand};
 use super::RunnerArgs;
 use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
 
-/// Top-level `falcon-ocr` command-line interface.
+/// Top-level `focr` command-line interface. Help and usage say `focr` under
+/// either executable name.
 #[derive(Parser)]
-#[command(version, about = "Falcon-OCR v1.5 CPU runner")]
+#[command(name = "focr", bin_name = "focr", version, about = "Falcon-OCR v1.5 CPU runner")]
 pub(crate) struct Cli {
     /// Model directory: the FP32 checkpoint and/or the published kernel-ready
     /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32).
@@ -72,7 +73,7 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
 }
 
-/// Subcommands supported by `falcon-ocr`.
+/// Subcommands supported by `focr`.
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// What `auto` does here: the host, the model files found and the plan

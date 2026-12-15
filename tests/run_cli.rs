@@ -43,7 +43,7 @@ impl Case {
         path
     }
 
-    /// `falcon-ocr --model <absent dir> [global] run [run]`, from the case's
+    /// `focr --model <absent dir> [global] run [run]`, from the case's
     /// directory.
     fn run(&self, global: &[&str], run: &[&str]) -> Output {
         self.run_with(&self.path("no-model"), global, run)
@@ -51,7 +51,7 @@ impl Case {
 
     /// [`Case::run`] with the model directory `model`.
     fn run_with(&self, model: &Path, global: &[&str], run: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_falcon-ocr"))
+        focr()
             .current_dir(self.directory.path())
             .arg("--model")
             .arg(model)
@@ -63,8 +63,33 @@ impl Case {
     }
 }
 
+/// The command-line program under test.
+fn focr() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_focr"))
+}
+
 fn arg(path: &Path) -> &str {
     path.to_str().unwrap()
+}
+
+/// `falcon-ocr` is the same program as `focr` under its former name: the
+/// same version line, and help that names `focr`.
+#[test]
+fn falcon_ocr_is_focr_under_its_former_name() {
+    let falcon_ocr = || Command::new(env!("CARGO_BIN_EXE_falcon-ocr"));
+    let focr_version = focr().arg("--version").output().unwrap();
+    let falcon_version = falcon_ocr().arg("--version").output().unwrap();
+    assert!(focr_version.status.success() && falcon_version.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&falcon_version.stdout),
+        String::from_utf8_lossy(&focr_version.stdout)
+    );
+    assert!(String::from_utf8_lossy(&focr_version.stdout).starts_with("focr "));
+    let help = falcon_ocr().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(help.contains("Usage: focr [OPTIONS] <COMMAND>"), "{help}");
+    assert!(!help.contains("Usage: falcon-ocr"), "{help}");
 }
 
 /// A failure with an exit code, nothing on stdout, and `expected` on stderr.
@@ -216,7 +241,7 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
         );
         fs::write(&output, &record).unwrap();
         let run = |extra: &[&str]| {
-            Command::new(env!("CARGO_BIN_EXE_falcon-ocr"))
+            focr()
                 .current_dir(case.directory.path())
                 .arg("--model")
                 .arg(case.path("no-model"))
@@ -241,7 +266,7 @@ fn doctor_reports_the_effective_batch_size_of_a_packed_model() {
     let fast = case.path("fast.safetensors");
     fabricate_packed(&fast, "w8-body-kv-q8");
     for (requested, expected) in [("3", 3), ("auto", 1)] {
-        let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr"))
+        let output = focr()
             .args([
                 "--model-file",
                 arg(&fast),
@@ -708,7 +733,7 @@ fn a_closed_stderr_does_not_stop_the_run() {
     let valid = arg(&case.valid);
     // `run … 2>&1 | less`, and the pager quit: every diagnostic (the plan,
     // the summary) fails to write.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_falcon-ocr"))
+    let mut child = focr()
         .current_dir(case.directory.path())
         .arg("--model")
         .arg(&packed)

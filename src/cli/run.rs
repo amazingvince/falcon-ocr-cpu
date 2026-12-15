@@ -1,4 +1,4 @@
-//! `falcon-ocr run`: option validation before the model loads, then the run
+//! `focr run`: option validation before the model loads, then the run
 //! itself, which writes each page in input order as soon as it can
 //! (`slots.rs`).
 use std::{

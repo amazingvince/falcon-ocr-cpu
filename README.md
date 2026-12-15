@@ -28,11 +28,14 @@ cd falcon-ocr-cpu
 python -m pip install huggingface_hub
 cargo build --release --locked
 hf download BEE-spoke-data/falcon-ocr-v1.5-cpu --local-dir models/falcon-ocr-cpu
-target/release/falcon-ocr --model models/falcon-ocr-cpu doctor --text --load
-target/release/falcon-ocr --model models/falcon-ocr-cpu run page.png --text
-target/release/falcon-ocr --model models/falcon-ocr-cpu --mode fast run page.png --text
-target/release/falcon-ocr --model models/falcon-ocr-cpu --mode exact run page.png --text
+target/release/focr --model models/falcon-ocr-cpu doctor --text --load
+target/release/focr --model models/falcon-ocr-cpu run page.png --text
+target/release/focr --model models/falcon-ocr-cpu --mode fast run page.png --text
+target/release/focr --model models/falcon-ocr-cpu --mode exact run page.png --text
 ```
+
+The executable is `focr`; the build also writes `falcon-ocr`, the same
+program under its former name.
 
 `doctor --load` verifies that the model loads and prints the chosen plan and
 load time. Replace `page.png` with a PNG or JPEG page. `--text` prints its
@@ -114,6 +117,9 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 ```
 
 ## Command line
+
+`target/release/focr --help` lists the commands; `falcon-ocr` is the same
+program under its former name and takes the same flags.
 
 | Flag | Meaning |
 |---|---|

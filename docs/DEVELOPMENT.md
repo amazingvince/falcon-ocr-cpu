@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-12-04.
+Status: current as of 2026-12-15.
 
 ## Toolchain
 
@@ -17,6 +17,12 @@ decodes through the `image` crate, not Pillow-exact).
 
 Cargo features: `turbojpeg` (default on); `gemm-avx512` (the `gemm` crate's
 AVX-512 kernels for FP32 projections: token-checked, under 2% on Zen 4).
+
+The build writes three executables: `focr`, the command line, which
+`cargo run --release -- doctor --text` runs; `falcon-ocr`, the same program
+under its former name; and the research binary `falcon-ocr-eval`. The
+command line lives in the library as `falcon_ocr::cli`, and `src/bin/focr.rs`
+and `src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
 
 ## The check
 

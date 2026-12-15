@@ -1,8 +1,8 @@
-//! The `falcon-ocr` command line: its arguments (`args.rs`) and runner flags
+//! The `focr` command line: its arguments (`args.rs`) and runner flags
 //! (`runner_args.rs`), the commands that load a model (`product.rs`), page
 //! recognition (`run.rs`) and its deferred escalation (`escalate.rs`). The
-//! executable is [`main`]; `falcon-ocr-eval` shares [`RunnerArgs`] and
-//! [`print_doctor`].
+//! `focr` and `falcon-ocr` executables are each one call to [`main`];
+//! `falcon-ocr-eval` shares [`RunnerArgs`] and [`print_doctor`].
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -23,7 +23,7 @@ mod tests;
 
 pub use runner_args::RunnerArgs;
 
-/// Run the `falcon-ocr` command line on the process arguments and return
+/// Run the `focr` command line on the process arguments and return
 /// its exit status. Help and version exit 0 and a usage error exits 2, both
 /// through clap; a command that fails prints one `error:` line on stderr,
 /// with the causes of the failure after it, and exits 1.
