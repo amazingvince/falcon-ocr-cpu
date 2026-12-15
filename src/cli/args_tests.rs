@@ -1,7 +1,7 @@
 //! Unit tests for the shape of the `focr` command line ([`parse`]): the two
 //! forms of recognition, subcommand names that are images, and the usage
 //! errors clap cannot detect by itself.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{CommandFactory, error::ErrorKind};
 
@@ -123,7 +123,7 @@ fn global_flags_go_before_or_after_run_or_the_images() {
         ],
     ] {
         let (cli, run, _) = recognition(arguments);
-        assert_eq!(cli.model.dir, PathBuf::from("m"), "{arguments:?}");
+        assert_eq!(cli.model.explicit_dir(), Some(Path::new("m")), "{arguments:?}");
         assert_eq!(cli.product.mode, Some(Mode::Fast), "{arguments:?}");
         assert_eq!(cli.runner.threads, Some(4), "{arguments:?}");
         assert_eq!(run.images, paths(&["p.png"]), "{arguments:?}");
@@ -280,6 +280,28 @@ fn the_later_of_two_opposite_flags_wins_across_a_subcommand() {
         message.contains("a value is required for '--output <FILE>'"),
         "{message}"
     );
+}
+
+/// `--model DIR`, `--model=DIR` and `--offline` go on either side of a
+/// subcommand, and the folder is no flag to the scan of opposite flags.
+#[test]
+fn the_model_folder_and_offline_go_on_either_side_of_a_subcommand() {
+    for arguments in [
+        &["-q", "--model", "m", "--offline", "doctor", "-v"][..],
+        &["-q", "--model=m", "doctor", "--offline", "-v"],
+        &["--offline", "-q", "doctor", "--model", "m", "-v"],
+        &["-q", "doctor", "--model=m", "-v", "--offline"],
+        &["-q", "--model", "m", "run", "p.png", "-v", "--offline"],
+        &["-q", "run", "p.png", "--model=m", "--offline", "-v"],
+        &["--offline", "-q", "p.png", "--model", "m", "-v"],
+    ] {
+        let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
+        assert_eq!(cli.model.explicit_dir(), Some(Path::new("m")), "{arguments:?}");
+        assert!(cli.model.offline, "{arguments:?}");
+        assert_eq!(display(arguments), (false, true, Format::Text, None), "{arguments:?}");
+    }
+    let (cli, _) = focr(&["doctor"]).unwrap();
+    assert_eq!((cli.model.explicit_dir(), cli.model.offline), (None, false));
 }
 
 /// [`given_last`] treats a short that takes a value in any command as

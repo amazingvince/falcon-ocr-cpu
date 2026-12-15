@@ -318,13 +318,10 @@ impl Status {
     }
 
     /// Show a transfer of `total` bytes as a bar, with `words` before it
-    /// (`model-int16.safetensors`), from position 0; [`Status::position`]
-    /// moves it, and [`Status::spin`] returns to the spinner.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the model download draws its bar here in a later commit")
-    )]
-    pub(crate) fn bytes(&self, words: impl Into<Cow<'static, str>>, total: u64) {
+    /// (`download`), from position `from` (a resumed file's bytes on disk,
+    /// else 0); [`Status::position`] moves it, and [`Status::spin`] returns
+    /// to the spinner.
+    pub(crate) fn bytes(&self, words: impl Into<Cow<'static, str>>, total: u64, from: u64) {
         *lock(&self.shared.phase) = Phase::Bytes;
         if self.drawn() {
             let style = ProgressStyle::with_template(
@@ -335,16 +332,16 @@ impl Status {
             .progress_chars("=> ");
             let bar = self.shared.show(style, words.into());
             bar.set_length(total);
-            bar.set_position(0);
+            bar.set_position(from);
+            // The rate counts from `from`: a jump there from the last
+            // position is no transfer.
+            bar.tick();
+            bar.reset_eta();
         }
     }
 
     /// Move a transfer's bar to `bytes`, forwards or back (a retry that
     /// starts a file again).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the model download draws its bar here in a later commit")
-    )]
     pub(crate) fn position(&self, bytes: u64) {
         if let Some(bar) = &*lock(&self.shared.bar) {
             bar.set_position(bytes);
@@ -649,7 +646,7 @@ mod tests {
         let status = Status::start();
         assert!(!status.drawn());
         status.spin("load");
-        status.bytes("model.safetensors", 1_000);
+        status.bytes("model.safetensors", 1_000, 200);
         status.position(400);
         status.position(100);
         status.pages(Arc::new(Progress::counting()), 2, true);

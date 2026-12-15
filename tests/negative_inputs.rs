@@ -186,7 +186,7 @@ fn file_preparation_returns_errors_for_missing_empty_unsupported_and_truncated_f
 
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command.env("CUDA_VISIBLE_DEVICES", "-1");
+    command.env("CUDA_VISIBLE_DEVICES", "-1").arg("--offline");
     command
 }
 

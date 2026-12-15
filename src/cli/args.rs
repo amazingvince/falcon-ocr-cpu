@@ -3,7 +3,10 @@
 //! (`ProductArgs`), the runner flags, recognition without a subcommand, and
 //! the subcommands with their own flags. [`parse`] turns them into an
 //! [`Action`] and makes the checks the parser cannot.
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use clap::{
     ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
@@ -352,15 +355,24 @@ pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
 pub(crate) struct ModelArgs {
     /// Model directory: the FP32 checkpoint and/or the published kernel-ready
     /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32),
-    /// with the tokenizer and the GPTQ overlay.
+    /// with the tokenizer and the GPTQ overlay; used as it is. `auto` uses
+    /// ./artifacts/model when the mode's model is there, else the per-user
+    /// cache folder (`doctor` names it), where recognition downloads the
+    /// mode's published files on first use (a folder named auto: ./auto).
+    /// `eval` reads ./artifacts/model unless given a directory.
     #[arg(
         id = "model",
         long = "model",
-        value_name = "MODEL",
-        default_value = "artifacts/model",
+        value_name = "DIR|auto",
+        default_value = "auto",
         global = true
     )]
-    pub(crate) dir: PathBuf,
+    pub(crate) dir: ModelDir,
+    /// Never download: when recognition needs the published model files and
+    /// neither ./artifacts/model nor the cache folder holds them, fail and
+    /// print the command that fetches them.
+    #[arg(long, global = true)]
+    pub(crate) offline: bool,
     /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
     /// experimental w4; the file decides the mode). Mapped and used in place:
     /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
@@ -380,6 +392,44 @@ pub(crate) struct ModelArgs {
     /// or the mode's file in --model) against its recorded digest first.
     #[arg(long, global = true)]
     pub(crate) verify_model_file: bool,
+}
+
+/// The value of `--model`: a directory, or the lookup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelDir {
+    /// `auto`: look in ./artifacts/model, then the per-user cache folder.
+    Auto,
+    /// This directory, used as it is.
+    Dir(PathBuf),
+}
+
+impl std::str::FromStr for ModelDir {
+    type Err = std::convert::Infallible;
+
+    /// `auto`, or else a directory.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(if value == "auto" {
+            Self::Auto
+        } else {
+            Self::Dir(value.into())
+        })
+    }
+}
+
+impl ModelArgs {
+    /// The directory `--model` names, unless it asks for the lookup.
+    pub(crate) fn explicit_dir(&self) -> Option<&Path> {
+        match &self.dir {
+            ModelDir::Auto => None,
+            ModelDir::Dir(dir) => Some(dir),
+        }
+    }
+
+    /// The directory `eval` reads: the one `--model` names, else
+    /// ./artifacts/model.
+    pub(crate) fn eval_dir(&self) -> &Path {
+        self.explicit_dir().unwrap_or(Path::new(super::lookup::LOCAL))
+    }
 }
 
 /// The weight and cache choices of the product commands; `eval` refuses

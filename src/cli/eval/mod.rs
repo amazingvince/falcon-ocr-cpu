@@ -156,7 +156,7 @@ pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, format: Format, ev
             // file's weights with --profile's KV cache).
             return print_doctor(
                 &ModelRequest {
-                    model_dir: &model.dir,
+                    model_dir: model.eval_dir(),
                     model_file: model.model_file.as_deref(),
                     profile: opts
                         .profile
@@ -171,6 +171,7 @@ pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, format: Format, ev
                 format,
                 doctor.load,
                 doctor.probe,
+                None,
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),
@@ -256,7 +257,7 @@ impl<'a> Session<'a> {
         let model = Arc::new(match &model_args.model_file {
             Some(path) => Model::load_packed(path, model_args.verify_model_file)?.with_kv_cache(profile.kv),
             None => Model::load_profile_bf16(
-                &model_args.dir,
+                model_args.eval_dir(),
                 profile,
                 model_args.w8_artifact.as_deref(),
                 &opts.keep_fp32,
@@ -265,7 +266,7 @@ impl<'a> Session<'a> {
         });
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;
         let memory = model.memory_report();
-        let tokenizer_dir = model.source().tokenizer_dir(&model_args.dir);
+        let tokenizer_dir = model.source().tokenizer_dir(model_args.eval_dir());
         let runner = Runner::new(model.clone(), &tokenizer_dir, config.clone())?;
         // Reports name the profile that runs (a model file's, with --profile's KV).
         let profile = model.profile();

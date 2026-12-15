@@ -9,6 +9,7 @@ use anyhow::{Result, bail, ensure};
 use super::{
     args::{Cli, Format, ProductCommand, RunArgs, TraceArgs},
     escalate::{deferred_escalation, escalation_plans},
+    lookup::{LOCAL, Lookup},
     print_doctor,
     run::RunJob,
     sink, ui,
@@ -92,8 +93,32 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     let (can_split_exact, split_exact) = compute_split_exact(cli, command);
     let mode = command_mode(cli, command)?;
     let product = &cli.product;
-    let mut request = ModelRequest {
-        model_dir: &cli.model.dir,
+    let base_config = runner_config(cli, command)?;
+    // `run` checks its options, its outputs and its inputs (reading and
+    // decoding an image on stdin or the clipboard), and `--escalate` its
+    // mode, before the model is looked up, so nothing is downloaded for a
+    // run that cannot start; the draft head, the weights and the escalation
+    // plans are looked up in the folder found (or downloaded into).
+    let job = match command {
+        ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, cli.ui.format(Format::Text))?)),
+        _ => None,
+    };
+    let escalate = job.as_ref().is_some_and(|job| job.escalate);
+    if escalate
+        && cli.model.model_file.is_none()
+        && product.w4_artifact.is_none()
+        && product.kv_cache.is_none()
+        && let Some(m) = mode
+            .or(Some(Mode::NearExact))
+            .filter(|m| !matches!(m, Mode::Fast | Mode::W4))
+    {
+        bail!(
+            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
+            m.label()
+        );
+    }
+    let local = ModelRequest {
+        model_dir: Path::new(LOCAL),
         model_file: cli.model.model_file.as_deref(),
         mode,
         w8_artifact: cli.model.w8_artifact.as_deref(),
@@ -105,7 +130,19 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
         kv_cache: product.kv_cache,
         ..ModelRequest::default()
     };
-    let base_config = runner_config(cli, command)?;
+    // Recognition's status line starts before the lookup, so that a
+    // download draws its bar there.
+    let mut recognition = job.map(|job| (job, ui::Status::start()));
+    let mut lookup = Lookup::of(&cli.model, &local, escalate);
+    if let Some((_, status)) = &recognition {
+        lookup.download(status)?;
+    }
+    // The load time leaves out a download.
+    let start = if lookup.downloaded { Instant::now() } else { start };
+    let mut request = ModelRequest {
+        model_dir: &lookup.dir,
+        ..local
+    };
     // The published draft head next to the model files drafts unless a
     // drafter was chosen; traces run without speculation, so never use it.
     let explicit_drafter = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
@@ -122,10 +159,10 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     };
     let mut config = with_default_draft_head(base_config.clone(), &files_dir, draft_mode, explicit_drafter);
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
-    // `run` checks its options and inputs, then the weights (and those
-    // `--escalate` needs); the model loads and the runner checks its
-    // configuration before the records file is repaired or the output
-    // created, so a run that cannot start leaves no output.
+    // `run` checked its options and inputs above; the weights (and those
+    // `--escalate` needs) come next, and the model loads and the runner
+    // checks its configuration before the records file is repaired or the
+    // output created, so a run that cannot start leaves no output.
     let work = match command {
         ProductCommand::Doctor(doctor) => {
             if cli.runner.batch_size == Some(BatchSize::Auto) {
@@ -141,34 +178,21 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
                 request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
             let format = cli.ui.format(Format::Text);
-            return print_doctor(&request, &config, format, doctor.load, doctor.probe);
+            return print_doctor(&request, &config, format, doctor.load, doctor.probe, Some(&lookup));
         }
         ProductCommand::Inspect => Work::Inspect,
         ProductCommand::Pack(pack) => Work::Pack(&pack.output),
         ProductCommand::Trace(trace) => Work::Runner(RunnerWork::Trace(trace)),
-        ProductCommand::Run(run) => {
-            let job = RunJob::new(run, &config, cli.ui.format(Format::Text))?;
-            Work::Runner(RunnerWork::Recognize(Box::new(job), ui::Status::start()))
+        ProductCommand::Run(_) => {
+            let (job, status) = recognition.take().expect("run checks its job first");
+            Work::Runner(RunnerWork::Recognize(job, status))
         }
     };
     let job = match &work {
         Work::Runner(RunnerWork::Recognize(job, _)) => Some(job),
         _ => None,
     };
-    if job.is_some_and(|j| j.escalate)
-        && cli.model.model_file.is_none()
-        && product.w4_artifact.is_none()
-        && product.kv_cache.is_none()
-        && let Some(m) = mode
-            .or(Some(Mode::NearExact))
-            .filter(|m| !matches!(m, Mode::Fast | Mode::W4))
-    {
-        bail!(
-            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
-            m.label()
-        );
-    }
-    let mut plan = resolve_weights(&request)?;
+    let mut plan = resolve_weights(&request).map_err(|error| lookup.explain(error))?;
     let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
         || (cli.runner.batch_size.is_none() && job.is_some_and(|j| j.adaptive.is_some()));
     if auto_batch {
@@ -222,7 +246,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
         Work::Inspect => return inspect(&model, &plan, load_ms),
         Work::Runner(work) => work,
     };
-    let tokenizer_dir = plan.source.tokenizer_dir(&cli.model.dir);
+    let tokenizer_dir = plan.source.tokenizer_dir(&lookup.dir);
     let runner = Runner::new(model, &tokenizer_dir, config)?;
     let escalation = escalation_plan.map(|(fast, near_exact)| {
         deferred_escalation(
@@ -230,7 +254,7 @@ pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
             near_exact,
             plan.mode,
             &base_config,
-            &cli.model.dir,
+            &lookup.dir,
             &files_dir,
             cli.model.verify_model_file,
             runner.shared_draft_head(),

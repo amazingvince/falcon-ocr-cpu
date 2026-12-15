@@ -458,32 +458,51 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     })
 }
 
-/// Fail with the download remedies when `dir` holds no FP32 checkpoint.
+/// Fail with [`MissingModel`] when `dir` holds no FP32 checkpoint.
 fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
     if dir.join("model.safetensors").is_file() {
         return Ok(());
     }
-    let mut remedies = vec![format!(
-        "download the FP32 checkpoint: python scripts/fetch_reference.py --output {}",
-        dir.display()
-    )];
-    if let Some(name) = mode.and_then(Mode::packed_file_name) {
-        remedies.insert(
-            0,
-            format!(
-                "download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {name} \
-                 --local-dir {} (or pass --model-file)",
-                dir.display()
-            ),
-        );
+    Err(MissingModel {
+        mode,
+        dir: dir.to_path_buf(),
     }
-    bail!(
-        "no {} model in {}: {}",
-        mode.map_or("checkpoint".to_owned(), |m| m.label().to_owned()),
-        dir.display(),
-        remedies.join("; or ")
-    )
+    .into())
 }
+
+/// The error of a request whose folder holds neither the mode's kernel-ready
+/// file nor the FP32 checkpoint. Its message names the commands that
+/// download them; `focr`, which downloads the published files itself,
+/// recognises it to say what it does instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingModel {
+    /// The requested mode; `None` for a research profile, which reads the
+    /// checkpoint.
+    pub mode: Option<Mode>,
+    /// The folder that lacks the model.
+    pub dir: PathBuf,
+}
+
+impl std::fmt::Display for MissingModel {
+    /// `no <mode> model in <dir>: ` and the download remedies.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dir = self.dir.display();
+        write!(f, "no {} model in {dir}: ", self.mode.map_or("checkpoint", Mode::label))?;
+        if let Some(name) = self.mode.and_then(Mode::packed_file_name) {
+            write!(
+                f,
+                "download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {name} \
+                 --local-dir {dir} (or pass --model-file); or "
+            )?;
+        }
+        write!(
+            f,
+            "download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir}"
+        )
+    }
+}
+
+impl std::error::Error for MissingModel {}
 
 /// Load the weights a plan names. `verify` checks every tensor digest of a
 /// kernel-ready file.

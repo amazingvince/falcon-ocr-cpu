@@ -64,9 +64,11 @@ impl Case {
     }
 }
 
-/// The command-line program under test.
+/// The command-line program under test, which never downloads the model.
 fn focr() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_focr"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+    command.arg("--offline");
+    command
 }
 
 fn arg(path: &Path) -> &str {

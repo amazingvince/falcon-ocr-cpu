@@ -4,10 +4,11 @@
 use std::process::{Command, Output};
 
 /// The command-line program under test, run from an empty directory with
-/// no colour preference in its environment.
+/// no colour preference in its environment; it never downloads the model.
 fn focr(directory: &tempfile::TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
     command
+        .arg("--offline")
         .current_dir(directory.path())
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR")
