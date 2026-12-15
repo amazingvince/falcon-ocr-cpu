@@ -99,8 +99,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // `run` checks its options, its outputs and its inputs (reading and
     // decoding an image on stdin or the clipboard), and `--escalate` its
     // mode, before the model is looked up, so nothing is downloaded for a
-    // run that cannot start; the draft head, the weights and the escalation
-    // plans are looked up in the folder found (or downloaded into).
+    // run that cannot start. The lookup checks for required files before
+    // choosing a folder.
     let job = match command {
         ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
         _ => None,
@@ -149,10 +149,15 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         kv_cache: product.kv_cache,
         ..ModelRequest::default()
     };
+    // The mode determines which head is required, independently of the
+    // folder. Use the same check for candidates and the final selection
+    // (including explicit paths and newly downloaded files).
+    let draft_mode = if request_uses_w4(&local) { Some(Mode::W4) } else { mode };
+    let check_heads = |dir: &Path| require_published_heads(cli, dir, draft_mode, escalate);
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(settings, &local, command, escalate);
+    let mut lookup = Lookup::of(settings, &local, command, escalate, check_heads);
     lookup.announce();
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
@@ -174,11 +179,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         .iter()
         .any(|pair| pair.split_once('=').is_some_and(|(k, _)| k == "kv-layers"));
     let files_dir = model_files_dir(&request);
-    let draft_mode = if request_uses_w4(&request) {
-        Some(Mode::W4)
-    } else {
-        request.mode
-    };
     let mut config = with_default_draft_head(base_config.clone(), &files_dir, draft_mode, explicit_drafter);
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
     // `run` checked its options and inputs above; the weights (and those
@@ -199,7 +199,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 );
             }
             // `doctor` reports a missing head as the reason there is no plan.
-            let headless = require_published_heads(cli, &files_dir, draft_mode, false).err();
+            let headless = check_heads(&files_dir).err();
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -227,7 +227,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     };
     let plan = lookup.resolve(&request)?;
     if matches!(work, Work::Runner(_)) {
-        require_published_heads(cli, &files_dir, draft_mode, escalate)?;
+        check_heads(&files_dir)?;
     }
     let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
         || (cli.runner.batch_size.is_none() && job.is_some_and(|j| j.adaptive.is_some()));

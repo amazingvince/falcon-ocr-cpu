@@ -1,7 +1,7 @@
 //! Where the product commands read the model when `--model` is `auto`: the
 //! first folder that can serve the command, as the loader decides it (the
 //! weights and overlay [`resolve_weights`] finds, a checkpoint's
-//! `config.json`, and the tokenizer files a run reads). That is
+//! `config.json`, the tokenizer and any required draft heads). That is
 //! ./artifacts/model, else the per-user cache folder when it holds the
 //! mode's published files; with `--model-file`, whose file names the
 //! weights, first the file's own folder for the tokenizer. Recognition
@@ -244,12 +244,14 @@ impl Lookup {
     /// The lookup of the product command `command`, whose model folder and
     /// offline setting are those of `settings` and whose weights `request`
     /// names (its folder is not used); `escalate` adds what `--escalate`
-    /// reads. A folder from the config file is used as one from `--model`.
+    /// reads. `check_heads` checks the draft heads required beside the
+    /// weights. A folder from the config file is used as one from `--model`.
     pub(crate) fn of(
         settings: &Settings,
         request: &ModelRequest<'_>,
         command: &ProductCommand,
         escalate: bool,
+        check_heads: impl Fn(&Path) -> Result<()>,
     ) -> Self {
         // The file names the weights whatever the folder, and its profile
         // the mode.
@@ -273,19 +275,25 @@ impl Lookup {
             ProductCommand::Pack(_) => Command::Other("pack"),
             ProductCommand::Trace(_) => Command::Other("trace"),
         };
-        // `inspect` and `pack` load no tokenizer; doctor reports a run.
-        let tokenizer = !matches!(command, Command::Other("inspect" | "pack"));
+        // Only commands that build a runner need a tokenizer and draft
+        // heads. Doctor reports what a run would need.
+        let runner = !matches!(command, Command::Other("inspect" | "pack"));
         let check = |dir: &Path| -> Result<()> {
             let request = ModelRequest {
                 model_dir: dir,
                 ..request.clone()
             };
             let plan = resolve_weights(&request)?;
-            if tokenizer {
+            if runner {
                 check_tokenizer(&plan.source, dir)?;
             }
             if escalate {
                 near_exact_weights(&request)?;
+            }
+            // With --model-file the head stays beside the named weights.
+            // Trying another tokenizer folder cannot supply it.
+            if runner && reads != Reads::ModelFile {
+                check_heads(dir)?;
             }
             Ok(())
         };
@@ -530,9 +538,11 @@ impl Lookup {
         }
         let by_hand = fetch::manual_command(cache, &self.missing);
         let them = if self.missing.len() == 1 { "it" } else { "them" };
+        // A folder passed over for a required head may serve a plain
+        // `focr <image>`, so that example would skip the download.
         let mut message = match (self.command, &self.offline) {
             (Command::Other(name), _) => {
-                let first_use = if self.downloader && self.offline.is_none() {
+                let first_use = if self.downloader && self.offline.is_none() && self.passed.is_empty() {
                     format!(" (recognition, focr <image>, downloads {them} on first use)")
                 } else {
                     String::new()
@@ -554,11 +564,12 @@ impl Lookup {
             ),
             (_, None) => {
                 let recognition = match self.mode {
-                    Mode::NearExact => "focr <image>".to_owned(),
-                    mode => format!("focr --mode {mode} <image>"),
+                    _ if !self.passed.is_empty() => "with these options".to_owned(),
+                    Mode::NearExact => "(focr <image>)".to_owned(),
+                    mode => format!("(focr --mode {mode} <image>)"),
                 };
                 format!(
-                    "{}: recognition ({recognition}) downloads {} from https://huggingface.co/{REPO} into {} on first \
+                    "{}: recognition {recognition} downloads {} from https://huggingface.co/{REPO} into {} on first \
                      use; or fetch {them} with: {by_hand}",
                     self.lacking(),
                     count(&self.missing),

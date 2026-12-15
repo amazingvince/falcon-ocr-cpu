@@ -752,7 +752,7 @@ carries it as `plan`.
 
 ### Model lookup and download
 
-The command line chooses the model folder before `resolve_weights` runs
+The command line chooses the model folder before loading the weights
 (`cli/lookup.rs`). `--model DIR` is used as it is, and so is the config
 file's `model`, which only recognition and `doctor` read; a DIR that is a
 file is refused as not a folder. With `auto`, the default, the lookup takes
@@ -761,10 +761,15 @@ checks: `resolve_weights` (the mode's packed file, or the checkpoint, which
 is `model.safetensors` and its `config.json`, with the GPTQ overlay for
 fast), then `check_tokenizer` for every command but `inspect` and `pack`
 (`tokenizer.json` and `tokenizer_config.json`, both of which the runner
-reads), then the near-exact weights under `--escalate`. The folders are
-`./artifacts/model`, then the per-user cache folder, which counts for the
-published files only once it holds every file the mode reads at its
-published size. Those files (`fetch::files_for`) are the mode's packed file,
+reads), then the near-exact weights under `--escalate`. For a runner or
+`doctor`, `--drafter head` and `--drafter both` without `--draft-head`
+also require the mode's published head beside the weights. W4 escalation
+then needs the W4 head for the first pass and the shared head for rereads.
+The default drafter can use n-grams when the local head is absent.
+
+The lookup tries `./artifacts/model` first, then the per-user cache folder.
+The cache serves the published model once it holds every file the mode
+reads at its published size. Those files (`fetch::files_for`) are the mode's packed file,
 its draft head, `tokenizer.json` and `tokenizer_config.json`, plus the
 near-exact packed file and draft head with `--escalate`. The cache folder is
 `<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
@@ -782,6 +787,7 @@ without the tokenizer beside it, does not hide the cache folder or the
 download. With `--model-file F`, the file names the weights and its profile
 decides the mode; the tokenizer comes from F's own folder when that holds
 both tokenizer files, else from `./artifacts/model`, else from the cache
+folder. The published head stays beside F regardless of the tokenizer
 folder, and nothing downloads. With `--w8-artifact`, `--w4-artifact` or
 `pack`, which read the FP32 checkpoint, only `./artifacts/model` can serve,
 and nothing downloads either. `focr doctor` reports the folders looked in,
@@ -790,12 +796,11 @@ folder (rows, or the `model_lookup` field of its JSON report, in which a path
 that is not UTF-8 is written lossily, as `src/lossy.rs` does for every path
 in the report).
 
-Only recognition downloads, into the cache folder, and only when no folder
-holds the model because `./artifacts/model` lacks it (`auto::MissingModel`;
-any other failure there stays an error), the published files serve the
-request (no `--model-file`, `--w8-artifact` or `--w4-artifact`; `pack` reads
-the checkpoint), the platform names a cache folder, and neither `--offline`
-nor the config file's `offline = true` rules it out. Recognition first
+Only recognition downloads. When no folder serves the request, recognition
+can complete a missing or partial cache if the published files suffice.
+This requires a valid request without `--model-file`, `--w8-artifact` or
+`--w4-artifact`, a build with the downloader and a platform that provides
+a cache directory. The offline setting disables downloads. Recognition first
 checks its flags, outputs and inputs, reading and decoding an image on stdin
 or the clipboard, so that a run that cannot start downloads nothing and
 takes no lock; then it downloads what the cache folder lacks; then it looks

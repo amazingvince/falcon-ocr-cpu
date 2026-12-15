@@ -346,6 +346,109 @@ fn an_explicit_head_drafter_drafts_from_the_published_head() {
     );
 }
 
+/// A head is optional until explicitly requested. The same folder can
+/// serve a default run and be passed over for a run with a head drafter.
+#[test]
+fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    let local = sandbox.path("work/artifacts/model");
+    fs::create_dir_all(&local).unwrap();
+    fabricate_packed(&local.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    for name in &NEAR_EXACT[2..] {
+        fs::write(local.join(name), b"{}").unwrap();
+    }
+    let missing = Path::new("artifacts/model").join(NEAR_EXACT[1]);
+    let record = sandbox.doctor(&["--drafter", "head"]);
+    assert_eq!(record["model_lookup"]["found"], "none");
+    assert!(
+        record["error"]
+            .as_str()
+            .unwrap()
+            .contains("recognition with these options downloads")
+    );
+    assert_eq!(
+        record["model_lookup"]["passed_over"][0]["reason"],
+        no_head("head", &missing)
+    );
+    assert_eq!(
+        record["model_lookup"]["download"]["files"],
+        serde_json::json!(NEAR_EXACT)
+    );
+    assert!(record["plan"].is_null());
+    assert!(!cache.exists());
+
+    sandbox.fill_cache(&cache, true);
+    for drafter in ["head", "both"] {
+        let record = sandbox.doctor(&["--offline", "--drafter", drafter]);
+        let lookup = &record["model_lookup"];
+        assert_eq!(lookup["found"], "cache", "{record}");
+        assert_eq!(lookup["passed_over"][0]["dir"], "artifacts/model");
+        assert_eq!(lookup["passed_over"][0]["reason"], no_head(drafter, &missing));
+        assert_eq!(
+            record["plan"]["draft_head"],
+            serde_json::json!(cache.join(NEAR_EXACT[1]))
+        );
+        // The sparse weights fail at load, after the run chose the same folder.
+        let stderr = failure(&sandbox.focr(&["--offline", "--drafter", drafter, "page.png"]));
+        assert!(
+            stderr.starts_with(&format!(
+                "warning: passed over artifacts/model: {}\n",
+                no_head(drafter, &missing)
+            )),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("loading the model from {}", cache.display())),
+            "{stderr}"
+        );
+    }
+    for args in [
+        &[][..],
+        &["--drafter", "ngram"],
+        &["--drafter", "head", "--draft-head", "mine"],
+    ] {
+        let record = sandbox.doctor(args);
+        assert_eq!(record["model_lookup"]["found"], "local", "{record}");
+        assert!(record["plan"].is_object(), "{record}");
+    }
+    fs::write(local.join(NEAR_EXACT[1]), b"stub").unwrap();
+    assert_eq!(sandbox.doctor(&["--drafter", "head"])["model_lookup"]["found"], "local");
+}
+
+/// W4 drafts from its own head and needs the stock head for rereads only.
+#[test]
+fn w4_escalation_checks_both_heads_before_choosing_a_folder() {
+    let sandbox = Sandbox::new();
+    let local = sandbox.path("work/artifacts/model");
+    fs::create_dir_all(&local).unwrap();
+    fabricate_packed(
+        &local.join("falcon-ocr-v1.5-int4-qat-g32.safetensors"),
+        "w4-body-kv-q4r",
+    );
+    fabricate_packed(&local.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    for name in &NEAR_EXACT[2..] {
+        fs::write(local.join(name), b"{}").unwrap();
+    }
+    let args = ["--offline", "--mode", "w4", "--drafter", "both"];
+    let w4_head = "falcon-ocr-v1.5-draft-head-w4.safetensors";
+    let record = sandbox.doctor(&args);
+    assert_eq!(
+        record["model_lookup"]["passed_over"][0]["reason"],
+        no_head("both", &Path::new("artifacts/model").join(w4_head))
+    );
+    fs::write(local.join(w4_head), b"stub").unwrap();
+    assert_eq!(sandbox.doctor(&args)["model_lookup"]["found"], "local");
+    let stderr = failure(&sandbox.focr(&[&args[..], &["page.png", "--escalate"]].concat()));
+    let reason = no_head("both", &Path::new("artifacts/model").join(NEAR_EXACT[1]));
+    assert!(
+        stderr
+            .trim_end()
+            .ends_with(&format!("passed over artifacts/model: {reason}")),
+        "{stderr}"
+    );
+}
+
 /// `doctor --drafter head` in a folder that serves the weights but lacks the
 /// head reports what is missing as the reason there is no plan, in the text
 /// and in the JSON record, and loads nothing; `run` and `trace` fail
@@ -740,6 +843,21 @@ fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
     assert_eq!(
         (&lookup["found"], &lookup["dir"]),
         (&Value::from("cache"), &serde_json::json!(cache))
+    );
+    // Only the tokenizer comes from the cache. A required head belongs
+    // beside the named weights, even when the cache has a head of its own.
+    let with_head = [&arguments[..], &["--drafter", "head"]].concat();
+    fs::write(cache.join(NEAR_EXACT[1]), b"stub").unwrap();
+    assert_eq!(
+        sandbox.doctor(&with_head)["error"],
+        no_head("head", &folder.join(NEAR_EXACT[1]))
+    );
+    fs::write(folder.join(NEAR_EXACT[1]), b"stub").unwrap();
+    let record = sandbox.doctor(&with_head);
+    assert_eq!(record["model_lookup"]["found"], "cache");
+    assert_eq!(
+        record["plan"]["draft_head"],
+        serde_json::json!(folder.join(NEAR_EXACT[1]))
     );
     for name in &NEAR_EXACT[2..] {
         fs::write(folder.join(name), b"{}").unwrap();

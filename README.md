@@ -184,14 +184,18 @@ later value wins, so an alias that adds `-q` still accepts a `-q`.
 
 **The model folder.**
 
-- `--model auto` reads the first of `./artifacts/model` and the per-user
-  cache folder that can serve the command: the mode's weights and both
-  tokenizer files. The cache is `falcon-ocr/8a9f909dd6f7` under
+- `--model auto` tries `./artifacts/model` first, then the per-user cache.
+  Recognition needs the mode's weights and both tokenizer files. With
+  `--drafter head` or `both` and no `--draft-head`, it also needs the
+  mode's draft head beside the weights. A W4 run with `--escalate` then
+  needs both the W4 head and the shared head for rereads.
+  The cache is `falcon-ocr/8a9f909dd6f7` under
   `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS and
   `%LOCALAPPDATA%` on Windows. A folder that cannot serve is named once with
   the reason, in a warning, in the final error and in `doctor`. `--model DIR`
   uses DIR as it is, and `--model-file F` takes its tokenizer from F's
   folder when that holds both files, else from the first of those two.
+  With `--model-file F`, the published draft head still comes from F's folder.
 - When none serves, recognition downloads the mode's files into the cache,
   except with `--offline`, `--model DIR`, `--model-file`, `--w8-artifact` or
   `--w4-artifact`, and announces it in a warning that `-q` still shows;
@@ -221,7 +225,7 @@ and the folder on each platform, and
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: all logical CPUs); decode team (default auto) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
-| `--draft-head F`, `--drafter ngram\|head\|both` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)); draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` drafts from the mode's published head beside the weights, and fails when it is missing (`doctor` reports it as the reason there is no plan) |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
 | `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
