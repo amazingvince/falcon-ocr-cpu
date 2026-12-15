@@ -118,7 +118,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | Flag | Meaning |
 |---|---|
 | `--model DIR` | Checkpoint and/or packed files (default `artifacts/model`) |
-| `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest first |
+| `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest of the packed file that loads, this one or the mode's file in `--model`, first |
 | `--mode exact\|near-exact\|fast\|w4` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one; `w4` is experimental QAT-retrained (`--w4-artifact F`, different text, no held-out gate) |
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N` | Prefill pool (default: all logical CPUs) |
@@ -139,7 +139,7 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 | `run --list F --output F --resume --keep-going` | Long runs: inputs from a list, records appended to a file, resume, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
 | `run --pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
 | `run --escalate` | Fast or `w4` mode: reread looping or low-confidence pages (`fast` -> `near-exact` two-rung batched escalation in `w4`; `near-exact` rerun in `fast`) |
-| `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; verify the checkpoint; capture tensors; show the plan |
+| `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the plan |
 
 `falcon-ocr-eval` is the research binary: any weights × KV profile, timed
 benchmarks with telemetry, token agreement against the FP32 anchor, tensor

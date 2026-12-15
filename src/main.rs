@@ -11,6 +11,7 @@ use falcon_ocr::{
     },
     cli::{RunnerArgs, print_doctor},
     model::WeightsSource,
+    preprocess::BlankPatchPrune,
     quant::Kv,
     trace::TensorTrace,
 };
@@ -30,7 +31,7 @@ mod deferred_escalate;
 #[cfg(test)]
 mod main_tests;
 
-use cmd_run::{PrunePatchesArg, RunJob};
+use cmd_run::RunJob;
 use deferred_escalate::{deferred_escalation, escalation_plans};
 
 /// Top-level `falcon-ocr` command-line interface.
@@ -69,7 +70,8 @@ pub(crate) struct Cli {
     /// file's folder when it holds tokenizer.json, otherwise from --model.
     #[arg(long, global = true)]
     pub(crate) model_file: Option<PathBuf>,
-    /// With --model-file: check the digest of every tensor first.
+    /// Check every tensor of the kernel-ready file that loads (--model-file,
+    /// or the mode's file in --model) against its recorded digest first.
     #[arg(long, global = true)]
     pub(crate) verify_model_file: bool,
     /// Research: the KV cache storage for run and doctor, replacing the
@@ -114,7 +116,11 @@ pub(crate) enum Command {
         #[arg(long)]
         probe: bool,
     },
-    /// Verify the checkpoint hash and tensor contract.
+    /// Load and verify the model the flags select, then print what it is.
+    ///
+    /// Verifies the checkpoint's pinned hash, or every tensor digest of a
+    /// kernel-ready file, and prints the model config, weights digest, source,
+    /// profile and mode as JSON.
     Inspect,
     /// Write a kernel-ready model file for --mode exact, near-exact (default),
     /// fast or w4.
@@ -168,12 +174,12 @@ pub(crate) enum Command {
         /// Disable margin cropping even when `--adaptive` is active.
         #[arg(long, conflicts_with = "crop_margins")]
         no_crop_margins: bool,
-        /// Prune uniform blank-background 16x16 patches while keeping exact 2D
-        /// spatial RoPE positions (`safe` = 1-patch halo + stride-4 anchor,
-        /// `aggressive` = no halo + stride-3 anchor). Changes the model input
-        /// and output, so off by default; each result reports `pruned_patches`.
+        /// Prune blank-background 16x16 patches while keeping exact 2D spatial
+        /// RoPE positions: `safe`, `aggressive` or `scan-safe` (for tinted,
+        /// colored or vignetted scans). Changes the model input and output,
+        /// so off by default; each result reports `pruned_patches`.
         #[arg(long, value_enum)]
-        prune_patches: Option<PrunePatchesArg>,
+        prune_patches: Option<BlankPatchPrune>,
         /// Print each page's text instead of its JSON record (with --output,
         /// the records still go to the file, and the run goes on if stdout
         /// closes).
@@ -381,7 +387,9 @@ fn main() -> Result<()> {
     if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
-    let model = Arc::new(load_model(&plan, cli.verify_model_file)?);
+    // `inspect` verifies whatever it loads; a checkpoint load always does.
+    let verify = cli.verify_model_file || matches!(cli.command, Command::Inspect);
+    let model = Arc::new(load_model(&plan, verify)?);
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
     if let Command::Pack { output } = &cli.command {
         model.prepare_screened_head()?;

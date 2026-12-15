@@ -14,27 +14,6 @@ use falcon_ocr::{
 
 use crate::{Command, deferred_escalate::DeferredEscalation};
 
-/// CLI `--prune-patches` value selector.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-pub(crate) enum PrunePatchesArg {
-    /// Conservative 1-patch halo with stride-4 anchors.
-    Safe,
-    /// Aggressive blank pruning with no halo and stride-3 anchors.
-    Aggressive,
-    /// Border-connected blank pruning preserving document scan interiors.
-    ScanSafe,
-}
-
-impl From<PrunePatchesArg> for falcon_ocr::preprocess::BlankPatchPrune {
-    fn from(arg: PrunePatchesArg) -> Self {
-        match arg {
-            PrunePatchesArg::Safe => Self::Safe,
-            PrunePatchesArg::Aggressive => Self::Aggressive,
-            PrunePatchesArg::ScanSafe => Self::ScanSafe,
-        }
-    }
-}
-
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`) and `--pipeline`; `None`
 /// for other commands.
@@ -69,7 +48,7 @@ pub(crate) fn run_settings(command: &Command) -> Result<Option<RunSettings>> {
         // Without an explicit cap, long pages get what the context leaves.
         fit_budget: max_new_tokens.is_none(),
         crop_margins: *crop_margins,
-        prune_patches: prune_patches.map(Into::into),
+        prune_patches: *prune_patches,
         ..GenerationOptions::default()
     };
     max_dimension.unwrap_or(MaxDimension::Fixed(1536)).apply(&mut options);
@@ -151,10 +130,6 @@ impl RunJob {
             0 => falcon_ocr::cpu::logical_cpus(),
             threads => threads,
         };
-        ensure!(
-            prefill_threads.is_none() || pipeline.is_some(),
-            "--prefill-threads requires --pipeline or --adaptive"
-        );
         ensure!(
             prefill_threads.is_none_or(|prefill| (1..=threads).contains(&prefill)),
             "--prefill-threads must be 1..={threads}, the runner's threads"

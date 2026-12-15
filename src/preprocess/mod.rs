@@ -26,7 +26,7 @@ use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultipli
 
 /// Opt-in pruning of uniform blank-background 16x16 patches while preserving
 /// every kept patch's exact original 2D spatial RoPE coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum BlankPatchPrune {
     /// Keep every ink patch (`min_luma <= bg - 24` or `max_luma - min_luma >= 24`),
