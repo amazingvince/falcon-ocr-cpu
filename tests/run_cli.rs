@@ -753,7 +753,10 @@ fn first_failed_write_counts_the_other_two_pages_as_not_run() {
         &["--mode", "fast", "--threads", "2", "--batch-size", "1"],
         &["--max-new-tokens", "2", "--records", "/dev/full", page, page, page],
     );
-    assert_error(&result, "0 done, 1 failed, 0 skipped, 2 not run");
+    // The first page is shown on stdout, then its record cannot be written.
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    let failed = result.status.code() == Some(1) && stderr.contains("0 done, 1 failed, 0 skipped, 2 not run");
+    assert!(failed, "{stderr}");
 }
 
 #[test]
@@ -866,15 +869,8 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let third = case.write("third.png", &fs::read(first).unwrap());
     for escalate in [false, true] {
         fs::write(&output, &written).unwrap();
-        let mut args = vec![
-            first,
-            arg(&third),
-            "--max-new-tokens",
-            "8",
-            "--records",
-            arg(&output),
-            "--resume",
-        ];
+        let mut args = vec![first, arg(&third), "--max-new-tokens", "8", "--resume"];
+        args.extend(["--records", arg(&output)]);
         if escalate {
             args.push("--escalate");
         }

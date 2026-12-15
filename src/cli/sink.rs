@@ -216,12 +216,12 @@ impl Target {
                         true => Box::new(AboveStatus(stdout)),
                         false => Box::new(stdout),
                     },
-                    name: "stdout".to_owned(),
+                    file: None,
                     form_feeds: !terminal,
                 }
             }
             Self::File(path) => Out::Write {
-                name: path.display().to_string(),
+                file: Some(path.clone()),
                 w: Box::new(Replace { path, file: None }),
                 form_feeds: true,
             },
@@ -381,8 +381,8 @@ pub(crate) enum Out<W> {
     Write {
         /// The stream.
         w: W,
-        /// What the stream is, for messages: `stdout` or the file's path.
-        name: String,
+        /// The `-o` file's path, or `None` for stdout.
+        file: Option<PathBuf>,
         /// Whether a form-feed line goes before every text page but the
         /// first: on a pipe or a file, not on a terminal.
         form_feeds: bool,
@@ -409,8 +409,8 @@ pub(crate) struct Sink<W: Write> {
     options: Option<GenerationOptions>,
     /// Text pages shown so far on a stream with form feeds.
     shown: usize,
-    /// The display failed beside a records file, which gets the rest of
-    /// the run alone.
+    /// Stdout was closed beside a records file, which gets the rest of the
+    /// run alone.
     closed: bool,
 }
 
@@ -429,10 +429,12 @@ impl<W: Write> Sink<W> {
         }
     }
 
-    /// A finished page: its record goes to the records file, then the page
-    /// to the display. An error when the record could not be written, or
-    /// when the display failed and no records file keeps the records
-    /// ([`StdoutClosed`] for a closed pipe).
+    /// A finished page: the page to the display, then its record to the
+    /// records file, so that a page counts as done there only once it was
+    /// shown (or stdout was closed), and a resumed run writes the pages
+    /// the display did not get. An error when the display failed (beside a
+    /// records file too, but for a closed stdout: [`Sink::show`]) or the
+    /// record could not be written.
     pub(crate) fn page(&mut self, path: &Path, page: usize, result: &OcrResult) -> Result<()> {
         if result.finish_reason == FinishReason::Repetition {
             note!(
@@ -442,41 +444,50 @@ impl<W: Write> Sink<W> {
             );
         }
         let line = record_line(path, page, Ok(result), self.options.as_ref())?;
-        if let Some(records) = &mut self.records {
-            append(records, &line)?;
-        }
         let shown = match self.format {
             Format::Text => result.text.as_str(),
             Format::Json => line.as_str(),
         };
-        self.show(page, Some(shown))
+        self.show(page, Some(shown))?;
+        self.record(&line)
     }
 
-    /// A page that failed (`--keep-going`): its error record goes to the
-    /// records file and, in JSON, to a stream display; in text, a stream
-    /// with form feeds keeps the page's place as an empty page. An
-    /// `--output-dir` gets no file for it.
+    /// A page that failed (`--keep-going`): in JSON its error record goes
+    /// to a stream display, and in text a stream with form feeds keeps the
+    /// page's place as an empty page (an `--output-dir` gets no file for
+    /// it); then the error record goes to the records file, as a page's
+    /// record does ([`Sink::page`]).
     pub(crate) fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
         let line = record_line(path, page, Err(error), None)?;
-        if let Some(records) = &mut self.records {
-            append(records, &line)?;
-        }
         match (matches!(self.out, Out::Dir(_)), self.format) {
-            (true, _) => Ok(()),
-            (false, Format::Json) => self.show(page, Some(line.as_str())),
-            (false, Format::Text) => self.show(page, None),
+            (true, _) => {}
+            (false, Format::Json) => self.show(page, Some(line.as_str()))?,
+            (false, Format::Text) => self.show(page, None)?,
+        }
+        self.record(&line)
+    }
+
+    /// Append `line` to the records file, if there is one.
+    fn record(&mut self, line: &str) -> Result<()> {
+        match &mut self.records {
+            Some(records) => append(records, line),
+            None => Ok(()),
         }
     }
 
     /// Show the page `page` on the display: `body` and a newline, after a
     /// form-feed line on a text stream that has shown a page already. A
-    /// failed display is a warning beside a records file, else the error.
+    /// failed display is an error naming the file, whatever else the run
+    /// writes; only stdout closed by its reader (a broken pipe) differs:
+    /// beside a records file it is a warning, once, and the records go on
+    /// alone, and without one it is [`StdoutClosed`].
     fn show(&mut self, page: usize, body: Option<&str>) -> Result<()> {
         if self.closed {
             return Ok(());
         }
+        // The error, and the file that failed (`None`: stdout).
         let failed = match &mut self.out {
-            Out::Write { w, name, form_feeds } => {
+            Out::Write { w, file, form_feeds } => {
                 let mut bytes = Vec::new();
                 if *form_feeds && self.format == Format::Text {
                     if self.shown > 0 {
@@ -496,34 +507,37 @@ impl<W: Write> Sink<W> {
                     true => w.flush(),
                     false => w.write_all(&bytes).and_then(|()| w.flush()),
                 };
-                written.err().map(|error| (error, name.clone()))
+                written.err().map(|error| (error, file.as_deref()))
             }
             Out::Dir(files) => {
                 let (Some(body), Some(file)) = (body, files.get(page)) else {
                     return Ok(());
                 };
                 let written = std::fs::write(file, format!("{body}\n"));
-                written.err().map(|error| (error, file.display().to_string()))
+                written.err().map(|error| (error, Some(file.as_path())))
             }
             Out::Streamed(stream) => {
                 let written = match body {
                     Some(body) => stream.finish(body),
                     None => stream.abort(),
                 };
-                written.err().map(|error| (error, "stdout".to_owned()))
+                written.err().map(|error| (error, None))
             }
         };
-        let Some((error, name)) = failed else {
+        let Some((error, file)) = failed else {
             return Ok(());
         };
-        if self.records.is_some() {
-            note!("warning: {name}: {error}; the records still go to the --records file");
-            self.closed = true;
-            return Ok(());
-        }
-        if error.kind() == io::ErrorKind::BrokenPipe && matches!(self.out, Out::Write { .. } | Out::Streamed(_)) {
-            return Err(StdoutClosed.into());
-        }
-        Err(anyhow::Error::new(error).context(name))
+        let Some(file) = file else {
+            return match (error.kind(), self.records.is_some()) {
+                (io::ErrorKind::BrokenPipe, true) => {
+                    note!("warning: stdout: {error}; the records still go to the --records file");
+                    self.closed = true;
+                    Ok(())
+                }
+                (io::ErrorKind::BrokenPipe, false) => Err(StdoutClosed.into()),
+                _ => Err(anyhow::Error::new(error).context("stdout")),
+            };
+        };
+        Err(anyhow::Error::new(error).context(file.display().to_string()))
     }
 }

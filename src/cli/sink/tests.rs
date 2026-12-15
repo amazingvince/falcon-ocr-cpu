@@ -1,7 +1,7 @@
 //! Unit tests for the sink: each display, the form-feed rule, failed pages
 //! under `--keep-going`, `--output-dir` names and the display checks made
-//! before the model loads, the records file beside a display, and the
-//! closed-pipe error.
+//! before the model loads, the records file beside a display, a display
+//! that fails, and the closed-pipe error.
 use std::{
     collections::HashSet,
     fs,
@@ -12,6 +12,7 @@ use super::*;
 use crate::{
     book::{open_output, scan_output, test_result as result},
     cli::args::{Action, ProductCommand, parse},
+    diag,
 };
 
 /// The `run` arguments of `focr run` followed by `arguments`.
@@ -55,7 +56,7 @@ fn arg(path: &Path) -> &str {
 fn stream(form_feeds: bool) -> Out<Vec<u8>> {
     Out::Write {
         w: Vec::new(),
-        name: "stdout".to_owned(),
+        file: None,
         form_feeds,
     }
 }
@@ -402,28 +403,81 @@ fn the_records_file_gets_every_record_whatever_the_display_shows() {
         text.ends_with("{\"path\":\"b.png\",\"page\":1,\"error\":\"corrupt\"}\n"),
         "{text}"
     );
-    // A display that fails beside the records file is a warning: every page
-    // is done once its record is in the file.
+    // Stdout closed by its reader beside the records file is a warning:
+    // the records go on alone, and every page is done once its record is
+    // in the file.
     fs::remove_file(&path).unwrap();
     let closed = Out::Write {
         w: Closed,
-        name: "stdout".to_owned(),
+        file: None,
         form_feeds: true,
     };
     let mut sink = Sink::new(closed, Format::Text, records(), None);
-    pages(&mut sink, &[Some("A"), Some("B")]).unwrap();
+    let ((), lines) = diag::capture(|| pages(&mut sink, &[Some("A"), Some("B")]).unwrap());
     assert!(sink.closed);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].1.ends_with("; the records still go to the --records file"),
+        "{lines:?}"
+    );
     let done = scan_output(&fs::read_to_string(&path).unwrap()).done;
     assert_eq!(done, HashSet::from(["a.png".to_owned(), "b.png".to_owned()]));
-    // So is an --output-dir file that cannot be written.
-    fs::remove_file(&path).unwrap();
-    let unwritable: Out<Vec<u8>> = Out::Dir(vec![dir.path().join("absent/a.txt")]);
-    let mut sink = Sink::new(unwritable, Format::Text, records(), None);
-    pages(&mut sink, &[Some("A")]).unwrap();
-    assert_eq!(
-        scan_output(&fs::read_to_string(&path).unwrap()).done,
-        HashSet::from(["a.png".to_owned()])
-    );
+}
+
+#[test]
+fn a_display_that_fails_otherwise_stops_the_run_and_leaves_the_page_unrecorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book.jsonl");
+    let records = || Some(open_output(&path).unwrap().0);
+    let unwritable = dir.path().join("absent/a.txt");
+    // A full -o file, stdout failing otherwise than closed, or an
+    // --output-dir file that cannot be written, with or without the records
+    // file: the error names the file, and the page has no record, so that a
+    // resumed run writes it.
+    let displays = || -> [(Out<Box<dyn Write>>, String); 3] {
+        [
+            (
+                Out::Write {
+                    w: Box::new(Failing),
+                    file: Some(PathBuf::from("out.txt")),
+                    form_feeds: true,
+                },
+                "out.txt: device failed".to_owned(),
+            ),
+            (
+                Out::Write {
+                    w: Box::new(Failing),
+                    file: None,
+                    form_feeds: false,
+                },
+                "stdout: device failed".to_owned(),
+            ),
+            (Out::Dir(vec![unwritable.clone()]), unwritable.display().to_string()),
+        ]
+    };
+    for with_records in [true, false] {
+        for (out, expected) in displays() {
+            let _ = fs::remove_file(&path);
+            let records = if with_records { records() } else { None };
+            let mut sink = Sink::new(out, Format::Text, records, None);
+            let (result, lines) = diag::capture(|| pages(&mut sink, &[Some("A"), Some("B")]));
+            let error = result.unwrap_err();
+            assert!(format!("{error:#}").starts_with(&expected), "{error:#}");
+            assert!(!StdoutClosed::caused(&error));
+            assert!(lines.is_empty(), "{lines:?}");
+            assert!(!sink.closed);
+            if with_records {
+                assert_eq!(fs::read_to_string(&path).unwrap(), "");
+            }
+        }
+    }
+    // A page shown has its record; the page whose file could not be
+    // written has none.
+    let failing_second = Out::Dir(vec![dir.path().join("a.txt"), unwritable]);
+    let mut sink: Sink<Vec<u8>> = Sink::new(failing_second, Format::Json, records(), None);
+    assert!(pages(&mut sink, &[Some("A"), Some("B")]).is_err());
+    let done = scan_output(&fs::read_to_string(&path).unwrap()).done;
+    assert_eq!(done, HashSet::from(["a.png".to_owned()]));
 }
 
 #[test]
@@ -432,7 +486,7 @@ fn a_closed_pipe_without_records_stops_the_run_with_stdout_closed() {
         for texts in [&[Some("A")][..], &[None]] {
             let closed = Out::Write {
                 w: Closed,
-                name: "stdout".to_owned(),
+                file: None,
                 form_feeds: true,
             };
             let mut sink = Sink::new(closed, format, None, None);
@@ -449,7 +503,7 @@ fn a_closed_pipe_without_records_stops_the_run_with_stdout_closed() {
     // Any other failure is an ordinary error, naming the display.
     let failing = Out::Write {
         w: Failing,
-        name: "out.txt".to_owned(),
+        file: Some(PathBuf::from("out.txt")),
         form_feeds: true,
     };
     let mut sink = Sink::new(failing, Format::Text, None, None);

@@ -32,7 +32,7 @@ use product::apply_mode_defaults;
 fn json_sink<W: std::io::Write>(w: W, records: Option<std::fs::File>) -> Sink<W> {
     let out = Out::Write {
         w,
-        name: "stdout".to_owned(),
+        file: None,
         form_feeds: true,
     };
     Sink::new(out, Format::Json, records, None)
