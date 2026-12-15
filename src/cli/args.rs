@@ -1,0 +1,229 @@
+//! The arguments of the command line: the top-level flags, which every
+//! subcommand accepts, and the subcommands with their own flags.
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+use super::RunnerArgs;
+use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
+
+/// Top-level `falcon-ocr` command-line interface.
+#[derive(Parser)]
+#[command(version, about = "Falcon-OCR v1.5 CPU runner")]
+pub(crate) struct Cli {
+    /// Model directory: the FP32 checkpoint and/or the published kernel-ready
+    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32).
+    #[arg(long, default_value = "artifacts/model", global = true)]
+    pub(crate) model: PathBuf,
+    /// What to optimize for [default: near-exact]. Loads the kernel-ready
+    /// file for the mode from --model when present, otherwise the FP32
+    /// checkpoint. Near-exact and fast quantize at load (fast needs the
+    /// GPTQ overlay); experimental `w4` requires the packed QAT file
+    /// (`falcon-ocr-v1.5-int4-qat-g32.safetensors`).
+    #[arg(long, value_enum, global = true)]
+    pub(crate) mode: Option<Mode>,
+    /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
+    /// built by tools/make_gptq_overlay.sh]. Applied to the FP32 checkpoint;
+    /// given explicitly, it is used even when --model holds a packed fast file.
+    #[arg(long, global = true)]
+    pub(crate) w8_artifact: Option<PathBuf>,
+    /// Let `--mode fast` quantize round-to-nearest at load when no GPTQ
+    /// overlay exists (about three times the changed tokens of GPTQ).
+    #[arg(long, global = true)]
+    pub(crate) allow_rtn: bool,
+    /// KV cache layout [default: compact].
+    #[arg(long, value_enum, global = true, hide = true)]
+    pub(crate) cache_layout: Option<CacheLayout>,
+    /// Experimental extra weight copy for AVX2 batch decode; prefill/row1 unchanged.
+    #[arg(long, value_enum, default_value = "unpacked", global = true, hide = true)]
+    pub(crate) weight_layout: WeightLayout,
+    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
+    /// experimental w4; the file decides the mode). Mapped and used in place:
+    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
+    /// file's folder when it holds tokenizer.json, otherwise from --model.
+    #[arg(long, global = true)]
+    pub(crate) model_file: Option<PathBuf>,
+    /// Check every tensor of the kernel-ready file that loads (--model-file,
+    /// or the mode's file in --model) against its recorded digest first.
+    #[arg(long, global = true)]
+    pub(crate) verify_model_file: bool,
+    /// Research: the KV cache storage for run and doctor, replacing the
+    /// mode's own (`--mode fast --kv-cache q8r` runs w8-body-kv-q8r); results
+    /// name the profile that ran.
+    #[arg(long, value_enum, global = true, hide = true)]
+    pub(crate) kv_cache: Option<Kv>,
+    /// Research: W4G32 asymmetric overlay (`falcon-ocr-w4g32-asym-v1`) produced
+    /// by `research/qat/train_qat.py`; selects 4-bit body weights (defaulting
+    /// KV cache to `q4r` unless `--kv-cache` is passed). Its metadata must
+    /// carry the `source_sha256` of the pinned checkpoint, which the QAT
+    /// exporters record; an overlay without it needs
+    /// `--allow-unverified-weights`.
+    #[arg(long, global = true, hide = true)]
+    pub(crate) w4_artifact: Option<PathBuf>,
+    /// Research: load a local unverified (e.g. QAT) `model.safetensors` from
+    /// `--model` without enforcing the pinned v1.5 SHA-256 digest.
+    #[arg(long, global = true, hide = true)]
+    pub(crate) allow_unverified_weights: bool,
+    /// Shared runner thread, backend, speculation, and tuning flags.
+    #[command(flatten)]
+    pub(crate) runner: RunnerArgs,
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+/// Subcommands supported by `falcon-ocr`.
+#[derive(Subcommand)]
+pub(crate) enum Command {
+    /// What `auto` does here: the host, the model files found and the plan
+    /// the other flags produce. Reads no tensors unless --load.
+    Doctor(DoctorArgs),
+    /// Load and verify the model the flags select, then print what it is.
+    ///
+    /// Verifies the checkpoint's pinned hash, or every tensor digest of a
+    /// kernel-ready file, and prints the model config, weights digest, source,
+    /// profile and mode as JSON.
+    Inspect,
+    /// Write a kernel-ready model file for --mode exact, near-exact (default),
+    /// fast or w4.
+    Pack(PackArgs),
+    /// Recognize full-page PNG/JPEG images: one JSON line per page, in input
+    /// order, each printed as soon as its page and every earlier one are
+    /// done.
+    #[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
+    Run(RunArgs),
+    /// Capture tensors using canonical GPU-exported input patches.
+    Trace(TraceArgs),
+}
+
+/// The flags of `doctor`.
+#[derive(Args)]
+pub(crate) struct DoctorArgs {
+    /// Plain text instead of JSON.
+    #[arg(long)]
+    pub(crate) text: bool,
+    /// Load the model (timed) and build the screened head.
+    #[arg(long)]
+    pub(crate) load: bool,
+    /// Measure memory read bandwidth (up to 512 MB, five passes) and the
+    /// decode floor it implies for the plan.
+    #[arg(long)]
+    pub(crate) probe: bool,
+}
+
+/// The flags of `pack`.
+#[derive(Args)]
+pub(crate) struct PackArgs {
+    /// Output path for the kernel-ready `.safetensors` file.
+    #[arg(long)]
+    pub(crate) output: PathBuf,
+}
+
+/// The inputs and flags of `run`.
+#[derive(Args)]
+pub(crate) struct RunArgs {
+    /// Page images, in order [required unless --list].
+    #[arg(required_unless_present = "list")]
+    pub(crate) images: Vec<PathBuf>,
+    /// Also read input paths from FILE, after the positional images: one
+    /// per line; blank lines and lines starting with `#` are skipped;
+    /// relative paths resolve against the current directory.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) list: Option<PathBuf>,
+    /// Output token cap [default: 8192, lowered with a warning when the
+    /// page's input tokens leave less room in the 16384-token context; an
+    /// explicit value that does not fit is an error].
+    #[arg(long)]
+    pub(crate) max_new_tokens: Option<usize>,
+    /// Smallest side in pixels: the first resize scales a page with a
+    /// side below it so that its shorter side is this, then caps its
+    /// longer side at --max-dimension.
+    #[arg(long, default_value_t = 64)]
+    pub(crate) min_dimension: u32,
+    /// Resolution cap in pixels, `auto` (standard 3-tier `{768, 1024, 1536}`
+    /// router), or `adaptive` (4-tier `{768, 1024, 1280, 1536}` resolution +
+    /// per-page blank-patch pruning router with crop-first scale awareness)
+    /// [default: 1536, or `adaptive` under `--adaptive`].
+    /// Routed pages rerun at dense 1536 on repetition or length stops.
+    #[arg(long)]
+    pub(crate) max_dimension: Option<MaxDimension>,
+    /// Adaptive throughput pipeline: enables `--max-dimension adaptive`,
+    /// `--crop-margins=24` (unless `--crop-margins` or `--no-crop-margins`
+    /// was given), and `--pipeline` overlapped prefill/decode in one flag.
+    #[arg(long)]
+    pub(crate) adaptive: bool,
+    /// Cut blank page margins after the first resize, keeping PAD pixels
+    /// around the content: `--crop-margins` keeps 24, `--crop-margins=PAD`
+    /// (with `=`) sets PAD. Fewer image tokens, text at the same size.
+    /// Changes the model input, so off by default; each result reports
+    /// its crop (docs/MODES.md).
+    #[arg(long, value_name = "PAD", num_args = 0..=1, require_equals = true, default_missing_value = "24")]
+    pub(crate) crop_margins: Option<u32>,
+    /// Disable margin cropping even when `--adaptive` is active.
+    #[arg(long, conflicts_with = "crop_margins")]
+    pub(crate) no_crop_margins: bool,
+    /// Prune blank-background 16x16 patches while keeping exact 2D spatial
+    /// RoPE positions: `safe`, `aggressive` or `scan-safe` (for tinted,
+    /// colored or vignetted scans). Changes the model input and output,
+    /// so off by default; each result reports `pruned_patches`.
+    #[arg(long, value_enum)]
+    pub(crate) prune_patches: Option<BlankPatchPrune>,
+    /// Print each page's text instead of its JSON record (with --output,
+    /// the records still go to the file, and the run goes on if stdout
+    /// closes).
+    #[arg(long)]
+    pub(crate) text: bool,
+    /// Append the JSON records to FILE instead of printing them, flushed
+    /// after every page. An existing FILE must hold only records; a last
+    /// record cut short by a crash is removed first.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) output: Option<PathBuf>,
+    /// Skip inputs that already have a successful record in the --output
+    /// file (a page whose record was cut short by a crash runs again),
+    /// and take over the finished pages that an interrupted --escalate
+    /// run saved in FILE.held instead of reading them again.
+    #[arg(long, requires = "output")]
+    pub(crate) resume: bool,
+    /// Record a page that fails as {"path", "page", "error"} (with --text
+    /// and no --output, only its error on stderr) and go on; the exit
+    /// code is non-zero at the end if any page failed. Without it the
+    /// run stops at the first failing page. Either way an input the run
+    /// reads (any but those --resume skips) that is missing or not a PNG
+    /// or JPEG stops the run before the model loads.
+    #[arg(long)]
+    pub(crate) keep_going: bool,
+    /// Read, prepare and prefill the next page while the current pages
+    /// decode (tokens unchanged).
+    #[arg(long)]
+    pub(crate) pipeline: bool,
+    /// Threads that prefill the next page with --pipeline or --adaptive, at most
+    /// --threads [default: --threads minus the decode team, an automatic
+    /// team then taking at most half of 3 or more --threads; when that
+    /// leaves fewer than 2, pages prefill between decodes instead]. Given
+    /// explicitly, it leaves an automatic team unlimited.
+    #[arg(long, requires = "pipelined")]
+    pub(crate) prefill_threads: Option<usize>,
+    /// Reread fast-mode or w4-mode pages that the repetition stop ended
+    /// with the near-exact model (loaded when first needed; the packed
+    /// near-exact file, else the checkpoint).
+    #[arg(long)]
+    pub(crate) escalate: bool,
+    /// Print a one-line progress update to stderr after each completed
+    /// page (useful on long multi-page runs writing to --output).
+    #[arg(long)]
+    pub(crate) progress: bool,
+}
+
+/// The flags of `trace`.
+#[derive(Args)]
+pub(crate) struct TraceArgs {
+    /// Canonical `.safetensors` patch/token fixture path.
+    #[arg(long)]
+    pub(crate) fixture: PathBuf,
+    /// Output `.safetensors` tensor-trace path.
+    #[arg(long)]
+    pub(crate) output: PathBuf,
+    /// Number of output decode steps to trace.
+    #[arg(long, default_value_t = 4)]
+    pub(crate) max_new_tokens: usize,
+}

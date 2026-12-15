@@ -154,7 +154,8 @@ sizing uses the resolved model and, for a run, the number of pages to read.
 
 ## Long runs
 
-`falcon-ocr run` drives the multi-page runner through `book/` and `main.rs`.
+`falcon-ocr run` drives the multi-page runner through `book/` and
+`cli/run.rs`.
 
 **Inputs.** The positional images come first, then the paths of
 `--list FILE`: UTF-8 with or without a byte order mark, one per line, blank
@@ -276,7 +277,7 @@ run ends with every held page's record in the output, and kept when the run
 stops before that or cannot write the output. If the held file itself cannot
 be read or written, the run warns once and goes on without it.
 
-**Escalation.** `--escalate` (`runner/escalate.rs`, `deferred_escalate.rs`)
+**Escalation.** `--escalate` (`runner/escalate.rs`, `cli/escalate.rs`)
 rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
 low optical coverage or low digit margins (`strict-digits`) can trigger a
 `fast` reread. A loop, low confidence, an unclosed table or substantial
@@ -311,8 +312,8 @@ explain the repetition-only policy and its measured effect.
 |---|---|
 | `lib.rs`, `config.rs` | Public re-exports; `ModelConfig`, `GenerationOptions` (with `fit_budget`, `route` and `crop_margins`), `MaxDimension`, `RunnerConfig` (`Default` = automatic, `reference()` = CPU traces and numerical gates), `Backend`, `HeadMode`, `ExpMode`, `Speculation`, `Drafter`, `DecodeThreads`; `config/tuning.rs` (`Tuning`, the `--tune` knobs, with their value types `PrefillBf16`, `PrefillProjections`, `PrefillSoftmax` and `DraftKv`) |
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
-| `cli.rs` | `RunnerArgs` shared by both binaries and `print_doctor` |
-| `main.rs`, `bin/falcon-ocr-eval/` | The CLI; the research binary (profiles, bench, agree, trace, Gram capture) with its telemetry |
+| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which the research binary shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `escalate.rs` (the deferred `--escalate` rereads) |
+| `main.rs`, `bin/falcon-ocr-eval/` | The `falcon-ocr` executable, which calls `cli::main`; the research binary (profiles, bench, agree, trace, Gram capture) with its telemetry |
 | `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
 | `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |

@@ -1,4 +1,5 @@
-//! Deferred batched Pass 2 (`Mode::Fast`) and Pass 3 (`Mode::NearExact`) escalation.
+//! `run --escalate`: deferred batched Pass 2 (`Mode::Fast`) and Pass 3
+//! (`Mode::NearExact`) escalation.
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -7,7 +8,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use falcon_ocr::{
+
+use super::{
+    product::apply_mode_defaults,
+    run::slots::{PageSlot, print_tuning},
+};
+use crate::{
     GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
     auto::{
         DEFAULT_OVERLAY, HostInfo, ModelFacts, ModelRequest, WeightsPlan, load_model, model_files_dir,
@@ -17,8 +23,6 @@ use falcon_ocr::{
     quant::Kv,
     runner::{ControlFlow, SharedDraftHead, escalate},
 };
-
-use crate::cmd_run::{PageSlot, print_tuning};
 
 /// Validate `--escalate` and locate its escalation weights (`(fast, near_exact)`)
 /// before loading the primary model (validates headers and `tokenizer.json` up
@@ -155,7 +159,7 @@ impl DeferredEscalation {
                 self.base_config.threads,
                 Some(mode),
                 self.base_config.speculation.is_some(),
-                falcon_ocr::cpu::available_memory_bytes(),
+                crate::cpu::available_memory_bytes(),
                 Some(pages),
             )
         })
@@ -176,7 +180,7 @@ impl DeferredEscalation {
             cfg.tuning.strict_digits = None;
         }
         cfg = with_default_draft_head(cfg, &self.model_files_dir, weights.mode, self.explicit_drafter);
-        crate::apply_mode_defaults(&mut cfg, weights.mode, self.default_draft_confidence);
+        apply_mode_defaults(&mut cfg, weights.mode, self.default_draft_confidence);
         cfg
     }
 

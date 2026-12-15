@@ -3,7 +3,17 @@
 use std::{path::PathBuf, time::Instant};
 
 use clap::Parser;
-use falcon_ocr::{
+
+use super::{
+    args::{Cli, Command, RunArgs},
+    escalate::deferred_escalation,
+    product::{apply_mode_defaults, compute_split_exact, runner_config},
+    run::{
+        RunSettings, run_settings,
+        slots::{PageSlot, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held},
+    },
+};
+use crate::{
     AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline,
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
     book::{Sink, Summary},
@@ -11,16 +21,21 @@ use falcon_ocr::{
     quant::Profile,
 };
 
-use crate::{
-    Cli, Command, apply_mode_defaults,
-    cmd_run::{PageSlot, count_buffered_pass1, flush_leading_slots, run_settings, take_over_held},
-    compute_split_exact,
-    deferred_escalate::deferred_escalation,
-    runner_config,
-};
-
 fn parse(arguments: &[&str]) -> Cli {
     Cli::try_parse_from(std::iter::once("falcon-ocr").chain(arguments.iter().copied())).unwrap()
+}
+
+/// The `run` arguments of `cli`.
+fn run_args(cli: &Cli) -> &RunArgs {
+    match &cli.command {
+        Command::Run(run) => run,
+        _ => panic!("not a run command"),
+    }
+}
+
+/// [`run_settings`] of the `run` command `cli`.
+fn settings(cli: &Cli) -> anyhow::Result<RunSettings> {
+    run_settings(run_args(cli))
 }
 
 /// Every `run` flag that changes a page or the pipeline reaches the
@@ -46,7 +61,7 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
         "--prefill-threads",
         "1",
     ]);
-    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    let (options, pipeline, adaptive) = settings(&cli).unwrap();
     assert_eq!(
         (options.max_new_tokens, options.fit_budget, options.min_dimension),
         (24, false, 32)
@@ -64,7 +79,7 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
     assert_eq!((config.batch_size, config.decode_threads), (3, DecodeThreads::Fixed(1)));
     // Defaults: the fitted budget, no crop, no pipeline, one page at a time.
     let cli = parse(&["run", "page.png", "--max-dimension", "1024"]);
-    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    let (options, pipeline, adaptive) = settings(&cli).unwrap();
     assert_eq!((options.max_new_tokens, options.fit_budget), (8192, true));
     assert_eq!(
         (options.max_dimension, options.route, options.crop_margins),
@@ -76,17 +91,17 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
     // A bare --crop-margins keeps 24 pixels; --pipeline alone sizes its
     // second pool from the decode team; --progress toggles per-page updates.
     let cli = parse(&["run", "page.png", "--crop-margins", "--pipeline", "--progress"]);
-    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    let (options, pipeline, adaptive) = settings(&cli).unwrap();
     assert_eq!(options.crop_margins, Some(24));
     assert_eq!(pipeline, Some(Pipeline::default()));
     assert_eq!(adaptive, None);
-    assert!(matches!(cli.command, Command::Run { progress: true, .. }));
+    assert!(run_args(&cli).progress);
     // --adaptive enables adaptive routing, crop-margins=24, and pipelined prefill.
     let cli = parse(&["run", "page.png", "--adaptive", "--prefill-threads", "4"]);
-    let (options, pipeline, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    let (options, pipeline, adaptive) = settings(&cli).unwrap();
     assert_eq!(options.max_dimension, 1536);
     assert!(options.route);
-    assert_eq!(options.route_policy, falcon_ocr::RoutePolicy::Adaptive);
+    assert_eq!(options.route_policy, crate::RoutePolicy::Adaptive);
     assert_eq!(options.crop_margins, Some(24));
     assert_eq!(
         pipeline,
@@ -106,14 +121,13 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
     // --adaptive --no-crop-margins disables margin cropping cleanly, while
     // conflicting --max-dimension values are rejected instead of clobbered.
     let cli = parse(&["run", "page.png", "--adaptive", "--no-crop-margins"]);
-    let (options, _, adaptive) = run_settings(&cli.command).unwrap().unwrap();
+    let (options, _, adaptive) = settings(&cli).unwrap();
     assert_eq!(options.crop_margins, None);
     assert_eq!(adaptive.unwrap().crop_margins, None);
     for dim in ["1024", "auto"] {
         let conflict = parse(&["run", "page.png", "--adaptive", "--max-dimension", dim]);
-        assert!(run_settings(&conflict.command).is_err(), "{dim}");
+        assert!(settings(&conflict).is_err(), "{dim}");
     }
-    assert!(run_settings(&parse(&["doctor"]).command).unwrap().is_none());
 }
 
 #[test]
@@ -502,17 +516,17 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
     let mut slots: Vec<Option<PageSlot>> = (0..todo.len()).map(|_| None).collect();
     let mut pending_esc = Vec::new();
     let taken = take_over_held(&mut held, &todo, &mut slots, &mut pending_esc, |result| {
-        result.finish_reason == falcon_ocr::FinishReason::Repetition
+        result.finish_reason == crate::FinishReason::Repetition
     });
     assert_eq!(taken, (3, 1));
     assert_eq!(pending_esc, [1]);
     // An unread earlier slot prevents writing the recovered escalation.
     let mut blocked = pending_esc.clone();
-    crate::cmd_run::keep_writable_escalations(&slots, 0, &mut blocked);
+    keep_writable_escalations(&slots, 0, &mut blocked);
     assert!(blocked.is_empty());
     // Once the gap is settled, the queued result can reach the output.
     let mut writable = pending_esc.clone();
-    crate::cmd_run::keep_writable_escalations(&slots, 1, &mut writable);
+    keep_writable_escalations(&slots, 1, &mut writable);
     assert_eq!(writable, [1]);
     assert_eq!(held.keys().collect::<Vec<_>>(), ["other.png"]);
     assert!(matches!(slots[1], Some(PageSlot::NeedsEscalation(_))));

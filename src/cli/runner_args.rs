@@ -1,11 +1,10 @@
-//! Command-line pieces shared by `falcon-ocr` and `falcon-ocr-eval`: the
-//! runner flags and their layering over a base configuration, and the
-//! doctor report.
+//! The runner flags shared by `falcon-ocr` and `falcon-ocr-eval`, and their
+//! layering over a base configuration.
 use anyhow::Result;
 use clap::{ArgAction, Args};
 
 use crate::{
-    auto::{self, ModelRequest},
+    auto,
     config::{Backend, BatchSize, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
 };
 
@@ -147,24 +146,6 @@ impl RunnerArgs {
             ..base
         })
     }
-}
-
-/// Print the doctor report for `request` and `config`: JSON, or the text
-/// form with `text`; `load` and `probe` as in [`auto::doctor`].
-pub fn print_doctor(
-    request: &ModelRequest<'_>,
-    config: &RunnerConfig,
-    text: bool,
-    load: bool,
-    probe: bool,
-) -> Result<()> {
-    let report = auto::doctor(request, config, load, probe)?;
-    if text {
-        print!("{report}");
-    } else {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
