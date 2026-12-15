@@ -7,7 +7,8 @@
 # Prerequisites: rustup (the repo pins 1.94.0), cmake, python3 with numpy and
 # safetensors, the pinned model in artifacts/model (python3
 # scripts/fetch_reference.py), and the four benchmark pages copied from the
-# Windows host (see docs/PORTABILITY.md).
+# Windows host (see docs/PORTABILITY.md). focr runs with --no-config, so a
+# config file of the user's never changes what the check records.
 set -euo pipefail
 
 OUT="artifacts/portability/$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
@@ -36,8 +37,8 @@ log "unit tests (includes NEON == portable bitwise checks)"
 cargo test --release --locked --lib 2>&1 | tee "$OUT/unit-tests.log" | grep -E "test result|FAILED" | tee -a "$OUT/summary.txt"
 
 log "doctor"
-./target/release/focr doctor | tee -a "$OUT/summary.txt"
-./target/release/focr eval doctor | tee -a "$OUT/summary.txt"
+./target/release/focr --no-config doctor | tee -a "$OUT/summary.txt"
+./target/release/focr --no-config eval doctor | tee -a "$OUT/summary.txt"
 
 if [ -f artifacts/reference/smoke-fp32/trace.safetensors ]; then
   log "model gates: GPU smoke tokens, cache layouts, screened head, zero decode allocations"
@@ -67,7 +68,7 @@ fi
 log "prefill + decode phase profile (FP32 exact and W8+Q8), ${PERF_CORES} and ${ALL_CORES} threads"
 for threads in "$PERF_CORES" "$ALL_CORES"; do
   for profile in reference w8-body-kv-q8; do
-    ./target/release/focr eval --tune phases=1 --model artifacts/model \
+    ./target/release/focr --no-config eval --tune phases=1 --model artifacts/model \
       --threads "$threads" --profile "$profile" --head screened \
       bench "$IMG" --max-new-tokens 200 --warmup 0 --samples 1 \
       --report "$OUT/phases-$profile-t$threads.json" 2>&1 \

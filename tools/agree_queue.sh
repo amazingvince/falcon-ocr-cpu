@@ -6,6 +6,7 @@
 # AGREE_EXTRA adds runner flags before `agree` (e.g. "--tune decode-exp=exact"); AGREE_ARGS adds `agree`
 # arguments after its own (e.g. "--reference-topk fp32-topk.json" to score KL).
 # Every arm runs even if an earlier one fails; the exit status is 1 if any arm exited non-zero.
+# focr runs with --no-config, so a config file of the user's never reaches an arm.
 set -u
 out=$1 pages=$2 steps=$3
 shift 3
@@ -29,7 +30,7 @@ for arm in "$@"; do
   # AGREE_EXTRA: more runner flags for every arm (e.g. "--tune decode-exp=fast"); AGREE_ARGS: more
   # `agree` arguments (e.g. "--reference-topk <file>").
   # shellcheck disable=SC2086
-  "$bin" eval --exp fast --threads "${AGREE_THREADS:-16}" --backend avx2 --profile "$profile" "${extra[@]}" ${AGREE_EXTRA:-} \
+  "$bin" --no-config eval --exp fast --threads "${AGREE_THREADS:-16}" --backend avx2 --profile "$profile" "${extra[@]}" ${AGREE_EXTRA:-} \
     agree "${PAGES[@]}" --reference "$ref" --max-steps "$steps" --report "$out/$name.json" ${AGREE_ARGS:-} \
     > "$out/$name.stdout" 2> "$out/$name.stderr"
   code=$?

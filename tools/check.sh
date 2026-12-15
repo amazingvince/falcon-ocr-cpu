@@ -17,7 +17,7 @@ command -v "$py" >/dev/null 2>&1 || py=python
 if [[ "${1:-}" == "--smoke" ]]; then
   cargo build --release --locked --bins
   out="$(mktemp -d)"
-  target/release/falcon-ocr --threads 4 --backend avx2 trace \
+  target/release/falcon-ocr --no-config --threads 4 --backend avx2 trace \
     --fixture artifacts/reference/smoke-fp32/trace.safetensors \
     --output "$out/trace.safetensors" --max-new-tokens 17 > /dev/null
   hash="$(sha256sum "$out/trace.safetensors" | cut -c1-8)"

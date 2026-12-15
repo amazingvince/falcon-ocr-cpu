@@ -8,7 +8,8 @@
 #      activation order with static G64 scales (tools/w8_variants.py).
 # About 10 min for step 1 and 10 min for step 2 on a 16-core desktop.
 #   BIN=... GRAM_DIR=... OUT=... bash tools/make_gptq_overlay.sh
-# BIN names the focr executable [default: target/release/focr, else focr.exe].
+# BIN names the focr executable [default: target/release/focr, else focr.exe],
+# which runs with --no-config so that no config file of the user's applies.
 # Experimental: EXCEPTIONS=N keeps the N highest-energy input columns of each
 # matrix matching EXCEPTIONS_INCLUDE (default the W2 projections) unquantized
 # in FP32 (format v2, docs/MODES.md); OUT then defaults to
@@ -36,7 +37,7 @@ if [[ "${REUSE_GRAMS:-0}" == 1 ]]; then
     echo "reusing the Grams in $gram ($pages is not read)"
 else
     mapfile -t P < <(tr -d '\r' < "$pages")
-    "$bin" eval --threads "${THREADS:-16}" --profile reference capture-gram "${P[@]}" \
+    "$bin" --no-config eval --threads "${THREADS:-16}" --profile reference capture-gram "${P[@]}" \
         --max-new-tokens 512 --output "$gram"
 fi
 python tools/w8_variants.py --output "$out" --gram-dir "$gram" --method gptq --group 64 --act-order \

@@ -45,7 +45,7 @@ def main():
             cmd[cmd.index("--max-dimension") + 1] = str(args.crop_at)
             if "--crop-margins" not in cmd:
                 cmd += ["--crop-margins"]
-        for flag, value in (("--list", manifest), ("--output", raw)):
+        for flag, value in (("--list", manifest), ("--records", raw)):
             cmd[cmd.index(flag) + 1] = str(value)
         with args.out.with_suffix(".log").open("w", encoding="utf8") as stream:
             start = time.perf_counter()
