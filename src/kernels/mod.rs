@@ -449,14 +449,14 @@ fn avx2_available() -> bool {
 }
 
 /// Whether x86-64 AVX-512F is available on this CPU.
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 #[inline]
 fn avx512_available() -> bool {
     kernel_isa().avx512f
 }
 
-/// AVX-512F and AVX512-BF16: the `vdpbf16ps` products of the BF16 prefill
-/// attention.
+/// AVX-512F and AVX512-BF16: the BF16 prefill attention's `vdpbf16ps`.
+#[cfg(target_arch = "x86_64")]
 #[inline]
 fn avx512bf16_available() -> bool {
     kernel_isa().avx512bf16
