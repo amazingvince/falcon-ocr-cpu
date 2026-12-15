@@ -2,16 +2,12 @@
 //! model request and runner configuration its flags make, the checks before
 //! the model loads, and what each command does with the loaded model
 //! (`pack`, `inspect` and `trace` here; `run` in [`RunJob`]).
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-    time::Instant,
-};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Cli, Command, RunArgs, TraceArgs},
+    args::{Cli, ProductCommand, RunArgs, TraceArgs},
     escalate::{deferred_escalation, escalation_plans},
     print_doctor,
     run::RunJob,
@@ -27,31 +23,35 @@ use crate::{
 };
 
 /// What a command does once its model has loaded.
-enum Work {
+enum Work<'a> {
     /// `pack`: write the model as a kernel-ready file at this path.
-    Pack(PathBuf),
+    Pack(&'a Path),
     /// `inspect`: print what loaded.
     Inspect,
     /// A command that runs the model.
-    Runner(RunnerWork),
+    Runner(RunnerWork<'a>),
 }
 
 /// What a command that runs the model does with its runner.
-enum RunnerWork {
+enum RunnerWork<'a> {
     /// `trace`: capture the tensors of a fixture.
-    Trace(TraceArgs),
+    Trace(&'a TraceArgs),
     /// `run`: recognize the pages of a checked job.
     Recognize(Box<RunJob>),
 }
 
-/// Compute `(can_split_exact, split_exact)` for `cli`: exact recognition and
-/// `doctor` use `Kv::F32Split` (bit-identical to compact, enabling speculation
-/// and ~7% faster decode) whenever compact cache + unpacked weights are active
-/// and `batch_size <= MAX_ROWS`; traces and `pack` keep the reference loader.
-pub(crate) fn compute_split_exact(cli: &Cli) -> (bool, bool) {
-    let can_split_exact = matches!(cli.command, Command::Run(_) | Command::Doctor(_))
-        && cli.cache_layout.is_none_or(|layout| layout == CacheLayout::Compact)
-        && cli.weight_layout == WeightLayout::Unpacked;
+/// Compute `(can_split_exact, split_exact)` for `command` under `cli`: exact
+/// recognition and `doctor` use `Kv::F32Split` (bit-identical to compact,
+/// enabling speculation and ~7% faster decode) whenever compact cache +
+/// unpacked weights are active and `batch_size <= MAX_ROWS`; traces and
+/// `pack` keep the reference loader.
+pub(crate) fn compute_split_exact(cli: &Cli, command: &ProductCommand) -> (bool, bool) {
+    let can_split_exact = matches!(command, ProductCommand::Run(_) | ProductCommand::Doctor(_))
+        && cli
+            .product
+            .cache_layout
+            .is_none_or(|layout| layout == CacheLayout::Compact)
+        && cli.product.weight_layout.unwrap_or_default() == WeightLayout::Unpacked;
     let batch_fits_split = match cli.runner.batch_size {
         Some(BatchSize::Fixed(n)) => (1..=BatchSize::MAX).contains(&n),
         Some(BatchSize::Auto) | None => true,
@@ -59,21 +59,21 @@ pub(crate) fn compute_split_exact(cli: &Cli) -> (bool, bool) {
     (can_split_exact, can_split_exact && batch_fits_split)
 }
 
-/// The mode the command runs in: traces stay bit-comparable with the
+/// The mode `command` runs in: traces stay bit-comparable with the
 /// recorded FP32 references, so they run in exact mode; `pack` writes
 /// near-exact unless --mode says otherwise (or w4, from --w4-artifact).
-fn command_mode(cli: &Cli) -> Result<Option<Mode>> {
-    Ok(match (&cli.command, cli.mode) {
-        (Command::Trace(_), Some(mode)) if mode != Mode::Exact => {
+fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
+    Ok(match (command, cli.product.mode) {
+        (ProductCommand::Trace(_), Some(mode)) if mode != Mode::Exact => {
             bail!("trace compares tensors with the FP32 reference and runs in exact mode; drop --mode {mode}")
         }
-        (Command::Trace(_), _) => Some(Mode::Exact),
-        (Command::Pack(_), mode) => {
+        (ProductCommand::Trace(_), _) => Some(Mode::Exact),
+        (ProductCommand::Pack(_), mode) => {
             ensure!(
-                cli.model_file.is_none(),
+                cli.model.model_file.is_none(),
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
-            if cli.w4_artifact.is_some() && mode.is_none() {
+            if cli.product.w4_artifact.is_some() && mode.is_none() {
                 Some(Mode::W4)
             } else {
                 Some(mode.unwrap_or(Mode::NearExact))
@@ -83,29 +83,27 @@ fn command_mode(cli: &Cli) -> Result<Option<Mode>> {
     })
 }
 
-/// Run the product command `cli` names.
-pub(super) fn execute(cli: Cli) -> Result<()> {
+/// Run the product command `command` with the flags of `cli`
+/// ([`Cli::check`] has passed).
+pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     let start = Instant::now();
-    let (can_split_exact, split_exact) = compute_split_exact(&cli);
-    let mode = command_mode(&cli)?;
-    ensure!(
-        cli.kv_cache.is_none() || matches!(cli.command, Command::Run(_) | Command::Doctor(_)),
-        "--kv-cache applies to run and doctor; trace, pack and inspect use the mode's own cache"
-    );
+    let (can_split_exact, split_exact) = compute_split_exact(cli, command);
+    let mode = command_mode(cli, command)?;
+    let product = &cli.product;
     let mut request = ModelRequest {
-        model_dir: &cli.model,
-        model_file: cli.model_file.as_deref(),
+        model_dir: &cli.model.dir,
+        model_file: cli.model.model_file.as_deref(),
         mode,
-        w8_artifact: cli.w8_artifact.as_deref(),
-        w4_artifact: cli.w4_artifact.as_deref(),
-        allow_unverified_weights: cli.allow_unverified_weights,
-        allow_rtn: cli.allow_rtn,
+        w8_artifact: cli.model.w8_artifact.as_deref(),
+        w4_artifact: product.w4_artifact.as_deref(),
+        allow_unverified_weights: product.allow_unverified_weights,
+        allow_rtn: product.allow_rtn,
         split_exact,
-        from_checkpoint: matches!(cli.command, Command::Pack(_)),
-        kv_cache: cli.kv_cache,
+        from_checkpoint: matches!(command, ProductCommand::Pack(_)),
+        kv_cache: product.kv_cache,
         ..ModelRequest::default()
     };
-    let base_config = runner_config(&cli)?;
+    let base_config = runner_config(cli, command)?;
     // The published draft head next to the model files drafts unless a
     // drafter was chosen; traces run without speculation, so never use it.
     let explicit_drafter = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
@@ -126,8 +124,8 @@ pub(super) fn execute(cli: Cli) -> Result<()> {
     // `--escalate` needs); the model loads and the runner checks its
     // configuration before the output file is created or repaired, so a
     // run that cannot start leaves no output.
-    let work = match cli.command {
-        Command::Doctor(doctor) => {
+    let work = match command {
+        ProductCommand::Doctor(doctor) => {
             if cli.runner.batch_size == Some(BatchSize::Auto) {
                 let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
                 config.batch_size = recommend_batch_size(
@@ -142,19 +140,19 @@ pub(super) fn execute(cli: Cli) -> Result<()> {
             }
             return print_doctor(&request, &config, doctor.text, doctor.load, doctor.probe);
         }
-        Command::Inspect => Work::Inspect,
-        Command::Pack(pack) => Work::Pack(pack.output),
-        Command::Trace(trace) => Work::Runner(RunnerWork::Trace(trace)),
-        Command::Run(run) => Work::Runner(RunnerWork::Recognize(Box::new(RunJob::new(&run, &config)?))),
+        ProductCommand::Inspect => Work::Inspect,
+        ProductCommand::Pack(pack) => Work::Pack(&pack.output),
+        ProductCommand::Trace(trace) => Work::Runner(RunnerWork::Trace(trace)),
+        ProductCommand::Run(run) => Work::Runner(RunnerWork::Recognize(Box::new(RunJob::new(run, &config)?))),
     };
     let job = match &work {
         Work::Runner(RunnerWork::Recognize(job)) => Some(job),
         _ => None,
     };
     if job.is_some_and(|j| j.escalate)
-        && cli.model_file.is_none()
-        && cli.w4_artifact.is_none()
-        && cli.kv_cache.is_none()
+        && cli.model.model_file.is_none()
+        && product.w4_artifact.is_none()
+        && product.kv_cache.is_none()
         && let Some(m) = mode
             .or(Some(Mode::NearExact))
             .filter(|m| !matches!(m, Mode::Fast | Mode::W4))
@@ -206,15 +204,15 @@ pub(super) fn execute(cli: Cli) -> Result<()> {
         note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
     // `inspect` verifies whatever it loads; a checkpoint load always does.
-    let verify = cli.verify_model_file || matches!(work, Work::Inspect);
+    let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
     let model = Arc::new(load_model(&plan, verify)?);
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
     let work = match work {
-        Work::Pack(output) => return pack(&model, &output),
+        Work::Pack(output) => return pack(&model, output),
         Work::Inspect => return inspect(&model, &plan, load_ms),
         Work::Runner(work) => work,
     };
-    let tokenizer_dir = plan.source.tokenizer_dir(&cli.model);
+    let tokenizer_dir = plan.source.tokenizer_dir(&cli.model.dir);
     let runner = Runner::new(model, &tokenizer_dir, config)?;
     let escalation = escalation_plan.map(|(fast, near_exact)| {
         deferred_escalation(
@@ -222,9 +220,9 @@ pub(super) fn execute(cli: Cli) -> Result<()> {
             near_exact,
             plan.mode,
             &base_config,
-            &cli.model,
+            &cli.model.dir,
             &files_dir,
-            cli.verify_model_file,
+            cli.model.verify_model_file,
             runner.shared_draft_head(),
             explicit_drafter,
             explicit_kv_layers,
@@ -264,22 +262,22 @@ fn inspect(model: &Model, plan: &WeightsPlan, load_ms: f64) -> Result<()> {
 
 /// `trace`: capture the tensors of the fixture, save them and the result,
 /// and print the result.
-fn trace_reference(runner: &Runner, trace: TraceArgs) -> Result<()> {
+fn trace_reference(runner: &Runner, trace: &TraceArgs) -> Result<()> {
     let mut tensors = TensorTrace::default();
-    let result = runner.trace_reference(trace.fixture, trace.max_new_tokens, &mut tensors)?;
+    let result = runner.trace_reference(&trace.fixture, trace.max_new_tokens, &mut tensors)?;
     tensors.save(&trace.output)?;
     std::fs::write(trace.output.with_extension("json"), serde_json::to_vec_pretty(&result)?)?;
     println!("{}", serde_json::to_string(&result)?);
     Ok(())
 }
 
-/// The runner configuration the flags ask for. Traces stay bit-comparable
-/// with the recorded references: the reference configuration (platform exp,
-/// full head, no speculation) on every logical CPU. Recognition uses the
-/// automatic one. The flags layer on top; the default draft head is added
-/// later, where the model files are known.
-pub(crate) fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
-    let base = if matches!(cli.command, Command::Trace(_)) {
+/// The runner configuration the flags of `cli` ask for `command`. Traces stay
+/// bit-comparable with the recorded references: the reference configuration
+/// (platform exp, full head, no speculation) on every logical CPU.
+/// Recognition uses the automatic one. The flags layer on top; the default
+/// draft head is added later, where the model files are known.
+pub(crate) fn runner_config(cli: &Cli, command: &ProductCommand) -> Result<RunnerConfig> {
+    let base = if matches!(command, ProductCommand::Trace(_)) {
         RunnerConfig {
             threads: 0,
             ..RunnerConfig::reference()
@@ -288,13 +286,13 @@ pub(crate) fn runner_config(cli: &Cli) -> Result<RunnerConfig> {
         RunnerConfig::default()
     };
     let mut config = RunnerConfig {
-        cache_layout: cli.cache_layout.unwrap_or(CacheLayout::Compact),
-        weight_layout: cli.weight_layout,
+        cache_layout: cli.product.cache_layout.unwrap_or(CacheLayout::Compact),
+        weight_layout: cli.product.weight_layout.unwrap_or_default(),
         ..cli.runner.apply(base)?
     };
     if matches!(
-        cli.command,
-        Command::Run(RunArgs {
+        command,
+        ProductCommand::Run(RunArgs {
             adaptive: true,
             escalate: true,
             ..

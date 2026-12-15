@@ -724,7 +724,7 @@ fn tensor_traces_are_bitwise_pinned() {
         "smoke.safetensors",
     );
     assert_eq!(exact, SMOKE_TRACE_SHA256);
-    // `falcon-ocr-eval --threads 8 --profile <profile> trace`.
+    // `focr eval --threads 8 --profile <profile> trace`.
     let eval = RunnerConfig {
         threads: 8,
         ..RunnerConfig::reference()

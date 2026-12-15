@@ -1,10 +1,12 @@
-//! The arguments of the command line: the top-level flags, which every
-//! subcommand accepts, and the subcommands with their own flags.
+//! The arguments of the command line: the model files every command reads
+//! (`ModelArgs`), the weight and cache choices of the product commands
+//! (`ProductArgs`), the runner flags, and the subcommands with their own
+//! flags. The checks the parser cannot make live here too.
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 
-use super::RunnerArgs;
+use super::{RunnerArgs, eval::EvalArgs};
 use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
@@ -12,10 +14,80 @@ use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatc
 #[derive(Parser)]
 #[command(name = "focr", bin_name = "focr", version, about = "Falcon-OCR v1.5 CPU runner")]
 pub(crate) struct Cli {
+    /// The model files, for every command.
+    #[command(flatten)]
+    pub(crate) model: ModelArgs,
+    /// The weights and cache of the product commands.
+    #[command(flatten)]
+    pub(crate) product: ProductArgs,
+    /// Shared runner thread, backend, speculation, and tuning flags.
+    #[command(flatten)]
+    pub(crate) runner: RunnerArgs,
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub(crate) command: Command,
+}
+
+impl Cli {
+    /// Refuse what the parser cannot: a product-only flag under `eval`,
+    /// and `--kv-cache` outside `run` and `doctor`. Both are usage errors,
+    /// which exit 2.
+    pub(crate) fn check(&self) -> Result<(), clap::Error> {
+        let message = match &self.command {
+            Command::Eval(_) => self.product.given().map(|flag| {
+                format!("{flag} applies to the product commands; eval chooses its weights and KV cache with --profile")
+            }),
+            Command::Product(ProductCommand::Run(_) | ProductCommand::Doctor(_)) => None,
+            Command::Product(_) => self.product.kv_cache.is_some().then(|| {
+                "--kv-cache applies to run and doctor; trace, pack and inspect use the mode's own cache".into()
+            }),
+        };
+        message.map_or(Ok(()), |message| {
+            Err(Cli::command().error(ErrorKind::ArgumentConflict, message))
+        })
+    }
+}
+
+/// The model files: where every command, `eval` included, reads the
+/// weights and the tokenizer.
+#[derive(Args)]
+pub(crate) struct ModelArgs {
     /// Model directory: the FP32 checkpoint and/or the published kernel-ready
-    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32).
-    #[arg(long, default_value = "artifacts/model", global = true)]
-    pub(crate) model: PathBuf,
+    /// files (fp32, int16-g64, int8-gptq-g64 or experimental int4-qat-g32),
+    /// with the tokenizer and the GPTQ overlay.
+    #[arg(
+        id = "model",
+        long = "model",
+        value_name = "MODEL",
+        default_value = "artifacts/model",
+        global = true
+    )]
+    pub(crate) dir: PathBuf,
+    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
+    /// experimental w4; the file decides the mode). Mapped and used in place:
+    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
+    /// file's folder when it holds tokenizer.json, otherwise from --model.
+    /// Under `eval`, the file's weights run with the KV cache of --profile
+    /// when one is given (it must name the file's weights).
+    #[arg(long, global = true)]
+    pub(crate) model_file: Option<PathBuf>,
+    /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
+    /// built by tools/make_gptq_overlay.sh]. Applied to the FP32 checkpoint;
+    /// given explicitly, it is used even when --model holds a packed fast file.
+    /// Under `eval`, the overlay of an 8-bit --profile, which otherwise
+    /// quantizes round-to-nearest (custom overlays: tools/convert_w8.py).
+    #[arg(long, global = true)]
+    pub(crate) w8_artifact: Option<PathBuf>,
+    /// Check every tensor of the kernel-ready file that loads (--model-file,
+    /// or the mode's file in --model) against its recorded digest first.
+    #[arg(long, global = true)]
+    pub(crate) verify_model_file: bool,
+}
+
+/// The weight and cache choices of the product commands; `eval` refuses
+/// them ([`Cli::check`]) and takes `--profile` instead.
+#[derive(Args)]
+pub(crate) struct ProductArgs {
     /// What to optimize for [default: near-exact]. Loads the kernel-ready
     /// file for the mode from --model when present, otherwise the FP32
     /// checkpoint. Near-exact and fast quantize at load (fast needs the
@@ -23,11 +95,6 @@ pub(crate) struct Cli {
     /// (`falcon-ocr-v1.5-int4-qat-g32.safetensors`).
     #[arg(long, value_enum, global = true)]
     pub(crate) mode: Option<Mode>,
-    /// W8 overlay for `--mode fast` [default: `<model>/w8-gptq.safetensors`,
-    /// built by tools/make_gptq_overlay.sh]. Applied to the FP32 checkpoint;
-    /// given explicitly, it is used even when --model holds a packed fast file.
-    #[arg(long, global = true)]
-    pub(crate) w8_artifact: Option<PathBuf>,
     /// Let `--mode fast` quantize round-to-nearest at load when no GPTQ
     /// overlay exists (about three times the changed tokens of GPTQ).
     #[arg(long, global = true)]
@@ -35,19 +102,10 @@ pub(crate) struct Cli {
     /// KV cache layout [default: compact].
     #[arg(long, value_enum, global = true, hide = true)]
     pub(crate) cache_layout: Option<CacheLayout>,
-    /// Experimental extra weight copy for AVX2 batch decode; prefill/row1 unchanged.
-    #[arg(long, value_enum, default_value = "unpacked", global = true, hide = true)]
-    pub(crate) weight_layout: WeightLayout,
-    /// Kernel-ready model file written by `pack` (exact, near-exact, fast or
-    /// experimental w4; the file decides the mode). Mapped and used in place:
-    /// fast startup, no FP32 checkpoint needed. The tokenizer is read from the
-    /// file's folder when it holds tokenizer.json, otherwise from --model.
-    #[arg(long, global = true)]
-    pub(crate) model_file: Option<PathBuf>,
-    /// Check every tensor of the kernel-ready file that loads (--model-file,
-    /// or the mode's file in --model) against its recorded digest first.
-    #[arg(long, global = true)]
-    pub(crate) verify_model_file: bool,
+    /// Experimental extra weight copy for AVX2 batch decode; prefill/row1
+    /// unchanged [default: unpacked].
+    #[arg(long, value_enum, global = true, hide = true)]
+    pub(crate) weight_layout: Option<WeightLayout>,
     /// Research: the KV cache storage for run and doctor, replacing the
     /// mode's own (`--mode fast --kv-cache q8r` runs w8-body-kv-q8r); results
     /// name the profile that ran.
@@ -65,17 +123,45 @@ pub(crate) struct Cli {
     /// `--model` without enforcing the pinned v1.5 SHA-256 digest.
     #[arg(long, global = true, hide = true)]
     pub(crate) allow_unverified_weights: bool,
-    /// Shared runner thread, backend, speculation, and tuning flags.
-    #[command(flatten)]
-    pub(crate) runner: RunnerArgs,
-    /// Subcommand to execute.
-    #[command(subcommand)]
-    pub(crate) command: Command,
+}
+
+impl ProductArgs {
+    /// The first of these flags the command line gives, by its name.
+    pub(crate) fn given(&self) -> Option<&'static str> {
+        [
+            (self.mode.is_some(), "--mode"),
+            (self.allow_rtn, "--allow-rtn"),
+            (self.cache_layout.is_some(), "--cache-layout"),
+            (self.weight_layout.is_some(), "--weight-layout"),
+            (self.kv_cache.is_some(), "--kv-cache"),
+            (self.w4_artifact.is_some(), "--w4-artifact"),
+            (self.allow_unverified_weights, "--allow-unverified-weights"),
+        ]
+        .into_iter()
+        .find_map(|(given, flag)| given.then_some(flag))
+    }
 }
 
 /// Subcommands supported by `focr`.
 #[derive(Subcommand)]
 pub(crate) enum Command {
+    /// A product command.
+    #[command(flatten)]
+    Product(ProductCommand),
+    /// Research commands (UNQUALIFIED): any weights x KV profile, timed
+    /// benchmarks, teacher-forced agreement, traces and GPTQ calibration.
+    ///
+    /// The runner flags start from the reference configuration (16 threads,
+    /// full head, exact exp, a pool-sized decode team, no speculation and no
+    /// repetition stop), and --model-file keeps the file's weights with the
+    /// KV cache of --profile.
+    Eval(EvalArgs),
+}
+
+/// The product commands: the ones that recognize pages, report the plan
+/// and handle the model files.
+#[derive(Subcommand)]
+pub(crate) enum ProductCommand {
     /// What `auto` does here: the host, the model files found and the plan
     /// the other flags produce. Reads no tensors unless --load.
     Doctor(DoctorArgs),
@@ -97,7 +183,7 @@ pub(crate) enum Command {
     Trace(TraceArgs),
 }
 
-/// The flags of `doctor`.
+/// The flags of `doctor` and `eval doctor`.
 #[derive(Args)]
 pub(crate) struct DoctorArgs {
     /// Plain text instead of JSON.

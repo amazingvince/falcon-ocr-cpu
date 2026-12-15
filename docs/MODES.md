@@ -1,6 +1,6 @@
 # Modes
 
-Status: current as of 2026-12-09. Measurements: Ryzen 9 7950X (16 cores,
+Status: current as of 2026-12-15. Measurements: Ryzen 9 7950X (16 cores,
 32 threads, DDR5), Windows 11, the journal benchmark page (6,544 input tokens),
 unless a section names the Ryzen 7 7700X (8 cores, 16 threads), Linux.
 
@@ -9,7 +9,7 @@ quantizes weights using calibration activations.
 
 ## The metric
 
-Closeness to FP32 is measured with `falcon-ocr-eval agree`: every calibration
+Closeness to FP32 is measured with `focr eval agree`: every calibration
 page is teacher-forced along the FP32 tokens, and the steps where the
 configuration's own greedy choice differs are counted (flips), together with
 the KL divergence of its distribution. A flip at step 30 of a free-running
@@ -26,7 +26,7 @@ FP32 reference: the 52 pages of its calibration lock outside the capture
 set, 22,726 steps at up to 512 per page. On this set the reference profile
 has 0 flips, near-exact 1 (KL 7.1e-8) and fast mode 67 (KL 3.0e-4). Compare
 these arms with each other, not with the 24,262-step results. KL is over
-each step's 32 most likely FP32 tokens (`falcon-ocr-eval agree
+each step's 32 most likely FP32 tokens (`focr eval agree
 --reference-topk`); every arm uses `tools/agree_queue.sh`'s flags (`--exp
 fast --backend avx2`). Those arms ran before fast mode's INT16 prefill
 projections and near-exact's static softmax became defaults, so the 8-bit
@@ -97,7 +97,7 @@ verification steps' attention is 3-10% faster.
 
 Exact mode therefore gives FP32's tokens, not its bits. Under the reference
 configuration (`RunnerConfig::reference()`: the platform exp and the full
-head, which `trace` uses and `falcon-ocr-eval` starts from), the tests pin a
+head, which `trace` uses and `focr eval` starts from), the tests pin a
 CPU smoke trace, and the split FP32 cache is bitwise the compact CPU kernel.
 GPU validation establishes token agreement. The
 [frozen smoke comparison](../reference/windows-rust-smoke-fp32-sinks-pairwise.json)
@@ -126,7 +126,7 @@ Fast mode uses GPTQ act-order quantization of the 88 body matrices, with
 scales per 64 inputs. `tools/make_gptq_overlay.sh` builds
 `artifacts/model/w8-gptq.safetensors` in about 20 minutes: it captures the
 activation Gram matrices (mean XᵀX) of every projection input on 12
-calibration pages (`tools/gptq-calibration-pages.txt`, `falcon-ocr-eval
+calibration pages (`tools/gptq-calibration-pages.txt`, `focr eval
 capture-gram`), then GPTQ-quantizes the 88 body matrices with act-order
 (`tools/w8_variants.py --method gptq --act-order`). The projection inputs are
 extremely anisotropic: one input channel of the layer-10 FFN output
@@ -283,7 +283,7 @@ tiles have a static softmax of their own
 ([below](#static-softmax-in-the-fp32-tiles)). `doctor` and every result's
 plan name the kernels (`panel-i16-vnni`, `panel-i16-avx2`, `bf16-static`);
 `--tune prefill-projections=fp32` and `--tune prefill-softmax=online`
-(both binaries) restore the previous ones (`panel-avx2`, `bf16`).
+(under `eval` too) restore the previous ones (`panel-avx2`, `bf16`).
 
 The prefill projections of an 8-bit body run with INT16 activations. Each
 row is quantized per 64-input group to INT16 with one FP32 step, the
@@ -341,7 +341,7 @@ ten.
 ### Teacher-forced agreement
 
 Agreement is on the 7700X anchor ([The metric](#the-metric)): 22,726
-steps, `falcon-ocr-eval --exp fast --threads 16 --profile w8-body-kv-q8`
+steps, `focr eval --exp fast --threads 16 --profile w8-body-kv-q8`
 with the published GPTQ overlay, `agree --max-steps 512` and
 `--reference-topk`. The arms ran while both kernels were opt-in knobs, on
 the default backend, so even the first row has BF16 prefill attention; the
@@ -466,10 +466,10 @@ runs for 16-bit bodies on x86 CPUs with AVX2 and FMA; the plan names it
 `avx512-wide-static` under the `auto` backend on CPUs with AVX-512F, and
 `avx2-static` under `--backend avx2` and on CPUs without AVX-512F; the two
 agree bit for bit. Exact mode's FP32 body, aarch64 and `--backend scalar`
-keep the online softmax. The eval binary's 16-bit profiles (`--profile
+keep the online softmax. The 16-bit profiles of `focr eval` (`--profile
 w16-body*`) take the static tiles by default too.
 
-`--tune prefill-softmax-fp32=online|static` (both binaries) sets the FP32
+`--tune prefill-softmax-fp32=online|static` (under `eval` too) sets the FP32
 tiles' softmax for 16- and 8-bit bodies alike. `online` restores
 near-exact's previous kernels (`avx512-wide`, `avx2`). `static` gives the
 static tiles to fast mode's attention where that runs in FP32
@@ -486,7 +486,7 @@ exp of `--exp fast` (the automatic configuration's), and on the score
 itself, where the online softmax takes the rounded `score - max`.
 
 Agreement is on the 7700X anchor ([The metric](#the-metric)): 22,726
-steps, `falcon-ocr-eval --exp fast --backend avx2 --threads 16 --profile
+steps, `focr eval --exp fast --backend avx2 --threads 16 --profile
 w16-body-kv-q16`, `agree --max-steps 512` and `--reference-topk`, run while
 the static softmax was opt-in; the online row is the near-exact result
 quoted there.
@@ -759,8 +759,8 @@ first-resize `first_width` and `first_height`, all in first-resize pixels);
 they run at, as does the safety-net rerun. `run --pipeline`, `--batch-size
 N` and the `--escalate` rerun prepare each page the same way, so every path
 reports the same crop. The library refuses the option for tensor traces and
-for teacher scoring (`Runner::score_teacher_file`, which `falcon-ocr-eval
-agree` uses; that binary has no crop flag), since both compare with the
+for teacher scoring (`Runner::score_teacher_file`, which `focr eval
+agree` uses; it has no crop flag), since both compare with the
 whole page.
 
 It is opt-in because it changes the model input. TII's layout pipeline feeds
@@ -1082,20 +1082,21 @@ after refreshing the model directory.
 
 ## Research profiles
 
-`falcon-ocr-eval --profile` takes any `Weights × Kv` pair: `reference`,
+`focr eval --profile` takes any `Weights × Kv` pair: `reference`,
 `split-f32`, `kv-q16`, `kv-q8`, `kv-q8r`, `kv-q4r`, `w16-body-compact`,
 `w16-body`, `w16-body-kv-q16`, `w16-body-kv-q8`, `w16-body-kv-q8r`,
 `w16-body-kv-q4r`, `w8-body`, `w8-body-split-f32`, `w8-body-kv-q16`,
 `w8-body-kv-q8`, `w8-body-kv-q8r`, `w8-body-kv-q4r`. Only the three above are
 modes of the CLI. Its hidden `--kv-cache compact|f32-split|q16|q8|q8r|q4r`
-(run and doctor only) replaces the KV half of whatever profile the other
-flags resolve to, packed files included: `--mode fast --kv-cache q8r` runs
-`w8-body-kv-q8r`, and the result's `mode` (null), `precision` and `plan` name
-that profile. With `--model-file`, `falcon-ocr-eval --profile` likewise picks
-the cache for the file's weights (it must name them), and its reports record
-the profile that ran and the file. The checkpoint loader's `--w8-artifact`,
-`--keep-fp32` and `--weights-bf16` are refused beside `--model-file`, as is
-`capture-gram`, which needs the FP32 reference profile.
+(run and doctor only; `eval` refuses it, as it does `--mode`) replaces the
+KV half of whatever profile the other flags resolve to, packed files
+included: `--mode fast --kv-cache q8r` runs `w8-body-kv-q8r`, and the
+result's `mode` (null), `precision` and `plan` name that profile. With
+`--model-file`, `focr eval --profile` likewise picks the cache for the
+file's weights (it must name them), and its reports record the profile that
+ran and the file. The checkpoint loader's `--w8-artifact`, `--keep-fp32` and
+`--weights-bf16` are refused beside `--model-file`, as is `capture-gram`,
+which needs the FP32 reference profile.
 
 ### Rotated KV cache (experimental)
 
@@ -1150,7 +1151,7 @@ unless the cache is Q16 or `q4r` and the layers exist. The plan labels it
 `kv q16 (q8 layers 0,3)` (or `kv q4r (q8 layers 0,3)`),
 `bytes.kv_per_position` adjusts by the per-layer difference (−1,280 bytes/pos
 for Q16 → Q8, +640 bytes/pos for `q4r` → Q8), resume records carry it, and
-`falcon-ocr-eval agree` reports record `tuning`.
+`focr eval agree` reports record `tuning`.
 
 The qualified set is `0,2,3,5,6,7,8,9,10`, the nine layers with the lowest
 sum of single-kind KL in the

@@ -760,9 +760,9 @@ fn eval_reads_tokenizers_beside_each_packed_variant() {
     ] {
         let file = packed.join(mode.packed_file_name().unwrap());
         let command = || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"));
+            let mut command = focr();
             command
-                .arg("--model")
+                .args(["eval", "--model"])
                 .arg(case.path("no-checkpoint"))
                 .arg("--model-file")
                 .arg(&file);

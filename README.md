@@ -147,7 +147,7 @@ program under its former name and takes the same flags.
 | `run --escalate` | Fast or `w4` mode: reread looping or low-confidence pages (`fast` -> `near-exact` two-rung batched escalation in `w4`; `near-exact` rerun in `fast`) |
 | `pack --output F`, `inspect`, `trace`, `doctor [--text] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the plan |
 
-`falcon-ocr-eval` is the research binary: any weights × KV profile, timed
+`focr eval` holds the research commands: any weights × KV profile, timed
 benchmarks with telemetry, token agreement against the FP32 anchor, tensor
 traces of quantized profiles, and GPTQ Gram capture.
 
@@ -274,7 +274,7 @@ Experimental overlays with FP32 exception columns are described in
   prefill kernels; a mismatch fails unless skipping is explicitly enabled
   ([fixture policy](tests/fixtures/modes/README.md)). Packed files round-trip,
   and trace hashes use Windows pins.
-- `falcon-ocr-eval agree` measures teacher-forced flips and KL
+- `focr eval agree` measures teacher-forced flips and KL
   ([mode comparisons](docs/MODES.md#the-metric)).
 
 See [Development](docs/DEVELOPMENT.md#the-check) for fixture prerequisites

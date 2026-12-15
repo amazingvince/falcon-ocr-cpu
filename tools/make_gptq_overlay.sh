@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the GPTQ W8G64 overlay used by `falcon-ocr --mode fast --w8-artifact`.
+# Build the GPTQ W8G64 overlay used by `focr --mode fast --w8-artifact`.
 #   1. Capture the mean XᵀX of every body projection input on 12 calibration
 #      pages (tools/gptq-calibration-pages.txt), running the FP32 model.
 #      REUSE_GRAMS=1 skips this and reuses an existing GRAM_DIR, whatever
@@ -8,6 +8,7 @@
 #      activation order with static G64 scales (tools/w8_variants.py).
 # About 10 min for step 1 and 10 min for step 2 on a 16-core desktop.
 #   BIN=... GRAM_DIR=... OUT=... bash tools/make_gptq_overlay.sh
+# BIN names the focr executable [default: target/release/focr, else focr.exe].
 # Experimental: EXCEPTIONS=N keeps the N highest-energy input columns of each
 # matrix matching EXCEPTIONS_INCLUDE (default the W2 projections) unquantized
 # in FP32 (format v2, docs/MODES.md); OUT then defaults to
@@ -15,10 +16,10 @@
 set -eu
 if [[ -n "${BIN:-}" ]]; then
     bin="$BIN"
-elif [[ -x target/release/falcon-ocr-eval ]]; then
-    bin=target/release/falcon-ocr-eval
+elif [[ -x target/release/focr ]]; then
+    bin=target/release/focr
 else
-    bin=target/release/falcon-ocr-eval.exe
+    bin=target/release/focr.exe
 fi
 pages=${PAGES:-tools/gptq-calibration-pages.txt}
 gram=${GRAM_DIR:-artifacts/w8/gram}
@@ -35,7 +36,7 @@ if [[ "${REUSE_GRAMS:-0}" == 1 ]]; then
     echo "reusing the Grams in $gram ($pages is not read)"
 else
     mapfile -t P < <(tr -d '\r' < "$pages")
-    "$bin" --threads "${THREADS:-16}" --profile reference capture-gram "${P[@]}" \
+    "$bin" eval --threads "${THREADS:-16}" --profile reference capture-gram "${P[@]}" \
         --max-new-tokens 512 --output "$gram"
 fi
 python tools/w8_variants.py --output "$out" --gram-dir "$gram" --method gptq --group 64 --act-order \

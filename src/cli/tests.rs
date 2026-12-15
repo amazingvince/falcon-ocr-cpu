@@ -5,30 +5,49 @@ use std::{path::PathBuf, time::Instant};
 use clap::Parser;
 
 use super::{
-    args::{Cli, Command, RunArgs},
+    args::{Cli, Command, ProductCommand, RunArgs},
     escalate::deferred_escalation,
-    product::{apply_mode_defaults, compute_split_exact, runner_config},
+    product,
     run::{
         RunSettings, run_settings,
         slots::{PageSlot, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, take_over_held},
     },
 };
 use crate::{
-    AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline,
+    AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline, RunnerConfig,
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
     book::{Sink, Summary},
     model::WeightsSource,
     quant::Profile,
 };
+use product::apply_mode_defaults;
 
 fn parse(arguments: &[&str]) -> Cli {
     Cli::try_parse_from(std::iter::once("focr").chain(arguments.iter().copied())).unwrap()
 }
 
+/// The product command of `cli`.
+fn command(cli: &Cli) -> &ProductCommand {
+    match &cli.command {
+        Command::Product(command) => command,
+        Command::Eval(_) => panic!("not a product command"),
+    }
+}
+
+/// [`product::runner_config`] of the product command `cli`.
+fn runner_config(cli: &Cli) -> anyhow::Result<RunnerConfig> {
+    product::runner_config(cli, command(cli))
+}
+
+/// [`product::compute_split_exact`] of the product command `cli`.
+fn compute_split_exact(cli: &Cli) -> (bool, bool) {
+    product::compute_split_exact(cli, command(cli))
+}
+
 /// The `run` arguments of `cli`.
 fn run_args(cli: &Cli) -> &RunArgs {
-    match &cli.command {
-        Command::Run(run) => run,
+    match command(cli) {
+        ProductCommand::Run(run) => run,
         _ => panic!("not a run command"),
     }
 }

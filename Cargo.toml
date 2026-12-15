@@ -60,7 +60,3 @@ all = "warn"
 lto = "thin"
 codegen-units = 1
 debug = 1
-
-[[bin]]
-name = "falcon-ocr-eval"
-path = "src/bin/falcon-ocr-eval/main.rs"

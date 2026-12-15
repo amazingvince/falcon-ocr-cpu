@@ -545,7 +545,7 @@ fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     };
     let plan = resolve_weights(&explicit).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W8_BODY_KV_Q16));
-    // A research profile with a model file (the eval binary's doctor)
+    // A research profile with a model file (`focr eval doctor`)
     // must name the file's weights; its cache comes from `kv_cache`.
     let research = |profile| ModelRequest {
         profile: Some(profile),

@@ -1,0 +1,433 @@
+//! `focr eval`: the research commands. Any weights x KV profile on the
+//! reference runner configuration: the router's choice (`route`), the
+//! doctor for a profile, tensor traces, timed reports (`bench.rs`), GPTQ
+//! calibration Grams (`gram.rs`) and teacher-forced agreement
+//! (`agree.rs`). None of it is qualified for OCR quality.
+use std::{
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::{Result, ensure};
+use clap::{Args, Subcommand};
+use sha2::{Digest, Sha256};
+
+use super::{RunnerArgs, args::DoctorArgs, args::ModelArgs, print_doctor};
+use crate::{
+    BatchSize, Model, Runner, RunnerConfig,
+    auto::{HostInfo, ModelRequest, recommend_batch_size},
+    model::MemoryReport,
+    quant::{Profile, Weights},
+    trace::TensorTrace,
+};
+
+mod agree;
+mod bench;
+mod gram;
+mod telemetry;
+
+/// The flags and the subcommand of `focr eval`.
+#[derive(Args)]
+pub(crate) struct EvalArgs {
+    /// The options only `eval` takes.
+    #[command(flatten)]
+    pub(crate) opts: EvalOptions,
+    /// The research command to run.
+    #[command(subcommand)]
+    pub(crate) command: EvalCommand,
+}
+
+/// The options only `eval` takes; each of its subcommands accepts them.
+#[derive(Args)]
+pub(crate) struct EvalOptions {
+    /// Weights x KV profile [default: reference, or the --model-file's own].
+    #[arg(long, value_enum, global = true)]
+    pub(crate) profile: Option<Profile>,
+    /// Body matrices kept in FP32 whatever the W8 overlay holds, by name
+    /// (comma-separated; `*` matches any characters), e.g.
+    /// `layers.3.feed_forward.w2.weight` or `layers.3.*`.
+    #[arg(long, value_delimiter = ',', global = true)]
+    pub(crate) keep_fp32: Vec<String>,
+    /// Round every checkpoint tensor to BF16 precision first (production
+    /// serves BF16); arithmetic stays FP32.
+    #[arg(long, global = true)]
+    pub(crate) weights_bf16: bool,
+}
+
+/// The research commands.
+#[derive(Subcommand)]
+pub(crate) enum EvalCommand {
+    /// Report the host, model files and resolved research profile.
+    Doctor(DoctorArgs),
+    /// The resolution router's choice for each image (no model): JSON lines
+    /// with the route and, with --statistics, the 26 image statistics.
+    Route(RouteArgs),
+    /// Time recognition on page images and write a telemetry report.
+    Bench(bench::BenchArgs),
+    /// Capture tensors from a GPU-exported fixture under this profile.
+    Trace(TraceArgs),
+    /// Free-running pages with the FP32 reference profile, accumulating the
+    /// mean `XᵀX` of every body projection input (GPTQ calibration).
+    CaptureGram(gram::CaptureGramArgs),
+    /// Teacher-force each page's reference tokens (from a `bench` report of
+    /// the same pages) and count the steps where this profile's greedy choice
+    /// differs: a per-step fidelity measure that one early divergence cannot
+    /// inflate.
+    Agree(agree::AgreeArgs),
+}
+
+/// The flags of `eval route`.
+#[derive(Args)]
+pub(crate) struct RouteArgs {
+    /// Input page images to route.
+    #[arg(required = true)]
+    images: Vec<PathBuf>,
+    /// Include the 26 raw router image statistics in each JSON line.
+    #[arg(long)]
+    statistics: bool,
+}
+
+/// The flags of `eval trace`.
+#[derive(Args)]
+pub(crate) struct TraceArgs {
+    /// Canonical `.safetensors` input fixture path.
+    #[arg(long)]
+    fixture: PathBuf,
+    /// Output `.safetensors` trace path.
+    #[arg(long)]
+    output: PathBuf,
+    /// Number of output decode steps to trace.
+    #[arg(long, default_value_t = 4)]
+    max_new_tokens: usize,
+}
+
+/// A research command that loads a model.
+enum Job<'a> {
+    /// `bench`.
+    Bench(&'a bench::BenchArgs),
+    /// `trace`.
+    Trace(&'a TraceArgs),
+    /// `capture-gram`.
+    CaptureGram(&'a gram::CaptureGramArgs),
+    /// `agree`.
+    Agree(&'a agree::AgreeArgs),
+}
+
+/// A loaded research model and its runner, with what the reports record
+/// about them.
+struct Session<'a> {
+    /// The model files the command line named.
+    model_args: &'a ModelArgs,
+    /// The `eval` options.
+    opts: &'a EvalOptions,
+    /// The runner configuration.
+    config: RunnerConfig,
+    /// The loaded model.
+    model: Arc<Model>,
+    /// The runner over `model`.
+    runner: Runner,
+    /// The profile that runs (a model file's weights with --profile's KV).
+    profile: Profile,
+    /// Load and import time in milliseconds.
+    load_ms: f64,
+    /// Weight storage of `model`, taken before the runner was built.
+    memory: MemoryReport,
+}
+
+/// Run the research command `eval` with the model files `model` and the
+/// runner flags `runner`, over [`RunnerConfig::reference`].
+pub(super) fn execute(model: &ModelArgs, runner: &RunnerArgs, eval: &EvalArgs) -> Result<()> {
+    let opts = &eval.opts;
+    let job = match &eval.command {
+        EvalCommand::Route(route) => return route_pages(route),
+        EvalCommand::Doctor(doctor) => {
+            let config = checked_config(model, runner, opts)?;
+            let allow_rtn = run_profile(model.model_file.as_deref(), opts.profile)
+                .ok()
+                .is_some_and(|p| p.weights == Weights::Int8);
+            // The same report as `focr doctor`, for this profile (a model
+            // file's weights with --profile's KV cache).
+            return print_doctor(
+                &ModelRequest {
+                    model_dir: &model.dir,
+                    model_file: model.model_file.as_deref(),
+                    profile: opts
+                        .profile
+                        .or(model.model_file.is_none().then_some(Profile::REFERENCE)),
+                    w8_artifact: model.w8_artifact.as_deref(),
+                    allow_rtn,
+                    allow_research: true,
+                    kv_cache: opts.profile.map(|p| p.kv),
+                    ..Default::default()
+                },
+                &config,
+                doctor.text,
+                doctor.load,
+                doctor.probe,
+            );
+        }
+        EvalCommand::Bench(bench) => Job::Bench(bench),
+        EvalCommand::Trace(trace) => Job::Trace(trace),
+        EvalCommand::CaptureGram(gram) => Job::CaptureGram(gram),
+        EvalCommand::Agree(agree) => Job::Agree(agree),
+    };
+    let mut config = checked_config(model, runner, opts)?;
+    let profile = run_profile(model.model_file.as_deref(), opts.profile)?;
+    if runner.batch_size == Some(BatchSize::Auto) {
+        config.batch_size = recommend_batch_size(
+            HostInfo::detect(),
+            config.threads,
+            crate::Mode::of_profile(profile),
+            config.speculation.is_some(),
+            crate::cpu::available_memory_bytes(),
+            None,
+        );
+    }
+    // Fail invalid output/options before model allocation and any recognition.
+    match job {
+        Job::Bench(bench) => bench.check()?,
+        Job::CaptureGram(gram) => gram.check(profile)?,
+        Job::Agree(agree) => agree.check()?,
+        Job::Trace(trace) => {
+            ensure!(trace.fixture.is_file(), "missing fixture");
+            ensure!(
+                !trace.output.exists() && !trace.output.with_extension("json").exists(),
+                "trace or sidecar already exists"
+            );
+        }
+    }
+    let session = Session::load(model, opts, config, profile)?;
+    match job {
+        Job::Bench(bench) => bench::run(&session, bench),
+        Job::Trace(trace) => trace_profile(&session, trace),
+        Job::CaptureGram(gram) => gram::run(&session, gram),
+        Job::Agree(agree) => agree::run(&session, agree),
+    }
+}
+
+/// `eval route`: one JSON line per image with the router's choice.
+fn route_pages(route: &RouteArgs) -> Result<()> {
+    for path in &route.images {
+        let (source, decode_ms) = crate::preprocess::decode_file(path)?;
+        let capped = source.first_resize(64, crate::router::CAP)?;
+        let route_choice = crate::router::route(&capped);
+        let mut line = serde_json::json!({"path":path,"decode_ms":decode_ms,"route":route_choice});
+        if route.statistics {
+            let statistics: crate::router::Statistics = crate::router::statistics(&capped);
+            line["statistics"] = statistics.to_vec().into();
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// The runner configuration of the commands that use one: the flags over
+/// the reference configuration, refused when it cannot run or when a
+/// checkpoint loader option meets a kernel-ready file.
+fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) -> Result<RunnerConfig> {
+    let config = runner.apply(RunnerConfig::reference())?;
+    ensure!(
+        (1..=BatchSize::MAX).contains(&config.batch_size),
+        "batch_size must be 1..={}",
+        BatchSize::MAX
+    );
+    ensure!(config.threads > 0, "supply an explicit positive thread budget");
+    // A kernel-ready file carries its own weights; the loader options of the
+    // checkpoint would be ignored while the reports record them.
+    ensure!(
+        model.model_file.is_none() || (model.w8_artifact.is_none() && opts.keep_fp32.is_empty() && !opts.weights_bf16),
+        "--w8-artifact, --keep-fp32 and --weights-bf16 apply to the checkpoint loader, not to --model-file"
+    );
+    Ok(config)
+}
+
+impl<'a> Session<'a> {
+    /// Load the model for `profile` (a kernel-ready file, or the checkpoint
+    /// with the loader options) and build its runner.
+    fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig, profile: Profile) -> Result<Self> {
+        let started = Instant::now();
+        let model = Arc::new(match &model_args.model_file {
+            Some(path) => Model::load_packed(path, model_args.verify_model_file)?.with_kv_cache(profile.kv),
+            None => Model::load_profile_bf16(
+                &model_args.dir,
+                profile,
+                model_args.w8_artifact.as_deref(),
+                &opts.keep_fp32,
+                opts.weights_bf16,
+            )?,
+        });
+        let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let memory = model.memory_report();
+        let tokenizer_dir = model.source().tokenizer_dir(&model_args.dir);
+        let runner = Runner::new(model.clone(), &tokenizer_dir, config.clone())?;
+        // Reports name the profile that runs (a model file's, with --profile's KV).
+        let profile = model.profile();
+        note!(
+            "profile={} load/import={:.1}ms; experimental quality is NOT qualified",
+            profile.label(),
+            load_ms
+        );
+        Ok(Self {
+            model_args,
+            opts,
+            config,
+            model,
+            runner,
+            profile,
+            load_ms,
+            memory,
+        })
+    }
+}
+
+/// `eval trace`: capture the tensors of the fixture under the profile and
+/// write them with a JSON sidecar.
+fn trace_profile(session: &Session<'_>, trace: &TraceArgs) -> Result<()> {
+    let mut tensors = TensorTrace::default();
+    let result = session
+        .runner
+        .trace_reference(&trace.fixture, trace.max_new_tokens, &mut tensors)?;
+    if let Some(parent) = trace.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    tensors.save(&trace.output)?;
+    write_new(
+        &trace.output.with_extension("json"),
+        &serde_json::json!({"profile":session.profile,"model_file":session.model_args.model_file,
+            "quality_qualified":false,"output":result,"memory_policy":session.memory}),
+    )
+}
+
+/// Page directory name of an input image path (the corpus page ID), read
+/// with `/` or `\` separators, so a report written on Windows matches on any
+/// host.
+fn page_id(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let mut parts = path.rsplit(['/', '\\']);
+    parts.next();
+    parts.next().unwrap_or_default().to_owned()
+}
+
+/// Compute the hex-encoded SHA-256 digest of `path`.
+fn digest(path: &Path) -> Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", h.finalize()))
+}
+
+/// The profile a run uses: `requested` (default `reference`) or, with a
+/// kernel-ready `model_file`, the file's weights with `requested`'s KV cache
+/// (a requested profile must name the file's weights).
+fn run_profile(model_file: Option<&Path>, requested: Option<Profile>) -> Result<Profile> {
+    let Some(path) = model_file else {
+        let profile = requested.unwrap_or(Profile::REFERENCE);
+        ensure!(
+            profile.weights != Weights::Int4,
+            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4>",
+            profile.label()
+        );
+        return Ok(profile);
+    };
+    let recorded = Model::packed_profile(path)?;
+    let Some(profile) = requested else {
+        return Ok(recorded);
+    };
+    ensure!(
+        profile.weights == recorded.weights,
+        "{} holds {} weights, not those of --profile {}",
+        path.display(),
+        recorded.label(),
+        profile.label()
+    );
+    Ok(profile)
+}
+
+/// Serialize `value` as pretty JSON to a newly created file at `path`.
+fn write_new(path: &Path, value: &serde_json::Value) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer_pretty(&mut f, value)?;
+    f.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Check that every image in `images` is a file.
+fn check_images(images: &[PathBuf]) -> Result<()> {
+    for p in images {
+        ensure!(p.is_file(), "missing image {}", p.display());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_ids_read_either_separator() {
+        for path in [
+            "artifacts/corpus/v3/4a756837/canonical-rgb.png",
+            r"artifacts\corpus\v3\4a756837\canonical-rgb.png",
+        ] {
+            assert_eq!(page_id(Path::new(path)), "4a756837");
+        }
+        assert_eq!(page_id(Path::new("canonical-rgb.png")), "");
+    }
+
+    /// A kernel-ready file header naming `profile` (no tensor is read).
+    fn packed_file(dir: &Path, profile: Profile) -> PathBuf {
+        let path = dir.join(format!("{}.safetensors", profile.label()));
+        let data = [0_u8; 4];
+        let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &data).unwrap();
+        let metadata = std::collections::HashMap::from([
+            ("format".to_owned(), crate::model::PACKED_FORMAT.to_owned()),
+            ("profile".to_owned(), profile.label().to_owned()),
+        ]);
+        safetensors::serialize_to_file(vec![("t", view)], Some(metadata), &path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_model_file_runs_its_weights_with_the_requested_kv_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let fast = packed_file(dir.path(), Profile::W8_BODY_KV_Q8);
+        assert_eq!(run_profile(None, None).unwrap(), Profile::REFERENCE);
+        assert_eq!(run_profile(None, Some(Profile::KV_Q8)).unwrap(), Profile::KV_Q8);
+        assert_eq!(run_profile(None, Some(Profile::KV_Q8R)).unwrap(), Profile::KV_Q8R);
+        assert_eq!(run_profile(Some(&fast), None).unwrap(), Profile::W8_BODY_KV_Q8);
+        assert_eq!(
+            run_profile(Some(&fast), Some(Profile::W8_BODY_KV_Q16)).unwrap(),
+            Profile::W8_BODY_KV_Q16
+        );
+        assert_eq!(
+            run_profile(Some(&fast), Some(Profile::W8_BODY_KV_Q8R)).unwrap(),
+            Profile::W8_BODY_KV_Q8R
+        );
+        let error = run_profile(Some(&fast), Some(Profile::W16_BODY_KV_Q8))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("w8-body-kv-q8 weights, not those of --profile w16-body-kv-q8"),
+            "{error}"
+        );
+        let error = run_profile(Some(&fast), Some(Profile::W16_BODY_KV_Q8R))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("w8-body-kv-q8 weights, not those of --profile w16-body-kv-q8r"),
+            "{error}"
+        );
+    }
+}

@@ -1,4 +1,4 @@
-//! The runner flags shared by `focr` and `falcon-ocr-eval`, and their
+//! The runner flags of every `focr` command, `eval` included, and their
 //! layering over a base configuration.
 use anyhow::Result;
 use clap::{ArgAction, Args};
@@ -8,42 +8,42 @@ use crate::{
     config::{Backend, BatchSize, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
 };
 
-/// Runner flags of both binaries. Every flag is optional: an unset flag keeps
+/// Runner flags of every command. Every flag is optional: an unset flag keeps
 /// the base configuration's value ([`RunnerConfig::default`] for
-/// recognition, [`RunnerConfig::reference`] for traces and the eval binary).
+/// recognition, [`RunnerConfig::reference`] for traces and `eval`).
 #[derive(Args, Clone, Debug, Default)]
-pub struct RunnerArgs {
-    /// Prefill and pool threads [default: all logical CPUs; 16 in falcon-ocr-eval].
+pub(crate) struct RunnerArgs {
+    /// Prefill and pool threads [default: all logical CPUs; 16 under `eval`].
     #[arg(long, global = true)]
-    pub threads: Option<usize>,
+    pub(crate) threads: Option<usize>,
     /// Kernels: `auto` takes the fastest this CPU runs (AVX-512F / AVX2 decode,
     /// AVX-512 prefill tiles, BF16 prefill attention and VNNI INT16 projections
     /// where present, NEON on aarch64). `avx2` selects 8-lane FP32 attention and
     /// AVX2 panels. `scalar` is for debugging [default: auto].
     #[arg(long, value_enum, global = true)]
-    pub backend: Option<Backend>,
+    pub(crate) backend: Option<Backend>,
     /// Requests decoded jointly: `1..=12`, or `auto` to size concurrency from
     /// this host's CPU cores, available RAM, and model footprint [default: 1;
     /// `auto` under `run --adaptive`].
     #[arg(long, global = true)]
-    pub batch_size: Option<BatchSize>,
+    pub(crate) batch_size: Option<BatchSize>,
     /// FP32 greedy head [default: screened for recognition, full for traces
-    /// and falcon-ocr-eval]: `screened` selects the same tokens as `full`
+    /// and `eval`]: `screened` selects the same tokens as `full`
     /// through an exact INT8 screen (53 MB extra); traces always record full
     /// logits.
     #[arg(long, value_enum, global = true)]
-    pub head: Option<HeadMode>,
+    pub(crate) head: Option<HeadMode>,
     /// Stop a page once it repeats a cycle of at most 128 tokens for at
     /// least max(256, 4 * cycle) tokens, or a cycle of at most 128 tokens (a
     /// number counting as one) in which only numbers change, each by a fixed
     /// step, 128 times over at least 256 tokens
     /// (finish_reason "repetition"); output up to that step is unchanged
-    /// [default: on for recognition, off for falcon-ocr-eval].
+    /// [default: on for recognition, off for traces and `eval`].
     /// `--stop-repetition=false` lets loops run to --max-new-tokens.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set, global = true)]
-    pub stop_repetition: Option<bool>,
+    pub(crate) stop_repetition: Option<bool>,
     /// Decode threads: a number, `pool` (as many as --threads) or `auto`
-    /// [default: auto for recognition, pool for falcon-ocr-eval]. Decode is
+    /// [default: auto for recognition, pool for traces and `eval`]. Decode is
     /// memory-bound, so past bandwidth saturation extra threads and SMT
     /// siblings only contend; `auto` times a few team sizes on the first
     /// decode steps and keeps the smallest within 2% of the fastest (tokens
@@ -51,28 +51,28 @@ pub struct RunnerArgs {
     /// that `run --pipeline` prefills the next page on a second pool
     /// (--prefill-threads, by default the threads the team leaves).
     #[arg(long, global = true)]
-    pub decode_threads: Option<DecodeThreads>,
+    pub(crate) decode_threads: Option<DecodeThreads>,
     /// Speculative decoding: verify up to N tokens drafted from earlier output
     /// in one step (0 = off, at most 7) [default: 4 for recognition, off for
-    /// falcon-ocr-eval]. Every verified token is the model's own greedy
+    /// traces and `eval`]. Every verified token is the model's own greedy
     /// choice, so outputs are unchanged. Drafting switches itself off while
     /// drafts are rejected too often to pay (normal text) and on for
     /// repetitive output (tables, loops). Single pages with a split KV cache.
     #[arg(long, global = true)]
-    pub speculate: Option<usize>,
+    pub(crate) speculate: Option<usize>,
     /// Minimum n-gram match in the earlier output for a draft [default: 2].
     #[arg(long, global = true)]
-    pub speculate_min_match: Option<usize>,
+    pub(crate) speculate_min_match: Option<usize>,
     /// Treat the images of one run as pages of one document: drafts may also
     /// continue full 4-token matches from earlier pages (running headers,
     /// names, repeated table headers). Outputs are unchanged [default: on for
-    /// recognition, off for falcon-ocr-eval].
+    /// recognition, off for traces and `eval`].
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set, global = true)]
-    pub document_drafts: Option<bool>,
+    pub(crate) document_drafts: Option<bool>,
     /// A trained draft head file for speculative decoding
     /// (`research/draft-head`); selects `--drafter head` unless set.
     #[arg(long, global = true)]
-    pub draft_head: Option<std::path::PathBuf>,
+    pub(crate) draft_head: Option<std::path::PathBuf>,
     /// Draft source: `ngram` (matches in earlier output), `head` (the
     /// --draft-head model) or `both` (n-gram matches first) [default: head
     /// with --draft-head, otherwise ngram]. Recognition also uses a published
@@ -80,16 +80,16 @@ pub struct RunnerArgs {
     /// is set. Explicit `head` or `both` requires --draft-head. Outputs are
     /// unchanged.
     #[arg(long, value_enum, global = true)]
-    pub drafter: Option<Drafter>,
+    pub(crate) drafter: Option<Drafter>,
     /// The draft head drafts while its top token's probability is at least
     /// this [default: 0.35, the best of 0.25-0.6 on calibration pages].
     #[arg(long, global = true)]
-    pub draft_confidence: Option<f32>,
+    pub(crate) draft_confidence: Option<f32>,
     /// Online prefill exp on x86: `fast` (polynomial, the recognition
     /// default) or `exact` (platform expf, which traces use). Static softmax
     /// and NEON keep their polynomial exp with either setting.
     #[arg(long, value_enum, hide = true, global = true)]
-    pub exp: Option<ExpMode>,
+    pub(crate) exp: Option<ExpMode>,
     /// Experiment knobs as `key=value`, repeatable:
     /// `prefill-bf16=off|attention`, `prefill-projections=fp32|i16`,
     /// `prefill-softmax=online|static`, `prefill-softmax-fp32=online|static`,
@@ -98,12 +98,12 @@ pub struct RunnerArgs {
     /// `draft-gate=token|path`, `decode-exp=exact|fast`,
     /// `routed-margin-floor=N`, `strict-digits=N` and `kv-layers=0,3` (docs/DEVELOPMENT.md).
     #[arg(long = "tune", value_name = "KEY=VALUE", hide = true, global = true)]
-    pub tune: Vec<String>,
+    pub(crate) tune: Vec<String>,
 }
 
 impl RunnerArgs {
     /// `base` with every set flag layered on top.
-    pub fn apply(&self, base: RunnerConfig) -> Result<RunnerConfig> {
+    pub(crate) fn apply(&self, base: RunnerConfig) -> Result<RunnerConfig> {
         let min_match = self
             .speculate_min_match
             .or(base.speculation.map(|s| s.min_match))

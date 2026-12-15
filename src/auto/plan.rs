@@ -207,8 +207,8 @@ pub struct ByteBudget {
 /// The plan a runner executes for a host, config and model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resolved {
-    /// `None` for a research profile (the eval binary's, or one
-    /// `falcon-ocr --kv-cache` makes).
+    /// `None` for a research profile (one `focr eval --profile` names, or
+    /// one `focr --kv-cache` makes).
     pub mode: Option<Mode>,
     /// True when executing an experimental mode without a qualified held-out gate (`Mode::W4`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

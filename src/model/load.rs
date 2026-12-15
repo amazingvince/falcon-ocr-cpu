@@ -627,7 +627,7 @@ impl Model {
         self.profile.kv = kv;
         self
     }
-    /// Weight storage of this model (`falcon-ocr-eval` reports it).
+    /// Weight storage of this model (`focr eval` reports it).
     pub fn memory_report(&self) -> MemoryReport {
         let qbytes = |w: &Weight| w.quantized.as_ref().map_or(0, |q| q.payload_bytes());
         let effective = |w: &Weight| w.quantized.as_ref().map_or(w.range.len(), |q| q.payload_bytes());

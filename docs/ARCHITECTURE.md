@@ -312,8 +312,8 @@ explain the repetition-only policy and its measured effect.
 |---|---|
 | `lib.rs`, `config.rs` | Public re-exports; `ModelConfig`, `GenerationOptions` (with `fit_budget`, `route` and `crop_margins`), `MaxDimension`, `RunnerConfig` (`Default` = automatic, `reference()` = CPU traces and numerical gates), `Backend`, `HeadMode`, `ExpMode`, `Speculation`, `Drafter`, `DecodeThreads`; `config/tuning.rs` (`Tuning`, the `--tune` knobs, with their value types `PrefillBf16`, `PrefillProjections`, `PrefillSoftmax` and `DraftKv`) |
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
-| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which the research binary shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `escalate.rs` (the deferred `--escalate` rereads) |
-| `bin/focr.rs`, `bin/falcon-ocr.rs`, `bin/falcon-ocr-eval/` | The `focr` executable and the same program under its former name, each one call to `cli::main`; the research binary (profiles, bench, agree, trace, Gram capture) with its telemetry |
+| `cli/` | The command line, `cli::main`: `args.rs` (the flags and subcommands), `runner_args.rs` (`RunnerArgs`, which `eval` shares, as it does `print_doctor`), `product.rs` (the mode, model request and runner configuration a command makes, loading, `pack`, `inspect`, `trace`), `run.rs` (`RunJob`: the checks before the model loads, then the run; `run/slots.rs` keeps pages in input order), `escalate.rs` (the deferred `--escalate` rereads), `eval/` (the research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree`) |
+| `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
 | `preprocess/`, `tokenizer.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
 | `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
@@ -436,8 +436,8 @@ they are appended. The experiment knob `--tune kv-layers=0,3` gives the
 listed layers of a `q16` or `q4r` cache `q8` records, tail included
 ([MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental)).
 
-The research formats `q8r` and `q4r` (`falcon-ocr --kv-cache`,
-`falcon-ocr-eval --profile`) rotate each 32-value block before quantizing:
+The research formats `q8r` and `q4r` (`focr --kv-cache`,
+`focr eval --profile`) rotate each 32-value block before quantizing:
 the temporal and spatial key halves and both value halves, in prefix and
 generated positions. The transform is `H D x`, where `H` is the 32 × 32
 Sylvester Hadamard matrix and `D` a fixed ±1 diagonal per block kind

@@ -1,7 +1,7 @@
 //! Automatic configuration: what this host can run, where the weights come
-//! from, and the plan a [`crate::Runner`] executes. The CLI, the library and
-//! the eval binary all resolve through here, so defaults cannot drift, and
-//! `doctor` and every result report the same [`Resolved`] plan.
+//! from, and the plan a [`crate::Runner`] executes. The CLI, `focr eval`
+//! included, and the library all resolve through here, so defaults cannot
+//! drift, and `doctor` and every result report the same [`Resolved`] plan.
 
 mod doctor;
 mod host;

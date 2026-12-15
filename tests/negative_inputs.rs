@@ -215,7 +215,7 @@ fn cli_requires_an_image_before_attempting_model_load() {
 fn cli_kv_cache_applies_to_run_and_doctor_only() {
     let temporary = tempfile::tempdir().unwrap();
     let model = temporary.path();
-    // Refused before any model file is read.
+    // Refused as a usage error before any model file is read.
     for command in [
         &["trace", "--fixture", "f", "--output", "o"][..],
         &["pack", "--output", "o"],
@@ -229,6 +229,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
                 .args(command)
                 .output()
                 .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{command:?}");
             assert_cli_error(output, "--kv-cache applies to run and doctor");
         }
     }
@@ -293,8 +294,8 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
     ]);
     safetensors::serialize_to_file(vec![("t", view)], Some(metadata), &file).unwrap();
     let doctor = |profile: &str| -> serde_json::Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-            .arg("--model")
+        let output = cli()
+            .args(["eval", "--model"])
             .arg(temporary.path())
             .arg("--model-file")
             .arg(&file)
@@ -327,8 +328,8 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         &["--weights-bf16"],
     ] {
         for command in [&["bench", "page.png", "--report", "report.json"][..], &["doctor"]] {
-            let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-                .arg("--model")
+            let output = cli()
+                .args(["eval", "--model"])
                 .arg(temporary.path())
                 .arg("--model-file")
                 .arg(&file)
@@ -339,7 +340,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
             assert_cli_error(output, "apply to the checkpoint loader, not to --model-file");
         }
     }
-    // A packed W4 file succeeds in `falcon-ocr-eval doctor`, while a 4-bit
+    // A packed W4 file succeeds in `focr eval doctor`, while a 4-bit
     // profile without `--model-file` is rejected by both `bench` and `doctor`.
     let w4_file = temporary.path().join("w4.safetensors");
     let w4_view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
@@ -360,8 +361,8 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         &w4_file,
     )
     .unwrap();
-    let w4_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
+    let w4_doc_out = cli()
+        .args(["eval", "--model"])
         .arg(temporary.path())
         .arg("--model-file")
         .arg(&w4_file)
@@ -379,16 +380,16 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
     assert_eq!(w4_doc["plan"]["mode"], "w4");
     assert_eq!(w4_doc["plan"]["experimental"], true);
 
-    let w4_bench_err = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
+    let w4_bench_err = cli()
+        .args(["eval", "--model"])
         .arg(temporary.path())
         .args(["--profile", "w4-body-kv-q4r", "bench", "page.png", "--report", "r.json"])
         .output()
         .unwrap();
     assert_cli_error(w4_bench_err, "4-bit profile w4-body-kv-q4r requires QAT weights");
 
-    let w4_rtn_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
+    let w4_rtn_doc_out = cli()
+        .args(["eval", "--model"])
         .arg(temporary.path())
         .args(["--profile", "w4-body-kv-q4r", "doctor"])
         .output()
@@ -402,6 +403,23 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
             .unwrap()
             .contains("4-bit profile w4-body-kv-q4r requires QAT weights")
     );
+}
+
+#[test]
+fn eval_refuses_the_product_weight_flags() {
+    let temporary = tempfile::tempdir().unwrap();
+    // `eval` chooses weights with --profile: the product commands' flags
+    // are usage errors, before or after `eval`, naming the flag.
+    for (flags, flag) in [
+        (&["eval", "--mode", "fast", "doctor"][..], "--mode"),
+        (&["--mode", "fast", "eval", "doctor"], "--mode"),
+        (&["eval", "--kv-cache", "q16", "doctor"], "--kv-cache"),
+        (&["eval", "doctor", "--kv-cache", "q8r"], "--kv-cache"),
+    ] {
+        let output = cli().arg("--model").arg(temporary.path()).args(flags).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{flags:?}");
+        assert_cli_error(output, &format!("{flag} applies to the product commands"));
+    }
 }
 
 #[test]

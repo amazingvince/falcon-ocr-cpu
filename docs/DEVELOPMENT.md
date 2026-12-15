@@ -18,11 +18,12 @@ decodes through the `image` crate, not Pillow-exact).
 Cargo features: `turbojpeg` (default on); `gemm-avx512` (the `gemm` crate's
 AVX-512 kernels for FP32 projections: token-checked, under 2% on Zen 4).
 
-The build writes three executables: `focr`, the command line, which
-`cargo run --release -- doctor --text` runs; `falcon-ocr`, the same program
-under its former name; and the research binary `falcon-ocr-eval`. The
-command line lives in the library as `falcon_ocr::cli`, and `src/bin/focr.rs`
-and `src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
+The build writes two executables: `focr`, the command line, which
+`cargo run --release -- doctor --text` runs, and `falcon-ocr`, the same
+program under its former name. The research commands (profiles, timed
+benchmarks, agreement, traces, Gram capture) are `focr eval`. The command
+line lives in the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
+`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
 
 ## The check
 
@@ -216,8 +217,7 @@ cargo test --release --locked --test modes --test gpu_parity --test cache_layout
   --test batch_parity --test batch_trace --test decode_allocations --test head_screen -- --ignored
 cargo test --release --locked --test negative_inputs --test margin_crop --test run_cli \
   -- --ignored --test-threads=1
-# The 12 GPTQ capture pages at 8192 steps (off Windows, prefix
-# AGREE_BIN=target/release/falcon-ocr-eval)
+# The 12 GPTQ capture pages at 8192 steps
 bash tools/agree_queue.sh artifacts/phase4/agree/ci tools/gptq-calibration-pages.txt 8192 \
   near-exact=w16-body-kv-q16 fast=w8-body-kv-q8=artifacts/model/w8-gptq.safetensors
 ```
@@ -240,16 +240,16 @@ readable in `reference/`; the [provenance
 note](../reference/prefill-gate-provenance-v3.md) maps their original source
 commits to the integrated history.
 
-`falcon-ocr-eval agree` takes an FP32 reference from a
-`falcon-ocr-eval --profile reference bench` report. Use upstream's
+`focr eval agree` takes an FP32 reference from a
+`focr eval --profile reference bench` report. Use upstream's
 `artifacts/phase4/checks/calibration-reference.json` when available;
 otherwise build a reference from `reference/corpus-v3-calibration-lock.json`
 with up to 512 tokens per page. For the metric and the two anchor sets, see
 [mode comparisons](MODES.md#the-metric). The fixture download does not
 include the upstream reference.
 
-From the repository root (bash; `falcon-ocr-eval` from `cargo build
---release --locked`), writing to the git-ignored `artifacts/agree/`; to use
+From the repository root (bash; `focr` from `cargo build --release
+--locked`), writing to the git-ignored `artifacts/agree/`; to use
 upstream's reference, skip the two commands that make one and set `REF` to
 its path:
 
@@ -264,7 +264,7 @@ import json
 for page in json.load(open("reference/corpus-v3-calibration-lock.json"))["pages"]:
     print(page["canonical_path"])
 EOF
-$B/falcon-ocr-eval --profile reference bench $(cat $A/calibration-pages.txt) \
+$B/focr eval --profile reference bench $(cat $A/calibration-pages.txt) \
   --max-new-tokens 512 --warmup 0 --samples 1 --report $A/calibration-reference.json
 REF=$A/calibration-reference.json   # upstream's: artifacts/phase4/checks/calibration-reference.json
 # The anchor pages: the reference's pages outside the GPTQ capture set.
@@ -277,19 +277,20 @@ for page in json.load(open(sys.argv[1]))["inputs"]:
         print(f"artifacts/corpus/v3/{name}/canonical-rgb.png")
 EOF
 # FP32 top-K log-probabilities along the reference tokens, to score KL against
-$B/falcon-ocr-eval --profile reference agree $(cat $A/anchor-pages.txt) \
+$B/focr eval --profile reference agree $(cat $A/anchor-pages.txt) \
   --reference $REF --max-steps 512 --report $A/fp32.json --dump-topk $A/fp32-topk.json
 # One agreement arm: flips and KL against FP32 (tools/agree_queue.sh runs several)
-AGREE_BIN=$B/falcon-ocr-eval AGREE_REFERENCE=$REF AGREE_ARGS="--reference-topk $A/fp32-topk.json" \
+AGREE_BIN=$B/focr AGREE_REFERENCE=$REF AGREE_ARGS="--reference-topk $A/fp32-topk.json" \
   bash tools/agree_queue.sh $A/arms $A/anchor-pages.txt 512 fast=w8-body-kv-q8=$W8
 ```
 
 `tools/agree_queue.sh <out> <pages> <steps> name=profile[=overlay] ...`
 runs one `agree` per arm with `--exp fast --backend avx2`. It scores against
 upstream's file unless `AGREE_REFERENCE` names another report, so leave that
-variable out only when `REF` is upstream's; `AGREE_BIN` defaults to the
-Windows `.exe` path. The FP32 top-K run has 0 flips by construction; an
-arm's `kl_mean` is KL(FP32 ‖ arm) over the top 32 tokens per step.
+variable out only when `REF` is upstream's; `AGREE_BIN` defaults to
+`target/release/focr`, else `focr.exe`. The FP32 top-K run has 0 flips by
+construction; an arm's `kl_mean` is KL(FP32 ‖ arm) over the top 32 tokens
+per step.
 
 8-bit arms take fast mode's default INT16 prefill projections, under
 `--backend avx2` on their AVX2 kernel. The 7700X exception-column and
@@ -316,7 +317,7 @@ It takes `--images` pointing to the local OmniDocBench `images/` directory,
 `--lock reference/corpus-v3-calibration-lock.json`. Use the dataset revision
 and Pillow version recorded in [that lock](../reference/corpus-v3-calibration-lock.json).
 
-Fetch the checkpoint, build both binaries, and pack:
+Fetch the checkpoint, build, and pack:
 
 ```sh
 python scripts/fetch_reference.py --output artifacts/model
@@ -326,7 +327,7 @@ target/release/falcon-ocr --mode exact pack \
   --output artifacts/repacked/falcon-ocr-v1.5-fp32.safetensors
 target/release/falcon-ocr --mode near-exact pack \
   --output artifacts/repacked/falcon-ocr-v1.5-int16-g64.safetensors
-BIN=target/release/falcon-ocr-eval bash tools/make_gptq_overlay.sh
+bash tools/make_gptq_overlay.sh
 target/release/falcon-ocr --mode fast pack \
   --output artifacts/repacked/falcon-ocr-v1.5-int8-gptq-g64.safetensors
 ```
@@ -336,15 +337,14 @@ activation Gram matrices (`XᵀX`) on 12 calibration pages, then quantizes
 88 body matrices with GPTQ act-order; it takes about 20 minutes on a
 16-core desktop. `REUSE_GRAMS=1` reuses the existing Gram directory without
 checking which pages produced it. On Windows, use the `.exe` binary paths;
-the helper's default `BIN` is `target/release/falcon-ocr-eval.exe`.
+the helper's `BIN` defaults to `target/release/focr`, else `focr.exe`.
 
 To investigate exception columns with existing Grams:
 
 ```sh
 python tools/w8_proxy.py --gram-dir artifacts/w8/gram \
   --include 'feed_forward\.w2' --jobs 16
-EXCEPTIONS=4 REUSE_GRAMS=1 BIN=target/release/falcon-ocr-eval \
-  bash tools/make_gptq_overlay.sh
+EXCEPTIONS=4 REUSE_GRAMS=1 bash tools/make_gptq_overlay.sh
 target/release/falcon-ocr --mode fast \
   --w8-artifact artifacts/model/w8-gptq-exc4.safetensors run page.png
 target/release/falcon-ocr --mode fast \
@@ -382,7 +382,7 @@ PAGE=artifacts/corpus/v3/3f294b5e60a0c2d4/canonical-rgb.png
 OUT=artifacts/measure-journal
 mkdir -p "$OUT"
 $B/falcon-ocr --model artifacts/packed doctor --probe --text
-$B/falcon-ocr-eval --profile reference bench "$PAGE" \
+$B/focr eval --profile reference bench "$PAGE" \
   --samples 3 --report "$OUT/reference.json"
 ```
 
@@ -491,8 +491,8 @@ name.
 | `PROBE_THREADS` | `quant::kv::probe::verify_rows_probe` | Thread count (default 12) |
 
 The KV verification-row timing probe builds synthetic caches and needs no
-model files. `falcon-ocr-eval` also reads `PROCESSOR_IDENTIFIER` as optional
-host metadata in reports; it does not configure inference.
+model files. `focr eval bench` also reads `PROCESSOR_IDENTIFIER` as optional
+host metadata in its reports; it does not configure inference.
 
 ## Gotchas
 
