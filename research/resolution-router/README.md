@@ -57,7 +57,7 @@ The implementation and timing checks are:
 - **Parity.** `src/router` matches the Python specification bit for bit
   (every statistic and both raw scores) on synthetic pages and the decode
   fixtures (`tests/fixtures/router.json`, library tests) and on all 389
-  development pages (`falcon-ocr-eval route --statistics`): no statistic and
+  development pages (`focr eval route --statistics`): no statistic and
   no decision differs. Routes: 73 to 768, 185 to 1024, 131 at 1536. Cost:
   11-12 ms per page (median), the page-resolution passes in parallel.
 - **End to end** ([check_auto.py](check_auto.py)): `bench --max-dimension

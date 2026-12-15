@@ -1094,7 +1094,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     s = sub.add_parser("summarize", help="tables over the pages of one or more run directories")
     s.add_argument("dirs", nargs="+", type=Path)
     s.add_argument("--output", type=Path, required=True, help="new summary JSON")
-    s.add_argument("--cpu-reference", type=Path, help="a falcon-ocr-eval FP32 report to compare tokens with")
+    s.add_argument("--cpu-reference", type=Path, help="a focr eval bench FP32 report to compare tokens with")
     return parser.parse_args(argv)
 
 
