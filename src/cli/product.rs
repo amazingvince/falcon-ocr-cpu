@@ -242,12 +242,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Some(job) if job.escalate => Some(escalation_plans(&plan, &request)?),
         _ => None,
     };
-    if plan.allow_unverified_weights {
-        note!("unverified weights: skipping pinned checkpoint SHA-256 check (--allow-unverified-weights)");
-    }
-    if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
-        note!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
-    }
+    warn_of_looser_weights(&plan);
     // `inspect` verifies whatever it loads; a checkpoint load always does.
     let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
     let model = Arc::new(load_model(&plan, verify).map_err(|error| lookup.unloadable(error))?);
@@ -289,6 +284,19 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
             trace_reference(&runner, trace)
         }
+    }
+}
+
+/// Warn, before the model loads from `plan`, of each choice that loads
+/// weights looser than the pinned model: a checkpoint whose SHA-256 is not
+/// checked, and fast-mode weights quantized round-to-nearest at load. `-q`
+/// still shows both.
+pub(super) fn warn_of_looser_weights(plan: &WeightsPlan) {
+    if plan.allow_unverified_weights {
+        warning!("unverified weights: skipping pinned checkpoint SHA-256 check (--allow-unverified-weights)");
+    }
+    if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
+        warning!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
 }
 

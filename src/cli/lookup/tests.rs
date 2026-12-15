@@ -18,6 +18,7 @@ use crate::{
         fetch::{Event, Published, REVISION},
         ui::Status,
     },
+    diag::Level,
 };
 
 /// Small stand-ins for a mode's published files.
@@ -639,13 +640,47 @@ fn a_path_that_is_not_utf8_is_written_lossily() {
     assert_eq!(json["download"]["into"], serde_json::json!(lossy));
 }
 
-/// The lines of `events`, each at its offset from one start.
+/// The lines of `events`, each at its offset from one start, as the
+/// writers print them: with the label of their level.
 fn lines(notes: &mut Notes, events: &[(u64, Event)]) -> Vec<Option<String>> {
     let start = Instant::now();
     events
         .iter()
-        .map(|(seconds, event)| notes.line(event, start + Duration::from_secs(*seconds)))
+        .map(|(seconds, event)| {
+            notes
+                .line(event, start + Duration::from_secs(*seconds))
+                .map(|(level, line)| format!("{}{line}", level.label()))
+        })
         .collect()
+}
+
+#[test]
+fn only_the_wait_on_another_download_is_a_warning_that_quiet_shows() {
+    let mut notes = Notes::new(Duration::from_secs(30), false);
+    let now = Instant::now();
+    let waiting = Event::Waiting {
+        lock: PathBuf::from("cache/.focr-download.lock"),
+    };
+    let (level, line) = notes.line(&waiting, now).unwrap();
+    assert_eq!(level, Level::Warning);
+    assert!(line.starts_with("another focr is downloading into cache; "), "{line}");
+    let start = Event::Start {
+        name: "packed.safetensors",
+        total: 100,
+        resumed_from: 0,
+    };
+    assert_eq!(notes.line(&start, now).map(|(level, _)| level), Some(Level::Note));
+    let retry = Event::Retry {
+        name: "packed.safetensors",
+        reason: "reset".to_owned(),
+        attempt: 2,
+        delay: Duration::ZERO,
+    };
+    assert_eq!(notes.line(&retry, now).map(|(level, _)| level), Some(Level::Note));
+    let done = Event::Done {
+        name: "packed.safetensors",
+    };
+    assert_eq!(notes.line(&done, now).map(|(level, _)| level), Some(Level::Note));
 }
 
 #[test]

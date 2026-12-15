@@ -3,6 +3,26 @@
 //! Numerical correctness and performance qualification are tracked separately;
 //! consult the reference reports before treating a backend as GPU-equivalent.
 
+/// A diagnostic line at [`diag::Level::Error`] (`format!` arguments): the
+/// failure that ends a command. The writers put `error: ` before it, so
+/// the text does not.
+macro_rules! error {
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Level::Error, format_args!($($arg)*))
+    };
+}
+
+/// A diagnostic line at [`diag::Level::Warning`] (`format!` arguments): the
+/// run goes on, but something was lost, shortened, skipped, repaired or
+/// degraded. `-q` still shows it. The writers put `warning: ` before it,
+/// so the text does not.
+macro_rules! warning {
+    ($($arg:tt)*) => {
+        $crate::diag::emit($crate::diag::Level::Warning, format_args!($($arg)*))
+    };
+}
+pub(crate) use warning;
+
 /// A diagnostic line at [`diag::Level::Note`] (`format!` arguments):
 /// progress, results, hints and what a flag asked for. With no writer
 /// installed it goes to stderr, and a closed stderr (a pager that quit)

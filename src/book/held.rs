@@ -87,7 +87,7 @@ impl Held {
             Ok(true) if held.owned => return held,
             Ok(false) if std::fs::symlink_metadata(&alternate).is_err() => return held,
             Ok(_) => {}
-            Err(error) => crate::note!("warning: {}: {error:#}", held.path.display()),
+            Err(error) => crate::warning!("{}: {error:#}", held.path.display()),
         }
         // Save separately when another file occupies the usual name.
         // Check the alternate on later runs too.
@@ -95,15 +95,12 @@ impl Held {
         match held.read_file() {
             Ok(true) if !held.owned => {
                 held.failed = true;
-                crate::note!(
-                    "warning: {} is occupied; new held pages cannot be saved",
-                    held.path.display()
-                );
+                crate::warning!("{} is occupied; new held pages cannot be saved", held.path.display());
             }
             Ok(_) => {}
             Err(error) => {
                 held.failed = true;
-                crate::note!("warning: {}: {error:#}", held.path.display());
+                crate::warning!("{}: {error:#}", held.path.display());
             }
         }
         held
@@ -197,8 +194,8 @@ impl Held {
         }
         if let Err(error) = self.try_hold(path, page, result, options) {
             self.failed = true;
-            crate::note!(
-                "warning: {}: {error:#}; pages held for escalation are no longer saved for --resume",
+            crate::warning!(
+                "{}: {error:#}; pages held for escalation are no longer saved for --resume",
                 self.path.display()
             );
         }
@@ -255,7 +252,7 @@ impl Held {
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => crate::note!("warning: {}: could not be removed: {error}", self.path.display()),
+            Err(error) => crate::warning!("{}: could not be removed: {error}", self.path.display()),
         }
     }
 }

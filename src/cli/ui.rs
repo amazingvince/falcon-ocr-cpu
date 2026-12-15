@@ -4,8 +4,9 @@
 //! run's live status line ([`Status`], `status.rs`) and the page text it
 //! streams to a terminal (`stream.rs`).
 //!
-//! The writer decides in one place whether a line's level is shown and how
-//! its prefix is styled. Under `-q` only errors and warnings show; by
+//! The writer decides in one place whether a line's level is shown, puts
+//! the `error: ` or `warning: ` label of its level before it and styles
+//! its prefix. Under `-q` only errors, failed pages and warnings show; by
 //! default notes too; under `-v`, and always under `focr eval`, the details
 //! as well. Colour goes to stderr only and styles only a line's prefix, so
 //! an uncoloured line is the line itself. Lines can be held back while a
@@ -249,7 +250,7 @@ impl diag::Writer for Ui {
         if level > self.shown {
             return;
         }
-        let mut text = styled(line, self.color).into_owned();
+        let mut text = styled(&format!("{}{line}", level.label()), self.color).into_owned();
         text.push('\n');
         self.put(text);
     }
@@ -539,17 +540,17 @@ mod tests {
         (Ui::new(color, shown, Box::new(out.clone())), out)
     }
 
-    /// Emit one line of every kind, as `diag::emit` classifies them.
+    /// Emit one line of every kind, at the level its call site states.
     fn every_level(ui: &Ui) {
         for (level, line) in [
-            (Level::Note, "error: no model"),
-            (Level::Note, "warning: page 1 stopped"),
-            (Level::Error, " failed  2/3  b.png: unreadable"),
+            (Level::Error, "no model"),
+            (Level::Warning, "page 1 stopped"),
+            (Level::Failed, " failed  2/3  b.png: unreadable"),
             (Level::Note, "pages: 1 done"),
             (Level::Note, "tip: a similar subcommand exists"),
             (Level::Detail, "decode threads: 8"),
         ] {
-            ui.write(Level::of_line(level, line), line);
+            ui.write(level, line);
         }
     }
 
@@ -603,6 +604,60 @@ mod tests {
     }
 
     #[test]
+    fn the_level_labels_a_line_and_its_text_decides_nothing() {
+        // The writer puts the label of the level before the bare line, which
+        // `-q` keeps for an error and a warning and drops for a note.
+        let (quiet, out) = ui(false, shown(true, false, false));
+        quiet.write(Level::Error, "no model");
+        quiet.write(Level::Warning, "page 1 stopped");
+        quiet.write(Level::Failed, " failed  1/1  a.png: unreadable");
+        quiet.write(Level::Note, "loaded");
+        quiet.write(Level::Detail, "chose");
+        assert_eq!(
+            out.text(),
+            "error: no model\nwarning: page 1 stopped\n failed  1/1  a.png: unreadable\n"
+        );
+        // A note or detail whose text spells a label is shown as the level
+        // it was emitted at: hidden under `-q`, and not labelled twice.
+        let (quiet, out) = ui(false, shown(true, false, false));
+        quiet.write(Level::Note, "warning: spelled out");
+        quiet.write(Level::Detail, "error: spelled out");
+        assert_eq!(out.text(), "");
+        let (default, out) = ui(false, shown(false, false, false));
+        default.write(Level::Note, "note: spelled out");
+        default.write(Level::Note, "warning: spelled out");
+        assert_eq!(out.text(), "note: spelled out\nwarning: spelled out\n");
+        // The label is styled with the colour of its level.
+        let (colored, out) = ui(true, Level::Note);
+        colored.write(Level::Warning, "page 1 stopped");
+        assert_eq!(out.text(), "\u{1b}[1m\u{1b}[33mwarning:\u{1b}[0m page 1 stopped\n");
+    }
+
+    #[test]
+    fn quiet_keeps_the_warnings_that_report_a_shortened_output_or_a_repaired_file() {
+        // These call sites need a loaded model or a run, so this states the
+        // level they emit at (`warning!`) to the writer: `-q` shows each
+        // with its label and hides the notes beside them.
+        let (quiet, out) = ui(false, shown(true, false, false));
+        for line in [
+            "max_new_tokens lowered to 12: 8180 input tokens leave no more room in the 8192-token context",
+            "max_new_tokens lowered to 12: the longest input of 8180 tokens leaves no more room in the 8192-token \
+             context",
+            "book.jsonl: removed a last record cut short (14 bytes)",
+        ] {
+            quiet.write(Level::Warning, line);
+            quiet.write(Level::Note, line);
+        }
+        assert_eq!(
+            out.text(),
+            "warning: max_new_tokens lowered to 12: 8180 input tokens leave no more room in the 8192-token context\n\
+             warning: max_new_tokens lowered to 12: the longest input of 8180 tokens leaves no more room in the \
+             8192-token context\n\
+             warning: book.jsonl: removed a last record cut short (14 bytes)\n"
+        );
+    }
+
+    #[test]
     fn colour_changes_only_the_prefixes() {
         let (plain, plain_out) = ui(false, Level::Detail);
         let (colored, colored_out) = ui(true, Level::Detail);
@@ -635,7 +690,7 @@ mod tests {
         ui.write(Level::Note, "first");
         ui.write(Level::Detail, "hidden");
         ui.hold();
-        ui.write(Level::Warning, "warning: second");
+        ui.write(Level::Warning, "second");
         assert_eq!(out.text(), "before\n");
         ui.release();
         assert_eq!(out.text(), "before\nfirst\nwarning: second\n");
@@ -773,7 +828,7 @@ mod tests {
         // page's is written as an error: only its word is styled, in red.
         let (colored, out) = ui(true, Level::Note);
         colored.dim(&done);
-        colored.write(Level::Error, &failed);
+        colored.write(Level::Failed, &failed);
         assert_eq!(
             out.text(),
             format!("\u{1b}[2m{done}\u{1b}[0m\n \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n")
@@ -782,11 +837,11 @@ mod tests {
         // failure remains.
         let (plain, out) = ui(false, Level::Note);
         plain.dim(&done);
-        plain.write(Level::Error, &failed);
+        plain.write(Level::Failed, &failed);
         assert_eq!(out.text(), format!("{done}\n{failed}\n"));
         let (quiet, out) = ui(true, Level::Warning);
         quiet.dim(&done);
-        quiet.write(Level::Error, &failed);
+        quiet.write(Level::Failed, &failed);
         assert_eq!(
             out.text(),
             " \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n"

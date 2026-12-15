@@ -218,8 +218,8 @@ pub(super) fn rescue_or_keep(
     match rescue(attempt) {
         Ok(rescued) => rescued,
         Err(error) => {
-            crate::note!(
-                "warning: escalation: {}: the multi-column rescue failed ({error:#}); keeping the completed reread",
+            crate::warning!(
+                "escalation: {}: the multi-column rescue failed ({error:#}); keeping the completed reread",
                 path.display()
             );
             kept

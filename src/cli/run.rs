@@ -110,7 +110,7 @@ pub(crate) fn unmatched_resume(records: &Path, done: &HashSet<String>, inputs: &
         count => format!("whose {count} successful records name other paths, such as {recorded}"),
     };
     Some(format!(
-        "warning: none of the inputs has a record in {}, {held} (this run reads {}); --resume compares paths as \
+        "none of the inputs has a record in {}, {held} (this run reads {}); --resume compares paths as \
          written, so every page runs",
         records.display(),
         first.display()
@@ -247,7 +247,7 @@ impl RunJob {
             && let Some(path) = records.as_deref()
             && let Some(warning) = unmatched_resume(path, &existing.done, &inputs)
         {
-            note!("{warning}");
+            warning!("{warning}");
         }
         if let Some(path) = records.as_deref().filter(|_| !*resume) {
             let again = inputs
@@ -257,8 +257,8 @@ impl RunJob {
                 .collect::<std::collections::HashSet<_>>()
                 .len();
             if again > 0 {
-                note!(
-                    "warning: {} already holds records of {again} of these pages; without --resume they run again \
+                warning!(
+                    "{} already holds records of {again} of these pages; without --resume they run again \
                      and get a second record",
                     path.display()
                 );
@@ -325,7 +325,7 @@ impl RunJob {
         };
         let (file, existing) = book::open_output_checked(path, check)?;
         if existing.cut > 0 {
-            note!(
+            warning!(
                 "{}: removed a last record cut short ({} bytes)",
                 path.display(),
                 existing.cut
@@ -422,12 +422,12 @@ impl RunJob {
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
             && let Some(warning) = book::resume_warning(existing, &this)
         {
-            note!("warning: {warning}");
+            warning!("{warning}");
         }
         if let Some(existing) = existing.as_ref().filter(|_| self.resume && self.escalate)
             && let Some(warning) = book::escalation_warning(existing)
         {
-            note!("warning: {warning}");
+            warning!("{warning}");
         }
         // (input index, path) of every page that still needs a record.
         let todo: Vec<(usize, &PathBuf)> = self
@@ -467,8 +467,8 @@ impl RunJob {
                 );
             }
             if taken.unused > 0 {
-                note!(
-                    "warning: {} held page(s) ran otherwise than this run or cannot be read; they run again",
+                warning!(
+                    "{} held page(s) ran otherwise than this run or cannot be read; they run again",
                     taken.unused
                 );
             }
@@ -740,14 +740,14 @@ impl RunJob {
                     .collect();
                 held.finish(|path| written.is_some_and(|written| written.contains(path)) || inputs.contains(path));
             }
-            Some(held) if buffered > 0 && write_failed && held.saving() => note!(
-                "note: {buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"
+            Some(held) if buffered > 0 && write_failed && held.saving() => warning!(
+                "{buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"
             ),
-            Some(held) if buffered > 0 && held.saving() => note!(
-                "note: {buffered} finished page(s) are not in the output; {} keeps them for --resume",
+            Some(held) if buffered > 0 && held.saving() => warning!(
+                "{buffered} finished page(s) are not in the output; {} keeps them for --resume",
                 held.path().display()
             ),
-            _ if buffered > 0 => note!("note: {buffered} finished page(s) were not written to the output"),
+            _ if buffered > 0 => warning!("{buffered} finished page(s) were not written to the output"),
             _ => {}
         }
         summary.seconds = started.elapsed().as_secs_f64();

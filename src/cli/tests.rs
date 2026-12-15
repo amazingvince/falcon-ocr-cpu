@@ -580,9 +580,9 @@ fn a_failed_page_prints_one_error_line_whatever_the_run() {
             )
         });
         written.unwrap();
-        // One line, an error (so `-q` shows it), not the old `page 1 (…)
-        // failed: …` besides it.
-        assert_eq!(lines, [(Level::Error, line.to_owned())], "{single} {streamed}");
+        // One line, a failed page (so `-q` shows it), not the old `page 1
+        // (…) failed: …` besides it.
+        assert_eq!(lines, [(Level::Failed, line.to_owned())], "{single} {streamed}");
         assert_eq!((summary.done, summary.failed), (done, 1));
         assert!(report.line.is_none());
         // The record counts pages from 0 and names the same failure.
@@ -620,15 +620,18 @@ fn a_pages_warnings_count_it_as_its_line_does_and_its_record_keeps_its_index() {
         )
     });
     written.unwrap();
+    // The two warnings are warnings (so `-q` keeps them), the page's line a
+    // note.
+    let levels: Vec<Level> = lines.iter().map(|(level, _)| *level).collect();
+    assert_eq!(levels, [Level::Warning, Level::Warning, Level::Note]);
     let lines: Vec<&str> = lines.iter().map(|(_, line)| line.as_str()).collect();
-    assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(
         lines[0],
-        "warning: page 2/3 (scans/p4.png): kept the near-exact-mode result: no near-exact model"
+        "page 2/3 (scans/p4.png): kept the near-exact-mode result: no near-exact model"
     );
     assert_eq!(
         lines[1],
-        "warning: page 2/3 (scans/p4.png): the repetition stop ended the page after 2 tokens; use \
+        "page 2/3 (scans/p4.png): the repetition stop ended the page after 2 tokens; use \
          --stop-repetition=false to read through repeated or templated content"
     );
     assert!(lines[2].starts_with("stopped  2/3  2 tokens  "), "{lines:?}");
@@ -775,6 +778,41 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
 }
 
 #[test]
+fn a_looser_load_than_the_pinned_model_is_a_warning_that_quiet_shows() {
+    let plan = |allow_unverified_weights, mode, rtn| WeightsPlan {
+        allow_unverified_weights,
+        source: WeightsSource::Checkpoint {
+            dir: PathBuf::from("artifacts/model"),
+            overlay: None,
+            rtn,
+        },
+        mode: Some(mode),
+        profile: Profile::W8_BODY_KV_Q8,
+    };
+    let unverified = "unverified weights: skipping pinned checkpoint SHA-256 check (--allow-unverified-weights)";
+    let rtn = "fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32";
+    let warned = |plan: WeightsPlan| diag::capture(|| product::warn_of_looser_weights(&plan)).1;
+    assert_eq!(
+        warned(plan(true, Mode::NearExact, false)),
+        [(Level::Warning, unverified.to_owned())]
+    );
+    assert_eq!(
+        warned(plan(false, Mode::Fast, true)),
+        [(Level::Warning, rtn.to_owned())]
+    );
+    assert_eq!(
+        warned(plan(true, Mode::Fast, true)),
+        [
+            (Level::Warning, unverified.to_owned()),
+            (Level::Warning, rtn.to_owned())
+        ]
+    );
+    // A pinned load, and round-to-nearest in another mode, say nothing.
+    assert_eq!(warned(plan(false, Mode::Fast, false)), []);
+    assert_eq!(warned(plan(false, Mode::NearExact, true)), []);
+}
+
+#[test]
 fn a_resumed_run_that_matches_no_record_says_so() {
     let records = std::path::Path::new("book.jsonl");
     let done: std::collections::HashSet<String> = ["scans/b.png", "scans/p.png", "a.png"]
@@ -783,13 +821,13 @@ fn a_resumed_run_that_matches_no_record_says_so() {
         .collect();
     let inputs = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(PathBuf::from).collect() };
     // Paths compare as written: `./scans/p.png` is not `scans/p.png`. The
-    // warning names the record of the same file name, and the input.
+    // warning names the record of the same file name, and the input; the
+    // writers add its label.
     assert_eq!(
         unmatched_resume(records, &done, &inputs(&["./scans/p.png", "./scans/q.png"])).as_deref(),
         Some(
-            "warning: none of the inputs has a record in book.jsonl, whose 3 successful records name other paths, \
-             such as scans/p.png (this run reads ./scans/p.png); --resume compares paths as written, so every page \
-             runs"
+            "none of the inputs has a record in book.jsonl, whose 3 successful records name other paths, such as \
+             scans/p.png (this run reads ./scans/p.png); --resume compares paths as written, so every page runs"
         )
     );
     // Without a record of that file name, the first recorded path.

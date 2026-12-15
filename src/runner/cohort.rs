@@ -381,7 +381,7 @@ impl Runner {
         }
         let budget_clamped = budget != options.max_new_tokens;
         if budget_clamped {
-            crate::note!(
+            crate::warning!(
                 "max_new_tokens lowered to {budget}: the longest input of {} tokens leaves no more room in the {}-token context",
                 inputs.iter().map(|i| i.tokens.len()).max().unwrap_or(0),
                 c.max_seq_len

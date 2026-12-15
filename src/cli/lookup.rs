@@ -29,6 +29,7 @@ use crate::{
         MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer, model_files_dir,
         request_mode, resolve_weights,
     },
+    diag::{self, Level},
     runner::escalate::near_exact_weights,
     tokenizer::OcrTokenizer,
 };
@@ -364,8 +365,8 @@ impl Lookup {
         );
         let mut notes = Notes::new(NOTE_EVERY, status.drawn());
         fetch::fetch(&cache, &self.missing, &mut |event| {
-            if let Some(line) = notes.line(event, Instant::now()) {
-                note!("{line}");
+            if let Some((level, line)) = notes.line(event, Instant::now()) {
+                diag::emit(level, format_args!("{line}"));
             }
             notes.draw(event, status);
         })?;
@@ -802,13 +803,23 @@ impl Notes {
         }
     }
 
-    /// The line `event` makes at `now`, if any.
-    pub(crate) fn line(&mut self, event: &Event, now: Instant) -> Option<String> {
+    /// The line `event` makes at `now`, if any, with its level: a note, but
+    /// for the wait on another download, a warning that `-q` still shows,
+    /// as the wait has no end of its own and would otherwise look like a
+    /// hang.
+    pub(crate) fn line(&mut self, event: &Event, now: Instant) -> Option<(Level, String)> {
+        let level = match event {
+            Event::Waiting { .. } => Level::Warning,
+            Event::Start { .. } | Event::Received { .. } | Event::Retry { .. } | Event::Done { .. } => Level::Note,
+        };
+        self.text(event, now).map(|line| (level, line))
+    }
+
+    /// The text of the line [`Notes::line`] returns.
+    fn text(&mut self, event: &Event, now: Instant) -> Option<String> {
         match *event {
-            // A warning, which -q still shows: the wait has no end of its
-            // own, and would otherwise look like a hang.
             Event::Waiting { ref lock } => Some(format!(
-                "warning: another focr is downloading into {}; waiting for it to finish (lock file {})",
+                "another focr is downloading into {}; waiting for it to finish (lock file {})",
                 lock.parent().unwrap_or(lock).display(),
                 lock.display()
             )),

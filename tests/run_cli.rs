@@ -789,7 +789,10 @@ fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {
     let path = serde_json::to_string(second).unwrap();
     fs::write(&output, format!("{written}{{\"path\":{path},\"te")).unwrap();
     let stderr = run(&[first, second]);
-    assert!(stderr.contains("removed a last record cut short"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("warning: {}: removed a last record cut short", arg(&output))),
+        "{stderr}"
+    );
     assert!(stderr.contains("pages: 1 done, 0 failed, 1 skipped"), "{stderr}");
     let resumed = records(&fs::read_to_string(&output).unwrap());
     assert_eq!(resumed.len(), 2);

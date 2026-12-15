@@ -270,8 +270,8 @@ impl DeferredEscalation {
                             ControlFlow::Continue(())
                         });
                         if let Err(error) = run_res {
-                            note!(
-                                "warning: escalation: the fast reread stopped ({error:#}); its unread pages go to near-exact"
+                            warning!(
+                                "escalation: the fast reread stopped ({error:#}); its unread pages go to near-exact"
                             );
                         }
                         for (res_opt, (slot_idx, primary)) in r1_results.into_iter().zip(items) {
@@ -291,8 +291,8 @@ impl DeferredEscalation {
                                     }
                                 }
                                 Some(Err(error)) => {
-                                    note!(
-                                        "warning: escalation: {}: the fast reread failed ({error:#}); rereading it in near-exact mode",
+                                    warning!(
+                                        "escalation: {}: the fast reread failed ({error:#}); rereading it in near-exact mode",
                                         ui::page_label(slot_idx + 1, todo.len(), path)
                                     );
                                     pending_r2.push((slot_idx, primary, None));
@@ -304,7 +304,7 @@ impl DeferredEscalation {
                     drop(fast_runner);
                 }
                 Err(error) => {
-                    note!("warning: escalation: could not load fast model ({error:#}); falling back to near-exact");
+                    warning!("escalation: could not load fast model ({error:#}); falling back to near-exact");
                     for (slot_idx, primary) in need_r1 {
                         pending_r2.push((slot_idx, primary, None));
                     }

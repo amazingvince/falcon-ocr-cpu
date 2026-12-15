@@ -342,7 +342,7 @@ impl Runner {
         let pool = self.pool.current_num_threads();
         let decided = match prefill_threads(pipeline.prefill_threads, pool, team) {
             None => {
-                crate::note!(
+                crate::warning!(
                     "pipeline: the {team}-thread decode team leaves fewer than two of {pool} threads to prefill \
                      beside it; pages prefill between decodes (--prefill-threads N overlaps anyway)"
                 );
@@ -360,8 +360,8 @@ impl Runner {
                     Some(built)
                 }
                 Err(error) => {
-                    crate::note!(
-                        "warning: pipeline: the {threads}-thread prefill pool could not be built ({error}); \
+                    crate::warning!(
+                        "pipeline: the {threads}-thread prefill pool could not be built ({error}); \
                          pages prefill between decodes"
                     );
                     None

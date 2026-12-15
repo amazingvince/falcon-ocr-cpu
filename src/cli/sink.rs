@@ -530,7 +530,7 @@ impl<W: Write> Sink<W> {
         let Some(file) = file else {
             return match (error.kind(), self.records.is_some()) {
                 (io::ErrorKind::BrokenPipe, true) => {
-                    note!("warning: stdout: {error}; the records still go to the --records file");
+                    warning!("stdout: {error}; the records still go to the --records file");
                     self.closed = true;
                     Ok(())
                 }

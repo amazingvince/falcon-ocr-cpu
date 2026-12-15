@@ -85,11 +85,11 @@ pub(crate) fn emit_result<W: std::io::Write>(
         Ok(result) => {
             if let Some(error) = &result.escalation_error {
                 let kept_label = result.mode.map_or("primary", Mode::label);
-                note!("warning: {}: kept the {kept_label}-mode result: {error}", label());
+                warning!("{}: kept the {kept_label}-mode result: {error}", label());
             }
             if result.finish_reason == FinishReason::Repetition {
-                note!(
-                    "warning: {}: the repetition stop ended the page after {} tokens; use --stop-repetition=false to \
+                warning!(
+                    "{}: the repetition stop ended the page after {} tokens; use --stop-repetition=false to \
                      read through repeated or templated content",
                     label(),
                     result.output_tokens
@@ -115,10 +115,10 @@ pub(crate) fn emit_result<W: std::io::Write>(
         Err(error) => {
             summary.failed += 1;
             // The one line of a failed page, in a run of one page too. It is
-            // an error whatever the line's prefix, so `-q` shows it, and it
-            // is never dim: its `failed` stays red when the text streams.
+            // shown wherever an error is, so `-q` shows it, and it is never
+            // dim: its `failed` stays red when the text streams.
             crate::diag::emit(
-                crate::diag::Level::Error,
+                crate::diag::Level::Failed,
                 format_args!("{}", ui::page_line(number, total, path, Err(error))),
             );
             sink.error(path, page, error)

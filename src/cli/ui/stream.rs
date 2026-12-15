@@ -235,12 +235,12 @@ impl<D: Decode> Writer<D> {
         let (page, total) = (self.page + 1, self.total);
         self.end();
         let warning = format!(
-            "warning: page {page}/{total}: the text streamed to the terminal is not the start of the page's text; \
+            "page {page}/{total}: the text streamed to the terminal is not the start of the page's text; \
              the whole text follows"
         );
         match self.ui {
             Some(ui) => diag::Writer::write(ui, Level::Warning, &warning),
-            None => note!("{warning}"),
+            None => warning!("{warning}"),
         }
         ended.and_then(|()| self.write(text)).and_then(|()| self.write("\n"))
     }
@@ -426,7 +426,7 @@ mod tests {
     fn a_failed_page_ends_its_line_and_releases_the_diagnostics() {
         let (mut writer, ui, screen) = writer(&["page 1/2  a.png", "page 2/2  b.png"]);
         writer.push(&[1, 2]);
-        diag::Writer::write(ui, Level::Error, " failed  1/2  a.png: out of memory");
+        diag::Writer::write(ui, Level::Failed, " failed  1/2  a.png: out of memory");
         writer.abort().unwrap();
         // A page that failed before any token ends nothing, but counts.
         writer.abort().unwrap();

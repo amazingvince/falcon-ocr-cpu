@@ -425,6 +425,7 @@ fn the_records_file_gets_every_record_whatever_the_display_shows() {
     let ((), lines) = diag::capture(|| pages(&mut sink, &[Some("A"), Some("B")]).unwrap());
     assert!(sink.closed);
     assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].0, diag::Level::Warning);
     assert!(
         lines[0].1.ends_with("; the records still go to the --records file"),
         "{lines:?}"

@@ -59,7 +59,7 @@ pub fn main() -> ExitCode {
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
     ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
     if let Some(error) = settings.error().filter(|_| !action.is_doctor()) {
-        note!("error: {error:#}");
+        error!("{error:#}");
         return ExitCode::FAILURE;
     }
     // `eval` runs before any of the product path's mode, model request or
@@ -74,7 +74,7 @@ pub fn main() -> ExitCode {
         Err(error) => match error.downcast_ref::<args::Usage>() {
             Some(usage) => usage.print(settings.color.value),
             None => {
-                note!("error: {error:#}");
+                error!("{error:#}");
                 if let Some(tip) = action.tip() {
                     note!("{tip}");
                 }
