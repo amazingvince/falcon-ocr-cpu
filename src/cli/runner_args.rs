@@ -110,11 +110,11 @@ pub(crate) struct RunnerArgs {
     #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
     pub(crate) draft_head: Option<std::path::PathBuf>,
     /// Draft source: `ngram` (matches in earlier output), `head` (the
-    /// --draft-head model) or `both` (n-gram matches first) [default: head
-    /// with --draft-head, otherwise ngram]. Recognition also uses a published
-    /// head found beside the weights when neither --drafter nor --draft-head
-    /// is set. Explicit `head` or `both` requires --draft-head. Outputs are
-    /// unchanged.
+    /// --draft-head model; without it, the mode's published head beside the
+    /// weights, except under `eval`) or `both` (n-gram matches first)
+    /// [default: head with --draft-head, otherwise ngram]. Recognition also
+    /// drafts from the published head when neither --drafter nor
+    /// --draft-head is set and the head is there. Outputs are unchanged.
     #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) drafter: Option<Drafter>,
     /// The draft head drafts while its top token's probability is at least

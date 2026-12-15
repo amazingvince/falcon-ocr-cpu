@@ -22,6 +22,7 @@ use super::{
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
     book::{self, Existing, Summary},
+    config::Drafter,
     runner::{ControlFlow, Progress, escalate::needs_escalation_with_tuning},
 };
 
@@ -196,7 +197,17 @@ impl RunJob {
         } = run;
         check_sizes(&options)?;
         options.validate()?;
-        config.validate()?;
+        // A head drafter without --draft-head drafts from the published head
+        // beside the model files, which is looked for with them.
+        RunnerConfig {
+            drafter: if config.draft_head.is_some() {
+                config.drafter
+            } else {
+                Drafter::Ngram
+            },
+            ..config.clone()
+        }
+        .validate()?;
         // The runner's pool: --threads, or every logical CPU.
         let threads = match config.threads {
             0 => crate::cpu::logical_cpus(),

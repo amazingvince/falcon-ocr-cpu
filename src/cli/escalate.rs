@@ -402,8 +402,9 @@ pub(crate) fn deferred_escalation(
 ) -> DeferredEscalation {
     // Only reuse the primary runner's loaded draft head when it is the stock
     // FP32 draft head (`Fast`), or an explicit user-supplied `--draft-head`:
-    // never pass `Mode::W4`'s `DRAFT_HEAD_W4_FILE` to `Fast` or `NearExact`.
-    let stock_draft_head = if primary_mode == Some(Mode::W4) && !explicit_drafter {
+    // never pass `Mode::W4`'s `DRAFT_HEAD_W4_FILE` to `Fast` or `NearExact`,
+    // which a w4 run's `--drafter head` without `--draft-head` drafts from.
+    let stock_draft_head = if primary_mode == Some(Mode::W4) && base_config.draft_head.is_none() {
         None
     } else {
         primary_draft_head

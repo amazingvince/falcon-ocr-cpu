@@ -84,21 +84,40 @@ pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
             .is_some_and(|path| Model::packed_profile(path).is_ok_and(|p| p.weights == Weights::Int4))
 }
 
-/// Default published draft head in `dir`: [`DRAFT_HEAD_W4_FILE`] when `w4` is
-/// true, else [`DRAFT_HEAD_FILE`], without falling back across modes.
-pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
-    let path = dir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE });
-    path.is_file().then_some(path)
+/// Where the published draft head lies in `dir`, whether or not it is
+/// there: [`DRAFT_HEAD_W4_FILE`] when `w4` is true, else [`DRAFT_HEAD_FILE`].
+pub fn draft_head_path(dir: &Path, w4: bool) -> PathBuf {
+    dir.join(if w4 { DRAFT_HEAD_W4_FILE } else { DRAFT_HEAD_FILE })
 }
 
-/// `config` drafting with the mode's published draft head ([`DRAFT_HEAD_W4_FILE`]
-/// for [`Mode::W4`], [`DRAFT_HEAD_FILE`] otherwise) when `dir` holds it,
-/// speculation is on and the caller chose no drafter (`!explicit`).
+/// Default published draft head in `dir` ([`draft_head_path`]) when it is
+/// there, without falling back across modes.
+pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
+    Some(draft_head_path(dir, w4)).filter(|path| path.is_file())
+}
+
+/// `config` with the mode's published draft head in `dir`
+/// ([`DRAFT_HEAD_W4_FILE`] for [`Mode::W4`], [`DRAFT_HEAD_FILE`] otherwise),
+/// unless it names a head file. A head drafter (`Drafter::Head` or
+/// `Drafter::Both`) takes the head's path, or none when `dir` lacks it,
+/// which [`RunnerConfig::validate`] refuses. Otherwise the head drafts when
+/// `dir` holds it, speculation is on and the caller chose no drafter
+/// (`!explicit`).
 pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, mode: Option<Mode>, explicit: bool) -> RunnerConfig {
-    if explicit || config.speculation.is_none() || config.draft_head.is_some() {
+    if config.draft_head.is_some() {
         return config;
     }
-    let Some(path) = default_draft_head_path(dir, mode == Some(Mode::W4)) else {
+    let path = default_draft_head_path(dir, mode == Some(Mode::W4));
+    if config.drafter != Drafter::Ngram {
+        return RunnerConfig {
+            draft_head: path,
+            ..config
+        };
+    }
+    if explicit || config.speculation.is_none() {
+        return config;
+    }
+    let Some(path) = path else {
         return config;
     };
     RunnerConfig {

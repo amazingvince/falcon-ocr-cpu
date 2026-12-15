@@ -862,7 +862,8 @@ when `--prune-patches` is explicitly set) with per-page
   10-bit `[-1020, 1020]` codes per 64-input group), BF16 prefill attention on
   AVX512-BF16 hosts (FP32 static/online tiles elsewhere), and `W4G32-Asym`
   decode dots that agree bit for bit across `Portable`, `Avx2`, `Neon` and
-  AVX-512F. Automatic draft-head discovery selects
+  AVX-512F. Automatic draft-head discovery, and `--drafter head` or `both`
+  without `--draft-head`, selects
   `falcon-ocr-v1.5-draft-head-w4.safetensors` (`14.8 MB` prepacked W4) for `w4`
   and `falcon-ocr-v1.5-draft-head.safetensors` (`INT8` group-64 at load) for
   `exact`, `near-exact` and `fast`, without falling back across modes. The

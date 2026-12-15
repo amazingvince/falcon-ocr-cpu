@@ -18,7 +18,7 @@ use super::{
     sink::{Out, Sink},
 };
 use crate::{
-    AdaptivePipeline, DecodeThreads, Mode, OcrResult, Pipeline, RunnerConfig,
+    AdaptivePipeline, DecodeThreads, Drafter, Mode, OcrResult, Pipeline, RunnerConfig,
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, WeightsPlan},
     book::Summary,
     diag::{self, Level},
@@ -414,6 +414,39 @@ fn deferred_escalation_isolates_draft_head_and_kv_layers_across_rungs() {
         assert!((cfg.draft_confidence - 0.35).abs() < 1e-6, "{label}");
         assert_eq!(cfg.tuning.kv_q8_layers, 0, "{label}");
         assert_eq!(cfg.tuning.strict_digits, None, "{label}");
+    }
+
+    // `--drafter head` without `--draft-head`: the rungs draft from the
+    // stock head too.
+    let head_cfg = runner_config(&parse(&[
+        "--mode",
+        "w4",
+        "--drafter",
+        "head",
+        "run",
+        "page.png",
+        "--escalate",
+    ]))
+    .unwrap();
+    let esc_head = deferred_escalation(
+        Some(fast_plan.clone()),
+        near_plan.clone(),
+        Some(Mode::W4),
+        &head_cfg,
+        root,
+        root,
+        false,
+        None,
+        true,
+        false,
+        true,
+    );
+    for rung_plan in [&fast_plan, &near_plan] {
+        let cfg = esc_head.rung_config(rung_plan, 2);
+        assert_eq!(
+            (cfg.drafter, cfg.draft_head),
+            (Drafter::Head, Some(root.join(DRAFT_HEAD_FILE)))
+        );
     }
 
     // With ONLY `DRAFT_HEAD_W4_FILE` on disk, `Fast` and `NearExact` leave `draft_head: None`.

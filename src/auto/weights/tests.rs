@@ -1,16 +1,17 @@
 //! Tests of what a folder must hold for a request: the checks that come
 //! before the folder, the FP32 checkpoint's two files, the tokenizer files a
 //! run reads, and the missing-model message of each mode; and of which of the
-//! folder's files a request reads: packed files, the checkpoint, an overlay.
+//! folder's files a request reads: packed files, the checkpoint, an overlay,
+//! a draft head.
 use std::path::{Path, PathBuf};
 
 use super::{
-    DEFAULT_OVERLAY, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsSource, check_tokenizer, request_mode,
-    resolve_weights,
+    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, MissingModel, MissingTokenizer, Mode, ModelRequest,
+    WeightsSource, check_tokenizer, request_mode, resolve_weights, with_default_draft_head,
 };
 use crate::{
     auto::doctor,
-    config::RunnerConfig,
+    config::{Drafter, RunnerConfig},
     model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
     quant::Profile,
 };
@@ -438,4 +439,41 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
         }
     );
     assert_eq!((plan.mode, plan.profile), (Some(Mode::Fast), Profile::W8_BODY_KV_Q8));
+}
+
+/// A head drafter without a head file takes the mode's published head,
+/// with speculation off and a drafter chosen too, without falling back
+/// across modes; a named head stays.
+#[test]
+fn a_head_drafter_takes_the_mode_s_published_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (stock, w4) = (root.join(DRAFT_HEAD_FILE), root.join(DRAFT_HEAD_W4_FILE));
+    for drafter in [Drafter::Head, Drafter::Both] {
+        let config = RunnerConfig {
+            drafter,
+            speculation: None,
+            ..RunnerConfig::default()
+        };
+        let head = |mode| with_default_draft_head(config.clone(), root, mode, true).draft_head;
+        assert_eq!(head(None), None);
+        std::fs::write(&w4, b"w4").unwrap();
+        assert_eq!((head(None), head(Some(Mode::W4))), (None, Some(w4.clone())));
+        std::fs::write(&stock, b"stock").unwrap();
+        for mode in [None, Some(Mode::Exact), Some(Mode::NearExact), Some(Mode::Fast)] {
+            assert_eq!(head(mode), Some(stock.clone()), "{mode:?}");
+        }
+        let named = RunnerConfig {
+            draft_head: Some(PathBuf::from("mine")),
+            ..config.clone()
+        };
+        let named = with_default_draft_head(named, root, Some(Mode::W4), true);
+        assert_eq!(
+            (named.drafter, named.draft_head),
+            (drafter, Some(PathBuf::from("mine")))
+        );
+        assert_eq!(with_default_draft_head(config, root, None, true).drafter, drafter);
+        std::fs::remove_file(&stock).unwrap();
+        std::fs::remove_file(&w4).unwrap();
+    }
 }

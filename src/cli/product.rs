@@ -19,9 +19,10 @@ use super::{
 use crate::{
     BatchSize, CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
     auto::{
-        HostInfo, ModelRequest, WeightsPlan, load_model, model_files_dir, recommend_batch_size, request_uses_w4,
-        resolve_weights, with_default_draft_head,
+        HostInfo, ModelRequest, WeightsPlan, draft_head_path, load_model, model_files_dir, recommend_batch_size,
+        request_uses_w4, resolve_weights, with_default_draft_head,
     },
+    config::Drafter,
     model::WeightsSource,
     trace::TensorTrace,
 };
@@ -155,7 +156,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         ..local
     };
     // The published draft head next to the model files drafts unless a
-    // drafter was chosen; traces run without speculation, so never use it.
+    // drafter was chosen (traces run without speculation, so never use
+    // it); `--drafter head` or `both` without --draft-head drafts from it.
     let explicit_drafter = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
     let explicit_kv_layers = cli
         .runner
@@ -188,6 +190,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 );
                 request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
+            require_published_heads(cli, &files_dir, draft_mode, false)?;
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -213,6 +216,9 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let mut plan = lookup.resolve(&request)?;
+    if matches!(work, Work::Runner(_)) {
+        require_published_heads(cli, &files_dir, draft_mode, escalate)?;
+    }
     let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
         || (cli.runner.batch_size.is_none() && job.is_some_and(|j| j.adaptive.is_some()));
     if auto_batch {
@@ -298,6 +304,32 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             trace_reference(&runner, trace)
         }
     }
+}
+
+/// Fail, naming the file and --draft-head, when `--drafter head` or `both`
+/// without --draft-head finds no published draft head in `files_dir` for
+/// `draft_mode` ([`with_default_draft_head`]), or with `escalate` from w4
+/// mode none for the fast and near-exact rereads, which draft from the
+/// stock head. Reads no file.
+fn require_published_heads(cli: &Cli, files_dir: &Path, draft_mode: Option<Mode>, escalate: bool) -> Result<()> {
+    let drafter = match cli.runner.drafter {
+        Some(Drafter::Head) => "head",
+        Some(Drafter::Both) => "both",
+        Some(Drafter::Ngram) | None => return Ok(()),
+    };
+    if cli.runner.draft_head.is_some() {
+        return Ok(());
+    }
+    let w4 = draft_mode == Some(Mode::W4);
+    let rereads = (escalate && w4).then(|| draft_head_path(files_dir, false));
+    for path in std::iter::once(draft_head_path(files_dir, w4)).chain(rereads) {
+        ensure!(
+            path.is_file(),
+            "--drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head FILE",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Warn, before the model loads from `plan`, of each choice that loads

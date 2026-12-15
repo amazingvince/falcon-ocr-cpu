@@ -243,10 +243,6 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     let failures = [
         (sandbox.focr(&["absent.png"]), "absent.png".to_owned()),
         (
-            sandbox.focr(&["page.png", "--drafter", "head"]),
-            "the draft-head drafters need a draft head file".to_owned(),
-        ),
-        (
             sandbox.focr(&["page.png", "-o", "absent/page.txt"]),
             "-o absent/page.txt: the folder absent does not exist".to_owned(),
         ),
@@ -270,10 +266,66 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
         "{stderr}"
     );
     // A whole image on stdin is decoded, and only then is the model looked
-    // up.
+    // up; so is the draft head of --drafter head, which the model's folder
+    // holds.
     let stderr = failure(&sandbox.piped(&["--offline"], &png));
     assert!(stderr.contains("--offline rules out downloading"), "{stderr}");
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png", "--drafter", "head"]));
+    assert!(stderr.contains("--offline rules out downloading"), "{stderr}");
     assert!(!cache.exists());
+}
+
+/// `--drafter head` or `both` without --draft-head drafts from the head the
+/// automatic choice would take (the w4 one in w4 mode), and without it
+/// fails naming where it looked and --draft-head.
+#[test]
+fn an_explicit_head_drafter_drafts_from_the_published_head() {
+    let sandbox = Sandbox::new();
+    let model = sandbox.path("model");
+    fs::create_dir(&model).unwrap();
+    fabricate_packed(&model.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    let head = model.join(NEAR_EXACT[1]);
+    let w4_head = model.join("falcon-ocr-v1.5-draft-head-w4.safetensors");
+    let with = |drafter: &str, mode: &str, command: &str| {
+        let arguments = [
+            "--model",
+            model.to_str().unwrap(),
+            "--mode",
+            mode,
+            "--drafter",
+            drafter,
+            command,
+        ];
+        sandbox.focr(&arguments)
+    };
+    for (drafter, mode, command, missing) in [
+        ("head", "near-exact", "page.png", &head),
+        ("both", "near-exact", "doctor", &head),
+        ("head", "w4", "doctor", &w4_head),
+    ] {
+        let stderr = failure(&with(drafter, mode, command));
+        assert_eq!(
+            stderr,
+            format!(
+                "error: --drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head \
+                 FILE\n",
+                missing.display()
+            )
+        );
+        fs::write(missing, b"stub").unwrap();
+        // doctor reads no tensor of it; the folder holds no w4 weights, so
+        // that plan is none.
+        let output = with(drafter, mode, "doctor");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report = String::from_utf8_lossy(&output.stdout);
+        let source = if drafter == "both" { "n-gram then " } else { ", " };
+        let planned = format!("{source}draft head {}", missing.display());
+        assert_eq!(report.contains(&planned), mode != "w4", "{report}");
+        fs::remove_file(missing).unwrap();
+    }
+    // The w4 head is not the stock modes' fallback.
+    fs::write(&w4_head, b"stub").unwrap();
+    assert!(failure(&with("head", "near-exact", "doctor")).contains(&head.display().to_string()));
 }
 
 #[test]
