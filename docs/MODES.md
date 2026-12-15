@@ -283,7 +283,8 @@ tiles have a static softmax of their own
 ([below](#static-softmax-in-the-fp32-tiles)). `doctor` and every result's
 plan name the kernels (`panel-i16-vnni`, `panel-i16-avx2`, `bf16-static`);
 `--tune prefill-projections=fp32` and `--tune prefill-softmax=online`
-(under `eval` too) restore the previous ones (`panel-avx2`, `bf16`).
+(under `eval` too) restore the previous ones (`panel-avx512`, or `panel-avx2`
+without AVX-512; `bf16`).
 
 The prefill projections of an 8-bit body run with INT16 activations. Each
 row is quantized per 64-input group to INT16 with one FP32 step, the
