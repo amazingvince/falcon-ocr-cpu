@@ -178,8 +178,9 @@ later value wins, so an alias that adds `-q` still accepts a `-q`.
   error, which includes inputs and outputs that cannot go together: stdin
   named twice, an image beside other inputs, `-o` with `--resume`, a name
   collision under `--output-dir`.
-- On Unix Ctrl-C, SIGTERM and SIGHUP clear the status line and end the
-  program by the signal (a shell reports 130, 143 and 129).
+- On Unix Ctrl-C, SIGTERM, SIGHUP and Ctrl-\ (SIGQUIT) clear the status
+  line and end the program by the signal (a shell reports 130, 143, 129 and
+  131).
 
 **The model folder.**
 

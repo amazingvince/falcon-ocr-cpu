@@ -334,11 +334,12 @@ bytes bar while the model downloads, the load, then each page's prefill and
 decode with its tokens and rate (a batched run shows the pages finished and
 the run's tokens and rate instead) and `escalate` for the rereads. It is not
 drawn under `-q`, when stderr is not a terminal or when the terminal is a
-dumb one (`TERM` unset or `dumb`). On Unix, Ctrl-C, SIGTERM and SIGHUP
-clear it, or end a line of streamed text, before the program dies by the
-signal it got (`cli/ui/status.rs` writes the clearing bytes with `write(2)`,
-restores the default disposition and re-raises the signal, so a shell
-reports 130, 143 and 129); a signal that was ignored when the program
+dumb one (`TERM` unset or `dumb`). On Unix, Ctrl-C, SIGTERM, SIGHUP and
+Ctrl-\ (SIGQUIT) clear it, or end a line of streamed text, before the
+program dies by the signal it got (`cli/ui/status.rs` writes the clearing
+bytes with `write(2)`, restores the default disposition and re-raises the
+signal, so a shell reports 130, 143, 129 and 131, and SIGQUIT still dumps
+core where cores are enabled); a signal that was ignored when the program
 started stays ignored. While a page's text streams, the line is cleared and
 every other line waits for the page's end. On a terminal, every page of a
 multi-page text run gets a dim `page N/TOTAL  path` header before its text,

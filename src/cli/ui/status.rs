@@ -2,7 +2,7 @@
 //! place, that says what the run is doing. Every diagnostic prints above it
 //! (through [`Ui::set_hook`]); it is never drawn when stderr is not a
 //! terminal or under `-q`, and it is gone when the run ends, by Ctrl-C,
-//! SIGTERM or SIGHUP included.
+//! SIGTERM, SIGHUP or SIGQUIT included.
 //!
 //! One thread of ours redraws it every 100 ms. It reads the phase the run
 //! is in: `load` (or another fixed word), a transfer of known size (a bytes
@@ -416,13 +416,14 @@ impl Streamed {
 }
 
 /// What a signal that ends the program leaves on the terminal: SIGINT
-/// (Ctrl-C), SIGTERM (`kill`, `timeout`) or SIGHUP (the terminal closing).
-/// Killed by one, the program runs no destructor, so a drawn line would
-/// stay with the cursor at its end, and the shell's prompt would follow it
-/// there, as it would follow a page's text cut off in the middle of a line.
-/// A handler clears the line or ends the text's line first, then lets the
-/// signal end the program as it would have (a shell reports 130, 143 or
-/// 129); the cursor is never hidden, so nothing else needs undoing.
+/// (Ctrl-C), SIGTERM (`kill`, `timeout`), SIGHUP (the terminal closing) or
+/// SIGQUIT (Ctrl-\). Killed by one, the program runs no destructor, so a
+/// drawn line would stay with the cursor at its end, and the shell's prompt
+/// would follow it there, as it would follow a page's text cut off in the
+/// middle of a line. A handler clears the line or ends the text's line
+/// first, then lets the signal end the program as it would have (a shell
+/// reports 130, 143, 129 or 131, SIGQUIT still dumping core where cores
+/// are enabled); the cursor is never hidden, so nothing else needs undoing.
 #[cfg(unix)]
 pub(super) mod interrupt {
     use std::sync::{
@@ -431,7 +432,7 @@ pub(super) mod interrupt {
     };
 
     /// The signals whose default action ends the program, sent to stop it.
-    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
     /// Whether a status line is drawn now.
     static DRAWN: AtomicBool = AtomicBool::new(false);
