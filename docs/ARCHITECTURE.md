@@ -231,6 +231,13 @@ fit the smallest maximum dimension a page runs at, `--prefill-threads` above
 unreadable or undecodable, a display or records file that disk refuses, and
 a failed page are failures, not usage errors, and exit 1.
 
+Every usage error is coloured as `--color`, else the config file's `color`,
+says. An error in parsing comes before the file is read, so `args::exit`
+reads `--color`, `--config` and `--no-config` from the arguments `clap`
+refused, as `given_last` reads them, and the file just for its `color`; a
+broken file then colours nothing and the usage error stands. Help and
+version print as `clap` prints them.
+
 **The clipboard** (`-c`, `cli/input/clipboard.rs`; `system.rs` holds the
 `arboard` code behind the `clipboard` Cargo feature) is the run's only
 input, conflicts with images and `--list` and never reads stdin. The copied

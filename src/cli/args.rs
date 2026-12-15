@@ -197,12 +197,13 @@ impl Usage {
 /// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`
 /// outside `run` and `doctor`, `-o FILE` with `--resume`, and recognition
 /// with no input); `-o -` becomes no `-o` at all, stdout. Every error
-/// here is a usage error, which exits 2; help and version come back as
-/// errors that exit 0. A flag given twice counts once, and of an option
-/// given twice the later value wins, on one side of a subcommand or across
-/// it; --tune and --keep-fp32 keep every value, from both sides. Of two
-/// opposite flags given on both sides of a subcommand (`-q` and `-v` or
-/// `--no-quiet`, `--text` and `--json`, `--offline` and `--no-offline`,
+/// here is a usage error, which exits 2, printed by [`exit`] in the colour
+/// the command line and the config file ask for; help and version come
+/// back as errors that exit 0. A flag given twice counts once, and of an
+/// option given twice the later value wins, on one side of a subcommand or
+/// across it; --tune and --keep-fp32 keep every value, from both sides. Of
+/// two opposite flags given on both sides of a subcommand (`-q` and `-v`
+/// or `--no-quiet`, `--text` and `--json`, `--offline` and `--no-offline`,
 /// `--config` and `--no-config`) the later one wins, as it does on one
 /// side.
 pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
@@ -211,6 +212,45 @@ where
     T: Into<OsString> + Clone,
 {
     parse_with(args, input::stdin_kind)
+}
+
+/// Print `error`, which [`parse`] returned for the command line `args`
+/// (the program name first), and exit with its status: help and version
+/// as clap prints them, with status 0, and a usage error on stderr with
+/// status 2, coloured as [`error_color`] says.
+pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> ! {
+    if !error.use_stderr() {
+        error.exit()
+    }
+    error.format(&mut Cli::command().color(error_color(args))).exit()
+}
+
+/// The colour of a usage error in the command line `args`: --color, else
+/// the `color` of the config file that --config and --no-config choose
+/// (the default file when neither is given), else `auto`. The arguments
+/// are read as clap reads them ([`walk`]), also those after the one it
+/// refused; a --color value it refuses counts as none, and a broken or
+/// absent file colours nothing, so the usage error stands as it is.
+fn error_color(args: &[OsString]) -> clap::ColorChoice {
+    let mut command = Cli::command();
+    command.build();
+    let last = |colors: Vec<clap::ColorChoice>| colors.last().copied();
+    if let Some(color) = given_values(&command, args, "color").ok().and_then(last) {
+        return color;
+    }
+    let config = match given_last(&command, args, &["config", "no_config"]) {
+        Some(1) => ConfigArgs {
+            config: None,
+            no_config: true,
+        },
+        _ => ConfigArgs {
+            config: given_values::<PathBuf>(&command, args, "config")
+                .ok()
+                .and_then(|files| files.last().cloned()),
+            no_config: false,
+        },
+    };
+    super::config::load(&config).values.color.unwrap_or_default()
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked
@@ -226,10 +266,6 @@ where
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(&args)?;
-    // The errors from here on follow --color; clap's own parse errors, help
-    // and version cannot, as --color is unknown until the parse succeeds.
-    let color = matches.get_one::<clap::ColorChoice>("color").copied();
-    let mut command = command.color(color.unwrap_or_default());
     let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
     cli.display.settle(&command, &args);
     cli.ui.settle(&command, &args);

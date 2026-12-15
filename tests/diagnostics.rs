@@ -70,6 +70,65 @@ fn an_error_is_coloured_only_when_colour_is_asked_for() {
     assert_eq!(stripped, plain);
 }
 
+/// A command line that parsing refuses, clap's own check or the checks
+/// after it, is printed in the colour of --color, else of the config
+/// file's `color`, wherever the flag stands; a broken file leaves the usage
+/// error as it is. Help and version print as they did.
+#[test]
+fn a_usage_error_takes_the_colour_of_the_config_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = |name: &str, text: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let always = file("always.toml", "color = \"always\"\n");
+    let broken = file("broken.toml", "colour = \"always\"\n");
+    let run = |config: &std::path::Path, flags: &[&str]| {
+        let output = focr(&directory)
+            .arg("--config")
+            .arg(config)
+            .args(flags)
+            .output()
+            .unwrap();
+        (output.status.code(), stderr(&output), output.stdout)
+    };
+    let escape = "\u{1b}[";
+    let refusals = [
+        (&["--bogus", "p.png"][..], "unexpected argument '"),
+        (
+            &["p.png", "-o", "x", "--records", "r.jsonl", "--resume"],
+            "cannot be used with --resume",
+        ),
+    ];
+    for (flags, expected) in refusals {
+        let (code, colored, _) = run(&always, flags);
+        assert_eq!(code, Some(2), "{colored}");
+        assert!(colored.contains(escape) && colored.contains(expected), "{colored:?}");
+        // --color beats the file on either side of the refused argument.
+        for color in [&["--color", "never"][..], &["--color=never"]] {
+            let before = run(&always, &[color, flags].concat());
+            let after = run(&always, &[flags, color].concat());
+            for (code, plain, _) in [before, after] {
+                assert_eq!(code, Some(2), "{plain}");
+                assert!(!plain.contains(escape) && plain.contains(expected), "{plain:?}");
+            }
+        }
+        // A broken file colours nothing and is not the error.
+        let (code, plain, _) = run(&broken, flags);
+        assert_eq!(code, Some(2), "{plain}");
+        assert!(!plain.contains(escape) && plain.contains(expected), "{plain:?}");
+        assert!(!plain.contains("config file"), "{plain:?}");
+    }
+    // Help and version: on stdout, plain into a pipe, exit 0, as before.
+    for flag in ["--help", "--version"] {
+        let (code, errors, stdout) = run(&always, &[flag]);
+        let plain = focr(&directory).arg(flag).output().unwrap();
+        assert_eq!((code, errors.as_str()), (Some(0), ""), "{flag}");
+        assert_eq!(stdout, plain.stdout, "{flag}");
+    }
+}
+
 #[test]
 fn quiet_still_prints_the_error() {
     let directory = tempfile::tempdir().unwrap();

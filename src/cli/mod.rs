@@ -42,18 +42,21 @@ pub(crate) use runner_args::RunnerArgs;
 /// Run the `focr` command line on the process arguments and return
 /// its exit status. Help and version exit 0 and a usage error exits 2, both
 /// through clap, as does a usage error that a command finds after parsing
-/// ([`args::Usage`]); a command that fails prints one `error:` line on stderr,
-/// with the causes of the failure after it (and, for page images alone
-/// that look like a mistyped subcommand, a `tip:` line), and exits 1, as
-/// does every command but `doctor` when the config file is broken. A
-/// command whose stdout pipe was closed ([`sink::StdoutClosed`]) exits 1
-/// quietly.
+/// ([`args::Usage`]). The usage errors of parsing are coloured as --color,
+/// else the config file's `color`, says ([`args::exit`]), and come before a
+/// broken config file's error. A command that fails prints one `error:`
+/// line on stderr, with the causes of the failure after it (and, for page
+/// images alone that look like a mistyped subcommand, a `tip:` line), and
+/// exits 1, as does every command but `doctor` when the config file is
+/// broken. A command whose stdout pipe was closed ([`sink::StdoutClosed`])
+/// exits 1 quietly.
 /// Every other line on stderr goes through the writer that `ui.rs`
 /// installs once the config file is read, which honours --color, -q and -v
 /// and the file's `color` and `quiet`.
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
-    let (cli, action) = args::parse(std::env::args_os()).unwrap_or_else(|error| error.exit());
+    let args: Vec<_> = std::env::args_os().collect();
+    let (cli, action) = args::parse(&args).unwrap_or_else(|error| args::exit(error, &args));
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
