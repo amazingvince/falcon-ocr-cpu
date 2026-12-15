@@ -2,10 +2,8 @@
 //! `split_exact` batch eligibility, and `PageSlot` error flushing.
 use std::{path::PathBuf, time::Instant};
 
-use clap::Parser;
-
 use super::{
-    args::{Cli, Command, ProductCommand, RunArgs},
+    args::{self, Action, Cli, ProductCommand, RunArgs},
     escalate::deferred_escalation,
     product,
     run::{
@@ -22,39 +20,43 @@ use crate::{
 };
 use product::apply_mode_defaults;
 
-fn parse(arguments: &[&str]) -> Cli {
-    Cli::try_parse_from(std::iter::once("focr").chain(arguments.iter().copied())).unwrap()
+/// A parsed product command line: its flags and its command.
+struct Parsed {
+    /// The flags.
+    cli: Cli,
+    /// The product command.
+    command: ProductCommand,
 }
 
-/// The product command of `cli`.
-fn command(cli: &Cli) -> &ProductCommand {
-    match &cli.command {
-        Command::Product(command) => command,
-        Command::Eval(_) => panic!("not a product command"),
+fn parse(arguments: &[&str]) -> Parsed {
+    match args::parse(std::iter::once("focr").chain(arguments.iter().copied())) {
+        Ok((cli, Action::Product { command, .. })) => Parsed { cli, command },
+        Ok((_, Action::Eval(_))) => panic!("not a product command"),
+        Err(error) => panic!("{arguments:?}: {error}"),
     }
 }
 
-/// [`product::runner_config`] of the product command `cli`.
-fn runner_config(cli: &Cli) -> anyhow::Result<RunnerConfig> {
-    product::runner_config(cli, command(cli))
+/// [`product::runner_config`] of the product command `parsed`.
+fn runner_config(parsed: &Parsed) -> anyhow::Result<RunnerConfig> {
+    product::runner_config(&parsed.cli, &parsed.command)
 }
 
-/// [`product::compute_split_exact`] of the product command `cli`.
-fn compute_split_exact(cli: &Cli) -> (bool, bool) {
-    product::compute_split_exact(cli, command(cli))
+/// [`product::compute_split_exact`] of the product command `parsed`.
+fn compute_split_exact(parsed: &Parsed) -> (bool, bool) {
+    product::compute_split_exact(&parsed.cli, &parsed.command)
 }
 
-/// The `run` arguments of `cli`.
-fn run_args(cli: &Cli) -> &RunArgs {
-    match command(cli) {
+/// The `run` arguments of `parsed`.
+fn run_args(parsed: &Parsed) -> &RunArgs {
+    match &parsed.command {
         ProductCommand::Run(run) => run,
         _ => panic!("not a run command"),
     }
 }
 
-/// [`run_settings`] of the `run` command `cli`.
-fn settings(cli: &Cli) -> anyhow::Result<RunSettings> {
-    run_settings(run_args(cli))
+/// [`run_settings`] of the `run` command `parsed`.
+fn settings(parsed: &Parsed) -> anyhow::Result<RunSettings> {
+    run_settings(run_args(parsed))
 }
 
 /// Every `run` flag that changes a page or the pipeline reaches the
@@ -259,7 +261,11 @@ fn adaptive_escalate_defaults_strict_digits_to_ten() {
 fn w4_mode_defaults_draft_confidence_to_point_four_five() {
     let cli_w4 = parse(&["--mode", "w4", "run", "page.png"]);
     let mut cfg_w4 = runner_config(&cli_w4).unwrap();
-    apply_mode_defaults(&mut cfg_w4, Some(Mode::W4), cli_w4.runner.draft_confidence.is_none());
+    apply_mode_defaults(
+        &mut cfg_w4,
+        Some(Mode::W4),
+        cli_w4.cli.runner.draft_confidence.is_none(),
+    );
     assert!((cfg_w4.draft_confidence - 0.45).abs() < 1e-6);
 
     let cli_explicit = parse(&["--mode", "w4", "--draft-confidence", "0.30", "run", "page.png"]);
@@ -267,7 +273,7 @@ fn w4_mode_defaults_draft_confidence_to_point_four_five() {
     apply_mode_defaults(
         &mut cfg_explicit,
         Some(Mode::W4),
-        cli_explicit.runner.draft_confidence.is_none(),
+        cli_explicit.cli.runner.draft_confidence.is_none(),
     );
     assert!((cfg_explicit.draft_confidence - 0.30).abs() < 1e-6);
 
@@ -276,7 +282,7 @@ fn w4_mode_defaults_draft_confidence_to_point_four_five() {
     apply_mode_defaults(
         &mut cfg_fast,
         Some(Mode::Fast),
-        cli_fast.runner.draft_confidence.is_none(),
+        cli_fast.cli.runner.draft_confidence.is_none(),
     );
     assert!((cfg_fast.draft_confidence - 0.35).abs() < 1e-6);
 }

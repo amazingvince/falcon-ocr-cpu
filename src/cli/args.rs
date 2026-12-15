@@ -1,18 +1,29 @@
 //! The arguments of the command line: the model files every command reads
 //! (`ModelArgs`), the weight and cache choices of the product commands
-//! (`ProductArgs`), the runner flags, and the subcommands with their own
-//! flags. The checks the parser cannot make live here too.
-use std::path::PathBuf;
+//! (`ProductArgs`), the runner flags, recognition without a subcommand, and
+//! the subcommands with their own flags. [`parse`] turns them into an
+//! [`Action`] and makes the checks the parser cannot.
+use std::{ffi::OsString, path::PathBuf};
 
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{
+    ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 
 use super::{RunnerArgs, eval::EvalArgs};
 use crate::{CacheLayout, MaxDimension, Mode, WeightLayout, preprocess::BlankPatchPrune, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
-/// either executable name.
+/// either executable name. Page images without a subcommand run `run`.
 #[derive(Parser)]
-#[command(name = "focr", bin_name = "focr", version, about = "Falcon-OCR v1.5 CPU runner")]
+#[command(
+    name = "focr",
+    bin_name = "focr",
+    version,
+    about = "Falcon-OCR v1.5 CPU runner",
+    subcommand_negates_reqs = true,
+    override_usage = "focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>"
+)]
 pub(crate) struct Cli {
     /// The model files, for every command.
     #[command(flatten)]
@@ -23,29 +34,151 @@ pub(crate) struct Cli {
     /// Shared runner thread, backend, speculation, and tuning flags.
     #[command(flatten)]
     pub(crate) runner: RunnerArgs,
+    /// Recognition without the `run` subcommand: `Some` when one of its
+    /// arguments was given.
+    #[command(flatten)]
+    pub(crate) run: Option<RunArgs>,
     /// Subcommand to execute.
     #[command(subcommand)]
-    pub(crate) command: Command,
+    pub(crate) command: Option<Command>,
 }
 
-impl Cli {
-    /// Refuse what the parser cannot: a product-only flag under `eval`,
-    /// and `--kv-cache` outside `run` and `doctor`. Both are usage errors,
-    /// which exit 2.
-    pub(crate) fn check(&self) -> Result<(), clap::Error> {
-        let message = match &self.command {
-            Command::Eval(_) => self.product.given().map(|flag| {
+/// What the command line asks for, once its two forms of recognition are
+/// one.
+pub(crate) enum Action {
+    /// A product command; `bare` when it is `run` given without the
+    /// subcommand (`focr page.png`).
+    Product {
+        /// The command.
+        command: ProductCommand,
+        /// Whether `run` was implied by page images alone.
+        bare: bool,
+    },
+    /// `focr eval`.
+    Eval(EvalArgs),
+}
+
+impl Action {
+    /// A line to print after a failure: for a bare `run` whose only input
+    /// is missing and reads like a mistyped subcommand ([`subcommand_tip`]).
+    pub(crate) fn tip(&self) -> Option<String> {
+        match self {
+            Action::Product {
+                command: ProductCommand::Run(run),
+                bare: true,
+            } => subcommand_tip(run),
+            _ => None,
+        }
+    }
+}
+
+/// Parse `args` (the program name first) into the flags and the [`Action`]:
+/// clap's own errors first, then the checks it cannot make (recognition
+/// flags before a subcommand, a product-only flag under `eval`, and
+/// `--kv-cache` outside `run` and `doctor`). Every error here is a usage
+/// error, which exits 2; help and version come back as errors that exit 0.
+pub(crate) fn parse<I, T>(args: I) -> Result<(Cli, Action), clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut command = Cli::command();
+    let matches = command.try_get_matches_from_mut(args)?;
+    let mut cli = Cli::from_arg_matches(&matches).map_err(|error| error.format(&mut command))?;
+    let action = match (cli.run.take(), cli.command.take()) {
+        (Some(_), Some(_)) => {
+            let message = format!(
+                "{} is a recognition option and cannot precede the {} subcommand; recognize with \
+                 `focr [OPTIONS] [IMAGES]...` or `focr run [OPTIONS] [IMAGES]...`",
+                first_run_flag(&command, &matches),
+                matches.subcommand_name().unwrap_or_default()
+            );
+            return Err(command.error(ErrorKind::ArgumentConflict, message));
+        }
+        (Some(run), None) => Action::Product {
+            command: ProductCommand::Run(run),
+            bare: true,
+        },
+        (None, Some(Command::Product(product))) => Action::Product {
+            command: product,
+            bare: false,
+        },
+        (None, Some(Command::Eval(eval))) => Action::Eval(eval),
+        (None, None) => {
+            return Err(command.error(
+                ErrorKind::MissingRequiredArgument,
+                "give page images (or --list FILE), or a subcommand",
+            ));
+        }
+    };
+    let scope =
+        match &action {
+            Action::Eval(_) => cli.product.given().map(|flag| {
                 format!("{flag} applies to the product commands; eval chooses its weights and KV cache with --profile")
             }),
-            Command::Product(ProductCommand::Run(_) | ProductCommand::Doctor(_)) => None,
-            Command::Product(_) => self.product.kv_cache.is_some().then(|| {
+            Action::Product {
+                command: ProductCommand::Run(_) | ProductCommand::Doctor(_),
+                ..
+            } => None,
+            Action::Product { .. } => cli.product.kv_cache.is_some().then(|| {
                 "--kv-cache applies to run and doctor; trace, pack and inspect use the mode's own cache".into()
             }),
         };
-        message.map_or(Ok(()), |message| {
-            Err(Cli::command().error(ErrorKind::ArgumentConflict, message))
-        })
+    match scope {
+        Some(message) => Err(command.error(ErrorKind::ArgumentConflict, message)),
+        None => Ok((cli, action)),
     }
+}
+
+/// The first recognition argument given at the top level, as the command
+/// line spells it (`--list`, or `<IMAGES>` for the positional).
+fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
+    let group = <RunArgs as Args>::group_id().expect("RunArgs has an argument group");
+    let Some(id) = matches
+        .get_many::<clap::Id>(group.as_str())
+        .and_then(|mut ids| ids.next())
+    else {
+        return "a recognition option".to_owned();
+    };
+    match command.get_arguments().find(|arg| arg.get_id() == id) {
+        Some(arg) => match arg.get_long() {
+            Some(long) => format!("--{long}"),
+            None => format!("<{}>", id.as_str().to_uppercase()),
+        },
+        None => id.to_string(),
+    }
+}
+
+/// A tip for `focr WORD` when `WORD`, the only input, does not exist and is
+/// a bare word (no path separator, no extension), so likely a mistyped
+/// subcommand: the subcommand clap would suggest for it, or else the list
+/// of subcommands.
+pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
+    let [image] = run.images.as_slice() else {
+        return None;
+    };
+    let word = image.to_str()?;
+    if run.list.is_some() || word.contains(['/', '\\']) || image.extension().is_some() || image.exists() {
+        return None;
+    }
+    let cli = Cli::command();
+    // clap suggests a subcommand only when no positional takes the word, so
+    // ask a command that has the same subcommands and no arguments.
+    let probe = clap::Command::new("focr").subcommands(cli.get_subcommands().cloned());
+    let suggested = match probe.try_get_matches_from(["focr", word]) {
+        Err(error) => match error.get(ContextKind::SuggestedSubcommand) {
+            Some(ContextValue::Strings(names)) => names.first().cloned(),
+            _ => None,
+        },
+        Ok(_) => None,
+    };
+    Some(match suggested {
+        Some(name) => format!("tip: no file named '{word}'; a similar subcommand exists: '{name}'"),
+        None => {
+            let names: Vec<&str> = cli.get_subcommands().map(clap::Command::get_name).collect();
+            format!("tip: no file named '{word}'; the subcommands are {}", names.join(", "))
+        }
+    })
 }
 
 /// The model files: where every command, `eval` included, reads the
@@ -85,7 +218,7 @@ pub(crate) struct ModelArgs {
 }
 
 /// The weight and cache choices of the product commands; `eval` refuses
-/// them ([`Cli::check`]) and takes `--profile` instead.
+/// them ([`parse`]) and takes `--profile` instead.
 #[derive(Args)]
 pub(crate) struct ProductArgs {
     /// What to optimize for [default: near-exact]. Loads the kernel-ready
@@ -177,7 +310,8 @@ pub(crate) enum ProductCommand {
     /// Recognize full-page PNG/JPEG images: one JSON line per page, in input
     /// order, each printed as soon as its page and every earlier one are
     /// done.
-    #[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
+    ///
+    /// Page images without the subcommand (`focr page.png`) run it too.
     Run(RunArgs),
     /// Capture tensors using canonical GPU-exported input patches.
     Trace(TraceArgs),
@@ -206,8 +340,10 @@ pub(crate) struct PackArgs {
     pub(crate) output: PathBuf,
 }
 
-/// The inputs and flags of `run`.
+/// The inputs and flags of `run`, and of recognition without the
+/// subcommand.
 #[derive(Args)]
+#[command(group(clap::ArgGroup::new("pipelined").args(["pipeline", "adaptive"]).multiple(true)))]
 pub(crate) struct RunArgs {
     /// Page images, in order [required unless --list].
     #[arg(required_unless_present = "list")]

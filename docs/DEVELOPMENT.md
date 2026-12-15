@@ -23,7 +23,9 @@ The build writes two executables: `focr`, the command line, which
 program under its former name. The research commands (profiles, timed
 benchmarks, agreement, traces, Gram capture) are `focr eval`. The command
 line lives in the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
-`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
+`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`. Page images
+without a subcommand run `run` (`focr page.png` is `focr run page.png`), so
+recognition options cannot precede a subcommand.
 
 ## The check
 

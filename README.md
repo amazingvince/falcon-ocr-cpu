@@ -119,7 +119,8 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 ## Command line
 
 `target/release/focr --help` lists the commands; `falcon-ocr` is the same
-program under its former name and takes the same flags.
+program under its former name and takes the same flags. Recognition needs
+no subcommand: `focr page.png --text` is `focr run page.png --text`.
 
 | Flag | Meaning |
 |---|---|

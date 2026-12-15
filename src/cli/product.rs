@@ -83,8 +83,8 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
     })
 }
 
-/// Run the product command `command` with the flags of `cli`
-/// ([`Cli::check`] has passed).
+/// Run the product command `command` with the flags of `cli`, as
+/// [`parse`](super::args::parse) checked them.
 pub(super) fn execute(cli: &Cli, command: &ProductCommand) -> Result<()> {
     let start = Instant::now();
     let (can_split_exact, split_exact) = compute_split_exact(cli, command);

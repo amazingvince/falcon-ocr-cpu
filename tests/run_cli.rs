@@ -88,7 +88,10 @@ fn falcon_ocr_is_focr_under_its_former_name() {
     let help = falcon_ocr().arg("--help").output().unwrap();
     assert!(help.status.success());
     let help = String::from_utf8_lossy(&help.stdout);
-    assert!(help.contains("Usage: focr [OPTIONS] <COMMAND>"), "{help}");
+    assert!(
+        help.contains("Usage: focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>"),
+        "{help}"
+    );
     assert!(!help.contains("Usage: falcon-ocr"), "{help}");
 }
 
@@ -108,6 +111,31 @@ fn assert_error(output: &Output, expected: &str) -> String {
 
 /// The error of a run that got as far as loading the (absent) model.
 const NO_MODEL: &str = "no near-exact model in";
+
+/// Page images without `run` are recognition: the same checks and the same
+/// failure without a model. A missing bare word, which reads like a
+/// mistyped subcommand, also gets a tip.
+#[test]
+fn page_images_without_run_are_recognition() {
+    let case = Case::new();
+    let valid = arg(&case.valid);
+    let bare = focr()
+        .current_dir(case.directory.path())
+        .arg("--model")
+        .arg(case.path("no-model"))
+        .arg(valid)
+        .output()
+        .unwrap();
+    assert_error(&bare, NO_MODEL);
+    let run = case.run(&[], &[valid]);
+    assert_eq!((bare.status.code(), bare.stderr), (run.status.code(), run.stderr));
+    let typo = focr().current_dir(case.directory.path()).arg("doctr").output().unwrap();
+    let stderr = assert_error(&typo, "reading image doctr");
+    assert!(
+        stderr.contains("tip: no file named 'doctr'; a similar subcommand exists: 'doctor'"),
+        "{stderr}"
+    );
+}
 
 #[test]
 fn bad_inputs_fail_before_the_model_loads() {
