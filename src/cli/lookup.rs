@@ -354,9 +354,11 @@ impl Lookup {
     /// [`downloads`](Lookup::downloads), take the cache folder's download
     /// lock, waiting with a warning while another process holds it; then
     /// download what the folder still lacks of the mode's files, if
-    /// anything (a line says so first, and [`Notes`] follow, with a bytes
-    /// bar on `status` where it is drawn); then read the model from the
-    /// cache folder. The lock is released on the way out, error or not.
+    /// anything (a warning that `-q` still shows says so first, as a large
+    /// download into a folder outside the working directory would
+    /// otherwise look like a hang, and [`Notes`] follow, with a bytes bar
+    /// on `status` where it is drawn); then read the model from the cache
+    /// folder. The lock is released on the way out, error or not.
     pub(crate) fn download(&mut self, status: &Status) -> Result<()> {
         let Some(cache) = self.cache.clone().filter(|_| self.downloads()) else {
             return Ok(());
@@ -374,7 +376,7 @@ impl Lookup {
         let lock = fetch::lock(&cache, &self.missing, &mut show)?;
         self.missing = fetch::missing(&cache, &self.files);
         if !self.missing.is_empty() {
-            note!(
+            warning!(
                 "{}; downloading {} from https://huggingface.co/{REPO} at revision {} into {}",
                 self.lacking(),
                 count(&self.missing),
@@ -766,7 +768,8 @@ impl fmt::Display for Report {
 /// ([`Notes::draw`]). Each event makes a line as it happens, except
 /// `Received`: it moves the bar, or without one makes a progress line at
 /// most every `every` while a file downloads. Every line is a note, which
-/// -q hides, except the wait for another process's lock, a `warning:`.
+/// -q hides, except the wait for another process's lock, a `warning:` like
+/// the line that announces the download ([`Lookup::download`]).
 pub(crate) struct Notes {
     /// The longest wait between two progress lines of a file.
     every: Duration,

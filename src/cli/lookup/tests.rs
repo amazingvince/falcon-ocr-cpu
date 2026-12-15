@@ -699,6 +699,47 @@ fn lines(notes: &mut Notes, events: &[(u64, Event)]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// A download is announced in a warning, which -q still shows: the run
+/// writes about 0.9 GB to a folder outside the working directory. The
+/// lines that follow are notes. A complete part whose digest is wrong
+/// fails the download before any request.
+#[cfg(feature = "download")]
+#[test]
+fn a_download_is_announced_in_a_warning_that_quiet_shows() {
+    let temp = Temp::new();
+    let (local, cache) = (temp.local(), temp.cache());
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("packed.safetensors.part"), b"xyz").unwrap();
+    let (mut lookup, _) = look(&temp, true, &[]);
+    let status = Status::start();
+    let (result, lines) = crate::diag::capture(|| lookup.download(&status));
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("not the pinned"), "{error}");
+    assert_eq!(
+        lines,
+        [
+            (
+                Level::Warning,
+                format!(
+                    "no near-exact model in {} or {}; downloading 2 files (0 kB) from \
+                     https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu at revision {} into {}",
+                    local.display(),
+                    cache.display(),
+                    &REVISION[..12],
+                    cache.display()
+                )
+            ),
+            (
+                Level::Note,
+                "verifying packed.safetensors (0 kB), downloaded before".to_owned()
+            ),
+        ]
+    );
+    assert!(!lookup.downloaded);
+}
+
+/// Of the lines a download's events make, only the wait on another
+/// download is a warning.
 #[test]
 fn only_the_wait_on_another_download_is_a_warning_that_quiet_shows() {
     let mut notes = Notes::new(Duration::from_secs(30), false);

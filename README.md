@@ -194,8 +194,9 @@ later value wins, so an alias that adds `-q` still accepts a `-q`.
   folder when that holds both files, else from the first of those two.
 - When none serves, recognition downloads the mode's files into the cache,
   except with `--offline`, `--model DIR`, `--model-file`, `--w8-artifact` or
-  `--w4-artifact`; `inspect`, `pack` and `trace` never download. A missing
-  model is an error that names the command to fetch it.
+  `--w4-artifact`, and announces it in a warning that `-q` still shows;
+  `inspect`, `pack` and `trace` never download. A missing model is an error
+  that names the command to fetch it.
 - Downloads use HTTPS only, with built-in root certificates, so a proxy that
   intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,
   `HTTPS_PROXY` or `HTTP_PROXY` (also in lower case), less `NO_PROXY`; a
