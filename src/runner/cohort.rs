@@ -434,7 +434,7 @@ impl Runner {
             };
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.;
             let first_token_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
-            let mut generation = Generation::new(budget, self.repetition_stop);
+            let mut generation = self.generation(budget, self.repetition_stop);
             generation.set_early_routed_stop(early);
             generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
             generation.set_probe_digits_limit(digit_cap);

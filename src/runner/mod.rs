@@ -18,6 +18,7 @@ mod cohort;
 pub mod escalate;
 mod generate;
 mod pipeline;
+mod progress;
 mod routed;
 mod single;
 mod speculate;
@@ -25,8 +26,9 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use generate::{DecodeLoop, Generation, Page};
+use generate::{DecodeLoop, Page};
 pub use pipeline::{AdaptivePipeline, Pipeline};
+pub use progress::Progress;
 pub(crate) use routed::count_non_ws_chars;
 use routed::{
     RoutedStop, has_broken_structure, needs_safety_net_rerun, prepare_first_for_options, safety_net_rerun_options,
@@ -203,6 +205,8 @@ pub struct Runner {
     document: Option<std::sync::Mutex<crate::draft::DocumentHistory>>,
     /// The trained draft head, when the drafter uses one.
     draft_head: Option<Arc<crate::draft_head::DraftHead>>,
+    /// Where accepted tokens are reported (`Runner::set_progress`).
+    progress: Option<Arc<Progress>>,
 }
 
 /// Decode worker-team ownership policy.
@@ -401,6 +405,7 @@ impl Runner {
             draft_head,
             config,
             resolved,
+            progress: None,
         };
         runner.set_head_mode(head)?;
         crate::model::report_memory(runner.config.tuning.phases, "load");
@@ -753,7 +758,7 @@ impl Runner {
         } else {
             None
         };
-        let mut generation = Generation::new(page.max_new_tokens, stop_loops);
+        let mut generation = self.generation(page.max_new_tokens, stop_loops);
         generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);

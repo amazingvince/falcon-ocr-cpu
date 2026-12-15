@@ -222,6 +222,9 @@ done, `recognize_files_pipelined` does the same with the page pipeline, and
 routing and margin cropping. `recognize_bytes` reads a PNG or JPEG held in
 memory as `recognize_file` reads a file, and `recognize_source` a page
 decoded beforehand (`preprocess::decode_bytes`, `SourceImage::from_rgba8`).
+`set_progress` attaches a `Progress` handle that counts the tokens the
+runner accepts and, made with `Progress::streaming`, keeps them for another
+thread to `drain` (a status line, streamed text).
 See [multi-page execution](docs/ARCHITECTURE.md#multi-page-execution) for
 streaming, fixed cohorts and pipeline behavior.
 

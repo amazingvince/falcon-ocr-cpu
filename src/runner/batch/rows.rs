@@ -969,7 +969,7 @@ impl Runner {
             prefill_ms,
             ..
         } = prefilled;
-        let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
+        let mut generation = self.generation(max_new_tokens, self.repetition_stop);
         // Use the faster 128-token routed loop stop and 64-token margin probe
         // under the adaptive policy when a dense 1536 fallback is ready.
         generation.set_early_routed_stop(early_routed);

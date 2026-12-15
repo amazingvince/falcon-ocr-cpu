@@ -1,10 +1,10 @@
 //! One page's growing output: the stop ladder every decode loop shares, the
 //! plain (non-speculative) loop, and the result a finished page becomes.
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use anyhow::Result;
 
-use super::{DecodeTeam, FinishReason, OcrResult, RoutedStop, Runner, Timings, select_with_margin};
+use super::{DecodeTeam, FinishReason, OcrResult, Progress, RoutedStop, Runner, Timings, select_with_margin};
 use crate::{
     kernels,
     model::{Next, Session},
@@ -47,6 +47,8 @@ pub(super) struct Generation {
     /// Count of non-stop digit tokens whose finite probed margin fell below `1.25`.
     low_margin_digits: u32,
     pub(super) max_new_tokens: usize,
+    /// Where each accepted token is reported (`Runner::set_progress`).
+    progress: Option<Arc<Progress>>,
 }
 
 impl Generation {
@@ -66,6 +68,7 @@ impl Generation {
             digit_tokens: 0,
             low_margin_digits: 0,
             max_new_tokens,
+            progress: None,
         }
     }
     /// Enable the shorter routed loop stop window on routed/pruned attempts
@@ -111,9 +114,13 @@ impl Generation {
     /// Record `token` and optional `margin`. True once the page is finished:
     /// a stop token, a repetition loop (when enabled), low early-token margin
     /// confidence at token 64 (when enabled), or the output budget (the reason
-    /// then stays `Length`). Never allocates.
+    /// then stays `Length`). Never allocates, unless the token overflows the
+    /// reserved tap of a streaming progress handle.
     pub(super) fn push_with_margin(&mut self, token: u32, margin: Option<f32>, stops: &[u32]) -> bool {
         self.tokens.push(token);
+        if let Some(progress) = &self.progress {
+            progress.accept(token);
+        }
         if let Some(m) = margin
             && self.margin64_count < 64
             && m.is_finite()
@@ -198,6 +205,15 @@ pub(super) struct Page {
 }
 
 impl Runner {
+    /// [`Generation::new`] reporting its accepted tokens to this runner's
+    /// progress handle, if it has one (`Runner::set_progress`).
+    pub(super) fn generation(&self, budget: usize, stop_loops: bool) -> Generation {
+        Generation {
+            progress: self.progress.clone(),
+            ..Generation::new(budget, stop_loops)
+        }
+    }
+
     /// One token per step until the page finishes. `teacher` overrides the
     /// model's choices with its tokens (`score` records each choice against
     /// them).
@@ -310,6 +326,61 @@ mod tests {
         );
         assert!(stopped.len() < free.len());
         assert_eq!(stopped.tokens, free.tokens[..stopped.len()]);
+    }
+
+    /// Scripted pages that stop at a stop token, in a repetition loop and at
+    /// the budget give a page with a counting or a streaming progress handle
+    /// the same tokens, return value and reason at every step as a page
+    /// without one, while the handle sees exactly the accepted tokens.
+    #[test]
+    fn a_progress_handle_observes_tokens_without_changing_the_page() {
+        let mut looping: Vec<u32> = (1000..1040).collect();
+        for n in 44..400 {
+            looping.extend(n.to_string().bytes().map(|b| DIGIT_ZERO + u32::from(b - b'0')));
+            looping.extend([731, 4083, 864]);
+        }
+        let scripts = [
+            (
+                "stop token",
+                vec![1000, DIGIT_ZERO, 1001, 11, 1002],
+                16,
+                FinishReason::Eos,
+            ),
+            ("repetition", looping.clone(), looping.len(), FinishReason::Repetition),
+            ("budget", (1000..1040).collect(), 24, FinishReason::Length),
+        ];
+        for (label, script, budget, reason) in scripts {
+            for (streams, progress) in [(false, Progress::counting()), (true, Progress::streaming())] {
+                let progress = Arc::new(progress);
+                let mut plain = Generation::new(budget, true);
+                let mut observed = Generation {
+                    progress: Some(Arc::clone(&progress)),
+                    ..Generation::new(budget, true)
+                };
+                for (step, &token) in script.iter().enumerate() {
+                    let margin = Some(step as f32 * 0.1);
+                    let done = plain.push_with_margin(token, margin, &[11]);
+                    assert_eq!(
+                        observed.push_with_margin(token, margin, &[11]),
+                        done,
+                        "{label}, step {step}"
+                    );
+                    assert_eq!((&observed.tokens, observed.reason), (&plain.tokens, plain.reason));
+                    assert_eq!(progress.tokens(), observed.len() as u64, "{label}, step {step}");
+                    if done {
+                        break;
+                    }
+                }
+                assert_eq!(observed.reason, reason, "{label}");
+                assert_eq!(observed.mean_margin64(), plain.mean_margin64(), "{label}");
+                let mut drained = Vec::new();
+                progress.drain(&mut drained);
+                let tapped: &[u32] = if streams { &observed.tokens } else { &[] };
+                assert_eq!(drained, tapped, "{label}");
+                progress.drain(&mut drained);
+                assert_eq!(drained, tapped, "{label}: a second drain moves nothing");
+            }
+        }
     }
 
     #[test]

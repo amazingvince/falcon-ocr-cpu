@@ -1,5 +1,7 @@
 //! One test per binary keeps the process-wide counter isolated from other tests.
-use falcon_ocr::{CacheLayout, GenerationOptions, HeadMode, Model, Runner, RunnerConfig, WeightLayout, trace::Trace};
+use falcon_ocr::{
+    CacheLayout, GenerationOptions, HeadMode, Model, Progress, Runner, RunnerConfig, WeightLayout, trace::Trace,
+};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::{
@@ -91,6 +93,8 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             )
             .unwrap();
             runner.set_head_mode(head).unwrap();
+            // A streaming progress handle must not allocate within its tap.
+            runner.set_progress(Some(Arc::new(Progress::streaming())));
             runner.recognize(&image, &options).unwrap();
             let result = runner.recognize_with_trace(&image, &options, &mut Probe);
             ACTIVE.store(false, Ordering::SeqCst);
@@ -115,6 +119,7 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             )
             .unwrap();
             batch_runner.set_head_mode(head).unwrap();
+            batch_runner.set_progress(Some(Arc::new(Progress::streaming())));
             let pages = [image.clone(), image.clone(), image.clone(), image.clone()];
             batch_runner.recognize_batch(&pages, &options).unwrap();
             let result = batch_runner.recognize_batch_with_trace(&pages, &options, &mut Probe);

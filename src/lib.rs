@@ -57,7 +57,7 @@ pub use config::{
 };
 pub use model::{Model, PACKED_FORMAT, PACKED_FORMAT_W4, WeightsSource};
 pub use router::RoutePolicy;
-pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Runner, Timings};
+pub use runner::{AdaptivePipeline, FinishReason, OcrResult, Pipeline, Progress, Runner, Timings};
 pub use tune::TuneReport;
 
 /// Weight and KV-cache storage profiles and integer codecs.
