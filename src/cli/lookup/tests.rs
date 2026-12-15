@@ -15,7 +15,7 @@ use super::{Command, Folders, Found, Lookup, Notes, Reads, find};
 use crate::{
     auto::{MissingModel, MissingTokenizer, Mode, ModelRequest},
     cli::{
-        fetch::{Event, Published, REVISION},
+        fetch::{Event, Published, REVISION, quoted},
         ui::Status,
     },
     diag::Level,
@@ -129,7 +129,7 @@ fn command(dir: &Path) -> String {
     format!(
         "hf download BEE-spoke-data/falcon-ocr-v1.5-cpu packed.safetensors tokenizer.json --revision {REVISION} \
          --local-dir {}",
-        dir.display()
+        quoted(dir)
     )
 }
 
@@ -528,7 +528,7 @@ fn the_model_file_s_folder_then_the_lookup_supply_the_tokenizer() {
             beside.display(),
             local.display(),
             cache.display(),
-            beside.display()
+            quoted(&beside)
         )
     );
 }

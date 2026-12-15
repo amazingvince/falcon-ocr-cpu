@@ -352,14 +352,19 @@ fn the_doctor_report_shows_each_setting_and_its_source() {
         "/etc/focr/c.toml",
     );
     let report = settings.report(Format::Text);
+    // The folder is the file's folder joined with `m`, so its separator is
+    // the platform's.
+    let model = Path::new("/etc/focr").join("m").display().to_string();
     assert_eq!(
         report.to_string(),
-        "config: /etc/focr/c.toml (loaded)\n\
-         config: output   text (default)\n\
-         config: color    auto (default)\n\
-         config: quiet    true (config)\n\
-         config: model    /etc/focr/m (config)\n\
-         config: offline  false (command line)\n"
+        format!(
+            "config: /etc/focr/c.toml (loaded)\n\
+             config: output   text (default)\n\
+             config: color    auto (default)\n\
+             config: quiet    true (config)\n\
+             config: model    {model} (config)\n\
+             config: offline  false (command line)\n"
+        )
     );
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
@@ -370,7 +375,7 @@ fn the_doctor_report_shows_each_setting_and_its_source() {
                 "output": {"value": "text", "source": "default"},
                 "color": {"value": "auto", "source": "default"},
                 "quiet": {"value": true, "source": "config"},
-                "model": {"value": "/etc/focr/m", "source": "config"},
+                "model": {"value": model, "source": "config"},
                 "offline": {"value": false, "source": "command_line"},
             }
         })

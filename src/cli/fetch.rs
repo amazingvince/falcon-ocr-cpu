@@ -164,7 +164,7 @@ pub(crate) fn manual_command(dir: &Path, files: &[&Published]) -> String {
 /// `path` as a shell word: bare when it holds only characters no shell
 /// treats specially; else on Unix in single quotes, inside which nothing
 /// expands (a `'` in it written `'\''`), and on Windows in double quotes.
-fn quoted(path: &Path) -> String {
+pub(crate) fn quoted(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = !text.is_empty()
         && text
