@@ -186,7 +186,9 @@ fn a_configured_offline_stops_a_download_and_no_offline_allows_it() {
 #[test]
 fn a_relative_model_folder_is_read_from_the_config_file_s_folder() {
     let case = Case::new("model = \"models/focr\"\n");
-    let folder = case.path("conf/models/focr");
+    // The config file's folder joined with the value, as the program joins
+    // them, so the separator between the two is the platform's.
+    let folder = case.config().parent().unwrap().join("models/focr");
     let output = case.focr(&["--json", "doctor"]);
     let record: Value = serde_json::from_str(&success(&output)).unwrap();
     // Used as --model DIR is: as it is, never a download.

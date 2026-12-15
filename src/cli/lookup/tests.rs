@@ -384,7 +384,7 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
              tokenizer.json --revision {REVISION} --local-dir {}",
             local.display(),
             cache.display(),
-            cache.display()
+            quoted(&cache)
         )
     );
     // Errors other than a missing model are left as they are.
