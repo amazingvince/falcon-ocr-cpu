@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     auto::{
-        MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer, model_files_dir,
+        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer, model_files_dir,
         request_mode, resolve_weights,
     },
     diag::{self, Level},
@@ -416,12 +416,20 @@ impl Lookup {
         self.reads == Reads::ModelFile && self.valid
     }
 
-    /// `error`, from loading the model in the folder this lookup chose,
-    /// with that folder and how to choose another: `--model DIR`, or for
-    /// the cache folder, deleting the file that does not load so that it
-    /// downloads again. With `--model DIR` or `--model-file`, `error` as it
-    /// is: it names the file.
+    /// `error`, from loading the model (its weights, its tokenizer, its
+    /// draft head), with the folder this lookup chose and how to choose
+    /// another when a file of that folder did not load ([`FolderFile`]):
+    /// `--model DIR`, or for the cache folder, deleting the file so that it
+    /// downloads again. With `--model DIR`, for a file of another folder (a
+    /// `--model-file`, a `--draft-head`) or for an error that no file
+    /// caused, `error` as it is: it names what failed.
     pub(crate) fn unloadable(&self, error: anyhow::Error) -> anyhow::Error {
+        if error
+            .downcast_ref::<FolderFile>()
+            .is_none_or(|file| file.dir != self.dir)
+        {
+            return error;
+        }
         let dir = self.dir.display();
         match self.found {
             Found::Local => anyhow!(

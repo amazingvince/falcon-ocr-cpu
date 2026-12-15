@@ -36,8 +36,14 @@ impl OcrTokenizer {
     pub const FILES: [&'static str; 2] = ["tokenizer.json", "tokenizer_config.json"];
 
     /// Load and verify the pinned tokenizer files and required special tokens.
-    /// Returns an error for missing, modified, or incompatible artifacts.
+    /// Returns an error for missing, modified, or incompatible artifacts, a
+    /// [`FolderFile`](crate::auto::FolderFile) of `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self> {
+        Self::load_files(model_dir).map_err(|error| crate::auto::FolderFile::mark(model_dir, error))
+    }
+
+    /// [`OcrTokenizer::load`]'s work, its errors unmarked.
+    fn load_files(model_dir: &Path) -> Result<Self> {
         let [tokenizer_file, config_file] = Self::FILES;
         let path = model_dir.join(tokenizer_file);
         let tokenizer_bytes = pinned_file(

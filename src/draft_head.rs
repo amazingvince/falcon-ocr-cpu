@@ -382,9 +382,17 @@ fn ensure_distinct_layers(layers: &[usize]) -> Result<()> {
 }
 
 impl DraftHead {
-    /// Load an exported or prepacked draft head.
+    /// Load an exported or prepacked draft head. An error names the file and
+    /// is a [`FolderFile`](crate::auto::FolderFile) of its folder.
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("reading draft head {}", path.display()))?;
+        Self::load_file(path)
+            .with_context(|| format!("loading {}", path.display()))
+            .map_err(|error| crate::auto::FolderFile::mark(path.parent().unwrap_or(Path::new("")), error))
+    }
+
+    /// [`DraftHead::load`]'s work, its errors unmarked.
+    fn load_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
         ensure!(bytes.len() >= 8, "short draft head file");
         let len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
         let end = 8usize.checked_add(len).context("draft head header overflow")?;

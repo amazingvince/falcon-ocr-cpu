@@ -104,7 +104,12 @@ pub(crate) fn print_doctor(
 ) -> Result<()> {
     let lookup = product.map(|(lookup, _)| lookup);
     let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
-    let mut report = auto::doctor(request, config, load && unserved.is_none(), probe)?;
+    // A file of the lookup's folder that does not load says so, as in a run.
+    let mut report =
+        auto::doctor(request, config, load && unserved.is_none(), probe).map_err(|error| match lookup {
+            Some(lookup) => lookup.unloadable(error),
+            None => error,
+        })?;
     if let Some(error) = unserved {
         // A --model-file's plan stands without the folder that would supply
         // its tokenizer; the error then reads as a warning beside it.

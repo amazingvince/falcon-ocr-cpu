@@ -12,7 +12,10 @@ use super::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved,
     default_draft_head_path, load_model, model_files_dir, request_uses_w4, resolve_weights,
 };
-use crate::config::{HeadMode, RunnerConfig};
+use crate::{
+    config::{HeadMode, RunnerConfig},
+    tokenizer::OcrTokenizer,
+};
 
 /// One file `doctor` looked for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +76,8 @@ fn missing_draft_head() -> FileStatus {
     FileStatus::of(PathBuf::from(DRAFT_HEAD_FILE))
 }
 
-/// `doctor --load`: the model was loaded and its screened head built.
+/// `doctor --load`: the tokenizer and the model were loaded and the model's
+/// screened head built.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoadReport {
     /// Wall-clock milliseconds spent loading weights and building the screened head.
@@ -117,8 +121,9 @@ pub struct Doctor {
 }
 
 /// What `auto` would do for `request` and `config` on this host, without
-/// reading tensors unless `load`; `probe` measures memory bandwidth (up to
-/// 512 MiB capped to a quarter of available RAM, five passes).
+/// reading tensors or the tokenizer unless `load`, which loads both as a
+/// run does; `probe` measures memory bandwidth (up to 512 MiB capped to a
+/// quarter of available RAM, five passes).
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
     config.validate()?;
     let host = HostInfo::detect().clone();
@@ -158,6 +163,9 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
             plan = Some(Resolved::new(&host, &config, &facts, &tokenizer_dir));
             if load {
+                // A run loads the tokenizer too: a file of it that does not
+                // load fails here as it would there. It is not timed.
+                OcrTokenizer::load(&tokenizer_dir)?;
                 let started = Instant::now();
                 let model = load_model(&weights, false)?;
                 if config.head == HeadMode::Screened {

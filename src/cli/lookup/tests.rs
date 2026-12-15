@@ -13,7 +13,7 @@ use anyhow::{Result, anyhow};
 
 use super::{Command, Folders, Found, Lookup, Notes, Reads, find};
 use crate::{
-    auto::{MissingModel, MissingTokenizer, Mode, ModelRequest},
+    auto::{FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest},
     cli::{
         fetch::{Event, Published, REVISION, quoted},
         ui::Status,
@@ -533,15 +533,22 @@ fn the_model_file_s_folder_then_the_lookup_supply_the_tokenizer() {
     );
 }
 
+/// A file of the folder the lookup chose that does not load names the
+/// folder and the way out; a file of another folder, or an error that no
+/// file caused, stays as it is.
 #[test]
 fn a_model_that_does_not_load_names_the_folder_and_how_to_choose_another() {
     let temp = Temp::new();
     let (local, cache) = (temp.local(), temp.cache());
     let (lookup, _) = look(&temp, true, std::slice::from_ref(&local));
+    let unreadable = || {
+        FolderFile::mark(
+            &local,
+            anyhow!("reading {}: denied", local.join("config.json").display()),
+        )
+    };
     assert_eq!(
-        lookup
-            .unloadable(anyhow!("reading {}: denied", local.join("config.json").display()))
-            .to_string(),
+        format!("{:#}", lookup.unloadable(unreadable())),
         format!(
             "loading the model from {}, the folder the automatic lookup chose: reading {}: denied; pass --model DIR \
              to read another folder",
@@ -549,10 +556,17 @@ fn a_model_that_does_not_load_names_the_folder_and_how_to_choose_another() {
             local.join("config.json").display()
         )
     );
+    // Its causes follow it, as they would the error alone.
+    let caused = FolderFile::mark(&local, anyhow!("denied").context("reading tokenizer.json"));
+    assert_eq!(format!("{caused:#}"), "reading tokenizer.json: denied");
+    assert!(format!("{:#}", lookup.unloadable(caused)).contains(": reading tokenizer.json: denied; pass --model DIR"));
+    for other in [FolderFile::mark(&temp.beside(), anyhow!("bad")), anyhow!("bad")] {
+        assert_eq!(format!("{:#}", lookup.unloadable(other)), "bad");
+    }
     temp.fill();
     let (lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
     assert_eq!(
-        lookup.unloadable(anyhow!("bad")).to_string(),
+        format!("{:#}", lookup.unloadable(FolderFile::mark(&cache, anyhow!("bad")))),
         format!(
             "loading the model from {}, focr's download folder: bad; pass --model DIR to read another folder, or \
              delete that file so that recognition downloads it again",

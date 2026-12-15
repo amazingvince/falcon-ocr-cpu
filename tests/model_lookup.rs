@@ -462,6 +462,51 @@ fn cache_files_that_do_not_load_are_named_with_the_way_out() {
     );
 }
 
+/// A cache folder that holds the published near-exact files, but a
+/// damaged `tokenizer.json` of the published size: the run, which loads the
+/// weights and then the tokenizer, and `doctor --load` fail naming the
+/// folder, the file and the way out. The other files are links into
+/// ./artifacts/packed, which must hold the published files.
+#[test]
+#[ignore = "needs the published near-exact files in artifacts/packed; loads the model"]
+fn a_damaged_cached_tokenizer_names_the_way_out() {
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
+    let sandbox = Sandbox::new();
+    let cache = sandbox.cache();
+    fs::create_dir_all(&cache).unwrap();
+    let tokenizer = cache.join(NEAR_EXACT[2]);
+    for (name, size) in NEAR_EXACT.into_iter().zip(NEAR_EXACT_SIZES) {
+        let published = packed.join(name);
+        assert_eq!(
+            fs::metadata(&published).map(|meta| meta.len()).ok(),
+            Some(size),
+            "{}",
+            published.display()
+        );
+        if name == NEAR_EXACT[2] {
+            fs::write(&tokenizer, vec![b'x'; size as usize]).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&published, cache.join(name)).unwrap();
+        }
+    }
+    let record = sandbox.doctor(&["--offline"]);
+    assert_eq!(record["model_lookup"]["found"], "cache", "{record}");
+    for arguments in [&["--offline", "page.png"][..], &["--offline", "doctor", "--load"]] {
+        let stderr = failure(&sandbox.focr(arguments));
+        assert!(
+            stderr.starts_with(&format!(
+                "error: loading the model from {}, focr's download folder: {} SHA-256 mismatch: expected ",
+                cache.display(),
+                tokenizer.display()
+            )) && stderr.contains(
+                "; pass --model DIR to read another folder, or delete that file and fetch it again with: hf download "
+            ),
+            "{arguments:?}: {stderr}"
+        );
+        assert_eq!(stderr.lines().count(), 1, "{arguments:?}: {stderr}");
+    }
+}
+
 /// A packed file without the tokenizer beside it cannot serve a run.
 #[test]
 fn a_packed_file_without_the_tokenizer_is_passed_over() {

@@ -568,6 +568,46 @@ impl std::fmt::Display for MissingTokenizer {
 
 impl std::error::Error for MissingTokenizer {}
 
+/// An error loading one of the files a model folder supplies (the weights
+/// in [`load_model`], the tokenizer files, the draft head), marked with the
+/// folder it was read from. Its text is the error's own. `focr` finds it
+/// in an error ([`anyhow::Error::downcast_ref`]) to say, for a file of the
+/// folder its lookup chose, how to read another folder or replace the file,
+/// and leaves every other error as it is.
+#[derive(Debug)]
+pub struct FolderFile {
+    /// The folder the file was read from.
+    pub dir: PathBuf,
+    /// Why it did not load.
+    error: anyhow::Error,
+}
+
+impl FolderFile {
+    /// `error`, from loading a file that `dir` supplies, marked with `dir`.
+    pub fn mark(dir: &Path, error: anyhow::Error) -> anyhow::Error {
+        Self {
+            dir: dir.to_path_buf(),
+            error,
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for FolderFile {
+    /// The error's outermost message; its causes follow it as the error's
+    /// own sources.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)
+    }
+}
+
+impl std::error::Error for FolderFile {
+    /// The error's causes after its outermost message.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
+    }
+}
+
 /// Check that the folder a runner reads `source`'s tokenizer from
 /// ([`WeightsSource::tokenizer_dir`] with `model_dir`) holds every tokenizer
 /// file; return that folder.
@@ -585,8 +625,18 @@ pub fn check_tokenizer(source: &WeightsSource, model_dir: &Path) -> Result<PathB
 }
 
 /// Load the weights a plan names. `verify` checks every tensor digest of a
-/// kernel-ready file. Every error names the file it is about.
+/// kernel-ready file. Every error names the file it is about, and is a
+/// [`FolderFile`] of the folder that holds the weights.
 pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
+    let dir = match &plan.source {
+        WeightsSource::Packed { path } => path.parent().unwrap_or(Path::new("")),
+        WeightsSource::Checkpoint { dir, .. } => dir,
+    };
+    load_weights(plan, verify).map_err(|error| FolderFile::mark(dir, error))
+}
+
+/// [`load_model`]'s work, its errors unmarked.
+fn load_weights(plan: &WeightsPlan, verify: bool) -> Result<Model> {
     match &plan.source {
         WeightsSource::Packed { path } => {
             // The file records its mode's profile; the plan may name another

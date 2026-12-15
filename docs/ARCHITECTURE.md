@@ -805,12 +805,15 @@ the `hf download … --revision … --local-dir …` command for the published f
 so the shell expands nothing in it), or `scripts/fetch_reference.py` for the
 checkpoint that `pack` and `eval` read. `inspect`, `pack` and `trace` say
 that they do not download rather than blaming `--offline`, and `pack` asks
-for the FP32 checkpoint. A model that fails to load from a folder the lookup
-chose names the folder, the file and `--model DIR`; for a cached file that
-has its published size but does not load, the error says to delete it so that
-recognition downloads it again, or, when it would not (`--offline`, or a
-build without the `download` feature), to fetch it again by hand with the
-`hf download` command.
+for the FP32 checkpoint. A file of the folder the lookup chose that fails to
+load (the weights, the tokenizer or the draft head, in a run or in `doctor
+--load`, which loads the tokenizer too) names the folder, the file and
+`--model DIR`: the loaders mark their errors with the file's folder
+(`auto::FolderFile`), and every other error stays as it is. For a cached
+file that has its published size but does not load, the error says to
+delete it so that recognition downloads it again, or, when it would not
+(`--offline`, or a build without the `download` feature), to fetch it again
+by hand with the `hf download` command.
 
 A file streams into `<name>.part` while it is hashed, and takes its own name
 only once its size and SHA-256 match the table of the eight published files

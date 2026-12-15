@@ -253,8 +253,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Work::Inspect => return inspect(&model, &plan, load_ms),
         Work::Runner(work) => work,
     };
+    // The runner loads the tokenizer and the draft head from beside the
+    // weights; a file of the lookup's folder that does not load says so.
     let tokenizer_dir = plan.source.tokenizer_dir(&lookup.dir);
-    let runner = Runner::new(model, &tokenizer_dir, config)?;
+    let runner = Runner::new(model, &tokenizer_dir, config).map_err(|error| lookup.unloadable(error))?;
     let escalation = escalation_plan.map(|(fast, near_exact)| {
         deferred_escalation(
             fast,
