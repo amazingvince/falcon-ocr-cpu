@@ -1,5 +1,5 @@
 //! Unit tests for `focr` CLI configuration, `DeferredEscalation` isolation,
-//! `split_exact` batch eligibility, and `PageSlot` error flushing.
+//! `split_exact` eligibility, and `PageSlot` error flushing.
 use std::path::PathBuf;
 
 use super::{
@@ -60,7 +60,7 @@ fn runner_config(parsed: &Parsed) -> anyhow::Result<RunnerConfig> {
 }
 
 /// [`product::compute_split_exact`] of the product command `parsed`.
-fn compute_split_exact(parsed: &Parsed) -> (bool, bool) {
+fn compute_split_exact(parsed: &Parsed) -> bool {
     product::compute_split_exact(&parsed.cli, &parsed.command)
 }
 
@@ -485,15 +485,16 @@ fn deferred_escalation_isolates_draft_head_and_kv_layers_across_rungs() {
 }
 
 #[test]
-fn split_exact_stays_enabled_for_adaptive_and_batches_up_to_max_rows() {
+fn split_exact_stays_enabled_for_adaptive_and_automatic_batches() {
     for args in [
         &["--mode", "exact", "run", "page.png"][..],
         &["--mode", "exact", "run", "page.png", "--adaptive"],
-        &["--mode", "exact", "--batch-size", "12", "run", "page.png"],
         &["--mode", "exact", "--batch-size", "auto", "doctor"],
     ] {
-        let (_, split_exact) = compute_split_exact(&parse(args));
-        assert!(split_exact, "expected split_exact=true for {args:?}");
+        assert!(
+            compute_split_exact(&parse(args)),
+            "expected split_exact=true for {args:?}"
+        );
     }
     for args in [
         &["trace", "--fixture", "f.safetensors", "--output", "o.safetensors"][..],
@@ -501,8 +502,10 @@ fn split_exact_stays_enabled_for_adaptive_and_batches_up_to_max_rows() {
         &["--cache-layout", "expanded", "run", "page.png"],
         &["--weight-layout", "phase-packed", "run", "page.png"],
     ] {
-        let (_, split_exact) = compute_split_exact(&parse(args));
-        assert!(!split_exact, "expected split_exact=false for {args:?}");
+        assert!(
+            !compute_split_exact(&parse(args)),
+            "expected split_exact=false for {args:?}"
+        );
     }
 }
 

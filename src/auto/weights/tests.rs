@@ -272,7 +272,8 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
         })
         .is_err()
     );
-    // Exact: the split cache for single pages, the reference cache otherwise.
+    // Exact: the split cache when the request asks for it, the reference
+    // cache otherwise.
     let exact = ModelRequest {
         model_dir: root,
         mode: Some(Mode::Exact),

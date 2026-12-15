@@ -46,23 +46,18 @@ enum RunnerWork<'a> {
     Recognize(Box<RunJob>, ui::Status),
 }
 
-/// Compute `(can_split_exact, split_exact)` for `command` under `cli`: exact
-/// recognition and `doctor` use `Kv::F32Split` (bit-identical to compact,
-/// enabling speculation and ~7% faster decode) whenever compact cache +
-/// unpacked weights are active and `batch_size <= MAX_ROWS`; traces and
+/// Whether exact mode uses `Kv::F32Split` for `command` under `cli`
+/// (bit-identical to compact, enabling speculation and ~7% faster decode):
+/// exact recognition and `doctor` do whenever compact cache + unpacked
+/// weights are active, at every batch size `--batch-size` takes; traces and
 /// `pack` keep the reference loader.
-pub(crate) fn compute_split_exact(cli: &Cli, command: &ProductCommand) -> (bool, bool) {
-    let can_split_exact = matches!(command, ProductCommand::Run(_) | ProductCommand::Doctor(_))
+pub(crate) fn compute_split_exact(cli: &Cli, command: &ProductCommand) -> bool {
+    matches!(command, ProductCommand::Run(_) | ProductCommand::Doctor(_))
         && cli
             .product
             .cache_layout
             .is_none_or(|layout| layout == CacheLayout::Compact)
-        && cli.product.weight_layout.unwrap_or_default() == WeightLayout::Unpacked;
-    let batch_fits_split = match cli.runner.batch_size {
-        Some(BatchSize::Fixed(n)) => (1..=BatchSize::MAX).contains(&n),
-        Some(BatchSize::Auto) | None => true,
-    };
-    (can_split_exact, can_split_exact && batch_fits_split)
+        && cli.product.weight_layout.unwrap_or_default() == WeightLayout::Unpacked
 }
 
 /// The mode `command` runs in: traces stay bit-comparable with the
@@ -95,7 +90,7 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
 /// config file).
 pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) -> Result<()> {
     let start = Instant::now();
-    let (can_split_exact, split_exact) = compute_split_exact(cli, command);
+    let split_exact = compute_split_exact(cli, command);
     let mode = command_mode(cli, command)?;
     let product = &cli.product;
     let base_config = runner_config(cli, command)?;
@@ -154,7 +149,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // The load time leaves out a download, and a wait for another
     // process's.
     let start = if lookup.downloaded { Instant::now() } else { start };
-    let mut request = ModelRequest {
+    let request = ModelRequest {
         model_dir: &lookup.dir,
         ..local
     };
@@ -191,7 +186,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                     crate::cpu::available_memory_bytes(),
                     None,
                 );
-                request.split_exact = can_split_exact && config.batch_size <= BatchSize::MAX;
             }
             require_published_heads(cli, &files_dir, draft_mode, false)?;
             let format = settings.format(Format::Text);
@@ -218,7 +212,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Work::Runner(RunnerWork::Recognize(job, _)) => Some(job),
         _ => None,
     };
-    let mut plan = lookup.resolve(&request)?;
+    let plan = lookup.resolve(&request)?;
     if matches!(work, Work::Runner(_)) {
         require_published_heads(cli, &files_dir, draft_mode, escalate)?;
     }
@@ -237,10 +231,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             pages,
         );
         config.batch_size = chosen;
-        if chosen <= BatchSize::MAX && can_split_exact && !request.split_exact {
-            request.split_exact = true;
-            plan = resolve_weights(&request)?;
-        }
         let ram_note = raw_ram.map_or_else(
             || "unknown RAM".to_owned(),
             |b| format!("{:.1} GiB available RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)),

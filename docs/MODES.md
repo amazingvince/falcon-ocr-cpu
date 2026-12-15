@@ -65,7 +65,7 @@ separately under [Experimental 4-bit QAT mode](#experimental-4-bit-qat-mode).
 | KV bytes per position | 113 KB | 58 KB | 30 KB |
 | Against FP32, 24,262 steps | **0 flips** | KL 9e-8, **1 flip** | KL 2.7e-4, **63 flips** |
 | Journal page | 38 s | 21.5 s | 12.6 s (14 s without AVX512-BF16) |
-| Profile label | `split-f32` (`reference` for traces and batches) | `w16-body-kv-q16` | `w8-body-kv-q8` |
+| Profile label | `split-f32` (`reference` for traces) | `w16-body-kv-q16` | `w8-body-kv-q8` |
 
 Fast mode's flips and journal-page times predate its current prefill
 kernels, the INT16 projections and the static softmax

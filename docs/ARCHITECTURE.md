@@ -703,9 +703,10 @@ nothing and no layer reserves generated keys; `model/cache.rs`'s
 next layer, so one layer's compact cache exists at a time
 ([PERFORMANCE.md](PERFORMANCE.md#peak-memory)). The compact `reference`
 profile never seals. `focr` loads it for traces, which always run in
-exact mode, so their tensors stay comparable with the recorded references,
-and for exact-mode `run` at a batch size above 1. An exact single-page `run`
-takes `split-f32`; near-exact and fast seal in every path.
+exact mode, so their tensors stay comparable with the recorded references.
+An exact-mode `run` takes `split-f32` at every batch size, unless the
+hidden `--cache-layout expanded` or `--weight-layout phase-packed` keeps
+the reference profile; near-exact and fast seal in every path.
 
 ## Decode machinery
 
