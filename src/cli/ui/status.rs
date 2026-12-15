@@ -1,8 +1,8 @@
 //! A run's live status line: one line on a terminal's stderr, redrawn in
 //! place, that says what the run is doing. Every diagnostic prints above it
 //! (through [`Ui::set_hook`]); it is never drawn when stderr is not a
-//! terminal or under `-q`, and it is gone when the run ends, Ctrl-C
-//! included.
+//! terminal or under `-q`, and it is gone when the run ends, by Ctrl-C,
+//! SIGTERM or SIGHUP included.
 //!
 //! One thread of ours redraws it every 100 ms. It reads the phase the run
 //! is in: `load` (or another fixed word), a transfer of known size (a bytes
@@ -415,19 +415,23 @@ impl Streamed {
     }
 }
 
-/// What Ctrl-C leaves on the terminal. Killed by SIGINT, the program runs
-/// no destructor, so a drawn line would stay with the cursor at its end,
-/// and the shell's prompt would follow it there, as it would follow a
-/// page's text cut off in the middle of a line. A handler clears the line
-/// or ends the text's line first, then lets the signal end the program as
-/// it would have (the cursor is never hidden, so nothing else needs
-/// undoing).
+/// What a signal that ends the program leaves on the terminal: SIGINT
+/// (Ctrl-C), SIGTERM (`kill`, `timeout`) or SIGHUP (the terminal closing).
+/// Killed by one, the program runs no destructor, so a drawn line would
+/// stay with the cursor at its end, and the shell's prompt would follow it
+/// there, as it would follow a page's text cut off in the middle of a line.
+/// A handler clears the line or ends the text's line first, then lets the
+/// signal end the program as it would have (a shell reports 130, 143 or
+/// 129); the cursor is never hidden, so nothing else needs undoing.
 #[cfg(unix)]
 pub(super) mod interrupt {
     use std::sync::{
         Once,
         atomic::{AtomicBool, Ordering},
     };
+
+    /// The signals whose default action ends the program, sent to stop it.
+    const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
 
     /// Whether a status line is drawn now.
     static DRAWN: AtomicBool = AtomicBool::new(false);
@@ -445,9 +449,9 @@ pub(super) mod interrupt {
         MID_LINE.store(mid_line, Ordering::Relaxed);
     }
 
-    /// The SIGINT handler: clear a drawn line or end a line of text, then
-    /// end the program by the signal, as its default action would.
-    extern "C" fn on_interrupt(signal: libc::c_int) {
+    /// The handler of [`SIGNALS`]: clear a drawn line or end a line of
+    /// text, then end the program by `signal`, as its default action would.
+    extern "C" fn on_signal(signal: libc::c_int) {
         let clear = b"\r\x1b[2K";
         // SAFETY: atomic loads, write(2), signal(2) and raise(3) are
         // async-signal-safe; the buffers outlive the calls.
@@ -463,24 +467,35 @@ pub(super) mod interrupt {
         }
     }
 
-    /// Install the handler once, unless SIGINT is ignored (a run started
-    /// in the background by a shell without job control), which stays so.
+    /// Install the handler once for each of [`SIGNALS`], except one that
+    /// the program started with ignored, which stays so: SIGINT in a run
+    /// that a shell without job control started in the background, SIGHUP
+    /// under `nohup`. The disposition is read before it is replaced, so an
+    /// ignored signal is never handled, even for an instant.
     pub(in super::super) fn install() {
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let handler = on_interrupt as extern "C" fn(libc::c_int);
-            // SAFETY: the handler only does async-signal-safe work, and the
-            // disposition it replaces is put back when that was SIG_IGN.
-            unsafe {
-                if libc::signal(libc::SIGINT, handler as libc::sighandler_t) == libc::SIG_IGN {
-                    libc::signal(libc::SIGINT, libc::SIG_IGN);
+            let handler = on_signal as extern "C" fn(libc::c_int);
+            for signal in SIGNALS {
+                // SAFETY: an all-zero sigaction is a valid value for the
+                // query to overwrite, which reads the disposition alone (a
+                // null new action changes nothing); the handler only does
+                // async-signal-safe work.
+                unsafe {
+                    let mut current: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut current) == 0
+                        && current.sa_sigaction != libc::SIG_IGN
+                    {
+                        libc::signal(signal, handler as libc::sighandler_t);
+                    }
                 }
             }
         });
     }
 }
 
-/// Elsewhere Ctrl-C ends the program with the line as it was drawn.
+/// Elsewhere Ctrl-C and the other signals end the program with the line as
+/// it was drawn.
 #[cfg(not(unix))]
 pub(super) mod interrupt {
     /// Nothing to record.
