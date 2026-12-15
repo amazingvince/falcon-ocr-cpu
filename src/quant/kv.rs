@@ -292,6 +292,25 @@ thread_local! {
     static VERIFY_PARTS: std::cell::RefCell<Vec<Partial>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Run `f` on this thread's [`VERIFY_PARTS`], grown to at least `needed`
+/// and `MAX_VERIFY_PARTS` partials.
+fn with_verify_parts<R>(needed: usize, f: impl FnOnce(&mut [Partial]) -> R) -> R {
+    VERIFY_PARTS.with_borrow_mut(|parts| {
+        let len = needed.max(MAX_VERIFY_PARTS);
+        if parts.len() < len {
+            parts.resize(len, Partial::EMPTY);
+        }
+        f(parts)
+    })
+}
+
+/// Size this thread's verification scratch before a decode loop. A pool
+/// hands each page to any of its threads, so without this the first
+/// multi-row step on a thread would grow the scratch mid-decode.
+pub(crate) fn reserve_verify_parts() {
+    with_verify_parts(0, |_| ());
+}
+
 /// Validates causal topological masks for `rows` tree nodes (`1..=8`,
 /// [`crate::draft_head::MAX_TREE`]): node `r` must attend to itself (`bit r == 1`)
 /// and never to a later node (`(m >> (r + 1)) == 0`). Returns `true` when
@@ -1116,8 +1135,7 @@ impl SplitPrefix {
             (chunks, tiles.div_ceil(chunks))
         };
         let mut assigned = [false; MAX_ROWS];
-        VERIFY_PARTS.with(|cell| {
-            let mut parts_buf = cell.borrow_mut();
+        with_verify_parts(0, |parts_buf| {
             for first in 0..rows {
                 if assigned[first] {
                     continue;
@@ -1134,9 +1152,6 @@ impl SplitPrefix {
                     }
                 }
                 let needed = n * groups * chunks;
-                if parts_buf.len() < MAX_VERIFY_PARTS {
-                    parts_buf.resize(MAX_VERIFY_PARTS, Partial::EMPTY);
-                }
                 let parts = &mut parts_buf[..needed];
                 let shared = crate::team::SharedMut::new(parts);
                 crate::team::for_each(groups * chunks, |index| {
@@ -1275,11 +1290,7 @@ impl SplitPrefix {
                     row_offsets[r] = total_tasks;
                     total_tasks += groups * chunks;
                 }
-                VERIFY_PARTS.with(|cell| {
-                    let mut parts_buf = cell.borrow_mut();
-                    if parts_buf.len() < total_tasks.max(MAX_VERIFY_PARTS) {
-                        parts_buf.resize(total_tasks.max(MAX_VERIFY_PARTS), Partial::EMPTY);
-                    }
+                with_verify_parts(total_tasks, |parts_buf| {
                     let parts = &mut parts_buf[..total_tasks];
                     let shared = crate::team::SharedMut::new(parts);
                     crate::team::for_each(total_tasks, |task| {
@@ -1435,11 +1446,7 @@ impl SplitPrefix {
 
             first.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
                 if total_tasks > 0 {
-                    VERIFY_PARTS.with(|cell| {
-                        let mut parts_buf = cell.borrow_mut();
-                        if parts_buf.len() < total_parts.max(MAX_VERIFY_PARTS) {
-                            parts_buf.resize(total_parts.max(MAX_VERIFY_PARTS), Partial::EMPTY);
-                        }
+                    with_verify_parts(total_parts, |parts_buf| {
                         let parts = &mut parts_buf[..total_parts];
                         let shared = crate::team::SharedMut::new(parts);
                         crate::team::for_each(total_tasks, |task| {

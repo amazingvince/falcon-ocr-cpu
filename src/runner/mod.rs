@@ -762,11 +762,14 @@ impl Runner {
         generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);
-        let mut team = DecodeTeam::new(self, None);
-        trace.decode_start();
         let speculate = self
             .speculation
             .filter(|_| teacher_tokens.is_empty() && !trace.enabled() && session.is_split());
+        if speculate.is_some() {
+            crate::quant::kv::reserve_verify_parts();
+        }
+        let mut team = DecodeTeam::new(self, None);
+        trace.decode_start();
         // Teacher forcing runs through its whole script; EOS never stops it.
         let eos: &[u32] = if teacher_tokens.is_empty() { &stops } else { &[] };
         let mut decode = DecodeLoop {

@@ -485,6 +485,9 @@ impl Runner {
         }
         let decode_started = Instant::now();
         let mut step = 0;
+        if sessions.iter().any(Session::is_split) {
+            crate::quant::kv::reserve_verify_parts();
+        }
         let mut team = DecodeTeam::new(self, None);
         trace.decode_start();
         while !active.is_empty() {
