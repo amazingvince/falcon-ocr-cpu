@@ -90,6 +90,35 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
     Ok((options, pipeline, None))
 }
 
+/// Refuse, as a [`Usage`] error in the flags' words, a --min-dimension or
+/// a --crop-margins padding that does not fit the smallest maximum
+/// dimension a page of `options` runs at
+/// ([`GenerationOptions::smallest_cap`]): the --max-dimension cap, or the
+/// resolution router's smallest size. The flags' own ranges are their
+/// parsers'.
+pub(crate) fn check_sizes(options: &GenerationOptions) -> Result<()> {
+    let smallest = options.smallest_cap();
+    let cap = if options.route {
+        format!("{smallest}, the smallest size the resolution router runs a page at")
+    } else {
+        format!("the --max-dimension cap {smallest}")
+    };
+    let min = options.min_dimension;
+    ensure!(
+        min <= smallest,
+        Usage(format!("--min-dimension {min} must be at most {cap}"))
+    );
+    if let Some(pad) = options.crop_margins {
+        ensure!(
+            pad < smallest,
+            Usage(format!(
+                "--crop-margins={pad} must be below {cap}: a larger padding never crops a page that runs there"
+            ))
+        );
+    }
+    Ok(())
+}
+
 /// The warning of a resumed run none of whose `inputs` has one of the
 /// successful records `done` of the records file `records`, when it has
 /// some: as `--resume` compares paths as written, `./p.png` misses the
@@ -165,6 +194,7 @@ impl RunJob {
             escalate,
             ..
         } = run;
+        check_sizes(&options)?;
         options.validate()?;
         config.validate()?;
         // The runner's pool: --threads, or every logical CPU.
@@ -174,7 +204,7 @@ impl RunJob {
         };
         ensure!(
             prefill_threads.is_none_or(|prefill| (1..=threads).contains(&prefill)),
-            "--prefill-threads must be 1..={threads}, the runner's threads"
+            Usage(format!("--prefill-threads must be 1..={threads}, the runner's threads"))
         );
         ensure!(
             !*escalate || config.repetition_stop,

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     RunnerArgs,
-    args::{DoctorArgs, Format, ModelArgs},
+    args::{DoctorArgs, Format, ModelArgs, Usage},
     print_doctor, sink,
 };
 use crate::{
@@ -242,16 +242,18 @@ fn route_pages(route: &RouteArgs) -> Result<()> {
 }
 
 /// The runner configuration of the commands that use one: the flags over
-/// the reference configuration, refused when it cannot run or when a
-/// checkpoint loader option meets a kernel-ready file.
+/// the reference configuration, refused when `--threads 0` asks for every
+/// logical CPU (a usage error) or when a checkpoint loader option meets a
+/// kernel-ready file. The flags' own ranges are their parsers'.
 fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) -> Result<RunnerConfig> {
     let config = runner.apply(RunnerConfig::reference())?;
     ensure!(
-        (1..=BatchSize::MAX).contains(&config.batch_size),
-        "batch_size must be 1..={}",
-        BatchSize::MAX
+        config.threads > 0,
+        Usage(
+            "eval takes an explicit thread count, and --threads 0 asks for every logical CPU; give --threads N"
+                .to_owned()
+        )
     );
-    ensure!(config.threads > 0, "supply an explicit positive thread budget");
     // A kernel-ready file carries its own weights; the loader options of the
     // checkpoint would be ignored while the reports record them.
     ensure!(

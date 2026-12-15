@@ -50,7 +50,7 @@ fn invalid_options() -> Vec<(&'static str, GenerationOptions, &'static str)> {
                 max_dimension: 0,
                 ..base.clone()
             },
-            "min_dimension",
+            "multiple of 16",
         ),
         (
             "reversed bounds",
@@ -160,7 +160,7 @@ fn generation_and_runner_options_reject_invalid_values() {
             ..RunnerConfig::reference()
         }
         .validate(),
-        "batch_size must be positive",
+        "batch_size must be in 1..=12",
     );
     error_contains(
         RunnerConfig {
@@ -576,34 +576,40 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
     assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
     assert_cli_error(output, "--crop-margins");
 
-    // Pre-model-load validation rejects `--batch-size 13` and invalid `--adaptive` flag combinations.
+    // Pre-model-load validation rejects `--batch-size 13` (clap, exit 2) and
+    // invalid `--adaptive` flag combinations (usage errors exit 2 as well).
     let cases = FileCases::new();
     let valid = cases.valid.to_str().unwrap();
     let no_model = temporary.path().join("no-model");
-    for (global, run_args, expected) in [
+    for (global, run_args, code, expected) in [
         (
             &["--batch-size", "13"][..],
             &[valid][..],
-            "batch_size must be in 1..=12",
+            2,
+            "invalid value '13' for '--batch-size <N|auto>'",
         ),
         (
             &[],
             &[valid, "--adaptive", "--max-dimension", "auto"],
+            2,
             "--adaptive already selects --max-dimension adaptive",
         ),
         (
             &[],
             &[valid, "--adaptive", "--crop-margins=768"],
-            "crop_margins padding 768 must be below 768",
+            2,
+            "--crop-margins=768 must be below 768",
         ),
         (
             &[],
             &[valid, "--adaptive", "--escalate"],
+            1,
             "this run is near-exact already",
         ),
         (
             &["--mode", "exact"],
             &[valid, "--adaptive", "--escalate"],
+            1,
             "this run is exact already",
         ),
     ] {
@@ -615,6 +621,7 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
             .args(run_args)
             .output()
             .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{global:?} {run_args:?}");
         assert_cli_error(out, expected);
     }
     let doc_over = cli()
@@ -623,7 +630,8 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
         .args(["--batch-size", "13", "doctor"])
         .output()
         .unwrap();
-    assert_cli_error(doc_over, "batch_size must be in 1..=12");
+    assert_eq!(doc_over.status.code(), Some(2));
+    assert_cli_error(doc_over, "invalid value '13' for '--batch-size <N|auto>'");
 }
 
 fn model_directory() -> PathBuf {
@@ -667,7 +675,7 @@ fn public_runner_errors_and_empty_collections_do_not_generate() {
                 ..RunnerConfig::reference()
             },
         ),
-        "batch_size must be positive",
+        "batch_size must be in 1..=12",
     );
     let context = model.config().max_seq_len;
     let runner = Runner::new(
@@ -837,7 +845,7 @@ fn cli_runtime_errors_exit_nonzero_without_partial_json_results() {
     };
     assert_cli_error(
         run(&["--batch-size", "0"], &[&cases.valid]),
-        "batch_size must be positive",
+        "invalid value '0' for '--batch-size <N|auto>'",
     );
     let missing = &cases.invalid[0].1;
     assert_cli_error(run(&[], &[missing]), "reading image");
@@ -852,5 +860,5 @@ fn cli_runtime_errors_exit_nonzero_without_partial_json_results() {
         .args(["--max-new-tokens", "0"])
         .output()
         .unwrap();
-    assert_cli_error(output, "max_new_tokens must be positive");
+    assert_cli_error(output, "invalid value '0' for '--max-new-tokens <N>'");
 }

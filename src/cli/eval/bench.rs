@@ -5,7 +5,10 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Context, Result, ensure};
 use clap::Args;
 
-use super::{super::sink, Session, check_images, digest, telemetry, write_new};
+use super::{
+    super::{args::number_in, run::check_sizes, sink},
+    Session, check_images, digest, telemetry, write_new,
+};
 use crate::{GenerationOptions, MaxDimension};
 
 /// The flags of `eval bench`.
@@ -15,19 +18,29 @@ pub(crate) struct BenchArgs {
     #[arg(required = true)]
     images: Vec<PathBuf>,
     /// Maximum generated output tokens per page.
-    #[arg(long, value_name = "N", default_value_t = 4096)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(GenerationOptions::NEW_TOKENS),
+        default_value_t = 4096
+    )]
     max_new_tokens: usize,
     /// Resolution cap in pixels, or `auto` (the resolution router).
     #[arg(long, value_name = "PX|auto", default_value = "1536")]
     max_dimension: MaxDimension,
     /// Minimum shorter-side pixel bound.
-    #[arg(long, value_name = "PX", default_value_t = 64)]
+    #[arg(
+        long,
+        value_name = "PX",
+        value_parser = number_in(GenerationOptions::MIN_DIMENSIONS),
+        default_value_t = 64
+    )]
     min_dimension: u32,
     /// Untimed warm-up iterations over the images.
     #[arg(long, value_name = "N", default_value_t = 1)]
     warmup: usize,
     /// Timed sample iterations recorded in the report.
-    #[arg(long, value_name = "N", default_value_t = 3)]
+    #[arg(long, value_name = "N", value_parser = number_in(1_usize..), default_value_t = 3)]
     samples: usize,
     /// Where to write the JSON report, which must not exist yet: raw
     /// reports are never silently replaced.
@@ -47,12 +60,14 @@ impl BenchArgs {
         options
     }
 
-    /// Refuse what would fail after the model loads: no samples, an
-    /// existing report, invalid options or a missing image.
+    /// Refuse what would fail after the model loads: an existing report,
+    /// invalid options (--min-dimension above the cap, a usage error) or a
+    /// missing image.
     pub(super) fn check(&self) -> Result<()> {
-        ensure!(self.samples > 0, "samples must be positive");
         ensure!(!self.report.exists(), "report already exists");
-        self.options().validate()?;
+        let options = self.options();
+        check_sizes(&options)?;
+        options.validate()?;
         check_images(&self.images)
     }
 }

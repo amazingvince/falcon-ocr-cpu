@@ -7,7 +7,7 @@ use super::{
     escalate::deferred_escalation,
     product,
     run::{
-        RunSettings, run_settings,
+        RunSettings, check_sizes, run_settings,
         slots::{
             PageSlot, Report, count_buffered_pass1, emit_result, flush_leading_slots, keep_writable_escalations,
             take_over_held,
@@ -165,6 +165,53 @@ fn run_flags_reach_the_options_the_pipeline_and_the_config() {
     for dim in ["1024", "auto"] {
         let conflict = parse(&["run", "page.png", "--adaptive", "--max-dimension", dim]);
         assert!(settings(&conflict).is_err(), "{dim}");
+    }
+}
+
+/// A --min-dimension or --crop-margins padding that does not fit the
+/// smallest cap a page runs at is a usage error in the flags' words, which
+/// leaves nothing for the library's own check of the options to refuse.
+#[test]
+fn sizes_that_do_not_fit_the_cap_are_usage_errors() {
+    let check = |arguments: &[&str]| {
+        let (options, ..) = settings(&parse(arguments)).unwrap();
+        let checked = check_sizes(&options);
+        assert_eq!(checked.is_ok(), options.validate().is_ok(), "{arguments:?}");
+        checked.err().map(|error| match error.downcast::<args::Usage>() {
+            Ok(usage) => usage.0,
+            Err(error) => panic!("{arguments:?}: not a usage error: {error:#}"),
+        })
+    };
+    let router = "768, the smallest size the resolution router runs a page at";
+    for (arguments, expected) in [
+        (&["--min-dimension", "1536"][..], None),
+        (
+            &["--min-dimension", "1537"],
+            Some("--min-dimension 1537 must be at most the --max-dimension cap 1536".to_owned()),
+        ),
+        (&["--min-dimension", "800", "--max-dimension", "1024"], None),
+        (
+            &["--min-dimension", "800", "--max-dimension", "auto"],
+            Some(format!("--min-dimension 800 must be at most {router}")),
+        ),
+        (&["--min-dimension", "768", "--adaptive"], None),
+        (&["--crop-margins=1023", "--max-dimension", "1024"], None),
+        (
+            &["--crop-margins=1024", "--max-dimension", "1024"],
+            Some("--crop-margins=1024 must be below the --max-dimension cap 1024".to_owned()),
+        ),
+        (&["--crop-margins=767", "--adaptive"], None),
+        (
+            &["--crop-margins=768", "--adaptive"],
+            Some(format!("--crop-margins=768 must be below {router}")),
+        ),
+    ] {
+        let arguments = [&["run", "page.png"], arguments].concat();
+        let message = check(&arguments);
+        match (&message, &expected) {
+            (Some(message), Some(expected)) => assert!(message.starts_with(expected.as_str()), "{message}"),
+            _ => assert_eq!(message, expected, "{arguments:?}"),
+        }
     }
 }
 
@@ -420,7 +467,6 @@ fn split_exact_stays_enabled_for_adaptive_and_batches_up_to_max_rows() {
         &["pack", "--output", "o.safetensors"],
         &["--cache-layout", "expanded", "run", "page.png"],
         &["--weight-layout", "phase-packed", "run", "page.png"],
-        &["--batch-size", "13", "run", "page.png"],
     ] {
         let (_, split_exact) = compute_split_exact(&parse(args));
         assert!(!split_exact, "expected split_exact=false for {args:?}");

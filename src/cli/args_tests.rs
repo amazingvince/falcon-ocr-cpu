@@ -1,6 +1,7 @@
 //! Unit tests for the shape of the `focr` command line ([`parse`]): the two
 //! forms of recognition, subcommand names that are images, and the usage
-//! errors clap cannot detect by itself.
+//! errors clap cannot detect by itself. The values each option takes are
+//! in `ranges.rs`.
 use std::path::{Path, PathBuf};
 
 use clap::{ColorChoice, CommandFactory, Parser, error::ErrorKind};
@@ -11,6 +12,8 @@ use super::{
     run_args::RunArgs,
 };
 use crate::Mode;
+
+mod ranges;
 
 /// [`parse_with`] of `focr` followed by `arguments`, with `stdin` as stdin.
 fn focr_with(arguments: &[&str], stdin: StdinKind) -> Result<(Cli, Action), clap::Error> {

@@ -3,6 +3,7 @@
 use anyhow::Result;
 use clap::{ArgAction, Args};
 
+use super::args::number_in;
 use crate::{
     auto,
     config::{Backend, BatchSize, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
@@ -72,10 +73,22 @@ pub(crate) struct RunnerArgs {
     /// drafts are rejected too often to pay (normal text) and on for
     /// repetitive output (tables, loops). Pages decoded together share the
     /// 12 rows of each step between their tokens and drafts.
-    #[arg(long, value_name = "N", global = true, hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(0..=*Speculation::MAX_DRAFTS.end()),
+        global = true,
+        hide_short_help = true
+    )]
     pub(crate) speculate: Option<usize>,
     /// Minimum n-gram match in the earlier output for a draft [default: 2].
-    #[arg(long, value_name = "N", global = true, hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(Speculation::MIN_MATCHES),
+        global = true,
+        hide_short_help = true
+    )]
     pub(crate) speculate_min_match: Option<usize>,
     /// Treat the images of one run as pages of one document: drafts may also
     /// continue full 4-token matches from earlier pages (running headers,
@@ -107,7 +120,13 @@ pub(crate) struct RunnerArgs {
     /// The draft head drafts while its top token's probability is at least
     /// this [default: 0.35, the best of 0.25-0.6 on calibration pages; 0.45
     /// in w4 mode].
-    #[arg(long, value_name = "P", global = true, hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "P",
+        value_parser = number_in(RunnerConfig::DRAFT_CONFIDENCES),
+        global = true,
+        hide_short_help = true
+    )]
     pub(crate) draft_confidence: Option<f32>,
     /// Online prefill exp on x86: `fast` (polynomial, the recognition
     /// default) or `exact` (platform expf, which traces use). Static softmax
@@ -121,8 +140,22 @@ pub(crate) struct RunnerArgs {
     /// `draft-backoff=N`, `draft-window=N`, `draft-kv=f32|q8`,
     /// `draft-gate=token|path`, `decode-exp=exact|fast`,
     /// `routed-margin-floor=N`, `strict-digits=N` and `kv-layers=0,3` (docs/DEVELOPMENT.md).
-    #[arg(long = "tune", value_name = "KEY=VALUE", hide = true, global = true)]
+    #[arg(
+        long = "tune",
+        value_name = "KEY=VALUE",
+        value_parser = tune,
+        hide = true,
+        global = true
+    )]
     pub(crate) tune: Vec<String>,
+}
+
+/// A `--tune` pair that [`Tuning::set`] takes, as given.
+fn tune(pair: &str) -> Result<String, String> {
+    Tuning::default()
+        .set(pair)
+        .map(|()| pair.to_owned())
+        .map_err(|error| format!("{error:#}"))
 }
 
 impl RunnerArgs {

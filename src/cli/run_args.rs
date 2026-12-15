@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use clap::Args;
 
-use crate::{MaxDimension, preprocess::BlankPatchPrune};
+use super::args::number_in;
+use crate::{GenerationOptions, MaxDimension, preprocess::BlankPatchPrune};
 
 /// The inputs and flags of `run`, and of recognition without the
 /// subcommand. Help headings: Input, Output, Recognition, Long runs and
@@ -57,7 +58,13 @@ pub(crate) struct RunArgs {
     /// Output token cap [default: 8192, lowered with a warning when the
     /// page's input tokens leave less room in the 16384-token context; an
     /// explicit value that does not fit is an error].
-    #[arg(long, value_name = "N", help_heading = "Recognition", hide_short_help = true)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(GenerationOptions::NEW_TOKENS),
+        help_heading = "Recognition",
+        hide_short_help = true
+    )]
     pub(crate) max_new_tokens: Option<usize>,
     /// Smallest side in pixels: the first resize scales a page with a
     /// side below it so that its shorter side is this, then caps its
@@ -65,6 +72,7 @@ pub(crate) struct RunArgs {
     #[arg(
         long,
         value_name = "PX",
+        value_parser = number_in(GenerationOptions::MIN_DIMENSIONS),
         default_value_t = 64,
         help_heading = "Recognition",
         hide_short_help = true

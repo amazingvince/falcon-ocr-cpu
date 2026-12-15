@@ -243,8 +243,8 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     let failures = [
         (sandbox.focr(&["absent.png"]), "absent.png".to_owned()),
         (
-            sandbox.focr(&["page.png", "--max-new-tokens", "0"]),
-            "max_new_tokens must be positive".to_owned(),
+            sandbox.focr(&["page.png", "--drafter", "head"]),
+            "the draft-head drafters need a draft head file".to_owned(),
         ),
         (
             sandbox.focr(&["page.png", "-o", "absent/page.txt"]),

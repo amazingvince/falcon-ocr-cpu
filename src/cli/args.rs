@@ -325,6 +325,31 @@ where
     Ok((cli, action))
 }
 
+/// A value parser of numbers in `range`, a bound the library's checks of
+/// its options state (`GenerationOptions::NEW_TOKENS`, for one), so that a
+/// value outside it is clap's usage error naming the flag: `must be at
+/// least 1`, or `must be in 0..=7`. The numbers are of the range's type,
+/// which must be the field's: a literal range names it (`1_usize..`).
+pub(crate) fn number_in<T, R>(range: R) -> impl Fn(&str) -> Result<T, String> + Clone + Send + Sync + 'static
+where
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
+    T::Err: std::fmt::Display,
+    R: std::ops::RangeBounds<T> + std::fmt::Debug + Clone + Send + Sync + 'static,
+{
+    use std::ops::Bound::{Included, Unbounded};
+    move |value| {
+        let number: T = value.parse().map_err(|error: T::Err| error.to_string())?;
+        if range.contains(&number) {
+            return Ok(number);
+        }
+        Err(match (range.start_bound(), range.end_bound()) {
+            (Included(low), Unbounded) => format!("must be at least {low}"),
+            (Included(low), Included(high)) => format!("must be in {low}..={high}"),
+            _ => format!("must be in {range:?}"),
+        })
+    }
+}
+
 /// The first recognition argument given at the top level, as the command
 /// line spells it (`--list`, or `<IMAGES>` for the positional).
 fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {

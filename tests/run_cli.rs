@@ -168,18 +168,28 @@ fn bad_inputs_fail_before_the_model_loads() {
     // fails when its page runs.
     let truncated = case.write("cut.png", &fs::read(&case.valid).unwrap()[..24]);
     assert_error(&case.run(&[], &[arg(&truncated)]), NO_MODEL);
-    assert_error(
-        &case.run(&[], &[valid, "--max-new-tokens", "0"]),
-        "max_new_tokens must be positive",
-    );
-    assert_error(
-        &case.run(&["--batch-size", "0"], &[valid]),
-        "batch_size must be positive",
-    );
-    assert_error(
-        &case.run(&["--batch-size", "13"], &[valid]),
-        "batch_size must be in 1..=12",
-    );
+    // A value out of its flag's range is clap's usage error.
+    for (global, run, expected) in [
+        (
+            &[][..],
+            &[valid, "--max-new-tokens", "0"][..],
+            "'--max-new-tokens <N>': must be at least 1",
+        ),
+        (
+            &["--batch-size", "0"],
+            &[valid],
+            "'--batch-size <N|auto>': expected `auto` or a batch size in 1..=12",
+        ),
+        (
+            &["--batch-size", "13"],
+            &[valid],
+            "invalid value '13' for '--batch-size <N|auto>'",
+        ),
+    ] {
+        let output = case.run(global, run);
+        assert_eq!(output.status.code(), Some(2), "{global:?} {run:?}");
+        assert_error(&output, expected);
+    }
 }
 
 #[test]
@@ -300,10 +310,9 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
         &case.run(&[], &[valid, "--adaptive", "--max-dimension", "auto"]),
         "--adaptive already selects --max-dimension adaptive",
     );
-    assert_error(
-        &case.run(&[], &[valid, "--adaptive", "--crop-margins=768"]),
-        "crop_margins padding 768 must be below 768",
-    );
+    let output = case.run(&[], &[valid, "--adaptive", "--crop-margins=768"]);
+    assert_eq!(output.status.code(), Some(2), "a usage error");
+    assert_error(&output, "--crop-margins=768 must be below 768");
     assert_error(
         &case.run(&[], &[valid, "--adaptive", "--escalate"]),
         "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is near-exact already",
@@ -314,13 +323,12 @@ fn run_flags_that_do_not_combine_fail_before_the_model_loads() {
     );
     // The second pool has at least one thread and at most the runner's.
     for threads in ["0", "5"] {
-        assert_error(
-            &case.run(
-                &["--threads", "4"],
-                &[valid, "--pipeline", "--prefill-threads", threads],
-            ),
-            "--prefill-threads must be 1..=4, the runner's threads",
+        let output = case.run(
+            &["--threads", "4"],
+            &[valid, "--pipeline", "--prefill-threads", threads],
         );
+        assert_eq!(output.status.code(), Some(2), "a usage error");
+        assert_error(&output, "--prefill-threads must be 1..=4, the runner's threads");
     }
     assert_error(
         &case.run(&["--threads", "4"], &[valid, "--pipeline", "--prefill-threads", "4"]),

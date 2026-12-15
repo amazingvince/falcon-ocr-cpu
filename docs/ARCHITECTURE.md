@@ -210,19 +210,26 @@ before the model loads, named `<stdin>` and recognized alone through
 need a file and refuse it. Other bytes must be UTF-8 and are a list of
 paths, read as `--list` reads one, in the place of `-`.
 
-**Usage errors** exit 2, as `clap`'s do. `args::parse` refuses what `clap`
-cannot see in the flags alone (`-o` with `--resume`, among others), and the
-checks that need the inputs find the rest as the typed error `args::Usage`,
-which `cli::main` prints as `clap` prints its own (the `error:` line, the
-usage and the hint): stdin named twice, an image on stdin beside other
-inputs, `--list -` with an image on stdin, stdin a terminal, `--escalate` or
-`--resume` with an image on stdin, an input given twice under `--resume`, a
-name two inputs share under `--output-dir`, an input that is not UTF-8 where
-a record must name it, `--adaptive` beside `--max-dimension`, and
-`--escalate` beside `--stop-repetition=false`. An empty stdin, a file that
-is missing, unreadable or undecodable, a display or records file that disk
-refuses, a flag value the library validates and a failed page are failures,
-not usage errors, and exit 1.
+**Usage errors** exit 2, as `clap`'s do. A flag value outside the range the
+library checks it against (`--batch-size 13`, `--speculate 8`,
+`--max-new-tokens 0`, `--max-dimension 17`, an unknown `--tune` knob) is
+`clap`'s own error, naming the flag: the flag's parser and the library's
+`validate` read one statement of the bound, such as `BatchSize::RANGE` or
+`GenerationOptions::NEW_TOKENS`. `args::parse` refuses what `clap` cannot
+see in the flags alone (`-o` with `--resume`, among others), and the checks
+that need the inputs or another flag's value find the rest as the typed
+error `args::Usage`, which `cli::main` prints as `clap` prints its own (the
+`error:` line, the usage and the hint): stdin named twice, an image on stdin
+beside other inputs, `--list -` with an image on stdin, stdin a terminal,
+`--escalate` or `--resume` with an image on stdin, an input given twice
+under `--resume`, a name two inputs share under `--output-dir`, an input
+that is not UTF-8 where a record must name it, `--adaptive` beside
+`--max-dimension`, a `--min-dimension` or `--crop-margins=PAD` that does not
+fit the smallest maximum dimension a page runs at, `--prefill-threads` above
+`--threads`, `--threads 0` under `eval`, and `--escalate` beside
+`--stop-repetition=false`. An empty stdin, a file that is missing,
+unreadable or undecodable, a display or records file that disk refuses, and
+a failed page are failures, not usage errors, and exit 1.
 
 **The clipboard** (`-c`, `cli/input/clipboard.rs`; `system.rs` holds the
 `arboard` code behind the `clipboard` Cargo feature) is the run's only
