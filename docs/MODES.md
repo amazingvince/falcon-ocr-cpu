@@ -1099,6 +1099,13 @@ ran and the file. The checkpoint loader's `--w8-artifact`, `--keep-fp32` and
 `--weights-bf16` are refused beside `--model-file`, as is `capture-gram`,
 which needs the FP32 reference profile.
 
+Without `--model-file`, a profile loads from the FP32 checkpoint and
+quantizes its body at load. An 8-bit body takes the GPTQ overlay that
+`--w8-artifact` names; without the flag it is quantized round-to-nearest,
+with a warning, even when the model folder holds `w8-gptq.safetensors`,
+which only `--mode fast` reads by default. `eval doctor` reports the same
+weights.
+
 ### Rotated KV cache (experimental)
 
 `q8r` and `q4r` rotate cache blocks before 8- or 4-bit quantization. Their

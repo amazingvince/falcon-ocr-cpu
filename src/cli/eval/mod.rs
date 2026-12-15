@@ -22,7 +22,7 @@ use super::{
 use crate::{
     BatchSize, Model, Runner, RunnerConfig,
     auto::{HostInfo, ModelRequest, recommend_batch_size},
-    model::MemoryReport,
+    model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
     trace::TensorTrace,
 };
@@ -169,11 +169,10 @@ pub(super) fn execute(
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
             let config = checked_config(model, runner, opts)?;
-            let allow_rtn = run_profile(model.model_file.as_deref(), opts.profile)
-                .ok()
-                .is_some_and(|p| p.weights == Weights::Int8);
             // The same report as `focr doctor`, for this profile (a model
-            // file's weights with --profile's KV cache).
+            // file's weights with --profile's KV cache), and the weights
+            // `Session::load` reads: an 8-bit profile takes only the overlay
+            // --w8-artifact names.
             return print_doctor(
                 &ModelRequest {
                     model_dir: model.eval_dir(),
@@ -182,7 +181,6 @@ pub(super) fn execute(
                         .profile
                         .or(model.model_file.is_none().then_some(Profile::REFERENCE)),
                     w8_artifact: model.w8_artifact.as_deref(),
-                    allow_rtn,
                     allow_research: true,
                     kv_cache: opts.profile.map(|p| p.kv),
                     ..Default::default()
@@ -274,7 +272,8 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
 
 impl<'a> Session<'a> {
     /// Load the model for `profile` (a kernel-ready file, or the checkpoint
-    /// with the loader options) and build its runner.
+    /// with the loader options) and build its runner. An 8-bit profile
+    /// without --w8-artifact quantizes round-to-nearest, with a warning.
     fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig, profile: Profile) -> Result<Self> {
         let started = Instant::now();
         let model = Arc::new(match &model_args.model_file {
@@ -288,6 +287,14 @@ impl<'a> Session<'a> {
             )?,
         });
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;
+        // The folder's default overlay is fast mode's: an 8-bit profile uses
+        // only the one --w8-artifact names.
+        if matches!(model.source(), WeightsSource::Checkpoint { rtn: true, .. }) {
+            warning!(
+                "{}: quantized round-to-nearest at load; --w8-artifact names a GPTQ overlay, which is closer to FP32",
+                model.profile().label()
+            );
+        }
         let memory = model.memory_report();
         let tokenizer_dir = model.source().tokenizer_dir(model_args.eval_dir());
         let runner = Runner::new(model.clone(), &tokenizer_dir, config.clone())?;

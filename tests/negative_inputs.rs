@@ -538,6 +538,55 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
     );
 }
 
+/// `eval doctor` reports the weights the runs load: an 8-bit profile takes
+/// only the overlay --w8-artifact names, and without one quantizes
+/// round-to-nearest even beside the folder's default overlay, which is
+/// fast mode's.
+#[test]
+fn eval_doctor_reports_an_8_bit_profile_s_overlay_as_the_runs_load_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let model = temporary.path();
+    fs::write(model.join("model.safetensors"), b"stub").unwrap();
+    fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    fs::write(model.join("w8-gptq.safetensors"), b"stub").unwrap();
+    let doctor = |flags: &[&str], format: &str| -> String {
+        let output = cli()
+            .args(["eval", "--model"])
+            .arg(model)
+            .args(["--profile", "w8-body-kv-q8"])
+            .args(flags)
+            .args(["doctor", format])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let report: serde_json::Value = serde_json::from_str(&doctor(&[], "--json")).unwrap();
+    let weights = &report["plan"]["weights"];
+    assert_eq!(weights["source"], "checkpoint", "{report}");
+    assert!(weights["overlay"].is_null(), "{report}");
+    assert_eq!(weights["rtn"], true, "{report}");
+    let text = doctor(&[], "--text");
+    assert!(
+        text.contains(" (round-to-nearest)") && !text.contains("+ overlay"),
+        "{text}"
+    );
+    // A named overlay is the one used (this stub's header does not read,
+    // which the report adds as a warning).
+    let overlay = model.join("w8-named.safetensors");
+    fs::write(&overlay, b"stub").unwrap();
+    let named = ["--w8-artifact", overlay.to_str().unwrap()];
+    let report: serde_json::Value = serde_json::from_str(&doctor(&named, "--json")).unwrap();
+    let weights = &report["plan"]["weights"];
+    assert_eq!(weights["overlay"], overlay.to_str().unwrap(), "{report}");
+    assert_eq!(weights["rtn"], false, "{report}");
+    let text = doctor(&named, "--text");
+    assert!(
+        text.contains(&format!("+ overlay {}", overlay.display())) && !text.contains("round-to-nearest"),
+        "{text}"
+    );
+}
+
 #[test]
 fn eval_refuses_the_product_weight_flags() {
     let temporary = tempfile::tempdir().unwrap();

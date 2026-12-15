@@ -332,7 +332,8 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
     })
     .unwrap();
     assert_eq!((research.mode, research.profile), (None, Profile::W8_BODY));
-    // A named research profile reads the checkpoint (8-bit: overlay or RTN).
+    // A named research profile reads the checkpoint (8-bit: the overlay
+    // named, or RTN even beside the folder's default overlay).
     let named = ModelRequest {
         model_dir: root,
         profile: Some(Profile::KV_Q8),
@@ -352,12 +353,31 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
         profile: Some(Profile::W8_BODY_KV_Q8),
         ..named
     };
+    assert!(root.join(DEFAULT_OVERLAY).is_file());
     let named_plan = resolve_weights(&named).unwrap();
     assert_eq!(named_plan.mode, Some(Mode::Fast));
     assert!(matches!(
         named_plan.source,
-        WeightsSource::Checkpoint { overlay: Some(_), .. }
+        WeightsSource::Checkpoint {
+            rtn: true,
+            overlay: None,
+            ..
+        }
     ));
+    let overlay = root.join("w8-other.safetensors");
+    let named_plan = resolve_weights(&ModelRequest {
+        w8_artifact: Some(&overlay),
+        ..named.clone()
+    })
+    .unwrap();
+    assert_eq!(
+        named_plan.source,
+        WeightsSource::Checkpoint {
+            dir: root.to_path_buf(),
+            overlay: Some(overlay.clone()),
+            rtn: false
+        }
+    );
     assert!(
         resolve_weights(&ModelRequest {
             mode: Some(Mode::Exact),

@@ -201,9 +201,9 @@ pub struct ModelRequest<'a> {
     /// Skip the packed files and read the checkpoint (`pack` writes them).
     pub from_checkpoint: bool,
     /// Research: load this profile from the checkpoint whatever the mode
-    /// (8-bit profiles take the overlay when present, else round-to-nearest).
-    /// With `model_file` it must name the file's weights (`kv_cache` picks the
-    /// cache).
+    /// (8-bit profiles take `w8_artifact`, else round-to-nearest; the
+    /// folder's [`DEFAULT_OVERLAY`] is not used). With `model_file` it must
+    /// name the file's weights (`kv_cache` picks the cache).
     pub profile: Option<Profile>,
     /// Research: accept a kernel-ready file of any profile and preserve its
     /// cache unless `kv_cache` overrides it.
@@ -363,11 +363,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         }
         require_checkpoint(dir, None)?;
         let eight_bit = profile.quantizes_body() && profile.weight_bits() == 8;
+        // Only a named overlay: the folder's default one is fast mode's, and
+        // `focr eval` quantizes an 8-bit profile without --w8-artifact
+        // round-to-nearest.
         let overlay = if eight_bit {
-            request
-                .w8_artifact
-                .map(Path::to_path_buf)
-                .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()))
+            request.w8_artifact.map(Path::to_path_buf)
         } else {
             ensure!(request.w8_artifact.is_none(), "--w8-artifact applies to 8-bit profiles");
             None
