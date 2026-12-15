@@ -182,17 +182,20 @@ turn out to be trailing. The chunks therefore concatenate to exactly
 always a prefix of it, so nothing streamed is ever taken back. When a page
 ends, the sink writes what its text has beyond the streamed prefix; were the
 streamed text not a prefix (the stream rules that out), a warning says so and
-the whole text follows. While a page streams, other diagnostics wait
-([diagnostic levels](#long-runs)).
+the whole text follows. A multi-page run's dim page headers are printed by
+the stream as each page's text starts; the runs that do not stream have the
+page report print them (see "On stderr" under [long runs](#long-runs)).
+While a page streams, other diagnostics wait.
 
 ## Long runs
 
 `focr run` drives the multi-page runner through `book/` and `cli/run.rs`.
 
 **Inputs.** The positional images come first, then the paths of
-`--list FILE`: UTF-8 with or without a byte order mark, one per line, blank
-lines and lines starting with `#` skipped, relative paths resolved against
-the current directory. Before the model loads, every input the run will
+`--list FILE`: UTF-8 with or without a byte order mark, one per line with
+the whitespace around it trimmed, blank lines and lines starting with `#`
+skipped, relative paths resolved against the current directory. Before the
+model loads, every input the run will
 read must exist, be a regular file and start like a PNG or JPEG. A JPEG
 above the pinned Pillow's limit (178,956,970 pixels) fails its page when it
 is decoded.
@@ -206,6 +209,20 @@ before the model loads, named `<stdin>` and recognized alone through
 `Runner::recognize_source`; `--escalate`, `--resume` and `--output-dir`
 need a file and refuse it. Other bytes must be UTF-8 and are a list of
 paths, read as `--list` reads one, in the place of `-`.
+
+**Usage errors** exit 2, as `clap`'s do. `args::parse` refuses what `clap`
+cannot see in the flags alone (`-o` with `--resume`, among others), and the
+checks that need the inputs find the rest as the typed error `args::Usage`,
+which `cli::main` prints as `clap` prints its own (the `error:` line, the
+usage and the hint): stdin named twice, an image on stdin beside other
+inputs, `--list -` with an image on stdin, stdin a terminal, `--escalate` or
+`--resume` with an image on stdin, an input given twice under `--resume`, a
+name two inputs share under `--output-dir`, an input that is not UTF-8 where
+a record must name it, `--adaptive` beside `--max-dimension`, and
+`--escalate` beside `--stop-repetition=false`. An empty stdin, a file that
+is missing, unreadable or undecodable, a display or records file that disk
+refuses, a flag value the library validates and a failed page are failures,
+not usage errors, and exit 1.
 
 **The clipboard** (`-c`, `cli/input/clipboard.rs`; `system.rs` holds the
 `arboard` code behind the `clipboard` Cargo feature) is the run's only
@@ -248,16 +265,34 @@ or `adaptive`, `--adaptive`), no `--escalate`, batch size 1 (`--pipeline` is
 fine), and no page was taken over from a held file under `--resume`
 ([progress and streaming](#progress-and-text-streaming)). The terminal then
 gets the bytes a pipe would, less the form feeds.
-`-o FILE` receives what stdout would and replaces FILE once the model has
-loaded. `--output-dir DIR` writes each page to `DIR/<input name>.txt`, or
-`.json` with `--json`, and no file for a page that failed; DIR is created
-when missing. Checked before the model loads: `-o` is not a directory, its
-folder exists, and it is none of the run's inputs, `--list` file or records
-file; `--output-dir` gives every input a name of its own (case-folded on
-macOS and Windows) that is none of those files. When stdout is a pipe that
-closes, the run stops and exits 1 without another message, unless a
-records file keeps the records: then the display failure is a warning and
-the run goes on.
+`-o FILE` receives what stdout would, form feeds included, and `-o -` is
+stdout. FILE is created, or replaced, when the first page is written to it,
+a failed first page under `--keep-going` included (its empty page keeps its
+place); a run that writes no page leaves an existing FILE as it was and
+creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
+or `.json` with `--json`, and no file for a page that failed; DIR is created
+when missing, and the input name is the file name without its extension, so
+`a/p.png` and `b/p.jpg` both want `p.txt`. Checked before the model loads:
+`-o` is not a directory and its folder exists; an existing regular FILE
+opens for writing (without truncating it); `-o` and every `--output-dir`
+target are none of the run's inputs, `--list` file or records file, which
+existing regular files compare by file identity (device and inode on Unix,
+through the `same-file` crate), so a hard link to an input is refused, and a
+file that does not exist yet by path; and `--output-dir` gives every input a
+name of its own (case-folded on macOS and Windows), a collision being a
+usage error. `-o` with `--resume` is a usage error as well: a resumed run
+writes only the pages it reads, so `-o` would replace the earlier output
+with them.
+
+A page is shown first and recorded second. A display write error (the `-o`
+file, a file in `--output-dir`, or stdout other than a closed pipe) stops
+the run with one `error:` line naming the file and exit 1, whatever
+`--records` or `--keep-going` say, and the page gets no record, so
+`--resume` runs it again; a crash between the two writes leaves a page shown
+and unrecorded, which a resumed run shows again. When stdout is a pipe that
+closes, the run stops and exits 1 without another message, unless a records
+file keeps the records: then it is one warning, the records go on alone and
+the exit is 0.
 
 With `--batch-size N` or `--pipeline`, an attempt's `total_ms` is the sum of
 its own stages (`time_to_first_token_ms + decode_ms`), which overlap other
@@ -270,7 +305,11 @@ widest instruction set the kernels use, the prefill threads, the drafter and
 the load time, and a row under it says what is read and where the text goes
 (`12 pages -> out/`, `<stdin> -> book.txt`). Each page gets a line once it
 is written: `done`, `stopped` with the reason or `failed`, then its number,
-output tokens, time, decode rate and path. A page that failed under
+output tokens, time, decode rate and path. Every stderr line that numbers a
+page uses the page lines' `N/TOTAL`, counting from 1 (`ui::page_label`:
+`page 2/3 (x.png)` in the repetition-stop and kept-escalation warnings, the
+queued-for-escalation notes and the streamed-text mismatch warning), while
+the JSON records keep their 0-based `page`. A page that failed under
 `--keep-going` has one line of its own, an error that `-q` still shows:
 `failed`, its number, its path and the reason after it. A run of several
 pages ends with a summary of the pages done, failed, skipped and not run,
@@ -280,32 +319,53 @@ on, a terminal shows a status line above which every other line prints: a
 bytes bar while the model downloads, the load, then each page's prefill and
 decode with its tokens and rate (a batched run shows the pages finished and
 the run's tokens and rate instead) and `escalate` for the rereads. It is not
-drawn under `-q`, when stderr is not a terminal or when `TERM` is `dumb`,
-and Ctrl-C clears it. While a page's text streams, the line is cleared and
-every other line waits for the page's end; each page of several gets a dim
-header first, and the pages' lines are dim, except a failed page's, which
-keeps its red `failed`. A failed run prints one `error:` line, the causes
-joined by `: `, and exits 1; a usage error exits 2; Ctrl-C ends the program
-by SIGINT, which a shell reports as 130; a closed stdout pipe ends the run
-with exit status 1 and no message.
+drawn under `-q`, when stderr is not a terminal or when the terminal is a
+dumb one (`TERM` unset or `dumb`). On Unix, Ctrl-C, SIGTERM and SIGHUP
+clear it, or end a line of streamed text, before the program dies by the
+signal it got (`cli/ui/status.rs` writes the clearing bytes with `write(2)`,
+restores the default disposition and re-raises the signal, so a shell
+reports 130, 143 and 129); a signal that was ignored when the program
+started stays ignored. While a page's text streams, the line is cleared and
+every other line waits for the page's end. On a terminal, every page of a
+multi-page text run gets a dim `page N/TOTAL  path` header before its text,
+whether the text streams or is written at the page's end (`RunJob::run`
+decides it once: text on a terminal's stdout and more than one page this run
+reads, so `N` and `TOTAL` count the pages it reads; a streaming run hands
+the headers to the stream, any other to the page report, and a failed page
+has none). The pages' lines are dim, except a failed page's, which keeps its
+red `failed`. A failed run prints one `error:` line, the causes joined by
+`: `, and exits 1; a usage error exits 2 (listed under
+[long runs](#long-runs)); a closed stdout pipe ends the run with exit status
+1 and no message.
 
 **Diagnostic levels.** Every line the library and the command line print on
-stderr goes through `diag::emit` (`src/diag.rs`) at one of four levels:
-error, warning, note or detail (the `note!` and `detail!` macros). A line
-that starts with `error:` or `warning:` is an error or a warning whatever it
-was emitted as, so its text and its level cannot disagree. A program may
-install one writer (`diag::set_writer`, the first call wins); `cli::main`
-installs `cli/ui.rs`'s once the arguments and the config file are read.
-That writer alone decides which levels show and how a line looks: `-q` shows
-errors and warnings, the default adds notes, and `-v` adds details (the plan
-rows, the decode tuner's choice, the automatic batch size and the pipeline
-split), which `focr eval` always shows. Colour (`--color`; `auto` follows
-`NO_COLOR`, `CLICOLOR` and whether stderr is a terminal) styles only a
-line's prefix and only on stderr, so an uncoloured line is the line itself.
+stderr goes through `diag::emit` (`src/diag.rs`) at a level that its call
+site states with a macro: `error!` for a failure that ends the command,
+`warning!` when the run goes on but something was lost, shortened, skipped,
+repaired or degraded, or the user should know, `note!` for progress,
+results, hints and anything a flag asked for, and `detail!` for what the
+automatic configuration chose. A page that failed under `--keep-going` has a
+level of its own, shown wherever an error is and unlabelled, since its line
+starts with `failed`. A line is its text alone: the writers put the
+`error: ` or `warning: ` label of its level before it, and nothing infers a
+level from a line's text. Some messages that a reader may take for notes
+are warnings, so `-q` keeps them: the unverified-weights notice, fast mode's
+round-to-nearest notice, `max_new_tokens lowered to N`, the repair of a
+records file whose last record was cut short, finished pages that were not
+written, and `--pipeline` falling back to prefilling between decodes. A
+program may install one
+writer (`diag::set_writer`, the first call wins); `cli::main` installs
+`cli/ui.rs`'s once the arguments and the config file are read. That writer
+alone decides which levels show and how a line looks: `-q` shows errors,
+failed pages and warnings, the default adds notes, and `-v` adds details
+(the plan rows, the decode tuner's choice, the automatic batch size and the
+pipeline split), which `focr eval` always shows. Colour (`--color`; `auto`
+follows `NO_COLOR`, `CLICOLOR` and whether stderr is a terminal) styles only
+a line's prefix and only on stderr, so an uncoloured line is the line itself.
 The writer can hold lines back while a page's text streams and write every
 line through the status line's suspend. With no writer installed (the
-library alone, unit tests) each line goes to stderr as it is, and a closed
-stderr drops it instead of panicking.
+library alone, unit tests) each line goes to stderr behind its level's
+label, and a closed stderr drops it instead of panicking.
 
 **The records file.** `--records FILE` appends the records to FILE,
 flushed after every page, whatever the display shows. Checked with the
@@ -318,12 +378,21 @@ successful records of some inputs warns that they run again.
 
 FILE is created or repaired only after the model has loaded. A device or
 pipe (`/dev/stdout`) is written to as it is, without being read. A closed
-stdout or stderr does not stop a run that has a records file.
+stdout (one warning) or stderr does not stop a run that has a records file.
+Each page is written to the display before its record is appended, so a
+record means the page was shown.
 
 **Resume.** `--resume` needs a regular `--records` file and skips the inputs
-whose path, as given, already has a successful record there. Skipped inputs
-are not read, so they need not exist any more, and no input may be listed
-twice.
+whose path, as given, already has a successful record there. Paths are
+compared as written: `./p.png` is not `p.png`, so a run that has successful
+records and no input among them warns, naming one recorded path (one with
+the first input's file name when there is one) and the first input, and then
+runs every page. Skipped inputs are not read, so they need not exist any
+more, and no input may be listed twice. A run that has a successful record
+of every input prints its summary, every page skipped, and exits 0 right
+after the input and flag checks: no lookup, download or load, so it neither
+repairs a cut-short last record nor prints the warnings that need the loaded
+plan. `-o` is refused with `--resume` (a usage error).
 
 A last record cut short by a crash, or the NUL bytes a power loss can leave
 in its place, is removed, so its page runs again. A record never holds a raw
@@ -441,10 +510,11 @@ explain the repetition-only policy and its measured effect.
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
 | `cli/` | The command line, `cli::main`, with the files [listed below](#the-command-line) |
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
-| `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level (error, warning, note or detail), to the one writer a program may install ([diagnostic levels](#long-runs)) |
+| `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level its call site states (error, failed page, warning, note or detail), to the one writer a program may install ([diagnostic levels](#long-runs)) |
+| `lossy.rs` | Serializing a path with `to_string_lossy`, so that a path that is not UTF-8 does not fail a JSON report |
 | `preprocess/`, `tokenizer.rs`, `tokenizer/stream.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids; `TextStream`, which turns a page's token ids into text incrementally ([progress and streaming](#progress-and-text-streaming)) |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
-| `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
+| `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row and the panel-GEMM projections), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
 | `quant/` | `Profile { weights, kv }`, `linear.rs` (`QuantLinear`: 8/16-bit group-64 and asymmetric 4-bit group-32 codes, FP32 or BF16 scales, optional FP32 exception columns, `OnceLock`-cached INT16 prefill panels; `linear/dot.rs` its bitwise ISA-matched `1..=12`-row decode dots), `kv.rs` (the split KV cache: F32, Q16 and Q8 records, and the rotated Q8R and Q4R ones; `kv/codec.rs` its `BlockCodec` codes and scales, `kv/seal.rs` its vector/portable sealing and tail append, `kv/decode.rs` its decode attention kernels, `kv/wide.rs` the AVX-512 kernels of its verification rows), `rotation.rs` (the randomized Hadamard rotation of 32-value blocks behind Q8R and Q4R) |
 | `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU, `prefill_plan`; `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `VectorIsa` dispatch shared with vocabulary screening across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
 | `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_i4_32`, `load_u4x32` and `dot_u4g32_rows`) |
@@ -460,16 +530,16 @@ explain the repetition-only policy and its measured effect.
 | File | Holds |
 |---|---|
 | `cli/mod.rs` | `cli::main`: the config file, the diagnostics writer, the exit status and the one `error:` line; `print_doctor` |
-| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot, and `given_last`, which lets the later of two opposite flags win across a subcommand |
+| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot; `Usage`, the typed error of a problem that only a check after parsing finds (raised in `input.rs`, `run.rs` and `sink.rs`), which exits 2 as clap's errors do; and `given_last`, which settles a repeated flag, or two opposite ones, by the later across a subcommand |
 | `cli/run_args.rs` | `RunArgs`: the inputs and flags of recognition, with or without `run` |
 | `cli/runner_args.rs` | `RunnerArgs`: the runner flags, shared with `eval` |
-| `cli/config.rs` | The config file: its five keys, the settings they make with the flags, and the report `doctor` prints |
+| `cli/config.rs` | The config file: its five keys (`model` and `offline` count only for recognition and `doctor`), the settings they make with the flags, and the report `doctor` prints |
 | `cli/product.rs` | The mode, model request and runner configuration a command makes; loading; `pack`, `inspect`, `trace` |
 | `cli/run.rs`, `cli/run/slots.rs` | `RunJob`: the checks before the model loads, then the run; the slots that keep pages in input order |
 | `cli/escalate.rs` | The deferred `--escalate` rereads |
 | `cli/input.rs`, `cli/input/clipboard.rs` | The inputs: paths, `--list`, stdin, and the clipboard behind the `clipboard` feature |
-| `cli/sink.rs` | Where each page goes: stdout, `-o`, `--output-dir` and the `--records` file; the closed-stdout error |
-| `cli/lookup.rs` | The model folder lookup, the notes a download prints, and what `doctor` reports of both |
+| `cli/sink.rs` | Where each page goes: stdout, `-o`, `--output-dir` and the `--records` file, the display written before the record; the checks before the model loads (file identity); the closed-stdout error |
+| `cli/lookup.rs` | The model folder lookup (the first folder that can serve the command, the folders passed over), the notes a download prints, and what `doctor` reports of both |
 | `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The pinned file table and cache folder; the verified, resumable download; the HTTPS source behind the `download` feature |
 | `cli/ui.rs`, `cli/ui/status.rs`, `cli/ui/stream.rs` | The diagnostics writer, banner and page lines; the live status line; the page text streamed to a terminal |
 | `cli/eval/` | The research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree` |
@@ -668,20 +738,42 @@ carries it as `plan`.
 ### Model lookup and download
 
 The command line chooses the model folder before `resolve_weights` runs
-(`cli/lookup.rs`). `--model DIR`, or the config file's `model`, is used as it
-is. With `auto`, the default, the lookup tries `./artifacts/model` first,
-when the model resolves there for the requested mode (a packed file, or the
-checkpoint, with the GPTQ overlay for fast), then the per-user cache folder,
-when it holds every file the mode reads at its published size and the model
-resolves there. Those files (`fetch::files_for`) are the mode's packed file,
+(`cli/lookup.rs`). `--model DIR` is used as it is, and so is the config
+file's `model`, which only recognition and `doctor` read; a DIR that is a
+file is refused as not a folder. With `auto`, the default, the lookup takes
+the first folder that can serve the command, judged by the loader's own
+checks: `resolve_weights` (the mode's packed file, or the checkpoint, which
+is `model.safetensors` and its `config.json`, with the GPTQ overlay for
+fast), then `check_tokenizer` for every command but `inspect` and `pack`
+(`tokenizer.json` and `tokenizer_config.json`, both of which the runner
+reads), then the near-exact weights under `--escalate`. The folders are
+`./artifacts/model`, then the per-user cache folder, which counts for the
+published files only once it holds every file the mode reads at its
+published size. Those files (`fetch::files_for`) are the mode's packed file,
 its draft head, `tokenizer.json` and `tokenizer_config.json`, plus the
 near-exact packed file and draft head with `--escalate`. The cache folder is
 `<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
 the user cache folder from `dirs::cache_dir`: `$XDG_CACHE_HOME` or `~/.cache`
 on Linux, `~/Library/Caches` on macOS and the local AppData folder on
-Windows. `focr doctor` reports the folders looked in, the one used and how it
-was found, and each of the mode's files in the cache folder (rows, or the
-`model_lookup` field of its JSON report).
+Windows.
+
+A folder that exists and fails those checks for another reason than holding
+no model at all is passed over, and named once with the loader's reason: in
+a note when the command reads another folder, at the end of the error when
+none serves the command, and in `doctor` (the row
+`model: passed over DIR: reason`, the JSON field `model_lookup.passed_over`).
+So a stray `model.safetensors` without its `config.json`, or a packed file
+without the tokenizer beside it, does not hide the cache folder or the
+download. With `--model-file F`, the file names the weights and its profile
+decides the mode; the tokenizer comes from F's own folder when that holds
+both tokenizer files, else from `./artifacts/model`, else from the cache
+folder, and nothing downloads. With `--w8-artifact`, `--w4-artifact` or
+`pack`, which read the FP32 checkpoint, only `./artifacts/model` can serve,
+and nothing downloads either. `focr doctor` reports the folders looked in,
+the one used and how it was found, and each of the mode's files in the cache
+folder (rows, or the `model_lookup` field of its JSON report, in which a path
+that is not UTF-8 is written lossily, as `src/lossy.rs` does for every path
+in the report).
 
 Only recognition downloads, into the cache folder, and only when no folder
 holds the model because `./artifacts/model` lacks it (`auto::MissingModel`;
@@ -695,8 +787,16 @@ downloads what the cache folder lacks; then it looks up the draft head, the
 weights and the escalation plans there. In every other case a missing model
 is an error that names the command to fetch it: the
 `hf download … --revision … --local-dir …` command for the published files
-(also at the end of a failed download), or `scripts/fetch_reference.py` for
-the checkpoint that `pack` and `eval` read.
+(also at the end of a failed download; on Unix the folder is single-quoted,
+so the shell expands nothing in it), or `scripts/fetch_reference.py` for the
+checkpoint that `pack` and `eval` read. `inspect`, `pack` and `trace` say
+that they do not download rather than blaming `--offline`, and `pack` asks
+for the FP32 checkpoint. A model that fails to load from a folder the lookup
+chose names the folder, the file and `--model DIR`; for a cached file that
+has its published size but does not load, the error says to delete it so that
+recognition downloads it again, or, when it would not (`--offline`, or a
+build without the `download` feature), to fetch it again by hand with the
+`hf download` command.
 
 A file streams into `<name>.part` while it is hashed, and takes its own name
 only once its size and SHA-256 match the table of the eight published files
@@ -713,9 +813,16 @@ bytes bar; elsewhere a progress line follows at most every 30 s.
 Requests go through `ureq` with rustls and the Mozilla root certificates
 bundled in the binary (`webpki-roots`; the system's certificate store is not
 read, so a proxy that intercepts TLS fails the certificate check). The agent
-follows up to 10 redirects, takes a proxy from the first valid of
-`ALL_PROXY`, `HTTPS_PROXY` and `HTTP_PROXY` (each also in lower case) and
-honours `NO_PROXY`. Only HTTP and HTTPS proxies are used: a SOCKS proxy is
-not, and the Windows system proxy is not read. A build without the `download`
-feature runs the same lookup, and a download it would need fails with the
-manual command.
+is configured `https_only`, so every request and each of the up to 10
+redirects it follows must be `https://`; a redirect to `http://` fails
+before any connection. It takes a proxy from the first of `ALL_PROXY`,
+`all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and `http_proxy`
+whose value is a valid proxy URL (ureq's order), and honours `NO_PROXY`.
+Only HTTP and HTTPS proxies are used, and the Windows system proxy is not
+read. This build has no SOCKS support and ureq would only log a warning and
+connect directly, so `Hub::new` (`fetch::check_source` runs it before the
+download is announced) fails when that proxy is SOCKS4, SOCKS4A, SOCKS5 or
+SOCKS5h and `NO_PROXY` does not exempt `huggingface.co`; the error names the
+variable, not the URL, which can hold a password. A build without the
+`download` feature runs the same lookup, and a download it would need fails
+saying it has no downloader and giving the manual `hf download` command.

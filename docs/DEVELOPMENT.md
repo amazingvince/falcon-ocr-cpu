@@ -27,9 +27,10 @@ Cargo features:
   parses and fails at run time, telling the user to pipe the file in.
 - `download` (default): the first-use model download, through `ureq` with
   rustls ([lookup and download](ARCHITECTURE.md#model-lookup-and-download)).
-  Without it a model that is missing fails with the `hf download` command
-  that fetches it; the lookup and `doctor` are unchanged. The stripped
-  `focr` is about 4 MB smaller.
+  Without it a model that is missing fails, saying the build has no
+  downloader and giving the `hf download` command that fetches it; the
+  lookup and `doctor` are unchanged. The stripped `focr` is about 4 MB
+  smaller.
 - `gemm-avx512` (off): the `gemm` crate's AVX-512 kernels for FP32
   projections: token-checked, under 2% on Zen 4.
 
@@ -66,6 +67,11 @@ binary and checks the exact-mode CPU smoke trace hash recorded on Windows
 (`e2dad223…`), requiring the pinned GPU smoke fixture. Lints: `Cargo.toml`
 sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn (denied in the check),
 `clippy.toml` allows eight arguments, `rustfmt.toml` sets a 120-column width.
+
+The gate and CI test in release, where clap compiles out its definition
+checks, so `cli::args_tests::the_definition_passes_clap_debug_asserts`
+reports as ignored there. Run `cargo test --locked --lib cli::` (a debug
+build) after changing the argument definitions.
 
 The Ubuntu CI job also checks public and crate-visible Rust documentation.
 Install the checker and run the same gate locally:
@@ -144,8 +150,9 @@ the platform-dependent math; the token-parity gates are separate checks.
     stdin would hang and fail the test. No test reads a real clipboard.
   - `tests/closed_stdout.rs`: `doctor`, `eval doctor` and `eval route` with
     a stdout pipe whose reader has closed exit 1 and print nothing.
-  - `tests/diagnostics.rs`: the lines on stderr: `--color`, `NO_COLOR`,
-    `-q`, `-v` and what `focr eval` prints.
+  - `tests/diagnostics.rs`: the lines on stderr (`--color`, `NO_COLOR`,
+    `-q`, `-v` and what `focr eval` prints), and that `doctor` prints text
+    and `eval doctor` JSON by default.
 
   Except `tests/config.rs`, which supplies its own config folders, the
   helpers of these files and of `tests/run_cli.rs` and
@@ -343,7 +350,11 @@ upstream's file unless `AGREE_REFERENCE` names another report, so leave that
 variable out only when `REF` is upstream's; `AGREE_BIN` defaults to
 `target/release/focr`, else `focr.exe`. The FP32 top-K run has 0 flips by
 construction; an arm's `kl_mean` is KL(FP32 ‖ arm) over the top 32 tokens
-per step.
+per step. The scripts in `tools/` (`agree_queue.sh`, `make_gptq_overlay.sh`,
+`m4_check.sh`, and the smoke trace of `check.sh` and `check.ps1`) run `focr`
+with `--no-config`, so a developer's config file never reaches them; in
+`agree_queue.sh` the flag comes first, so `AGREE_EXTRA` can still name a
+`--config` of its own.
 
 8-bit arms take fast mode's default INT16 prefill projections, under
 `--backend avx2` on their AVX2 kernel. The 7700X exception-column and

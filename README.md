@@ -15,10 +15,9 @@ group-64 or GPTQ INT8 group-64; the
 
 ## Quickstart
 
-Install Rust through rustup (the repository selects Rust 1.94.0), a C
-compiler, CMake and NASM; Linux also needs GNU make and Windows the MSVC C++
-build tools. [Building](#building) covers the platform helpers and builds
-without libjpeg-turbo, the downloader or the clipboard.
+Building needs Rust through rustup (the repository selects 1.94.0), a C
+compiler, CMake and NASM. [Building](#building) covers the platform helpers
+and builds without libjpeg-turbo, the downloader or the clipboard.
 
 ```sh
 git clone https://github.com/amazingvince/falcon-ocr-cpu.git
@@ -48,9 +47,9 @@ focr --model models/falcon-ocr-cpu --mode fast page.png
 focr --model models/falcon-ocr-cpu --mode exact page.png
 ```
 
-`doctor` shows the host, the model files found and where it looked, what a
-run would download, and the plan; `--load` also loads and times the model.
-For whole books and PDFs, see [Books and PDFs](#books-and-pdfs).
+`doctor` shows the host, the model files, what a run would download and the
+plan; `--load` also loads and times the model. For books and PDFs, see
+[Books and PDFs](#books-and-pdfs).
 
 ## Modes
 
@@ -105,98 +104,124 @@ The repetition stop ends cycles of at most 128 tokens after at least
 differ only in numbers that each move by a fixed step, after 128 cycles
 spanning at least 256 tokens
 ([loops](docs/MODES.md#loops-and-the-repetition-stop)). Without
-`--max-new-tokens`, the 8,192-token cap is lowered when the input leaves
-less of the 16,384-token context (`budget_clamped` in the result). Both can
-end a page early without changing preceding tokens, and a page the
-repetition stop ends gets a warning on stderr naming the input and
+`--max-new-tokens`, the 8,192-token cap is lowered, with a warning, when the
+input leaves less of the 16,384-token context (`budget_clamped` in the
+result). Both can end a page early without changing preceding tokens, and a
+page the repetition stop ends gets a warning on stderr naming the input and
 `--stop-repetition=false`, which lets loops run.
 
 `doctor` prints the plan without reading tensors; `--load` times model
 loading and `--probe` measures memory bandwidth and the decode floor
-([example output](docs/DEVELOPMENT.md#measuring-performance-and-input-changes)).
-`-v` prints the plan and the automatic choices with a run. For model and
-thread selection, see
+([example](docs/DEVELOPMENT.md#measuring-performance-and-input-changes)).
+`-v` prints the plan with a run. Model and thread selection:
 [automatic configuration](docs/ARCHITECTURE.md#automatic-configuration).
 
 ## Command line
 
-`focr -h` shows the everyday options with examples and `focr --help` every
-option; each subcommand has its own `--help`. Recognition needs no
-subcommand: `focr page.png` is `focr run page.png`. `falcon-ocr` is the same
-program under its former name.
+```sh
+focr page.png                       # print the text of a page
+focr < page.png                     # read the page from stdin
+ls scans/*.png | focr               # read a list of paths from stdin
+focr -c                             # read the clipboard's image or files
+focr page.png -o page.txt           # write the text to page.txt
+focr scans/*.png --output-dir text  # write one text file per page, in text/
+focr page.png --json                # print the page's JSON record instead
+focr doctor                         # check the host, model files and plan
+```
 
-**Inputs.** PNG or JPEG files in the order given, `--list FILE` (one path
-per line, `#` lines skipped) or stdin: `focr < page.png` and
-`cat page.png | focr` read one image, `ls *.png | focr` a list of paths, and
-`-` names stdin explicitly. With no input, a piped or redirected stdin is
-read; a terminal, `/dev/null` or a closed stdin is a usage error, so cron and
-CI never wait. `-c` reads the image copied to the clipboard, or the copied
-image files (X11 on Linux, XWayland on Wayland); a copied image's alpha
-channel is dropped, not composited. An image from stdin or the clipboard is
-named `<stdin>` or `<clipboard>` and cannot use `--escalate`, `--resume` or
-`--output-dir`.
+`focr -h` prints these examples with the everyday options, and `focr --help`
+every option. `focr page.png` is `focr run page.png`; `falcon-ocr` is the
+same program under its former name. A flag may be repeated and an option's
+later value wins, so an alias that adds `-q` still accepts a `-q`.
 
-**Outputs.** Text goes to stdout, with a form-feed line between pages on a
-pipe or in a file, as `pdftotext` writes them. `--json` prints one JSON
-record per page instead (text, token ids, stop reason, timings, plan).
-`-o FILE` writes what stdout would get to FILE (replacing it),
-`--output-dir DIR` one `<input name>.txt` per page (`.json` with `--json`),
-and `--records FILE` appends each page's record to FILE as it finishes,
-whatever the display shows ([Books and PDFs](#books-and-pdfs)). On a
-terminal the text streams as each page is recognized and equals the final
-text, less the form feeds; that needs text on stdout, a batch size of 1, no
-routing (`--max-dimension auto` or `adaptive`, `--adaptive`) and no
-`--escalate`.
+**Inputs.**
 
-stderr gets a banner once the model has loaded, a live status line on a
-terminal, a line per finished page and a summary of several pages. `-q`
-keeps only warnings and errors, `-v` adds the plan and the automatic
-choices, and `--color auto|always|never` styles the message prefixes (`auto`
-follows `NO_COLOR` and whether stderr is a terminal). The exit status is 0
-on success, 1 for a failure (a closed output pipe ends the run quietly with
-1), 2 for a usage error and, on Unix, 130 after Ctrl-C.
+- Images in the order given, then the paths in `--list FILE` (one per line,
+  trimmed; blank and `#` lines skipped).
+- `-` reads stdin: one image, which must then be the only input, or a list
+  of paths. With no input, a piped or redirected stdin is read as `-`; a
+  terminal, `/dev/null` or a closed stdin is a usage error, so cron and CI
+  never wait.
+- `-c` reads the copied image files, else the copied image (X11; XWayland on
+  Wayland), its alpha dropped, not composited. An image from stdin or the
+  clipboard is named `<stdin>` or `<clipboard>` and cannot go with
+  `--escalate`, `--resume` or `--output-dir`.
 
-**The model folder.** `--model auto`, the default, uses `./artifacts/model`
-when it holds the mode's model, else the per-user cache folder when it holds
-all the mode's published files (`falcon-ocr/8a9f909dd6f7` under
-`$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS,
-`%LOCALAPPDATA%` on Windows); when neither does, recognition downloads them
-into the cache. `--model DIR` uses DIR as it is. Only recognition
-downloads, and not with `--offline`, `--model DIR`, `--model-file`,
-`--w8-artifact` or `--w4-artifact`: a missing model is then an error that
-names the command to fetch it. Downloads use HTTPS with built-in root
-certificates, so a proxy that intercepts TLS is not trusted; they honour
-`ALL_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` for HTTP and HTTPS
-proxies, not SOCKS proxies or the Windows system proxy.
+**Outputs.**
+
+- Text goes to stdout, with a form-feed line between pages on a pipe or in a
+  file, as `pdftotext` writes them. On a terminal it streams as each page is
+  recognized, with a dim `page N/TOTAL  path` header per page of several
+  ([when it streams](docs/ARCHITECTURE.md#progress-and-text-streaming)).
+  `--json` prints one record per page instead (`page` counts from 0).
+- `-o FILE` receives what stdout would, created or replaced at the first page
+  (`-o -` is stdout). `--output-dir DIR` writes `<input name>.txt` per page
+  (`.json` with `--json`), named after the input's file name without its
+  extension, so `a/p.png` and `b/p.jpg` collide. `--records FILE` appends
+  each page's record ([Books and PDFs](#books-and-pdfs)).
+- A page is shown, then recorded. A write error on a file or on stdout stops
+  the run with one `error:` line naming the file and exit 1, and the page
+  gets no record, so `--resume` runs it again. A stdout pipe that closes ends
+  the run quietly with 1, or beside `--records` with one warning and exit 0.
+  A hard link between an input and an output is refused before the model
+  loads.
+
+**stderr and the exit status.**
+
+- stderr gets a banner once the model has loaded, a status line on a
+  terminal, a line per page and a summary of several; pages count from 1
+  (`page 2/3 (x.png)`). `-q`, `-v` and `--color` set how much it says.
+- Exit 0 is success and 1 a failure, with one `error:` line. 2 is a usage
+  error, which includes inputs and outputs that cannot go together: stdin
+  named twice, an image beside other inputs, `-o` with `--resume`, a name
+  collision under `--output-dir`.
+- On Unix Ctrl-C, SIGTERM and SIGHUP clear the status line and end the
+  program by the signal (a shell reports 130, 143 and 129).
+
+**The model folder.**
+
+- `--model auto` reads the first of `./artifacts/model` and the per-user
+  cache folder that can serve the command: the mode's weights and both
+  tokenizer files. The cache is `falcon-ocr/8a9f909dd6f7` under
+  `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS and
+  `%LOCALAPPDATA%` on Windows. A folder that cannot serve is named once with
+  the reason, in a note, in the final error and in `doctor`. `--model DIR`
+  uses DIR as it is, and `--model-file F` takes its tokenizer from F's
+  folder when that holds both files, else from the first of those two.
+- When none serves, recognition downloads the mode's files into the cache,
+  except with `--offline`, `--model DIR`, `--model-file`, `--w8-artifact` or
+  `--w4-artifact`; `inspect`, `pack` and `trace` never download. A missing
+  model is an error that names the command to fetch it.
+- Downloads use HTTPS only, with built-in root certificates, so a proxy that
+  intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,
+  `HTTPS_PROXY` or `HTTP_PROXY` (also in lower case), less `NO_PROXY`; a
+  SOCKS proxy stops the run before it connects
+  ([details](docs/ARCHITECTURE.md#model-lookup-and-download)).
 
 **The config file.** `falcon-ocr/config.toml` in the user's config folder
-sets the defaults of five flags: `output` (`--text`/`--json`), `color`,
-`quiet`, `model` and `offline`. A flag overrides it for one run, and no key
-can change the recognized text. `--config FILE` reads another file,
-`--no-config` none, and `doctor` names the file and each setting's source.
+sets the defaults of five flags: `output` (`--text`/`--json`), `color` and
+`quiet` for every command, and `model` and `offline` for recognition and
+`doctor` only. A flag overrides it for one run, and no key can change the
+recognized text. `--config FILE` reads another file, `--no-config` none, and
+`doctor` names the file and each setting's source.
 [config/config_reference.toml](config/config_reference.toml) lists the keys
 and the folder on each platform, and
 [config/example.toml](config/example.toml) is a minimal file.
 
 | Flag | Meaning |
 |---|---|
-| `--model DIR\|auto` | The model folder; the default `auto` is the lookup described above |
-| `--offline`, `--no-offline` | Never download the model; `--no-offline` overrides `offline = true` in the config file |
+| `--model DIR\|auto`, `--offline`, `--no-offline` | The model folder (the default `auto` is the lookup above); never download the model, or `--no-offline` to override `offline = true` in the config file |
 | `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest of the packed file that loads, this one or the mode's file in the model folder, first |
 | `--mode exact\|near-exact\|fast\|w4` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one; `w4` is experimental QAT-retrained (`--w4-artifact F`, different text, no held-out gate) |
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
-| `--threads N` | Prefill pool (default: all logical CPUs) |
-| `--decode-threads auto\|pool\|N` | Decode team (default auto) |
+| `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: all logical CPUs); decode team (default auto) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
-| `--draft-head F` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)) |
-| `--drafter ngram\|head\|both` | Draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` requires `--draft-head F` |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a trained draft head ([research/draft-head](research/draft-head/README.md)); draft source: default `head` when its file is present, otherwise `ngram`. Explicit `head` or `both` requires `--draft-head F` |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
-| `--stop-repetition=false` | Let loops run to the cap |
-| `--head screened\|full` | Both select the same token |
+| `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192` | Image size bounds, output cap |
-| `--list F`, `-`, `--list -`, `-c`, `--clipboard` | Inputs, as described above: a list of paths, stdin (one image or a list of paths), or the clipboard |
-| `--json`, `--text`, `-o F`, `--output-dir D` | Print each page's JSON record or its text (the default); write what stdout would get to F (replacing it), or each page to `D/<input name>.txt` (`.json` with `--json`) |
+| `--list F`, `-`, `-c`, `--clipboard`, `--json`, `--text`, `-o F`, `--output-dir D` | Inputs and outputs, as described above; `--text` is the default |
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([docs/MODES.md](docs/MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([docs/MODES.md](docs/MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
 | `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([docs/MODES.md](docs/MODES.md#margin-cropping)) |
@@ -207,10 +232,7 @@ and the folder on each platform, and
 | `--color auto\|always\|never`, `-q`, `-v`, `--no-quiet` | stderr: colour the prefixes (default `auto`); only warnings and errors; the plan and automatic choices too; the notes again over `quiet = true` in the config file |
 | `--config F`, `--no-config` | Read the config file F (it must exist) instead of the default one, or none |
 | `pack --output F`, `inspect`, `trace`, `doctor [--json] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the host, model files and plan |
-
-`focr eval` holds the research commands: any weights × KV profile, timed
-benchmarks with telemetry, token agreement against the FP32 anchor, tensor
-traces of quantized profiles, and GPTQ Gram capture.
+| `eval` | Research commands: any weights × KV profile, timed benchmarks with telemetry, token agreement against the FP32 anchor, tensor traces of quantized profiles, GPTQ Gram capture |
 
 ## Books and PDFs
 
@@ -231,11 +253,14 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   done, while stdout still shows the text; each record names its input
   `path` and its `page` index. A resumed run shows only the pages it runs,
   so take the whole book's text from the records.
-- `--resume` skips the pages that already have a successful record, and
-  `--keep-going` records a page that fails and goes on to the rest.
-  Use a new records file to reread completed pages with changed settings.
-- Inputs and the output files are checked before the model loads, so a
-  wrong path fails before inference starts.
+- `--resume` skips the pages that already have a successful record, matched
+  by input path as written (`./p.png` is not `p.png`; a warning says when
+  none matches). A run with a record of every input prints its summary and
+  exits 0 without loading a model, and `-o` does not go with `--resume`.
+  `--keep-going` records a page that fails and goes on to the rest. Use a
+  new records file to reread completed pages with changed settings.
+- Inputs and outputs are checked before the model loads, so a wrong path
+  fails before inference starts.
 - Run one `focr` at a time: decode threads busy-wait, so two runs sharing
   the cores are each far slower (on a 12-core Arm board, two concurrent
   runs of a 17-token page decoded at 6.5 tokens/s each, against 91 alone).
@@ -247,11 +272,10 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   scanned book it gave 12-20% more pages per hour
   ([docs/PERFORMANCE.md](docs/PERFORMANCE.md#book-runs)). `--batch-size N`
   decodes several pages together. Neither changes the tokens.
-- In `fast` mode, `--escalate` rereads a page that got stuck in a loop with
-  the `near-exact` model; in `w4` mode, it runs a two-rung escalation ladder
-  (`fast` first, then `near-exact` only if needed, auto-batched under
-  `--adaptive`). Resuming without it over escalated records warns; those
-  completed pages stay skipped.
+- `--escalate` rereads a page that got stuck in a loop: in `fast` mode with
+  the `near-exact` model, in `w4` mode `fast` first, then `near-exact` if
+  needed. Resuming without it over escalated records warns; those completed
+  pages stay skipped.
 - Records are written in input order, so pages that finish behind one queued
   for escalation wait for its reread. They are saved in `book.jsonl.held` as
   they finish, `--resume` takes them over instead of reading them again, and
@@ -299,19 +323,18 @@ and the progress handle are described under
 Install Rust through rustup (the toolchain file selects 1.94.0). Windows:
 the MSVC C++ build tools; `tools/build_windows.ps1 build --release` fetches
 checksum-verified CMake and NASM when they are not installed. Linux: a C
-compiler, GNU make, CMake and NASM.
-`bash tools/build_linux.sh build --release --locked` fetches local CMake and
-NASM copies when needed and writes binaries to `target/linux/release` by
-default; use that path in place of `target/release` after a helper build.
-macOS: `brew install cmake`.
+compiler, GNU make, CMake and NASM;
+`bash tools/build_linux.sh build --release --locked` fetches local copies
+when needed and writes binaries to `target/linux/release` (use it in place of
+`target/release`). macOS: `brew install cmake`.
 
 Three default Cargo features can be left out: `turbojpeg` (libjpeg-turbo;
 without it JPEG decodes through the `image` crate, not Pillow-exact, and
 CMake and NASM are not needed), `clipboard` (`-c` then tells you to pipe the
-file in) and `download` (a missing model then fails with the `hf download`
-command that fetches it, and the stripped `focr` shrinks by about 4 MB, from
-14.8 MB). `--no-default-features` leaves out all three; add
-`--features turbojpeg,clipboard` to leave out only `download`.
+file in) and `download` (a missing model then fails, saying the build has no
+downloader and giving the `hf download` command; the stripped `focr` shrinks
+by about 4 MB, from 14.8 MB). `--no-default-features` leaves out all three;
+add `--features turbojpeg,clipboard` to leave out only `download`.
 
 ## The checkpoint and the GPTQ overlay
 
@@ -331,20 +354,15 @@ Experimental overlays with FP32 exception columns are described in
 
 ## Fidelity and validation
 
-- `tools/check.sh` (or `.ps1`): format, clippy with warnings denied, all
-  non-ignored unit and integration tests (`--tests`), and markdown link
-  validation; `--smoke` adds the exact-mode trace hash.
-- `cargo test --release --locked --test modes --test gpu_parity -- --ignored`
-  with `artifacts/`: exact mode reproduces the GPU smoke tokens under the
-  automatic configuration. The journal token checks require the recorded
-  prefill kernels; a mismatch fails unless skipping is explicitly enabled
-  ([fixture policy](tests/fixtures/modes/README.md)). Packed files round-trip,
-  and trace hashes use Windows pins.
-- `focr eval agree` measures teacher-forced flips and KL
-  ([mode comparisons](docs/MODES.md#the-metric)).
-
-See [Development](docs/DEVELOPMENT.md#the-check) for fixture prerequisites
-and platform-specific trace baselines.
+`tools/check.sh` (or `.ps1`) runs format, clippy with warnings denied, all
+non-ignored unit and integration tests and markdown link validation;
+`--smoke` adds the exact-mode trace hash. With `artifacts/`, ignored gates
+check that exact mode reproduces the GPU smoke tokens and that the journal
+token fixtures hold ([fixture policy](tests/fixtures/modes/README.md)), and
+`focr eval agree` measures teacher-forced flips and KL
+([mode comparisons](docs/MODES.md#the-metric)). See
+[Development](docs/DEVELOPMENT.md#the-check) for the commands, fixture
+prerequisites and platform-specific trace baselines.
 
 ## Performance notes
 
