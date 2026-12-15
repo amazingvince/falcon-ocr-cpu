@@ -12,7 +12,7 @@ use memmap2::Mmap;
 use crate::{
     config::{ModelConfig, WeightLayout},
     head_screen::Screened,
-    kernels::{self, Bf16Kv, PrefillProjection as Projection},
+    kernels::{self, Bf16Kv},
     packed_kernels::PhasePackedLinear,
     trace::Trace,
 };
@@ -76,9 +76,9 @@ impl WeightsSource {
 pub(crate) use profile::{report_decode_phases, report_memory};
 pub(crate) use rope::{image_range, positions};
 
-use fused::fused_prefix_rows;
+use fused::{fused_prefix_rows, panel_out_ffn, panel_qkv};
 use profile::{HeadClock, PhaseClock};
-use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
+use rope::{add_residual, rotary_factors, split_norm_rope};
 
 /// Tensor slice or quantized projection handle within [`Model`].
 #[derive(Clone)]
@@ -1595,67 +1595,6 @@ struct LayerStep<'a> {
     simd: kernels::Simd,
     /// Record the linear inputs (`Trace::captures_linear_inputs`).
     capture: bool,
-}
-
-/// Borrow a body matrix's [`crate::quant::linear::QuantLinear`].
-fn quantized(w: &Weight) -> &crate::quant::linear::QuantLinear {
-    w.quantized.as_deref().expect("body_bits checked every body matrix")
-}
-
-/// Panel-GEMM QKV projection of a quantized body: the RMS norm folds into
-/// the row scales, with the same per-element operations as the separate
-/// passes.
-fn panel_qkv(c: &ModelConfig, layer: &Layer, h: &[f32], rows: usize, work: &mut cache::Workspace, kernel: Projection) {
-    row_scales(h, c.dim, &mut work.row_scale);
-    quantized(&layer.qkv).prefill(
-        h,
-        rows,
-        Some(&work.row_scale),
-        kernels::panel_gemm::Epilogue::Store(&mut work.qkv),
-        &mut work.quant_scratch,
-        kernel,
-    );
-}
-
-/// Panel-GEMM output projection and gated FFN of a quantized body: the
-/// residual adds fold into the epilogues.
-fn panel_out_ffn(
-    c: &ModelConfig,
-    layer: &Layer,
-    h: &mut [f32],
-    rows: usize,
-    work: &mut cache::Workspace,
-    kernel: Projection,
-    clock: &mut PhaseClock,
-) {
-    quantized(&layer.wo).prefill(
-        &work.attn,
-        rows,
-        None,
-        kernels::panel_gemm::Epilogue::Add(h),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(5);
-    row_scales(h, c.dim, &mut work.row_scale);
-    quantized(&layer.w13).prefill(
-        h,
-        rows,
-        Some(&work.row_scale),
-        kernels::panel_gemm::Epilogue::Glu(&mut work.gated),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(6);
-    quantized(&layer.w2).prefill(
-        &work.gated,
-        rows,
-        None,
-        kernels::panel_gemm::Epilogue::Add(h),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(7);
 }
 
 /// Row count from which per-row elementwise prefill work uses the pool.

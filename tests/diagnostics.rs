@@ -1,6 +1,7 @@
 //! The lines on stderr: colour from --color (or, with `auto`, from the
-//! environment and the stream), -q and -v, and `focr eval`'s output. All
-//! without a model: a missing page image fails before any model loads.
+//! environment and the stream), -q and -v, `focr eval`'s output, and the
+//! format `doctor` prints by default. All without a model: a missing page
+//! image fails before any model loads.
 use std::process::{Command, Output};
 
 /// The command-line program under test, run from an empty directory with
@@ -122,5 +123,31 @@ fn eval_doctor_prints_the_same_whatever_the_display_flags() {
         &["-v", "--color", "always"],
     ] {
         assert_eq!(doctor(flags), (report.clone(), errors.clone()), "{flags:?}");
+    }
+}
+
+/// `doctor` prints its report as text unless --json says otherwise, on
+/// either side of the subcommand; `eval doctor` prints JSON unless --text.
+#[test]
+fn doctor_prints_text_and_eval_doctor_json_by_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let doctor = |arguments: &[&str]| {
+        let output = focr(&directory)
+            .arg("--model")
+            .arg(directory.path().join("no-model"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let is_json = |stdout: &str| serde_json::from_str::<serde_json::Value>(stdout).is_ok();
+    for arguments in [&["doctor"][..], &["--text", "doctor"], &["eval", "doctor", "--text"]] {
+        let stdout = doctor(arguments);
+        assert!(!stdout.is_empty() && !is_json(&stdout), "{arguments:?}: {stdout}");
+    }
+    for arguments in [&["--json", "doctor"][..], &["doctor", "--json"], &["eval", "doctor"]] {
+        let stdout = doctor(arguments);
+        assert!(is_json(&stdout), "{arguments:?}: {stdout}");
     }
 }

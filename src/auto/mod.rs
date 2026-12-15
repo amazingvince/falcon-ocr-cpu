@@ -31,4 +31,4 @@ use crate::{
 #[cfg(test)]
 use plan::byte_budget;
 #[cfg(test)]
-use std::path::{Path, PathBuf};
+use std::path::Path;

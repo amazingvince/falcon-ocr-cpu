@@ -655,32 +655,6 @@ fn the_display_is_checked_before_the_model_loads_and_written_after() {
     assert!(!case.path("pages").exists());
 }
 
-/// `doctor` prints its report as text unless --json says otherwise, on
-/// either side of the subcommand; `eval doctor` prints JSON unless --text.
-#[test]
-fn doctor_prints_text_and_eval_doctor_json_by_default() {
-    let case = Case::new();
-    let doctor = |arguments: &[&str]| {
-        let output = focr()
-            .arg("--model")
-            .arg(case.path("no-model"))
-            .args(arguments)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let is_json = |stdout: &str| serde_json::from_str::<serde_json::Value>(stdout).is_ok();
-    for arguments in [&["doctor"][..], &["--text", "doctor"], &["eval", "doctor", "--text"]] {
-        let stdout = doctor(arguments);
-        assert!(!stdout.is_empty() && !is_json(&stdout), "{arguments:?}: {stdout}");
-    }
-    for arguments in [&["--json", "doctor"][..], &["doctor", "--json"], &["eval", "doctor"]] {
-        let stdout = doctor(arguments);
-        assert!(is_json(&stdout), "{arguments:?}: {stdout}");
-    }
-}
-
 #[test]
 #[ignore = "requires artifacts/packed and the looping corpus page"]
 fn text_output_warns_when_the_repetition_stop_ends_a_page() {
