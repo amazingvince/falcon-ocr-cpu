@@ -870,6 +870,7 @@ def step_b_rust_sweep(
                     # CLI resume could reuse a held page from an older sweep.
                     cmd = [
                         str(binary),
+                        "--no-config",
                         "--model", to_cli_arg(model_dir, win_exe),
                         "--mode", "w4",
                         "--batch-size", str(batch_size),

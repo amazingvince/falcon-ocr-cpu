@@ -68,8 +68,9 @@ def main(argv: list[str] | None = None) -> int:
             # An arm may set its own --decode-threads.
             threads = [] if "--decode-threads" in arms[name] else ["--decode-threads", a.decode_threads]
             flags = arms[name]
-            # The records are read from stdout: this tree's binary prints text unless --json.
-            binary, records = BINARY, ["--json"]
+            # The records are read from stdout: this tree's binary prints text unless --json,
+            # and --no-config keeps a user's config file (e.g. quiet = true) out of the run.
+            binary, records = BINARY, ["--no-config", "--json"]
             if flags and flags[0].startswith("@"):
                 binary, flags, records = str(Path(flags[0][1:]).resolve()), flags[1:], []
             base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads, *records,
