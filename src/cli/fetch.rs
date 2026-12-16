@@ -96,14 +96,18 @@ pub(crate) fn published(name: &str) -> Option<&'static Published> {
 }
 
 /// The published files a run in `mode` reads: the mode's packed file and
-/// draft head and the two tokenizer files; with `escalate`, also the
-/// near-exact packed file and draft head that `--escalate` rereads pages
-/// with. Each file appears once.
+/// draft head and the two tokenizer files; with `escalate`, also what
+/// `--escalate` rereads pages with: the near-exact packed file and draft
+/// head, and for w4, whose first reread runs in fast mode, the fast packed
+/// file before them. Each file appears once.
 pub(crate) fn files_for(mode: Mode, escalate: bool) -> Vec<&'static Published> {
     let mut names = Vec::new();
     names.extend(mode.packed_file_name());
     names.extend([draft_head_name(mode), "tokenizer.json", "tokenizer_config.json"]);
     if escalate {
+        if mode == Mode::W4 {
+            names.extend(Mode::Fast.packed_file_name());
+        }
         names.extend(Mode::NearExact.packed_file_name());
         names.push(draft_head_name(Mode::NearExact));
     }

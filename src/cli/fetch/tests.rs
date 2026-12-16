@@ -563,7 +563,7 @@ fn each_mode_fetches_its_packed_file_draft_head_and_tokenizer() {
 }
 
 #[test]
-fn escalation_adds_the_near_exact_files_once() {
+fn escalation_adds_the_files_of_its_rereads_once() {
     let names =
         |mode, escalate| -> Vec<&'static str> { files_for(mode, escalate).iter().map(|file| file.name).collect() };
     let near_exact = Mode::NearExact.packed_file_name().unwrap();
@@ -571,8 +571,9 @@ fn escalation_adds_the_near_exact_files_once() {
     let mut fast = names(Mode::Fast, false);
     fast.push(near_exact);
     assert_eq!(names(Mode::Fast, true), fast);
+    // W4 rereads in fast mode first, then in near-exact.
     let mut w4 = names(Mode::W4, false);
-    w4.extend([near_exact, DRAFT_HEAD_FILE]);
+    w4.extend([Mode::Fast.packed_file_name().unwrap(), near_exact, DRAFT_HEAD_FILE]);
     assert_eq!(names(Mode::W4, true), w4);
 }
 

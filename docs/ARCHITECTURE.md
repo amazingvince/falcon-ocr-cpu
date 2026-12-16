@@ -770,9 +770,11 @@ The default drafter can use n-grams when the local head is absent.
 The lookup tries `./artifacts/model` first, then the per-user cache folder.
 The cache serves the published model once it holds every file the mode
 reads at its published size. Those files (`fetch::files_for`) are the mode's
-packed file, its draft head, `tokenizer.json` and `tokenizer_config.json`,
-plus the near-exact packed file and draft head with `--escalate`. The cache
-folder is
+packed file, its draft head, `tokenizer.json` and `tokenizer_config.json`.
+`--escalate` adds the near-exact packed file and draft head, and in w4
+mode, whose first reread runs in fast mode, the fast packed file too. A
+folder found another way serves a w4 run without the fast file, and its
+rereads then go straight to near-exact, with a note. The cache folder is
 `<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
 the user cache folder from `dirs::cache_dir`: `$XDG_CACHE_HOME` or `~/.cache`
 on Linux, `~/Library/Caches` on macOS and the local AppData folder on

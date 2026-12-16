@@ -199,6 +199,20 @@ fn offline_with_no_model_anywhere_fails_naming_the_files_and_the_command() {
         ])),
         "{stderr}"
     );
+    // W4 rereads in fast mode first, so it adds the fast file as well.
+    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "w4", "page.png", "--escalate"]));
+    assert!(
+        stderr.contains(&manual(&[
+            "falcon-ocr-v1.5-int4-qat-g32.safetensors",
+            "falcon-ocr-v1.5-draft-head-w4.safetensors",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "falcon-ocr-v1.5-int8-gptq-g64.safetensors",
+            "falcon-ocr-v1.5-int16-g64.safetensors",
+            "falcon-ocr-v1.5-draft-head.safetensors",
+        ])),
+        "{stderr}"
+    );
     assert!(!cache.exists(), "--offline created {}", cache.display());
 }
 
