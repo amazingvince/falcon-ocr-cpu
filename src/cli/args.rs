@@ -17,8 +17,11 @@ use clap::{
 use serde::Deserialize;
 
 mod model_dir;
+/// A usage error on stderr.
+mod usage;
 
 pub(crate) use model_dir::ModelDir;
+use usage::print_usage;
 
 use super::{
     RunnerArgs,
@@ -193,21 +196,6 @@ impl Usage {
         let error = Cli::command().error(ErrorKind::ArgumentConflict, &self.0);
         print_usage(&error, color)
     }
-}
-
-/// Print the usage error `error` on stderr as clap words it, coloured as
-/// `color` decides for stderr, through the diagnostics' gate
-/// ([`crate::diag::emit_text`]), so that it is held while stderr may be one
-/// of the command's files; return its exit code, 2.
-fn print_usage(error: &clap::Error, color: clap::ColorChoice) -> std::process::ExitCode {
-    let rendered = error.render();
-    let color = super::ui::stderr_colors(color);
-    let text = match color {
-        true => rendered.ansi().to_string(),
-        false => rendered.to_string(),
-    };
-    crate::diag::emit_text(text, color);
-    std::process::ExitCode::from(error.exit_code().clamp(0, 255) as u8)
 }
 
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
