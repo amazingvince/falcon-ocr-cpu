@@ -13,6 +13,7 @@ use super::{
 };
 use crate::Mode;
 
+mod given;
 mod ranges;
 
 /// [`parse_with`] of `focr` followed by `arguments`, with `stdin` as stdin.

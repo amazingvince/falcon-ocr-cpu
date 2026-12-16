@@ -229,3 +229,90 @@ fn doctor_prints_text_and_eval_doctor_json_by_default() {
         assert!(is_json(&stdout), "{arguments:?}: {stdout}");
     }
 }
+
+/// The program with neither --no-config nor --config, run with a config
+/// folder that holds no file.
+fn with_default_config(directory: &tempfile::TempDir) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+    command
+        .arg("--offline")
+        .current_dir(directory.path())
+        .env("HOME", directory.path())
+        .env("XDG_CONFIG_HOME", directory.path())
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR")
+        .env_remove("CLICOLOR_FORCE");
+    command
+}
+
+/// A usage error that clap's own check gives: a batch size out of range.
+const BATCH: [&str; 3] = ["--batch-size", "13", "p.png"];
+
+/// The probe that reads the colour of a usage error from the raw arguments
+/// must hold together itself: in a debug build, which `cargo test` makes of
+/// this program, clap panics (exit 101) when the argument the probe reads
+/// --config with has a partner the probe lacks.
+#[test]
+fn a_usage_error_does_not_trip_the_probe_that_reads_its_colour() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("never.toml");
+    std::fs::write(&file, "color = \"never\"\n").unwrap();
+    let outputs = [
+        with_default_config(&directory).args(BATCH).output().unwrap(),
+        focr(&directory).args(BATCH).output().unwrap(),
+        focr(&directory)
+            .arg("--config")
+            .arg(&file)
+            .args(BATCH)
+            .output()
+            .unwrap(),
+        with_default_config(&directory)
+            .args(["--no-config", "--config"])
+            .arg(&file)
+            .args(BATCH)
+            .output()
+            .unwrap(),
+    ];
+    for output in outputs {
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{errors}");
+        assert!(!errors.contains("panicked"), "{errors}");
+        assert!(errors.contains("--batch-size <N|auto>"), "{errors}");
+    }
+}
+
+/// An option given twice takes its last value in the colour of a usage
+/// error too, whether it is --color or --config.
+#[test]
+fn the_last_colour_or_config_file_colours_a_usage_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = |name: &str, color: &str| {
+        let path = directory.path().join(name);
+        std::fs::write(&path, format!("color = \"{color}\"\n")).unwrap();
+        path
+    };
+    let (always, never) = (file("always.toml", "always"), file("never.toml", "never"));
+    let coloured = |flags: &[&std::ffi::OsStr]| {
+        let output = focr(&directory).args(flags).args(BATCH).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        stderr(&output).contains("\u{1b}[")
+    };
+    let word = std::ffi::OsStr::new;
+    assert!(coloured(&[
+        word("--color"),
+        word("never"),
+        word("--color"),
+        word("always")
+    ]));
+    assert!(!coloured(&[
+        word("--color"),
+        word("always"),
+        word("--color"),
+        word("never")
+    ]));
+    let (always, never) = (always.as_os_str(), never.as_os_str());
+    assert!(coloured(&[word("--config"), never, word("--config"), always]));
+    assert!(!coloured(&[word("--config"), always, word("--config"), never]));
+    // --color still beats the file, whichever comes last.
+    assert!(!coloured(&[word("--color"), word("never"), word("--config"), always]));
+}

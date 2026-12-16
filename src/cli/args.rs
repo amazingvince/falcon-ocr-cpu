@@ -433,8 +433,11 @@ pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str
 /// long option `id` (one without a short) of `command` or of a subcommand,
 /// in order, on both sides of a subcommand: of a global option that
 /// collects values, clap keeps only the side given last. They are read as
-/// clap reads them ([`walk`]), and parsed by the option's own value parser,
-/// its delimiter included, so a value it refuses is clap's usage error.
+/// clap reads them ([`walk`]), and parsed by the command that owns the
+/// option, with its value parser (its delimiter included), its relations
+/// and `args_override_self`, as on the real command line: a value it
+/// refuses is clap's usage error, and of an option that overrides itself
+/// the last one counts.
 pub(crate) fn given_values<T>(command: &clap::Command, args: &[OsString], id: &str) -> Result<Vec<T>, clap::Error>
 where
     T: std::any::Any + Clone + Send + Sync + 'static,
@@ -447,12 +450,12 @@ where
             given.extend_from_slice(words);
         }
     });
-    // The arguments that gave the option, as they were given, to a command
-    // that has only that option.
-    let probe = clap::Command::new("focr")
-        .no_binary_name(true)
-        .arg(arg.clone().global(false));
-    let matches = probe.try_get_matches_from(given)?;
+    // The arguments that gave the option, as they were given, to the command
+    // that owns it, so that its relationships (`overrides_with`) and
+    // `args_override_self` hold as they do on the real command line.
+    let owner = owner(command, id).unwrap_or_else(|| panic!("no argument {id}"));
+    let probe = owner.clone().subcommand_required(false).arg_required_else_help(false);
+    let matches = probe.try_get_matches_from(std::iter::once(OsString::from("focr")).chain(given))?;
     Ok(matches.get_many::<T>(id).into_iter().flatten().cloned().collect())
 }
 
@@ -462,6 +465,15 @@ fn find<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Arg> {
         .get_arguments()
         .find(|arg| arg.get_id() == id)
         .or_else(|| command.get_subcommands().find_map(|subcommand| find(subcommand, id)))
+}
+
+/// The command, of `command` and its subcommands, that has the argument
+/// `id`.
+fn owner<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Command> {
+    if command.get_arguments().any(|arg| arg.get_id() == id) {
+        return Some(command);
+    }
+    command.get_subcommands().find_map(|subcommand| owner(subcommand, id))
 }
 
 /// How an option is spelled on the command line.
