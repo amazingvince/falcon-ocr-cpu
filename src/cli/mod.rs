@@ -68,7 +68,10 @@ pub(crate) use runner_args::RunnerArgs;
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let args: Vec<_> = std::env::args_os().collect();
-    streams::start();
+    // Before the arguments are parsed, so that a usage error of the parser
+    // is held too while stderr is a file, and settled from the files the
+    // arguments name ([`streams::finish`]).
+    streams::start(&args);
     let code = command(&args);
     streams::finish(code)
 }
@@ -76,9 +79,11 @@ pub fn main() -> ExitCode {
 /// [`main`] once the streams are known: parse `args`, read the config
 /// file, and run the command.
 fn command(args: &[std::ffi::OsString]) -> ExitCode {
-    // A usage error of the parser is printed on stderr by clap, before the
-    // command and so the files it reads or writes are known.
-    let (cli, action) = args::parse(args).unwrap_or_else(|error| args::exit(error, args));
+    let (cli, action) = match args::parse(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return args::exit(error, args),
+    };
+    streams::parsed();
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));

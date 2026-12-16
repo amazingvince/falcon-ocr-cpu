@@ -233,14 +233,15 @@ where
 }
 
 /// Print `error`, which [`parse`] returned for the command line `args`
-/// (the program name first), and exit with its status: help and version
-/// as clap prints them, with status 0, and a usage error on stderr with
-/// status 2, coloured as [`error_color`] says.
-pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> ! {
+/// (the program name first), and return its status: help and version as
+/// clap prints them on stdout, with status 0, and a usage error on stderr
+/// with status 2, coloured as [`error_color`] says ([`print_usage`]).
+pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> std::process::ExitCode {
     if !error.use_stderr() {
-        error.exit()
+        let _ = error.print();
+        return std::process::ExitCode::SUCCESS;
     }
-    error.format(&mut Cli::command().color(error_color(args))).exit()
+    print_usage(&error.format(&mut Cli::command()), error_color(args))
 }
 
 /// The colour of a usage error in the command line `args`: --color, else

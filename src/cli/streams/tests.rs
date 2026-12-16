@@ -1,6 +1,6 @@
 //! The command's files against its streams, on an [`Own`] of the test's
 //! making: the process's own streams and diagnostics are not touched.
-use std::{fs, path::Path};
+use std::{ffi::OsString, fs, path::Path};
 
 use super::*;
 
@@ -12,6 +12,8 @@ fn own(stderr: Option<&Path>, stdin: Option<&Path>) -> Own {
         Identity::Path(_) => panic!("{} is no regular file", path.display()),
     };
     Own {
+        args: Vec::new(),
+        parsed: true,
         stdin: stdin.map(file),
         stderr: stderr.map(|path| Identity::File(file(path))),
         known: Vec::new(),
@@ -119,4 +121,41 @@ fn the_inputs_a_list_names_and_their_page_files_are_found_at_an_early_exit() {
     assert!(read_list(&dir.path().join("absent.txt")).is_empty());
     assert!(read_list(dir.path()).is_empty());
     assert_eq!(read_list(&list), [page]);
+}
+
+#[test]
+fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(dir.path(), "p.png", b"page");
+    let list = write(dir.path(), "list.txt", format!("{}\n", page.display()).as_bytes());
+    let model = write(dir.path(), "m/tokenizer.json", b"{}");
+    let config = write(
+        dir.path(),
+        "c.toml",
+        format!("model = {:?}\n", dir.path().join("m")).as_bytes(),
+    );
+    let log = write(dir.path(), "elsewhere/log.txt", b"");
+    let args = |extra: &[&Path]| -> Vec<OsString> {
+        let mut args = vec![OsString::from("focr"), OsString::from("--no-such-flag")];
+        args.extend(extra.iter().map(|path| path.as_os_str().to_owned()));
+        args
+    };
+    let settled = |args: Vec<OsString>, stderr: &Path| {
+        let mut early = own(Some(stderr), None);
+        early.args = args;
+        early.parsed = false;
+        early.settle()
+    };
+    // An argument, a file a list argument names, a file in a folder an
+    // argument names, the config file and the folder its `model` names.
+    assert!(settled(args(&[&page]), &page).is_err());
+    assert!(settled(args(&[&list]), &page).is_err());
+    assert!(settled(args(&[dir.path()]), &list).is_err());
+    let config_flag = OsString::from(format!("--config={}", config.display()));
+    let mut with_config = args(&[]);
+    with_config.push(config_flag);
+    assert!(settled(with_config.clone(), &config).is_err());
+    assert!(settled(with_config, &model).is_err());
+    // A file none of them names.
+    assert!(settled(args(&[&page, &list]), &log).is_ok());
 }

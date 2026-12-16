@@ -13,10 +13,11 @@
 //! set is complete ([`complete`], before the model is looked up, so that a
 //! download and the load show as they happen) the held lines are written
 //! in order. A command that ends before the set is complete settles at its
-//! exit ([`finish`]) from what it can find without side effects. When
-//! stderr is a terminal, a pipe, a socket or a device, nothing is held or
-//! listed.
+//! exit ([`finish`]) from what it can find without side effects (`raw.rs`
+//! when the arguments did not parse). When stderr is a terminal, a pipe, a
+//! socket or a device, nothing is held or listed.
 use std::{
+    ffi::OsString,
     io::{self, IsTerminal},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -29,11 +30,13 @@ use super::{
 };
 use crate::{book, diag};
 
+/// The files a command line names before it is parsed.
+mod raw;
 #[cfg(test)]
 mod tests;
 
-/// The largest file read as a list of inputs at an early exit (a `--list`
-/// file or stdin): 16 MiB, some 150,000 paths. A
+/// The largest file read as a list of inputs at an early exit (an
+/// argument, a `--list` file or stdin): 16 MiB, some 150,000 paths. A
 /// larger list is compared once the run has read it; a command that ends
 /// before that does not read it again only to compare.
 const LIST_CAP: u64 = 16 << 20;
@@ -114,6 +117,11 @@ struct Known {
 
 /// What a command knows of its files and its streams.
 struct Own {
+    /// The command line, for an exit before it parses.
+    args: Vec<OsString>,
+    /// Whether the command line parsed, so that the files it names are
+    /// known from it rather than from `args`.
+    parsed: bool,
     /// Stdin as a regular file, until it is known as one of the files.
     stdin: Option<FileId>,
     /// Stderr as a regular file.
@@ -125,9 +133,11 @@ struct Own {
 }
 
 impl Own {
-    /// A command started with the standard `streams`.
-    fn new(streams: Streams) -> Self {
+    /// A command started with `args` and the standard `streams`.
+    fn new(args: Vec<OsString>, streams: Streams) -> Self {
         Self {
+            args,
+            parsed: false,
             stdin: streams.stdin,
             stderr: streams.stderr.map(Identity::File),
             known: Vec::new(),
@@ -214,9 +224,17 @@ impl Own {
     }
 
     /// Settle a command that ends while lines are held: add what can still
-    /// be found, the inputs still to come.
+    /// be found (the inputs still to come, or, when the arguments did not
+    /// parse, every file they name: [`raw::files`]).
     fn settle(&mut self) -> Result<(), StderrIsOutput> {
-        self.read_later()
+        if self.parsed {
+            return self.read_later();
+        }
+        self.add_stdin()?;
+        for path in raw::files(&self.args) {
+            self.add(&path)?;
+        }
+        self.add_inputs(&stdin_list(), None)
     }
 }
 
@@ -228,7 +246,7 @@ fn own() -> MutexGuard<'static, Option<Own>> {
     OWN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Start a command: look at the standard streams once, and
+/// Start a command run with `args`: look at the standard streams once, and
 /// hold every diagnostic while stderr is a regular file, with a panic hook
 /// that does the same with a panic's message.
 ///
@@ -237,13 +255,20 @@ fn own() -> MutexGuard<'static, Option<Own>> {
 /// cannot make, and the handler that clears the status line
 /// (`ui/status.rs`) is installed only after the release. The lines lost
 /// are those of a command the signal ended before it looked for a model.
-pub(crate) fn start() {
+pub(crate) fn start(args: &[OsString]) {
     let streams = Streams::of_process();
     if streams.stderr.is_some() {
         diag::hold();
         hold_panics();
     }
-    *own() = Some(Own::new(streams));
+    *own() = Some(Own::new(args.to_vec(), streams));
+}
+
+/// Say that the command line parsed: what it names is known from it.
+pub(crate) fn parsed() {
+    if let Some(own) = own().as_mut() {
+        own.parsed = true;
+    }
 }
 
 /// Add `files`, listed only when stderr is a regular file: a file that is

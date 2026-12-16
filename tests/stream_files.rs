@@ -1,11 +1,11 @@
 //! A command whose stderr is a regular file holds its lines until it knows
 //! the file is none of its own, and then writes them all, in order; one
 //! whose stderr is one of its files writes nothing there and exits 1,
-//! whatever it would have said: a usage error of the flags, a failure
-//! before the inputs are read, an error about the model. Each refusal has a
-//! control: the same command with stderr on a pipe, which says what it
-//! would have written. No weights: every command here ends before a model
-//! loads.
+//! whatever it would have said: a usage error of the parser, a usage error
+//! of the flags, a failure before the inputs are read, an error about the
+//! model. Each refusal has a control: the same command with stderr on a
+//! pipe, which says what it would have written. No weights: every command
+//! here ends before a model loads.
 use std::{
     fs::{self, File, OpenOptions},
     path::PathBuf,
@@ -243,6 +243,40 @@ fn the_files_beside_a_model_file_get_no_line() {
             "r.json",
             "p.png",
         ])
+    });
+}
+
+#[test]
+fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
+    let case = Case::new();
+    let parse = |args: &[&str]| case.focr(args);
+    let unknown = "unexpected argument '--no-such-flag'";
+    case.spared("p.png", 2, "--output is not a flag of recognition", || {
+        parse(&["--no-config", "p.png", "--output", "x"])
+    });
+    case.write("list.txt", b"p.png\n");
+    case.spared("list.txt", 2, unknown, || {
+        parse(&["--no-config", "--list", "list.txt", "--no-such-flag"])
+    });
+    // A page that only the list names.
+    case.spared("p.png", 2, unknown, || {
+        parse(&["--no-config", "--list", "list.txt", "--no-such-flag"])
+    });
+    // The config file, given as `--config=FILE` too, and a file of the
+    // model folder its `model` names.
+    case.write("c.toml", b"model = \"m\"\noffline = true\n");
+    case.write("m/tokenizer.json", b"{}\n");
+    for config in [&["--config", "c.toml"][..], &["--config=c.toml"]] {
+        for file in ["c.toml", "m/tokenizer.json"] {
+            case.spared(file, 2, unknown, || {
+                parse(&[config, &["--no-such-flag", "p.png"]].concat())
+            });
+        }
+    }
+    // A file in a folder an argument names.
+    case.write("pages/q.txt", b"earlier\n");
+    case.spared("pages/q.txt", 2, unknown, || {
+        parse(&["--no-config", "--output-dir", "pages", "--no-such-flag"])
     });
 }
 
