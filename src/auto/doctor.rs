@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, draft_head_path,
-    load_requested, model_files_dir, request_uses_w4, resolve_weights,
+    load_requested, model_files_dir, reads_default_overlay, request_uses_w4, resolve_weights,
 };
 use crate::{
     config::{Drafter, HeadMode, RunnerConfig},
@@ -58,8 +58,11 @@ pub struct Files {
     pub packed_w4: FileStatus,
     /// Upstream FP32 `model.safetensors` checkpoint.
     pub checkpoint: FileStatus,
-    /// Quantization overlay (`w8-gptq.safetensors` or explicit `--w8-artifact` / `--w4-artifact`).
-    pub overlay: FileStatus,
+    /// Quantization overlay: the explicit `--w8-artifact` or `--w4-artifact`,
+    /// or the folder's `w8-gptq.safetensors` when the request reads it
+    /// ([`reads_default_overlay`]); none for a request that cannot use one.
+    #[serde(default)]
+    pub overlay: Option<FileStatus>,
     /// `tokenizer.json` resolved for the active weights.
     pub tokenizer: FileStatus,
     /// Published speculative draft head resolved for the active mode.
@@ -138,12 +141,12 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         packed_fast: FileStatus::of(dir.join(Mode::Fast.packed_file_name().unwrap_or_default())),
         packed_w4: FileStatus::of(dir.join(Mode::W4.packed_file_name().unwrap_or_default())),
         checkpoint: FileStatus::of(dir.join("model.safetensors")),
-        overlay: FileStatus::of(
-            request
-                .w4_artifact
-                .or(request.w8_artifact)
-                .map_or_else(|| dir.join(DEFAULT_OVERLAY), Path::to_path_buf),
-        ),
+        overlay: request
+            .w4_artifact
+            .or(request.w8_artifact)
+            .map(Path::to_path_buf)
+            .or_else(|| reads_default_overlay(request).then(|| dir.join(DEFAULT_OVERLAY)))
+            .map(FileStatus::of),
         tokenizer: FileStatus::of(dir.join("tokenizer.json")),
         draft_head: FileStatus::of(draft_head_path(&model_files_dir(request), request_uses_w4(request))),
     };
@@ -249,7 +252,7 @@ impl std::fmt::Display for Doctor {
             ("packed fast", Some(&self.files.packed_fast)),
             ("packed w4", Some(&self.files.packed_w4)),
             ("checkpoint", Some(&self.files.checkpoint)),
-            ("overlay", Some(&self.files.overlay)),
+            ("overlay", self.files.overlay.as_ref()),
             ("tokenizer", Some(&self.files.tokenizer)),
             ("draft head", Some(&self.files.draft_head)),
         ];

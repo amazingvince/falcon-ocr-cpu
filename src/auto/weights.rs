@@ -84,6 +84,19 @@ pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
             .is_some_and(|path| Model::packed_profile(path).is_ok_and(|p| p.weights == Weights::Int4))
 }
 
+/// Whether `request` reads [`DEFAULT_OVERLAY`] from its model folder when the
+/// file is there: only fast mode's load from the FP32 checkpoint does, with
+/// no model file, research profile, W4 overlay or named W8 overlay in the
+/// way. A research profile quantizes round-to-nearest without
+/// `--w8-artifact`, and no other mode has an overlay.
+pub fn reads_default_overlay(request: &ModelRequest<'_>) -> bool {
+    request.model_file.is_none()
+        && request.profile.is_none()
+        && request.w4_artifact.is_none()
+        && request.w8_artifact.is_none()
+        && request_mode(request).is_ok_and(|mode| mode == Mode::Fast)
+}
+
 /// Where the published draft head lies in `dir`, whether or not it is
 /// there: [`DRAFT_HEAD_W4_FILE`] when `w4` is true, else [`DRAFT_HEAD_FILE`].
 pub fn draft_head_path(dir: &Path, w4: bool) -> PathBuf {
@@ -467,6 +480,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let profile = mode.profile(request.split_exact);
     let mut overlay = None;
     if mode == Mode::Fast {
+        // The only place that reads the default overlay ([`reads_default_overlay`]).
         overlay = request
             .w8_artifact
             .map(Path::to_path_buf)

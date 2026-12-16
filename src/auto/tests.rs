@@ -500,7 +500,7 @@ fn doctor_reports_an_unreadable_overlay_and_still_plans() {
         };
         let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
         assert_eq!(report.plan.as_ref().unwrap().bytes.weights_per_token, 179_232_768);
-        assert_eq!(report.files.overlay.present, present);
+        assert_eq!(report.files.overlay.as_ref().map(|file| file.present), Some(present));
         let error = report.error.as_deref().unwrap();
         assert!(error.contains(&overlay.display().to_string()), "{error}");
         assert!(report.to_string().contains("warning: W8 overlay header"));
