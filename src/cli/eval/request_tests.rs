@@ -15,6 +15,18 @@ fn with_request(flags: &[&str], check: impl FnOnce(&ModelRequest<'_>)) {
 }
 
 #[test]
+fn the_request_carries_the_options_of_the_checkpoint_loader() {
+    with_request(&[], |request| {
+        assert!(request.keep_fp32.is_empty() && !request.weights_bf16);
+    });
+    let flags = ["--keep-fp32", "layers.3.*,*.w2.weight", "--weights-bf16"];
+    with_request(&flags, |request| {
+        assert_eq!(request.keep_fp32, ["layers.3.*", "*.w2.weight"]);
+        assert!(request.weights_bf16);
+    });
+}
+
+#[test]
 fn the_request_carries_the_flag_that_checks_the_model_file() {
     with_request(&[], |request| assert!(!request.verify));
     with_request(&["--verify-model-file"], |request| assert!(request.verify));

@@ -237,6 +237,14 @@ pub struct ModelRequest<'a> {
     /// loads it (`--verify-model-file`); the other commands pass the setting
     /// to [`load_model`] themselves.
     pub verify: bool,
+    /// Research: body matrices the checkpoint loader keeps in FP32 whatever
+    /// an 8-bit overlay holds, by name (`--keep-fp32`; `*` matches any run
+    /// of characters). Only a checkpoint's 8- or 16-bit profile takes them.
+    pub keep_fp32: &'a [String],
+    /// Research: the checkpoint loader rounds every tensor to BF16 first
+    /// (`--weights-bf16`). Only a checkpoint's 8- or 16-bit profile, or the
+    /// reference one, takes it.
+    pub weights_bf16: bool,
 }
 
 impl Default for ModelRequest<'_> {
@@ -256,6 +264,8 @@ impl Default for ModelRequest<'_> {
             allow_research: false,
             kv_cache: None,
             verify: false,
+            keep_fp32: &[],
+            weights_bf16: false,
         }
     }
 }
@@ -267,6 +277,14 @@ impl Default for ModelRequest<'_> {
 /// the one used. `kv_cache` then replaces the KV half of the profile.
 pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let plan = recorded_plan(request)?;
+    ensure!(
+        (request.keep_fp32.is_empty() && !request.weights_bf16)
+            || (matches!(plan.source, WeightsSource::Checkpoint { .. })
+                && plan.profile.weights != Weights::Int4
+                && !plan.allow_unverified_weights),
+        "--keep-fp32 and --weights-bf16 apply to the research checkpoint loader, not to a kernel-ready model \
+         file, 4-bit weights or --allow-unverified-weights"
+    );
     Ok(match request.kv_cache {
         Some(kv) => {
             let profile = Profile::new(plan.profile.weights, kv);
@@ -652,15 +670,27 @@ pub fn check_tokenizer(source: &WeightsSource, model_dir: &Path) -> Result<PathB
 /// kernel-ready file. Every error names the file it is about, and is a
 /// [`FolderFile`] of the folder that holds the weights.
 pub fn load_model(plan: &WeightsPlan, verify: bool) -> Result<Model> {
+    load_checked(plan, verify, &[], false)
+}
+
+/// [`load_model`] under the loader options of `request` for the plan it
+/// resolved to ([`resolve_weights`]): `verify`, and for a checkpoint the
+/// matrices `keep_fp32` names and `weights_bf16`, as `focr eval` loads it.
+pub fn load_requested(request: &ModelRequest<'_>, plan: &WeightsPlan) -> Result<Model> {
+    load_checked(plan, request.verify, request.keep_fp32, request.weights_bf16)
+}
+
+/// [`load_model`] with the research checkpoint loader's options.
+fn load_checked(plan: &WeightsPlan, verify: bool, keep_fp32: &[String], weights_bf16: bool) -> Result<Model> {
     let dir = match &plan.source {
         WeightsSource::Packed { path } => path.parent().unwrap_or(Path::new("")),
         WeightsSource::Checkpoint { dir, .. } => dir,
     };
-    load_weights(plan, verify).map_err(|error| FolderFile::mark(dir, error))
+    load_weights(plan, verify, keep_fp32, weights_bf16).map_err(|error| FolderFile::mark(dir, error))
 }
 
-/// [`load_model`]'s work, its errors unmarked.
-fn load_weights(plan: &WeightsPlan, verify: bool) -> Result<Model> {
+/// [`load_checked`]'s work, its errors unmarked.
+fn load_weights(plan: &WeightsPlan, verify: bool, keep_fp32: &[String], weights_bf16: bool) -> Result<Model> {
     match &plan.source {
         WeightsSource::Packed { path } => {
             // The file records its mode's profile; the plan may name another
@@ -679,10 +709,10 @@ fn load_weights(plan: &WeightsPlan, verify: bool) -> Result<Model> {
         WeightsSource::Checkpoint { dir, overlay, .. } => {
             if plan.allow_unverified_weights || plan.profile.weights == Weights::Int4 {
                 Model::load_qat_profile(dir, plan.profile, overlay.as_deref(), plan.allow_unverified_weights)
-            } else if plan.profile == Profile::REFERENCE {
+            } else if plan.profile == Profile::REFERENCE && keep_fp32.is_empty() && !weights_bf16 {
                 Model::load(dir)
             } else {
-                Model::load_profile(dir, plan.profile, overlay.as_deref())
+                Model::load_profile_bf16(dir, plan.profile, overlay.as_deref(), keep_fp32, weights_bf16)
             }
             .with_context(|| match overlay {
                 Some(overlay) => format!(

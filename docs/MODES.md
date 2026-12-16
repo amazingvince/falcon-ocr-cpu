@@ -1164,7 +1164,9 @@ quantizes its body at load. An 8-bit body takes the GPTQ overlay that
 `--w8-artifact` names; without the flag it is quantized round-to-nearest,
 with a warning, even when the model folder holds `w8-gptq.safetensors`,
 which only `--mode fast` reads by default. `eval doctor` reports the same
-weights.
+weights, under `--keep-fp32` and `--weights-bf16` too: a body that keeps a
+matrix in FP32 gets the FP32 prefill kernels in its plan, with or without
+`--load`, which loads what the other commands load.
 
 ### Rotated KV cache (experimental)
 

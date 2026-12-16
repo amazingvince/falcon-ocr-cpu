@@ -262,9 +262,11 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
 
 /// What the research loader reads, as a model request: this profile (a model
 /// file's weights with --profile's KV cache; an 8-bit profile takes only the
-/// overlay --w8-artifact names) and whether `--verify-model-file` checks the
-/// file's tensors. `eval doctor` reports it.
-fn loader_request<'a>(model: &'a ModelArgs, opts: &EvalOptions) -> ModelRequest<'a> {
+/// overlay --w8-artifact names), whether `--verify-model-file` checks the
+/// file's tensors, and the checkpoint options --keep-fp32 and
+/// --weights-bf16. `eval doctor` reports it and [`Session::load`] loads from
+/// it, so that the report is of the weights the commands load.
+fn loader_request<'a>(model: &'a ModelArgs, opts: &'a EvalOptions) -> ModelRequest<'a> {
     ModelRequest {
         model_dir: model.eval_dir(),
         model_file: model.model_file.as_deref(),
@@ -275,6 +277,8 @@ fn loader_request<'a>(model: &'a ModelArgs, opts: &EvalOptions) -> ModelRequest<
         allow_research: true,
         kv_cache: opts.profile.map(|p| p.kv),
         verify: model.verify_model_file,
+        keep_fp32: &opts.keep_fp32,
+        weights_bf16: opts.weights_bf16,
         ..Default::default()
     }
 }
@@ -284,15 +288,16 @@ impl<'a> Session<'a> {
     /// with the loader options) and build its runner. An 8-bit profile
     /// without --w8-artifact quantizes round-to-nearest, with a warning.
     fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig, profile: Profile) -> Result<Self> {
+        let request = loader_request(model_args, opts);
         let started = Instant::now();
-        let model = Arc::new(match &model_args.model_file {
-            Some(path) => Model::load_packed(path, model_args.verify_model_file)?.with_kv_cache(profile.kv),
+        let model = Arc::new(match request.model_file {
+            Some(path) => Model::load_packed(path, request.verify)?.with_kv_cache(profile.kv),
             None => Model::load_profile_bf16(
-                model_args.eval_dir(),
+                request.model_dir,
                 profile,
-                model_args.w8_artifact.as_deref(),
-                &opts.keep_fp32,
-                opts.weights_bf16,
+                request.w8_artifact,
+                request.keep_fp32,
+                request.weights_bf16,
             )?,
         });
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;

@@ -82,3 +82,79 @@ fn both_doctors_check_the_model_file_s_tensor_digests_when_asked() {
         }
     }
 }
+
+/// The checkpoint folder the research commands read.
+const MODEL_DIR: &str = "artifacts/model";
+/// A page for the benchmark's plan; it decodes only a few tokens.
+const PAGE: &str = "docs/assets/note.png";
+
+/// The plan of `eval doctor <flags>`, with `--load` or without, as JSON.
+fn eval_doctor_plan(flags: &[&str], load: bool) -> serde_json::Value {
+    let mut args = vec![
+        "--threads",
+        "8",
+        "--model",
+        MODEL_DIR,
+        "eval",
+        "--profile",
+        "w8-body-kv-q8",
+    ];
+    args.extend(flags);
+    args.push("doctor");
+    if load {
+        args.push("--load");
+    }
+    let output = run(&args);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"], serde_json::Value::Null, "{report}");
+    report["plan"].clone()
+}
+
+/// The plan of the first page of `eval bench <flags>`, which loads what the
+/// commands load.
+fn eval_bench_plan(flags: &[&str], report: &Path) -> serde_json::Value {
+    let mut args = vec![
+        "--threads",
+        "8",
+        "--model",
+        MODEL_DIR,
+        "eval",
+        "--profile",
+        "w8-body-kv-q8",
+    ];
+    args.extend(flags);
+    args.extend(["bench", "--report", report.to_str().unwrap()]);
+    args.extend(["--max-new-tokens", "8", "--warmup", "0", "--samples", "1", PAGE]);
+    let output = run(&args);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+    report["samples"][0]["outputs"][0]["plan"].clone()
+}
+
+#[test]
+#[ignore = "needs artifacts/model (the FP32 checkpoint)"]
+fn eval_doctor_plans_the_weights_and_kernels_that_bench_runs() {
+    let temporary = tempfile::tempdir().unwrap();
+    for (name, flags) in [
+        ("plain", &[][..]),
+        ("keep", &["--keep-fp32", "*"]),
+        ("some", &["--keep-fp32", "layers.3.*,*.wo.weight"]),
+        ("bf16", &["--weights-bf16"]),
+    ] {
+        let benched = eval_bench_plan(flags, &temporary.path().join(format!("{name}.json")));
+        let loaded = eval_doctor_plan(flags, true);
+        assert_eq!(loaded, benched, "{name}: eval doctor --load differs from eval bench");
+        // The header-only plan says the same of the kernels.
+        let header = eval_doctor_plan(flags, false);
+        assert_eq!(
+            header["prefill"], benched["prefill"],
+            "{name}: eval doctor without --load"
+        );
+        if name == "plain" {
+            assert_ne!(benched["prefill"]["projection"], "gemm-f32", "{benched}");
+        } else if name != "bf16" {
+            assert_eq!(benched["prefill"]["projection"], "gemm-f32", "{name}: {benched}");
+        }
+    }
+}

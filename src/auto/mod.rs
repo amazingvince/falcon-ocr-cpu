@@ -5,6 +5,8 @@
 
 mod doctor;
 mod host;
+#[cfg(test)]
+mod keep_fp32_tests;
 mod plan;
 #[cfg(test)]
 mod tests;
@@ -18,8 +20,8 @@ pub(crate) use plan::tests as plan_fixtures;
 pub use plan::{ByteBudget, DecodePlan, ModelFacts, PlanRow, Resolved, ThreadPlan};
 pub use weights::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, FolderFile, MissingModel, MissingTokenizer, Mode,
-    ModelRequest, WeightsPlan, check_tokenizer, default_draft_head_path, draft_head_path, load_model, model_files_dir,
-    request_mode, request_uses_w4, resolve_weights, with_default_draft_head,
+    ModelRequest, WeightsPlan, check_tokenizer, default_draft_head_path, draft_head_path, load_model, load_requested,
+    model_files_dir, request_mode, request_uses_w4, resolve_weights, with_default_draft_head,
 };
 
 #[cfg(test)]

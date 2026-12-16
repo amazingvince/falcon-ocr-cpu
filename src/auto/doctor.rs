@@ -9,8 +9,8 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, draft_head_path, load_model,
-    model_files_dir, request_uses_w4, resolve_weights,
+    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, draft_head_path,
+    load_requested, model_files_dir, request_uses_w4, resolve_weights,
 };
 use crate::{
     config::{Drafter, HeadMode, RunnerConfig},
@@ -149,8 +149,10 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
     };
     let (mut plan, mut load_report) = (None, None);
     // A header or config.json that does not read is reported, not fatal.
-    let resolved = resolve_weights(request)
-        .and_then(|weights| ModelFacts::from_plan_with_overlay_error(&weights).map(|facts| (weights, facts)));
+    let resolved = resolve_weights(request).and_then(|weights| {
+        ModelFacts::from_plan_with_overlay_error(&weights)
+            .map(|(facts, error)| (weights, (facts.keeping_fp32(request.keep_fp32), error)))
+    });
     let error = match resolved {
         Err(e) => Some(format!("{e:#}")),
         Ok((weights, (facts, overlay_error))) => {
@@ -165,7 +167,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 // load fails here as it would there. It is not timed.
                 OcrTokenizer::load(&tokenizer_dir)?;
                 let started = Instant::now();
-                let model = load_model(&weights, request.verify)?;
+                let model = load_requested(request, &weights)?;
                 if config.head == HeadMode::Screened {
                     model.prepare_screened_head()?;
                 }

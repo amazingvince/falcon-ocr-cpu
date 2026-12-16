@@ -559,7 +559,7 @@ impl Model {
                     output: usize|
          -> Result<Option<Arc<crate::quant::linear::QuantLinear>>> {
             use crate::quant::linear::QuantLinear;
-            if keep_fp32.iter().any(|pattern| glob_match(pattern, name)) {
+            if kept_fp32(keep_fp32, name) {
                 return Ok(None);
             }
             let q = match profile.weights {
@@ -946,6 +946,20 @@ pub(super) fn round_bf16_bits(bits: u32) -> u32 {
         return bits;
     }
     (bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) & 0xFFFF_0000
+}
+
+/// Whether the loader keeps the body matrix `name` in FP32 for `keep_fp32`
+/// (`--keep-fp32`): a pattern matches it.
+fn kept_fp32(keep_fp32: &[String], name: &str) -> bool {
+    keep_fp32.iter().any(|pattern| glob_match(pattern, name))
+}
+
+/// Whether the loader keeps any of the `layers` layers' body matrices in
+/// FP32 for `keep_fp32`: the body is then not uniformly quantized
+/// ([`Model::body_bits`] finds none), as a plan can tell from the names
+/// alone.
+pub(crate) fn keeps_body_fp32(keep_fp32: &[String], layers: usize) -> bool {
+    body_matrix_names(layers).iter().any(|name| kept_fp32(keep_fp32, name))
 }
 
 /// `*` in `pattern` matches any run of characters; everything else literally.
