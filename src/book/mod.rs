@@ -120,11 +120,14 @@ pub(crate) fn append(file: &mut File, line: &str) -> Result<()> {
 pub struct Summary {
     /// Pages whose record was written.
     pub done: usize,
-    /// Pages that failed, or ran but whose record could not be written.
+    /// Pages whose recognition failed, with or without their record.
     pub failed: usize,
     /// Pages the output already held (`--resume`).
     pub skipped: usize,
-    /// Pages never run because the run stopped at an error.
+    /// Pages recognized whose record was not written: the run stopped
+    /// before their turn, or their write failed.
+    pub unwritten: usize,
+    /// Pages never recognized because the run stopped at an error.
     pub not_run: usize,
     /// Wall time of the recognition, model loading excluded.
     pub seconds: f64,
@@ -138,6 +141,9 @@ impl std::fmt::Display for Summary {
             "pages: {} done, {} failed, {} skipped",
             self.done, self.failed, self.skipped
         )?;
+        if self.unwritten > 0 {
+            write!(f, ", {} not written", self.unwritten)?;
+        }
         if self.not_run > 0 {
             write!(f, ", {} not run", self.not_run)?;
         }
@@ -283,6 +289,7 @@ mod tests {
             done: 297,
             failed: 1,
             skipped: 2,
+            unwritten: 0,
             not_run: 0,
             seconds: 3600.0,
         };
@@ -293,13 +300,14 @@ mod tests {
         let stopped = Summary {
             done: 3,
             failed: 1,
-            not_run: 296,
+            unwritten: 2,
+            not_run: 294,
             seconds: 36.0,
             ..Summary::default()
         };
         assert_eq!(
             stopped.to_string(),
-            "pages: 3 done, 1 failed, 0 skipped, 296 not run in 36.0 s (300.0 pages/hour)"
+            "pages: 3 done, 1 failed, 0 skipped, 2 not written, 294 not run in 36.0 s (300.0 pages/hour)"
         );
         assert!(Summary::default().to_string().ends_with("(0.0 pages/hour)"));
     }

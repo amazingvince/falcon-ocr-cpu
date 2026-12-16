@@ -30,10 +30,7 @@ mod respelled;
 /// The slots that keep a run's pages in input order until they are written.
 pub(super) mod slots;
 
-use slots::{
-    PageSlot, Report, count_buffered_pass1, flush_leading_slots, keep_writable_escalations, print_tuning,
-    take_over_held,
-};
+use slots::{PageSlot, Report, flush_leading_slots, keep_writable_escalations, print_tuning, take_over_held};
 
 /// What a `run` command asks of every page and of the page pipeline: its
 /// generation options (checked by `RunJob::new`), `--pipeline` and
@@ -182,7 +179,8 @@ pub(crate) struct RunJob {
     pub(crate) resume: bool,
     /// Record per-page failures and continue recognizing subsequent pages.
     pub(crate) keep_going: bool,
-    /// Overlapped prefill/decode pipeline configuration.
+    /// Overlapped prefill/decode pipeline configuration (`--adaptive`'s
+    /// too, whose routing `options` carries).
     pub(crate) pipeline: Option<Pipeline>,
     /// Unified adaptive routing + pipeline configuration.
     pub(crate) adaptive: Option<AdaptivePipeline>,
@@ -599,6 +597,8 @@ impl RunJob {
         let mut write_failed = false;
         // An emitted error line does not settle a saved OCR result for that input.
         let mut error_records = std::collections::HashSet::new();
+        // The pages, by slot, that finished while an earlier page still ran.
+        let mut waited = vec![false; todo.len()];
         summary.not_run = remaining.len();
         // A page taken over from the held file is written without decoding,
         // and the text streamed is that of the page decoding.
@@ -746,29 +746,32 @@ impl RunJob {
                     }
                 }
             };
+            // A page that finishes behind an earlier one waits in the runner
+            // until that one is handed over: it is saved in the held file,
+            // and marked finished, so that a run that stops counts it.
             let on_waiting = |index: usize, result: &OcrResult| {
+                waited[remaining[index]] = true;
                 if let Some(held) = held.borrow_mut().as_mut() {
                     let (page, path) = todo[remaining[index]];
                     held.hold(path, page, result, Some(options));
                 }
             };
-            match (&self.adaptive, &self.pipeline, self.page) {
+            match (&self.pipeline, self.page) {
                 // The one page, from stdin: the options carry the routing and
                 // adaptive choices, and one page has nothing to overlap or
                 // batch. Whether to go on after it does not arise.
-                (_, _, Some(page)) => {
+                (_, Some(page)) => {
                     let _ = on_page(0, runner.recognize_source(page.source, page.decode_ms, options));
                     Ok(())
                 }
                 // Every page was taken over from the held file.
                 _ if paths.is_empty() => Ok(()),
-                // run_settings already applied the adaptive routing options.
-                (_, pipeline, None) if save_waiting => {
+                // The streaming or pipelined run (run_settings already applied
+                // the adaptive routing options and pipeline), which observes
+                // the pages that wait.
+                (pipeline, None) => {
                     runner.recognize_files_saving_waiting(&paths, options, pipeline.as_ref(), on_page, on_waiting)
                 }
-                (Some(adaptive), _, None) => runner.recognize_files_adaptive(&paths, options, adaptive, on_page),
-                (None, Some(pipeline), None) => runner.recognize_files_pipelined(&paths, options, pipeline, on_page),
-                (None, None, None) => runner.recognize_files_streaming(&paths, options, on_page),
             }
         };
         // A run that stopped outside a page's callback still has its finished
@@ -846,26 +849,25 @@ impl RunJob {
         }
         // The run's last lines follow the status line, not above it.
         drop(status);
-        let buffered = count_buffered_pass1(&slots, next_emit);
-        match held.into_inner() {
+        // What the held file holds of each unwritten page, not whether it
+        // can still be written: a page that was next to be written was never
+        // held.
+        let held = held.into_inner();
+        let keeps = |slot: usize| held.as_ref().is_some_and(|held| held.keeps(todo[slot].0, todo[slot].1));
+        let unwritten = slots::settle(&mut summary, &slots, next_emit, &waited, keeps);
+        match held {
             // Every held page has its record: the held file has done its job,
             // but for the pages whose last record, this run's included, is a
             // failure, which a later --resume takes over from it.
-            Some(held) if buffered == 0 && !write_failed => {
+            Some(held) if summary.unwritten == 0 && !write_failed => {
                 let none = book::Pages::default();
                 let before = existing.map_or(&none, |existing| &existing.done);
                 let pages = slots::pages_after(before, &todo[..next_emit], &error_records);
                 held.finish(|path| pages.contains(path));
             }
-            // What the held file holds of each unwritten page, not whether
-            // it can still be written: a page that was next to be written
-            // was never held.
             held => {
-                let kept = slots::buffered_pass1(&slots, next_emit)
-                    .filter(|&slot| held.as_ref().is_some_and(|held| held.keeps(todo[slot].0, todo[slot].1)))
-                    .count();
                 let held = held.as_ref().map(book::Held::path);
-                if let Some(warning) = slots::unwritten_warning(kept, buffered - kept, held) {
+                if let Some(warning) = slots::unwritten_warning(unwritten.kept, unwritten.lost, held) {
                     warning!("{warning}");
                 }
             }

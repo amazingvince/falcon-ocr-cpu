@@ -297,7 +297,8 @@ repeat an index an earlier run wrote. A page
 that fails under `--keep-going` gives `{"path", "page", "error"}` and a line
 on stderr. Without `--keep-going` the run stops at the first failing page,
 after the pages before it, and pages after it that `--batch-size N` or
-`--pipeline` had already finished are not written and count as not run.
+`--pipeline` had already finished are not written and count as not
+written.
 
 **The display.** Each page goes to stdout as its text and a newline, or with
 `--json` as its record on one line. On a pipe or in a file, a form-feed line
@@ -460,9 +461,15 @@ their 0-based `page`.
 **Failed pages and the summary.** A page that failed under `--keep-going`
 has one line of its own, an error that `-q` still shows: `failed`, its
 number, its path and the reason after it. A run of several pages ends with a
-summary of the pages done, failed, skipped and not run, the elapsed time and
-pages per hour; a run of one page ends with that page's line alone, which
-adds the time to its first token.
+summary of the pages done, failed, skipped, not written and not run, the
+elapsed time and pages per hour; a run of one page ends with that page's
+line alone, which adds the time to its first token. Failed counts pages
+whose recognition failed, not written the pages recognized whose record
+was not written (the page whose write failed, and finished pages the run
+stopped before), and not run the pages never recognized. The run's end
+counts the pages it leaves (`run::slots::settle`), and the warning about
+the finished pages not written names the same pages, saying of each
+whether the held file keeps it for `--resume` or `--resume` reads it again.
 
 **The status line.** While a run goes on, a terminal shows a status line
 above which every other line prints: a bytes bar while the model downloads,

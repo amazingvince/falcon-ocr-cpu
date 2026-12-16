@@ -102,24 +102,18 @@ pub(crate) fn emit_result<W: std::io::Write>(
                 );
             }
             report.header(number);
-            match sink.page(path, page, result) {
-                Ok(()) => {
-                    summary.done += 1;
-                    if report.single {
-                        report.line = Some(ui::single_line(result));
-                    } else {
-                        report.say(&ui::page_line(number, total, path, Ok(result)));
-                    }
-                    Ok(())
-                }
-                Err(error) => {
-                    summary.failed += 1;
-                    Err(error)
-                }
+            // A page that is not written stays in its slot, and the run's end
+            // counts it ([`settle`]).
+            sink.page(path, page, result)?;
+            summary.done += 1;
+            if report.single {
+                report.line = Some(ui::single_line(result));
+            } else {
+                report.say(&ui::page_line(number, total, path, Ok(result)));
             }
+            Ok(())
         }
         Err(error) => {
-            summary.failed += 1;
             // The one line of a failed page, in a run of one page too. It is
             // shown wherever an error is, so `-q` shows it, and it is never
             // dim: its `failed` stays red when the text streams.
@@ -127,7 +121,9 @@ pub(crate) fn emit_result<W: std::io::Write>(
                 crate::diag::Level::Failed,
                 format_args!("{}", ui::page_line(number, total, path, Err(error))),
             );
-            sink.error(path, page, error)
+            sink.error(path, page, error)?;
+            summary.failed += 1;
+            Ok(())
         }
     }
 }
@@ -157,22 +153,51 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
     Ok(())
 }
 
-/// Count completed Pass-1 pages (`Ready` or `NeedsEscalation`) still buffered
-/// in `slots[next_emit..]` behind an unescalated earlier page when an error
-/// stops the run before Pass 2.
-pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize) -> usize {
-    buffered_pass1(slots, next_emit).count()
+/// The finished pages a run ends without writing ([`settle`]).
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Unwritten {
+    /// Those the held file keeps, which a later `--resume` takes over.
+    pub(crate) kept: usize,
+    /// Those nothing keeps, which a later `--resume` reads again.
+    pub(crate) lost: usize,
 }
 
-/// The indices of the slots from `next_emit` on that hold a finished page
-/// the output has not received.
-pub(crate) fn buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize) -> impl Iterator<Item = usize> + '_ {
-    slots
-        .iter()
-        .enumerate()
-        .skip(next_emit)
-        .filter(|(_, slot)| matches!(slot, Some(PageSlot::Ready(_) | PageSlot::NeedsEscalation(_))))
-        .map(|(index, _)| index)
+/// Count, once the run has written all it will, the pages from `next_emit`
+/// on, the first page the output has not received, into `summary`, so
+/// that it says what the next run finds: a page that finished (its slot
+/// holds a result, the page whose write failed included, or it finished
+/// behind an earlier page, `waited`, and never reached the output) is not
+/// written, a page whose failure has no record yet failed, and only a page
+/// that never finished was not run. `summary.not_run` counts on arrival
+/// the pages that did not reach the output's callback, so a page that only
+/// waited moves from it to not written. Returns the finished pages, split
+/// by whether the held file keeps them (`keeps`, by slot): the state a
+/// later `--resume` takes over.
+pub(crate) fn settle(
+    summary: &mut Summary,
+    slots: &[Option<PageSlot>],
+    next_emit: usize,
+    waited: &[bool],
+    keeps: impl Fn(usize) -> bool,
+) -> Unwritten {
+    let mut unwritten = Unwritten::default();
+    for (index, slot) in slots.iter().enumerate().skip(next_emit) {
+        match slot {
+            Some(PageSlot::Error(_)) => {
+                summary.failed += 1;
+                continue;
+            }
+            Some(PageSlot::Ready(_) | PageSlot::NeedsEscalation(_)) => {}
+            None if waited.get(index) == Some(&true) => summary.not_run -= 1,
+            None => continue,
+        }
+        match keeps(index) {
+            true => unwritten.kept += 1,
+            false => unwritten.lost += 1,
+        }
+    }
+    summary.unwritten = unwritten.kept + unwritten.lost;
+    unwritten
 }
 
 /// The warning about the finished pages a run ends without writing: `kept`

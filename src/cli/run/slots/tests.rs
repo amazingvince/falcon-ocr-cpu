@@ -5,10 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{pages_after, unwritten_warning};
+use super::{PageSlot, pages_after, settle, unwritten_warning};
 use crate::{
     GenerationOptions,
-    book::{self, Held, held_path, record_line, scan_output, test_result},
+    book::{self, Held, Summary, held_path, record_line, scan_output, test_result},
 };
 
 /// The record of `path` that a run writes: a successful one, or a failure.
@@ -99,6 +99,135 @@ fn the_unwritten_pages_warning_says_what_is_saved() {
         unwritten_warning(0, 1, None).as_deref(),
         Some("1 finished page(s) are not in the output")
     );
+}
+
+/// How a run of `inputs` that stops ends: its `slots` (the pages before
+/// `next_emit` written), the pages `waited` that finished behind an earlier
+/// one and never reached the output, the pages it `held` (by slot) in the
+/// held file beside `book.jsonl` when it has one, and `not_run`, the pages
+/// that never reached the output's callback. Returns its summary, its
+/// warning, and the pages the next run takes over from the held file.
+fn end(
+    inputs: &[&str],
+    slots: &[Option<PageSlot>],
+    next_emit: usize,
+    waited: &[bool],
+    held: Option<&[usize]>,
+    not_run: usize,
+) -> (Summary, Option<String>, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("book.jsonl");
+    let options = GenerationOptions::default();
+    let mut file = held.map(|_| Held::open(&output));
+    if let (Some(file), Some(held)) = (file.as_mut(), held) {
+        for &slot in held {
+            file.hold(
+                Path::new(inputs[slot]),
+                slot,
+                &test_result(inputs[slot]),
+                Some(&options),
+            );
+        }
+    }
+    let mut summary = Summary {
+        done: next_emit,
+        not_run,
+        ..Summary::default()
+    };
+    let keeps = |slot: usize| {
+        file.as_ref()
+            .is_some_and(|file| file.keeps(slot, Path::new(inputs[slot])))
+    };
+    let unwritten = settle(&mut summary, slots, next_emit, waited, keeps);
+    let warning = unwritten_warning(unwritten.kept, unwritten.lost, file.as_ref().map(Held::path));
+    let warning = warning.map(|warning| warning.replace(&held_path(&output).display().to_string(), "HELD"));
+    drop(file);
+    let this = book::this_run(
+        Some(crate::Mode::NearExact),
+        "w16-body-kv-q16",
+        None,
+        &options,
+        None,
+        true,
+    );
+    let mut taken: Vec<String> = Held::open(&output).take(&this, |_| true).results.into_keys().collect();
+    taken.sort();
+    (summary, warning, taken)
+}
+
+/// A run that stops says of every page it finished and did not write
+/// whether the held file keeps it (the next run takes it over) or not (the
+/// next run reads it again), and its summary counts the same pages as not
+/// written: the page whose write failed and the pages that finished behind
+/// an earlier one included, which are neither failed nor not run.
+#[test]
+fn a_stopped_run_accounts_for_every_finished_page_it_did_not_write() {
+    let ready = |path: &str| Some(PageSlot::Ready(test_result(path)));
+    let summary = |done, failed, unwritten, not_run| Summary {
+        done,
+        failed,
+        unwritten,
+        not_run,
+        ..Summary::default()
+    };
+    // The first page written, the second's write failed, the third finished
+    // behind it: both held.
+    let (counted, warning, taken) = end(
+        &["note.png", "smoke.png", "smoke2.png"],
+        &[None, ready("smoke.png"), None],
+        1,
+        &[false, true, true],
+        Some(&[1, 2]),
+        1,
+    );
+    assert_eq!(counted, summary(1, 0, 2, 0));
+    assert_eq!(
+        warning.as_deref(),
+        Some("2 finished page(s) are not in the output; HELD keeps them for --resume to take over")
+    );
+    assert_eq!(taken, ["smoke.png", "smoke2.png"]);
+    // The first page's write failed (it was next, so never held), the second
+    // finished behind it and was held.
+    let (counted, warning, taken) = end(
+        &["note.png", "smoke.png"],
+        &[ready("note.png"), None],
+        0,
+        &[false, true],
+        Some(&[1]),
+        1,
+    );
+    assert_eq!(counted, summary(0, 0, 2, 0));
+    assert_eq!(
+        warning.as_deref(),
+        Some(
+            "2 finished page(s) are not in the output; HELD keeps 1 of them for --resume to take over, and \
+             --resume reads the other 1 again"
+        )
+    );
+    assert_eq!(taken, ["smoke.png"]);
+    // One page whose write failed: nothing held.
+    let (counted, warning, taken) = end(&["note.png"], &[ready("note.png")], 0, &[false], Some(&[]), 0);
+    assert_eq!(counted, summary(0, 0, 1, 0));
+    assert_eq!(
+        warning.as_deref(),
+        Some("1 finished page(s) are not in the output; none of them is saved, so --resume reads them again")
+    );
+    assert!(taken.is_empty());
+    // No held file: a page whose write failed, a failure (`--keep-going`)
+    // whose record was not written, a page that finished behind them and
+    // one that never finished.
+    let error = Some(PageSlot::Error(anyhow::anyhow!("unexpected end of file")));
+    let (counted, warning, taken) = end(
+        &["a.png", "b.png", "c.png", "d.png"],
+        &[ready("a.png"), error, None, None],
+        0,
+        &[false, false, true, false],
+        None,
+        2,
+    );
+    assert_eq!(counted, summary(0, 1, 2, 1));
+    assert_eq!(warning.as_deref(), Some("2 finished page(s) are not in the output"));
+    assert!(taken.is_empty());
 }
 
 /// The held file keeps a page this run appended, and one an earlier run

@@ -9,8 +9,7 @@ use super::{
     run::{
         RunSettings, check_sizes, run_settings,
         slots::{
-            PageSlot, Report, count_buffered_pass1, emit_result, flush_leading_slots, keep_writable_escalations,
-            take_over_held,
+            PageSlot, Report, emit_result, flush_leading_slots, keep_writable_escalations, settle, take_over_held,
         },
         unmatched_resume,
     },
@@ -509,6 +508,11 @@ fn split_exact_stays_enabled_for_adaptive_and_automatic_batches() {
     }
 }
 
+/// The finished pages a run leaves unwritten from `next_emit` on.
+fn unwritten(slots: &[Option<PageSlot>], next_emit: usize) -> usize {
+    settle(&mut Summary::default(), slots, next_emit, &[], |_| false).lost
+}
+
 #[test]
 fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     let dummy_result = |text: &str| -> OcrResult {
@@ -559,7 +563,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     assert_eq!(summary.done, 1);
     let out_str = String::from_utf8(out_buf).unwrap();
     assert!(out_str.contains("\"path\":\"p0.png\"") && !out_str.contains("p2.png"));
-    let buffered = count_buffered_pass1(&slots, next_emit);
+    let buffered = unwritten(&slots, next_emit);
     assert_eq!(buffered, 2);
     assert_eq!(todo.len().saturating_sub(summary.done + summary.failed + buffered), 0);
 
@@ -581,7 +585,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
         )
         .is_err()
     );
-    assert_eq!((cursor, count_buffered_pass1(&pending, cursor)), (0, 1));
+    assert_eq!((cursor, unwritten(&pending, cursor)), (0, 1));
 
     // A failed run still rereads its queued pages (`RunJob::run`), which turns
     // Page 1 into `Ready`: Pages 1 and 2 are then written in input order, up to
@@ -605,7 +609,7 @@ fn error_flushing_drains_leading_ready_slots_and_counts_buffered_pass1_pages() {
     let out_str = String::from_utf8(out_buf).unwrap();
     let (one, two) = (out_str.find("p1.png").unwrap(), out_str.find("p2.png").unwrap());
     assert!(one < two && !out_str.contains("p3.png"), "{out_str}");
-    assert_eq!(count_buffered_pass1(&slots, next_emit), 0);
+    assert_eq!(unwritten(&slots, next_emit), 0);
 }
 
 #[test]
@@ -845,7 +849,7 @@ fn held_pages_of_a_killed_run_are_taken_over_in_place() {
         };
         slots[0] = Some(PageSlot::Ready(dummy_result("zero", "eos")));
         flush(&mut slots, &mut next_emit, &mut summary);
-        assert_eq!((next_emit, count_buffered_pass1(&slots, next_emit)), (1, 3));
+        assert_eq!((next_emit, unwritten(&slots, next_emit)), (1, 3));
         slots[1] = Some(PageSlot::Ready(dummy_result("one escalated", "eos")));
         flush(&mut slots, &mut next_emit, &mut summary);
     }
