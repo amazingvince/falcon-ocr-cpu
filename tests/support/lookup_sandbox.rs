@@ -158,3 +158,18 @@ pub(crate) fn failure(output: &Output) -> String {
     assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
     stderr
 }
+
+/// The error of `--drafter DRAFTER` without a head at `missing`: it names
+/// the flag and the command that fetches the published head into the folder.
+pub(crate) fn no_head(drafter: &str, missing: &Path) -> String {
+    let dir = missing.parent().unwrap();
+    format!(
+        "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
+         download the published head with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {} --revision {} \
+         --local-dir {}",
+        missing.display(),
+        missing.file_name().unwrap().to_str().unwrap(),
+        "8a9f909dd6f7ebe3082183fd46aef147c3853c62",
+        dir.display()
+    )
+}
