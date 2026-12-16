@@ -44,8 +44,6 @@ indicatif = { version = "0.18", default-features = false, features = ["unicode-w
 memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "=0.8.0"
-# Whether two paths name one file, hard links included (`src/cli/sink.rs`).
-same-file = "1.0.6"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
@@ -53,6 +51,8 @@ tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"
 # The config file (`src/cli/config.rs`): parsing and serde only, no writer.
 toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 turbojpeg = { version = "=1.5.1", optional = true, default-features = false, features = ["cmake", "require-simd"] }
+# The `rustls` feature brings the bundled roots (`webpki-roots`), enough for
+# one public host whose files are checked against pinned digests.
 ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
 # JPEG input without the `turbojpeg` feature (`preprocess::decode_jpeg_zune`).
 # The exact pin is deliberate: zune-jpeg does not promise bit-identical output,
@@ -63,6 +63,12 @@ zune-jpeg = "=0.5.17"
 [target.'cfg(unix)'.dependencies]
 # The status line clears itself when Ctrl-C interrupts a run (SIGINT).
 libc = "0.2"
+
+[target.'cfg(not(unix))'.dependencies]
+# Whether two paths name one file, hard links included (`src/cli/sink.rs`).
+# Unix compares device and inode from std, which also identifies a file that
+# cannot be opened.
+same-file = "1.0.6"
 
 [features]
 default = ["turbojpeg", "clipboard", "download"]
