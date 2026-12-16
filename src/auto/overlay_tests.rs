@@ -131,6 +131,46 @@ fn only_fast_mode_s_checkpoint_load_reads_the_default_overlay() {
     assert_eq!(plan_overlay(&pack), Some(default.clone()));
 }
 
+/// `doctor`'s draft head row is the file the plan drafts from: the one
+/// `--draft-head` names, whatever lies beside the model; with an n-gram
+/// drafter the plan uses no head, and the row stays the default one.
+#[test]
+fn doctor_lists_the_draft_head_the_plan_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_checkpoint_stub(root);
+    let named = root.join("named-head.safetensors");
+    std::fs::write(&named, b"stub").unwrap();
+    let request = ModelRequest {
+        model_dir: root,
+        ..ModelRequest::default()
+    };
+    let default = root.join(DRAFT_HEAD_FILE);
+    let head_row = |drafter, draft_head: Option<&std::path::Path>| {
+        let config = RunnerConfig {
+            drafter,
+            draft_head: draft_head.map(std::path::Path::to_path_buf),
+            ..RunnerConfig::default()
+        };
+        let report = doctor(&request, &config, false, false).unwrap();
+        assert_eq!(report.error, None);
+        let row = report.files.draft_head.clone();
+        assert_eq!(
+            report.plan.unwrap().draft_head.is_some(),
+            drafter != Drafter::Ngram && draft_head.is_some()
+        );
+        row
+    };
+    let named_row = head_row(Drafter::Head, Some(&named));
+    assert_eq!((named_row.path.as_path(), named_row.present), (named.as_path(), true));
+    let both = head_row(Drafter::Both, Some(&named));
+    assert_eq!(both.path, named);
+    let ngram = head_row(Drafter::Ngram, Some(&named));
+    assert_eq!((ngram.path.as_path(), ngram.present), (default.as_path(), false));
+    let none = head_row(Drafter::Ngram, None);
+    assert_eq!(none.path, default);
+}
+
 /// `doctor` reports the tokenizer, and the checkpoint, present only when
 /// every file its loader reads is there, and names the ones that are not.
 #[test]

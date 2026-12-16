@@ -203,7 +203,13 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             let mut config = config.clone();
             config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
-            plan = Some(Resolved::new(&host, &config, &facts, &tokenizer_dir));
+            let resolved = Resolved::new(&host, &config, &facts, &tokenizer_dir);
+            // The head the plan drafts from, as the overlay row takes the
+            // plan's own: --draft-head names a file other than the default.
+            if let Some(head) = &resolved.draft_head {
+                files.draft_head = FileStatus::of(head.clone());
+            }
+            plan = Some(resolved);
             if load {
                 // A run loads the tokenizer too: a file of it that does not
                 // load fails here as it would there. It is not timed.
