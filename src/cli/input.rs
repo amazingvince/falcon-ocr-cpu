@@ -65,21 +65,14 @@ pub(crate) fn stdin_kind() -> StdinKind {
 #[cfg(unix)]
 fn kind_of(stdin: &impl std::os::fd::AsFd) -> StdinKind {
     use std::os::unix::fs::FileTypeExt;
-    // The type is read through a duplicate, which leaves stdin as it is; a
-    // closed stdin has nothing to duplicate.
-    let Ok(fd) = stdin.as_fd().try_clone_to_owned() else {
+    let Some(metadata) = super::sink::stream_metadata(stdin) else {
         return StdinKind::Nothing;
     };
-    match std::fs::File::from(fd).metadata() {
-        Ok(metadata) => {
-            let kind = metadata.file_type();
-            if kind.is_file() || kind.is_fifo() || kind.is_socket() {
-                StdinKind::Data
-            } else {
-                StdinKind::Nothing
-            }
-        }
-        Err(_) => StdinKind::Nothing,
+    let kind = metadata.file_type();
+    if kind.is_file() || kind.is_fifo() || kind.is_socket() {
+        StdinKind::Data
+    } else {
+        StdinKind::Nothing
     }
 }
 

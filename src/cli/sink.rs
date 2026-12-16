@@ -126,9 +126,17 @@ impl Streams {
 #[cfg(unix)]
 fn stream_file(stream: impl std::os::fd::AsFd) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
-    let duplicate = stream.as_fd().try_clone_to_owned().ok()?;
-    let metadata = File::from(duplicate).metadata().ok()?;
+    let metadata = stream_metadata(&stream)?;
     metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
+/// The metadata of the open standard `stream`, read through a duplicate of
+/// its descriptor, which leaves the stream as it is; `None` for a closed
+/// stream, which has nothing to duplicate.
+#[cfg(unix)]
+pub(crate) fn stream_metadata(stream: &impl std::os::fd::AsFd) -> Option<std::fs::Metadata> {
+    let duplicate = stream.as_fd().try_clone_to_owned().ok()?;
+    File::from(duplicate).metadata().ok()
 }
 
 /// The identity of the standard stream `handle` when it is a regular file.
