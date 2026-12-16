@@ -1,7 +1,7 @@
 //! Where an output will be once the run has made its folders: a path
 //! through a folder not created yet, the `--output-dir` folder and the
 //! files in it, and files that cannot be read.
-use std::{collections::HashSet, fs, path::Path};
+use std::{fs, path::Path};
 
 use super::{arg, refusal, target};
 use crate::cli::{
@@ -191,7 +191,7 @@ fn an_output_dir_through_a_folder_not_created_yet_is_checked_where_it_lands() {
     fs::write(&shown, b"the page of a\n").unwrap();
     // The file of `a/page.png`, which has a record, is the file `b/page.png`
     // would replace.
-    let recorded = HashSet::from([a.to_string_lossy().into_owned()]);
+    let recorded: crate::book::Pages = [a.to_string_lossy().into_owned()].into_iter().collect();
     let book = path("book.jsonl");
     let check = |dir: &Path| {
         let display = target(&["--output-dir", arg(dir)], &[&b], Format::Json).unwrap();

@@ -120,16 +120,11 @@ impl Scan {
         {
             existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
         }
-        let mut pages = vec![0; self.kinds.len()];
-        for (path, kind) in self.pages.into_done() {
-            existing.done.insert(path);
-            pages[kind as usize] += 1;
-        }
-        for (kept, kind) in &self.kinds {
-            if pages[*kind as usize] > 0 {
-                existing.count(kept, pages[*kind as usize]);
-            }
-        }
+        let mut kinds: Vec<(u32, Kept)> = self.kinds.into_iter().map(|(kept, kind)| (kind, kept)).collect();
+        kinds.sort_by_key(|(kind, _)| *kind);
+        existing.kinds = kinds.into_iter().map(|(_, kept)| kept).collect();
+        existing.done = self.pages;
+        existing.count_done();
         existing.keep = self.start;
         existing.unterminated = self.start > self.bom && !self.terminated;
         existing

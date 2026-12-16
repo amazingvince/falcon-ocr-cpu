@@ -588,7 +588,11 @@ follows its leading NULs, and the pages of the records it replaced run
 again (a file with damaged lines and no record is refused).
 
 A record that ran with different settings is kept and skipped with a
-warning naming the difference:
+warning naming the difference. This warning and the one below about
+unreread loops count only the inputs the run skips
+(`book::Existing::of_inputs`); the records of pages that are no inputs of
+the run, another chapter's, are not this run's to warn about. A difference
+is one of:
 
 - the mode or precision,
 - the GPTQ overlay or round-to-nearest weights,

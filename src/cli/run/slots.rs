@@ -169,17 +169,16 @@ pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize)
 }
 
 /// The pages of the records file after this run's records: those `before`
-/// holds done (the file's successful records when the run started), then
-/// the record of each page of `written`, the run's pages whose records were
-/// written, in order, a failed one where `failed` holds its index. The last
-/// record of a page decides ([`book::Pages`]), as a later `--resume` reads
-/// the file.
-pub(crate) fn pages_after(
-    before: &HashSet<String>,
+/// holds done (the file's pages when the run started), then the record of
+/// each page of `written`, the run's pages whose records were written, in
+/// order, a failed one where `failed` holds its index. The last record of
+/// a page decides ([`book::Pages`]), as a later `--resume` reads the file.
+pub(crate) fn pages_after<T>(
+    before: &book::Pages<T>,
     written: &[(usize, &PathBuf)],
     failed: &HashSet<usize>,
 ) -> book::Pages {
-    let mut pages = book::Pages::of_done(before);
+    let mut pages = before.done_only();
     for (index, (_, path)) in written.iter().enumerate() {
         pages.settle(&path.to_string_lossy(), (!failed.contains(&index)).then_some(()));
     }

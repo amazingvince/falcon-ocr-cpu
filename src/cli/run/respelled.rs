@@ -1,10 +1,13 @@
 //! The inputs of a resumed run that a record names under another spelling.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
 };
 
-use crate::cli::sink::{self, Identity};
+use crate::{
+    book::Pages,
+    cli::sink::{self, Identity},
+};
 
 /// The warning of a resumed run some of whose `inputs` have no successful
 /// record in `records` as written but are, by file identity, the file of
@@ -13,7 +16,7 @@ use crate::cli::sink::{self, Identity};
 /// path its record gives. The skip decision itself stays by path: it must
 /// not depend on the files' state when the run resumes, which a recorded
 /// input that no longer exists, or that was replaced, would change.
-pub(super) fn respelled_inputs(records: &Path, done: &HashSet<String>, inputs: &[PathBuf]) -> Option<String> {
+pub(super) fn respelled_inputs<T>(records: &Path, done: &Pages<T>, inputs: &[PathBuf]) -> Option<String> {
     let unrecorded: Vec<&PathBuf> = inputs
         .iter()
         .filter(|input| !done.contains(input.to_string_lossy().as_ref()))
@@ -61,7 +64,7 @@ mod tests {
         }
         let path = |name: &str| dir.path().join(name);
         let text = |name: &str| path(name).to_string_lossy().into_owned();
-        let done: HashSet<String> = [text("a.png"), text("c.png")].into();
+        let done: Pages = [text("a.png"), text("c.png")].into_iter().collect();
         let records = Path::new("book.jsonl");
         let respelled = path(".").join("a.png");
         let warning = respelled_inputs(records, &done, &[respelled.clone(), path("b.png"), path("c.png")]).unwrap();
@@ -76,6 +79,6 @@ mod tests {
         );
         // Inputs recorded as written, or with no record under any name.
         assert_eq!(respelled_inputs(records, &done, &[path("a.png"), path("b.png")]), None);
-        assert_eq!(respelled_inputs(records, &HashSet::new(), &[respelled]), None);
+        assert_eq!(respelled_inputs(records, &Pages::<()>::default(), &[respelled]), None);
     }
 }

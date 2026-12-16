@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 /// successful record makes its page done, and a failed one undoes an
 /// earlier success, so the page runs again under `--resume`. `T` is what a
 /// done page keeps of its record ([`scan_output`](super::scan_output) keeps
-/// how it ran); a page keeps nothing else, so the memory follows the number
-/// of pages, not the size of their records.
+/// the number of how it ran); a page keeps nothing else, so the memory
+/// follows the number of pages, not the size of their records.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pages<T = ()> {
     /// By input path: what its last record keeps when it is a successful
@@ -35,24 +35,68 @@ impl<T> Pages<T> {
     }
 
     /// Whether the last record of `path` is a successful one.
-    pub fn is_done(&self, path: &str) -> bool {
-        matches!(self.last.get(path), Some(Some(_)))
+    pub fn contains(&self, path: &str) -> bool {
+        self.get(path).is_some()
+    }
+
+    /// What the last record of `path` keeps, when it is a successful one.
+    pub fn get(&self, path: &str) -> Option<&T> {
+        self.last.get(path)?.as_ref()
     }
 
     /// The pages whose last record is a successful one, each with what it
     /// keeps of that record.
-    pub fn into_done(self) -> impl Iterator<Item = (String, T)> {
-        self.last.into_iter().filter_map(|(path, done)| Some((path, done?)))
+    pub fn done(&self) -> impl Iterator<Item = (&String, &T)> {
+        self.last.iter().filter_map(|(path, done)| Some((path, done.as_ref()?)))
+    }
+
+    /// The paths of the pages whose last record is a successful one.
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.done().map(|(path, _)| path)
+    }
+
+    /// The number of pages whose last record is a successful one.
+    pub fn len(&self) -> usize {
+        self.done().count()
+    }
+
+    /// Whether no page's last record is a successful one.
+    pub fn is_empty(&self) -> bool {
+        self.done().next().is_none()
+    }
+
+    /// The same pages done, keeping nothing of their records: the state
+    /// that more records, which keep nothing, then follow.
+    pub fn done_only(&self) -> Pages {
+        Pages {
+            last: self.iter().map(|path| (path.clone(), Some(()))).collect(),
+        }
     }
 }
 
-impl Pages {
-    /// The pages `done` holds, each done: the state of a records file whose
-    /// done pages are known, before more records follow.
-    pub fn of_done(done: &HashSet<String>) -> Self {
+impl<'a, T> IntoIterator for &'a Pages<T> {
+    type Item = &'a String;
+    type IntoIter = Box<dyn Iterator<Item = &'a String> + 'a>;
+
+    /// The paths of the done pages ([`Pages::iter`]).
+    fn into_iter(self) -> Self::IntoIter {
+        Box::new(self.iter())
+    }
+}
+
+impl FromIterator<String> for Pages {
+    /// Every page of `paths` done.
+    fn from_iter<I: IntoIterator<Item = String>>(paths: I) -> Self {
         Self {
-            last: done.iter().map(|path| (path.clone(), Some(()))).collect(),
+            last: paths.into_iter().map(|path| (path, Some(()))).collect(),
         }
+    }
+}
+
+impl<T> PartialEq<HashSet<String>> for Pages<T> {
+    /// Whether the done pages are exactly `paths`.
+    fn eq(&self, paths: &HashSet<String>) -> bool {
+        self.len() == paths.len() && paths.iter().all(|path| self.contains(path))
     }
 }
 
@@ -62,17 +106,17 @@ mod tests {
 
     #[test]
     fn the_last_record_of_a_page_decides_whether_it_is_done() {
-        let mut pages = Pages::of_done(&HashSet::from(["a.png".to_owned(), "b.png".to_owned()]));
+        let mut pages: Pages = ["a.png", "b.png"].map(String::from).into_iter().collect();
         pages.settle("a.png", None);
         pages.settle("c.png", Some(()));
         pages.settle("d.png", Some(()));
         pages.settle("d.png", None);
         pages.settle("e.png", None);
         pages.settle("e.png", Some(()));
-        let done = |pages: &Pages| ["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"].map(|p| pages.is_done(p));
+        let done = |pages: &Pages| ["a.png", "b.png", "c.png", "d.png", "e.png", "f.png"].map(|p| pages.contains(p));
         assert_eq!(done(&pages), [false, true, true, false, true, false]);
-        let mut paths: Vec<String> = pages.into_done().map(|(path, ())| path).collect();
-        paths.sort();
-        assert_eq!(paths, ["b.png", "c.png", "e.png"]);
+        assert_eq!(pages, HashSet::from(["b.png", "c.png", "e.png"].map(String::from)));
+        assert_eq!((pages.len(), pages.is_empty()), (3, false));
+        assert!(Pages::<u32>::default().is_empty());
     }
 }

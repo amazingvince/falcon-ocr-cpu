@@ -1,9 +1,10 @@
 //! Output recovery and resume comparisons, including escalated records.
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use super::*;
 use crate::book::{append, record_line, test_result as result};
 
+mod inputs;
 mod plan_labels;
 mod reopen;
 mod stream;

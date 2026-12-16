@@ -1,7 +1,8 @@
-//! The file that keeps held pages beside a `--records` file, as far as a
-//! run shows it before the model loads. No weights: every run here names
-//! an absent model folder and stops at the lookup, after the checks and
-//! warnings this file is about.
+//! The `--records` file and the file that keeps held pages beside it, as
+//! far as a run shows them before the model loads: the checks, and the
+//! warnings of a resumed run. No weights: every run here names an absent
+//! model folder and stops at the lookup, after the checks and warnings
+//! this file is about.
 use std::{
     fs,
     path::PathBuf,
@@ -84,4 +85,27 @@ fn a_first_run_with_records_keeps_held_pages_too() {
     let control = case.run(&["--records", "book.jsonl", "-o", "out.txt", "note.png"]);
     assert!(stderr(&control).contains(NO_MODEL), "{}", stderr(&control));
     assert_eq!(fs::read_to_string(case.path("book.jsonl.held")).unwrap(), held);
+}
+
+/// The warning about loops `--resume --escalate` will not reread counts the
+/// inputs the run skips: the records of other pages of the book are not
+/// this run's.
+#[test]
+fn a_resume_warns_only_about_the_inputs_it_skips() {
+    let case = Case::new();
+    let looped = r#"{"path":"loop.png","page":0,"text":"t","mode":"fast","finish_reason":"repetition"}"#;
+    let resume = |inputs: &[&str]| {
+        case.write("book.jsonl", &format!("{looped}\n"));
+        let mut args = vec!["--mode", "fast", "--escalate", "--resume", "--records", "book.jsonl"];
+        args.extend(inputs);
+        stderr(&case.run(&args))
+    };
+    let other = resume(&["note.png"]);
+    assert!(other.contains("no fast model in"), "{other}");
+    assert!(!other.contains("repetition stop"), "{other}");
+    let skipped = resume(&["loop.png", "note.png"]);
+    assert!(
+        skipped.contains("the records file holds 1 fast-mode record that the repetition stop ended"),
+        "{skipped}"
+    );
 }

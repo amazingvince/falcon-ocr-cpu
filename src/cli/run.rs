@@ -135,7 +135,7 @@ pub(crate) fn check_sizes(options: &GenerationOptions) -> Result<()> {
 /// some: as `--resume` compares paths as written, `./p.png` misses the
 /// record of `p.png`, and every page runs again. It names a recorded path
 /// (one with the first input's file name when there is one) and that input.
-pub(crate) fn unmatched_resume(records: &Path, done: &HashSet<String>, inputs: &[PathBuf]) -> Option<String> {
+pub(crate) fn unmatched_resume<T>(records: &Path, done: &book::Pages<T>, inputs: &[PathBuf]) -> Option<String> {
     let first = inputs.first()?;
     if inputs
         .iter()
@@ -314,11 +314,12 @@ impl RunJob {
         }
         // Said here, from the records read before the model loads, so that
         // a resumed run with a record of every input, which loads none,
-        // says it too.
+        // says it too. It counts the inputs this run skips, not the records
+        // of other pages.
         let unescalated = records
             .as_ref()
             .filter(|_| *resume && *escalate)
-            .and_then(|_| book::escalation_warning(&existing));
+            .and_then(|_| book::escalation_warning(&existing.of_inputs(&inputs)));
         if let Some(path) = records.as_deref().filter(|_| !*resume) {
             let again = inputs
                 .iter()
@@ -513,7 +514,7 @@ impl RunJob {
                     .inputs
                     .iter()
                     .filter_map(|p| p.to_str())
-                    .filter(|p| !existing.done.contains(*p))
+                    .filter(|p| !existing.done.contains(p))
                     .collect();
                 taken = held.take(&this, |path| needed.contains(path));
                 for path in needed {
@@ -527,8 +528,9 @@ impl RunJob {
         let existing = file.as_ref().map(|_| &self.existing);
         let done = existing.as_ref().filter(|_| self.resume).map(|existing| &existing.done);
 
+        // Of the inputs this run skips, not the records of other pages.
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
-            && let Some(warning) = book::resume_warning(existing, &this)
+            && let Some(warning) = book::resume_warning(&existing.of_inputs(&self.inputs), &this)
         {
             warning!("{warning}");
         }
@@ -836,10 +838,10 @@ impl RunJob {
             // but for the pages whose last record, this run's included, is a
             // failure, which a later --resume takes over from it.
             Some(held) if buffered == 0 && !write_failed => {
-                let none = HashSet::new();
+                let none = book::Pages::default();
                 let before = existing.map_or(&none, |existing| &existing.done);
                 let pages = slots::pages_after(before, &todo[..next_emit], &error_records);
-                held.finish(|path| pages.is_done(path));
+                held.finish(|path| pages.contains(path));
             }
             Some(held) if buffered > 0 && write_failed && held.saving() => warning!(
                 "{buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"

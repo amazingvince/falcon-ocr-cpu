@@ -1,7 +1,7 @@
 //! The files `--output-dir` writes, one per page, and which of them a
 //! `--records` file says belong to pages done earlier.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -11,7 +11,10 @@ use std::{
 use anyhow::{Result, bail};
 
 use super::{Identity, Target, identity, metadata, resolved, same_file};
-use crate::cli::args::{Format, Usage};
+use crate::{
+    book::Pages,
+    cli::args::{Format, Usage},
+};
 
 /// The file `--output-dir DIR` writes the page of `input` to:
 /// `DIR/<input's file name without its extension>.txt`, or `.json` with
@@ -113,12 +116,12 @@ impl Target {
     /// belongs to a run with another folder cannot be told from the records
     /// and the naming rule; refusing on the guess would block runs that
     /// replace nothing.
-    pub(crate) fn check_recorded(
+    pub(crate) fn check_recorded<T>(
         &self,
         inputs: &[PathBuf],
         runs: impl Fn(&Path) -> bool,
         records: &Path,
-        recorded: &HashSet<String>,
+        recorded: &Pages<T>,
         format: Format,
     ) -> Result<()> {
         let Self::Dir(dir, files) = self else {

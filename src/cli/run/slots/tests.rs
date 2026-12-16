@@ -35,13 +35,13 @@ fn a_held_page_whose_last_record_is_this_runs_failure_is_kept() {
     let inputs = [PathBuf::from("p.png")];
     let written: Vec<(usize, &PathBuf)> = inputs.iter().enumerate().collect();
     let pages = pages_after(&existing.done, &written, &HashSet::from([0]));
-    assert!(!pages.is_done("p.png"));
-    Held::open(&output).finish(|path| pages.is_done(path));
+    assert!(!pages.contains("p.png"));
+    Held::open(&output).finish(|path| pages.contains(path));
     assert!(held_path(&output).exists());
 
     // Once a later run writes a successful record of it, it is settled.
     let pages = pages_after(&existing.done, &written, &HashSet::new());
-    Held::open(&output).finish(|path| pages.is_done(path));
+    Held::open(&output).finish(|path| pages.contains(path));
     assert!(!held_path(&output).exists());
 }
 
@@ -66,7 +66,7 @@ fn the_pages_after_a_run_are_those_the_file_then_holds() {
         let read = scan_output(&file.join("\n")).done;
         for path in ["q.png", "r.png", "s.png", "t.png", "u.png"] {
             assert_eq!(
-                pages.is_done(path),
+                pages.contains(path),
                 read.contains(path),
                 "{path} with {failed:?} failed"
             );

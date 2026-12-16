@@ -4,7 +4,7 @@
 mod output;
 mod pages;
 
-use std::collections::{BTreeMap, HashSet};
+use std::{collections::BTreeMap, path::PathBuf};
 
 pub(crate) use output::Source;
 pub use output::{is_file_or_missing, open_output, open_output_checked, read_output, scan_output};
@@ -504,10 +504,13 @@ impl std::fmt::Display for Run {
 /// What an existing output file holds ([`scan_output`]).
 #[derive(Debug, Default, PartialEq)]
 pub struct Existing {
-    /// Inputs, as given, that have a successful record.
-    pub done: HashSet<String>,
-    /// Successful records by how they ran; an escalated record counts
-    /// under the mode it started in.
+    /// Each input, as given, that the records name, by its last record:
+    /// done, keeping the number of how it ran in `kinds`, or failed.
+    pub done: Pages<u32>,
+    /// Each way a successful record ran, by its number.
+    kinds: Vec<Kept>,
+    /// The done pages by how they ran; an escalated record counts under
+    /// the mode it started in.
     pub runs: BTreeMap<Run, usize>,
     /// What [`read_output`] found at the output's path, which
     /// [`open_output_checked`] compares the file it opens with.
@@ -595,8 +598,43 @@ enum Unescalated {
 }
 
 impl Existing {
-    /// Count `pages` pages whose last record is kept as `kept`
-    /// ([`scan_output`]).
+    /// What the records hold of `inputs` alone: the done pages among them,
+    /// how those ran and which `--escalate` would reread, which is what a
+    /// resumed run of these inputs skips. Its warnings
+    /// ([`resume_warning`], [`escalation_warning`]) count these, not the
+    /// records of pages that are no inputs of the run.
+    pub fn of_inputs(&self, inputs: &[PathBuf]) -> Self {
+        let mut only = Self {
+            kinds: self.kinds.clone(),
+            ..Self::default()
+        };
+        for input in inputs {
+            let path = input.to_string_lossy();
+            if let Some(&kind) = self.done.get(&path) {
+                only.done.settle(&path, Some(kind));
+            }
+        }
+        only.count_done();
+        only
+    }
+
+    /// Fill `runs` and the `unescalated` counts from the done pages, the
+    /// last record of each deciding ([`scan_output`]).
+    pub(super) fn count_done(&mut self) {
+        let mut pages = vec![0; self.kinds.len()];
+        for (_, &kind) in self.done.done() {
+            pages[kind as usize] += 1;
+        }
+        let kinds = std::mem::take(&mut self.kinds);
+        for (kept, pages) in kinds.iter().zip(pages) {
+            if pages > 0 {
+                self.count(kept, pages);
+            }
+        }
+        self.kinds = kinds;
+    }
+
+    /// Count `pages` pages whose last record is kept as `kept`.
     fn count(&mut self, kept: &Kept, pages: usize) {
         *self.runs.entry(kept.run.clone()).or_default() += pages;
         let (w4, eos) = match kept.unescalated {

@@ -897,7 +897,7 @@ fn a_looser_load_than_the_pinned_model_is_a_warning_that_quiet_shows() {
 #[test]
 fn a_resumed_run_that_matches_no_record_says_so() {
     let records = std::path::Path::new("book.jsonl");
-    let done: std::collections::HashSet<String> = ["scans/b.png", "scans/p.png", "a.png"]
+    let done: crate::book::Pages = ["scans/b.png", "scans/p.png", "a.png"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -916,7 +916,7 @@ fn a_resumed_run_that_matches_no_record_says_so() {
     let warning = unmatched_resume(records, &done, &inputs(&["c.png"])).unwrap();
     assert!(warning.contains("such as a.png (this run reads c.png)"), "{warning}");
     // One record is named as one.
-    let one: std::collections::HashSet<String> = ["p.png".to_owned()].into();
+    let one: crate::book::Pages = ["p.png".to_owned()].into_iter().collect();
     let warning = unmatched_resume(records, &one, &inputs(&["./p.png"])).unwrap();
     assert!(
         warning.contains("book.jsonl, whose one successful record names p.png (this run reads ./p.png);"),
@@ -925,7 +925,7 @@ fn a_resumed_run_that_matches_no_record_says_so() {
     // One input that matches, or no successful record at all: no warning.
     assert_eq!(unmatched_resume(records, &done, &inputs(&["x.png", "a.png"])), None);
     assert_eq!(
-        unmatched_resume(records, &Default::default(), &inputs(&["a.png"])),
+        unmatched_resume(records, &crate::book::Pages::<()>::default(), &inputs(&["a.png"])),
         None
     );
 }
