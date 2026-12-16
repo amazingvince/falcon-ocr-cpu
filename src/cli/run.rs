@@ -221,6 +221,12 @@ impl RunJob {
             // a missing file in a folder that exists passes: the open creates
             // the file (`book::open_output_checked`).
             sink::check_creatable("--records", path)?;
+            // The held file's names, five and eight bytes longer
+            // (`book::held_candidates`), are not checked: a run that holds
+            // no page never needs them, and one that cannot create the held
+            // file loses only the saving of its held pages, with a warning
+            // (`book::Held::open`), and a later --resume reads those pages
+            // again.
             ensure!(
                 !*resume || book::is_file_or_missing(path),
                 "--resume reads the --records file, and {} is not a regular file",

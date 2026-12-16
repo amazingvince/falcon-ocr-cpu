@@ -11,6 +11,10 @@ use std::{
 
 use image::{ImageFormat, Rgb, RgbImage};
 
+#[cfg(unix)]
+#[path = "support/names.rs"]
+mod names;
+
 /// The error of a run that got past every check to the absent model.
 const NO_MODEL: &str = "no near-exact model in";
 
@@ -147,6 +151,25 @@ fn a_records_link_into_a_missing_folder_is_refused_before_the_lookup() {
     let accepted = stderr(&case.run(&["--records", "later-link.jsonl", "note.png"]));
     assert!(accepted.contains(NO_MODEL), "{accepted}");
     assert!(!case.path("later.jsonl").exists());
+}
+
+/// A `--records` name the file system takes is accepted even when the held
+/// file's names, five and eight bytes longer, are not: a run that holds no
+/// page never needs them, and one that does goes on without saving them,
+/// which the run says.
+#[cfg(unix)]
+#[test]
+fn a_records_name_too_long_for_its_held_file_is_accepted() {
+    let case = Case::new();
+    let longest = names::name_max(case.directory.path());
+    let records = format!("{}.jsonl", "r".repeat(longest - 4 - ".jsonl".len()));
+    let accepted = stderr(&case.run(&["--records", &records, "note.png"]));
+    assert!(accepted.contains(NO_MODEL), "{accepted}");
+    assert!(
+        accepted.contains(".held.v1: ") && accepted.contains("held pages are not saved for --resume"),
+        "{accepted}"
+    );
+    assert!(!case.path(&records).exists());
 }
 
 /// A held result is taken over by its input's path as written: a resumed

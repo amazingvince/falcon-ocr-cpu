@@ -163,7 +163,10 @@ impl Held {
             Ok(_) => {}
             Err(error) => {
                 held.failed = true;
-                crate::warning!("{}: {error:#}", held.path.display());
+                crate::warning!(
+                    "{}: {error:#}; held pages are not saved for --resume",
+                    held.path.display()
+                );
             }
         }
         held

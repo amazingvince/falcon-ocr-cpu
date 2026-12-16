@@ -693,6 +693,11 @@ appended to and removed only while it holds exactly what the run read from
 it and appended to it (`book::Held` keeps their SHA-256), so one changed
 since by another run is left as it is. If the held file itself cannot be
 read or written, or changed, the run warns once and goes on without it.
+The held file's names are not checked with `--records`: a run that holds
+no page never needs them, and one that cannot create either (a records
+name within eight bytes of the file system's limit) warns that held pages
+are not saved and loses only that, since a later `--resume` reads those
+pages again.
 
 **Escalation.** `--escalate` (`runner/escalate.rs`, `cli/escalate.rs`)
 rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,

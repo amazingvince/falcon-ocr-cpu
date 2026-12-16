@@ -6,8 +6,13 @@
 //! with an absent model folder.
 use std::{fs, process::Command};
 
+#[cfg(unix)]
+#[path = "support/names.rs"]
+mod names;
 #[path = "support/output_case.rs"]
 mod output_case;
+#[cfg(unix)]
+use names::name_max;
 use output_case::{Case, arg, fails, output};
 
 /// The research commands make the folder of their reports, traces and Grams
@@ -101,16 +106,6 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
     fails(&refused, "output directory already exists");
     assert!(!case.path("missing").exists());
     assert!(!case.path("nowhere").exists());
-}
-
-/// The longest file name the file system holding `dir` takes.
-#[cfg(unix)]
-fn name_max(dir: &std::path::Path) -> usize {
-    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    let max = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) };
-    assert!(max > 0, "pathconf(_PC_NAME_MAX) of {}", dir.display());
-    max as usize
 }
 
 /// Every command that writes an output once its work is done (the `eval`
