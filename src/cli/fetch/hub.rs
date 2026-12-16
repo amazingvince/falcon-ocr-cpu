@@ -10,14 +10,16 @@
 //! proxy from the first valid one of `ALL_PROXY`, `HTTPS_PROXY` and
 //! `HTTP_PROXY` (each also in lower case) for every request, and honours
 //! `NO_PROXY`. Only HTTP and HTTPS proxies are supported: a SOCKS one fails
-//! before any connection is made.
+//! before any connection is made, whatever `NO_PROXY` says, since a
+//! redirect goes to a host that the list need not exempt and ureq, built
+//! without SOCKS, would connect to it directly.
 use std::time::Duration;
 
 use anyhow::{anyhow, bail};
 use ureq::{
     Agent, Proxy, ProxyProtocol, ResponseExt,
     config::Config,
-    http::{HeaderMap, Uri, header},
+    http::{HeaderMap, header},
 };
 
 use super::{
@@ -72,11 +74,14 @@ pub(super) fn config() -> Config {
         .build()
 }
 
-/// Fail when `proxy`, the agent's, is a SOCKS proxy that requests to the Hub
-/// would use: this build has no SOCKS support, and ureq would only log a
-/// warning and connect without it. The error names the variable it came
-/// from, the first of [`PROXY_VARIABLES`] whose value (as `variable` reads
-/// it) is a valid proxy URL, and not the URL, which can hold a password.
+/// Fail when `proxy`, the agent's, is a SOCKS proxy: this build has no SOCKS
+/// support, and ureq would only log a warning and connect without it. A
+/// `NO_PROXY` list that exempts `huggingface.co` does not make it safe,
+/// since each redirect is a request to another host, which the list need not
+/// exempt and which would then also connect directly. The error names the
+/// variable it came from, the first of [`PROXY_VARIABLES`] whose value (as
+/// `variable` reads it) is a valid proxy URL, and not the URL, which can
+/// hold a password.
 pub(super) fn refuse_socks(proxy: Option<&Proxy>, variable: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
     let Some(proxy) = proxy else {
         return Ok(());
@@ -85,7 +90,7 @@ pub(super) fn refuse_socks(proxy: Option<&Proxy>, variable: impl Fn(&str) -> Opt
         proxy.protocol(),
         ProxyProtocol::Socks4 | ProxyProtocol::Socks4A | ProxyProtocol::Socks5 | ProxyProtocol::Socks5h
     );
-    if !socks || proxy.is_no_proxy(&Uri::from_static("https://huggingface.co/")) {
+    if !socks {
         return Ok(());
     }
     let name = PROXY_VARIABLES
@@ -94,7 +99,8 @@ pub(super) fn refuse_socks(proxy: Option<&Proxy>, variable: impl Fn(&str) -> Opt
         .unwrap_or("the proxy variable");
     bail!(
         "{name} names a {} proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): set {name} to \
-         an HTTP proxy, or unset it",
+         an HTTP proxy, unset it for this command, or fetch the files yourself with `hf download` (`focr doctor` \
+         prints the command) and name their folder with --model",
         proxy.uri().scheme_str().unwrap_or("SOCKS")
     )
 }

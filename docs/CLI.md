@@ -146,9 +146,11 @@ group-64 or GPTQ INT8 group-64; the
 - A missing model is an error that names the command to fetch it.
 - Downloads use HTTPS only, with built-in root certificates, so a proxy that
   intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,
-  `HTTPS_PROXY` or `HTTP_PROXY` (also in lower case), less `NO_PROXY`; a
-  SOCKS proxy stops the run before it connects
-  ([details](ARCHITECTURE.md#model-lookup-and-download)).
+  `HTTPS_PROXY` or `HTTP_PROXY` (also in lower case), less `NO_PROXY`. A
+  SOCKS proxy stops the run before it connects, even when `NO_PROXY` lists
+  `huggingface.co` (the download follows redirects to other hosts); set the
+  variable to an HTTP proxy, unset it for the command, or fetch the files
+  yourself ([details](ARCHITECTURE.md#model-lookup-and-download)).
 
 ### Fetching the files yourself
 

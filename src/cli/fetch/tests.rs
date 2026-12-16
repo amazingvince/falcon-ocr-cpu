@@ -753,25 +753,47 @@ fn the_agent_requests_and_follows_https_only() {
 
 /// A SOCKS proxy fails the download before any connection, naming the
 /// variable it came from (the first valid one, in ureq's order) but not its
-/// URL, which can hold a password; an HTTP proxy or none is used.
+/// URL, which can hold a password, and whether or not `NO_PROXY` exempts
+/// `huggingface.co`, since a redirect goes to another host; an HTTP proxy or
+/// none is used.
 #[cfg(feature = "download")]
 #[test]
 fn a_socks_proxy_is_refused_naming_its_variable() {
     use super::hub::refuse_socks;
-    use ureq::Proxy;
+    use ureq::{Proxy, ProxyProtocol};
     let socks = "socks5://user:secret@127.0.0.1:1080";
-    let error = refuse_socks(Some(&Proxy::new(socks).unwrap()), |name| match name {
+    let expected = "all_proxy names a socks5 proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): \
+                    set all_proxy to an HTTP proxy, unset it for this command, or fetch the files yourself with \
+                    `hf download` (`focr doctor` prints the command) and name their folder with --model";
+    let named = |name: &str| match name {
         "ALL_PROXY" => Some("not a url".to_owned()),
         "all_proxy" => Some(socks.to_owned()),
         _ => None,
-    })
-    .unwrap_err()
-    .to_string();
-    assert_eq!(
-        error,
-        "all_proxy names a socks5 proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): set \
-         all_proxy to an HTTP proxy, or unset it"
-    );
+    };
+    let error = refuse_socks(Some(&Proxy::new(socks).unwrap()), named)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(error, expected);
+
+    // An exemption of the first host does not cover what it redirects to.
+    for exempt in ["huggingface.co", "*"] {
+        let proxy = Proxy::builder(ProxyProtocol::Socks5)
+            .host("127.0.0.1")
+            .port(1080)
+            .no_proxy(exempt)
+            .username("user")
+            .password("secret")
+            .build()
+            .unwrap();
+        assert!(
+            proxy.is_no_proxy(&"https://huggingface.co/".parse().unwrap()),
+            "{exempt}"
+        );
+        // A proxy built field by field spells its protocol in capitals.
+        let error = refuse_socks(Some(&proxy), named).unwrap_err().to_string();
+        assert_eq!(error, expected.replace("socks5", "SOCKS5"), "{exempt}");
+    }
+
     let http = Proxy::new("http://127.0.0.1:3128").unwrap();
     assert!(refuse_socks(Some(&http), |_| Some("http://127.0.0.1:3128".to_owned())).is_ok());
     assert!(refuse_socks(None, |_| None).is_ok());
