@@ -132,16 +132,23 @@ impl Partial {
     }
 }
 
-/// Remove `file`, the `--output-dir` file of a page that failed, which an
+/// Remove the `--output-dir` file `file` of a page that failed, which an
 /// earlier run of the page left: a failed page has no file, as `-o` holds
-/// none of its text. The file is the page's own, since
-/// [`Target::check_recorded`] refused the run where another recorded input
-/// owns it. The folder of `file` exists by now (opening the display made it),
-/// so `file` as written is the file that [`Target::check_recorded`] asked
-/// about, resolved.
+/// none of its text. The file removed is the one a successful page would
+/// have replaced ([`write_page_file`]), the resolved destination: a page
+/// file that is a link keeps the link and loses its target. Only a regular
+/// file holds an earlier page: a destination of another kind (a link to
+/// `/dev/null`, which [`write_page_file`] writes in place) is left alone.
+/// The file is the page's own, since [`Target::check_recorded`] refused the
+/// run where another recorded input owns it, asking about the same resolved
+/// file.
 pub(super) fn remove_page_file(file: &Path) -> Result<()> {
-    match std::fs::remove_file(file) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+    let target = resolved(file);
+    if !fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file()) {
+        return Ok(());
+    }
+    match fs::remove_file(&target) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
             Err(anyhow::Error::new(error).context(format!("removing {}, the file of a failed page", file.display())))
         }
         _ => Ok(()),

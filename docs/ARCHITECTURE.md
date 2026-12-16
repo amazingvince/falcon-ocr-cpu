@@ -336,9 +336,10 @@ record still describes, as it was. Where no temporary file can be made in
 the folder or the rename is refused, and where the page file exists and is
 no regular file (a link to `/dev/null`), the page is written in place, as a
 plain write does: a page that has been read is not lost to the route. A
-page file that is a link keeps the link and gets its target replaced; a
-regular one that exists and cannot be opened for writing is refused before
-the model loads.
+page file that is a link keeps the link, and the file at its end is the
+page's: a finished page replaces it and a failed page removes it (when it
+is a regular file). A regular page file that exists and cannot be opened
+for writing is refused before the model loads.
 
 Checked before the model loads:
 

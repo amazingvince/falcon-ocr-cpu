@@ -169,3 +169,37 @@ fn a_read_only_page_file_stays_and_a_link_stays_a_link() {
     assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "through the link\n");
     assert_eq!(names(dir.path()), ["elsewhere.txt", "out"]);
 }
+
+/// A failed page loses the file a successful page would have replaced: a
+/// page file that is a link keeps the link and loses its target, as a
+/// success keeps the link and replaces the target; a link to a file that is
+/// no regular one (`/dev/null`) holds no page, and nothing is removed.
+#[cfg(unix)]
+#[test]
+fn a_failed_page_removes_the_file_a_success_would_replace() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (out, real) = (dir.path().join("out"), dir.path().join("real"));
+    fs::create_dir(&out).unwrap();
+    fs::create_dir(&real).unwrap();
+    let target = real.join("cut.txt");
+    let link = out.join("cut.txt");
+    symlink(&target, &link).unwrap();
+    let null = out.join("null.txt");
+    symlink("/dev/null", &null).unwrap();
+    let failed = anyhow::anyhow!("corrupt");
+    let fail = |file: &std::path::Path| {
+        let mut sink: Sink<Vec<u8>> = Sink::new(Out::Dir(vec![file.to_owned()]), Format::Text, None, None);
+        sink.error(std::path::Path::new("cut.png"), 0, &failed).unwrap();
+    };
+    // The success the failure undoes: the link stays, its target is the page.
+    write_page_file(&link, "an earlier run's text\n").unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "an earlier run's text\n");
+    fail(&link);
+    assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert!(!target.exists());
+    fail(&null);
+    assert!(fs::symlink_metadata(&null).unwrap().file_type().is_symlink());
+    assert!(fs::metadata("/dev/null").is_ok());
+}
