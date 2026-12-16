@@ -676,8 +676,11 @@ needs no page file, which may be gone, and whether the result is usable is
 known only from the loaded runner's plan, so the input is checked then,
 when its held result cannot be used (a missing one fails after the load). Only a held record that this run
 could have produced is used, by the comparison above; any other is counted
-in a warning and its page runs again, as does a page that failed under
-`--keep-going` while it was held back. A run interrupted during the
+in a warning and its page runs again. A page whose last record is a
+failure lacks a successful record, so its held result is taken over like
+any other: a page that failed under `--keep-going` in a run after it was
+held (its image since damaged) gets its held result written, not read
+again. A run interrupted during the
 escalation pass repeats that pass on resume. The held file is removed when a
 run ends with a successful last record of every held page in the records
 file, a resumed run that reads no page included, and kept when the run stops
