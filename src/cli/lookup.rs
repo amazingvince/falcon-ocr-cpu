@@ -592,7 +592,7 @@ impl Lookup {
         let mut message = match (self.command, &self.offline) {
             (Command::Other(name), _) => {
                 let first_use = if self.downloader && self.offline.is_none() && self.passed.is_empty() {
-                    format!(" (recognition, focr <image>, downloads {them} on first use)")
+                    format!(" (recognition, {}, downloads {them} on first use)", self.recognition())
                 } else {
                     String::new()
                 };
@@ -612,10 +612,10 @@ impl Lookup {
                 count(&self.missing)
             ),
             (_, None) => {
-                let recognition = match self.mode {
-                    _ if !self.passed.is_empty() => "with these options".to_owned(),
-                    Mode::NearExact => "(focr <image>)".to_owned(),
-                    mode => format!("(focr --mode {mode} <image>)"),
+                let recognition = if self.passed.is_empty() {
+                    format!("({})", self.recognition())
+                } else {
+                    "with these options".to_owned()
                 };
                 format!(
                     "{}: recognition {recognition} downloads {} from https://huggingface.co/{REPO} into {} on first \
@@ -630,6 +630,15 @@ impl Lookup {
             message.push_str(&format!("; passed over {}: {}", passed.dir.display(), passed.reason));
         }
         anyhow!(message)
+    }
+
+    /// The recognition that downloads the mode's published files: `focr
+    /// <image>`, or `focr --mode <mode> <image>`.
+    fn recognition(&self) -> String {
+        match self.mode {
+            Mode::NearExact => "focr <image>".to_owned(),
+            mode => format!("focr --mode {mode} <image>"),
+        }
     }
 
     /// No folder looked in, the first being `--model-file`'s own, holds the

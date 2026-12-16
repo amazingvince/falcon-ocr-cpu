@@ -1,17 +1,58 @@
 //! Tests that what the lookup says fits the request it says it to: advice
-//! the request can follow ([`Lookup::unloadable`]), and the files `doctor`
-//! counts for a `--model-file`. The folders are temporary ones, never the
+//! the request can follow ([`Lookup::unloadable`], [`Lookup::resolve`]),
+//! and the files `doctor` counts for a `--model-file`. The folders are temporary ones, never the
 //! real cache folder.
 use std::path::Path;
 
 use anyhow::anyhow;
 
-use super::{Folders, Found, Lookup, Reads, find, mode_of_weights};
+use super::{Command, Folders, Found, Lookup, Reads, find, mode_of_weights};
 use crate::{
-    auto::{FolderFile, Mode},
-    cli::fetch::{REVISION, quoted},
+    auto::{FolderFile, MissingModel, Mode, ModelRequest},
+    cli::fetch::{self, REVISION, quoted},
     quant::{Kv, Profile, Weights},
 };
+
+/// A command that never downloads points to the recognition that
+/// downloads the files it lists, those of its mode.
+#[test]
+fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let (local, cache) = (temp.path().join("local"), temp.path().join("cache"));
+    for (mode, recognition) in [
+        (Mode::NearExact, "focr <image>"),
+        (Mode::Fast, "focr --mode fast <image>"),
+        (Mode::W4, "focr --mode w4 <image>"),
+    ] {
+        let folders = Folders {
+            explicit: None,
+            beside: None,
+            local: &local,
+            cache: Some(&cache),
+        };
+        let mut lookup = find(
+            folders,
+            mode,
+            fetch::files_for(mode, false),
+            Reads::Published,
+            true,
+            |dir: &Path| {
+                Err(MissingModel {
+                    mode: Some(mode),
+                    dir: dir.to_path_buf(),
+                }
+                .into())
+            },
+        );
+        lookup.downloader = true;
+        lookup.command = Command::Other("inspect");
+        let message = format!("{:#}", lookup.resolve(&ModelRequest::default()).unwrap_err());
+        assert!(
+            message.ends_with(&format!("(recognition, {recognition}, downloads them on first use)")),
+            "{message}"
+        );
+    }
+}
 
 /// `doctor` counts the files of the mode whose packed file holds a
 /// `--model-file`'s weights, whatever cache `--kv-cache` gives the profile
