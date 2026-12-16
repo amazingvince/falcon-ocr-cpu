@@ -8,7 +8,10 @@ description = "A model-specific CPU inference runner for Falcon-OCR"
 license = "Apache-2.0"
 repository = "https://github.com/amazingvince/falcon-ocr-cpu"
 readme = "README.md"
-# What the crate needs to build, and the notices for the code it adapts.
+# What the crate needs to build, and the notices for the code it adapts. The
+# library tests under `src` read `tests/support` and the fixtures listed
+# here (`cargo test --lib` from the package); the integration tests are not
+# shipped.
 include = [
     "/src",
     "/Cargo.toml",
@@ -18,6 +21,12 @@ include = [
     "/LICENSE",
     "/THIRD_PARTY_NOTICES.md",
     "/licenses",
+    "/tests/support",
+    "/tests/fixtures/model-config.json",
+    "/tests/fixtures/decode.json",
+    "/tests/fixtures/preprocess.json",
+    "/tests/fixtures/router.json",
+    "/tests/fixtures/images",
 ]
 
 [dependencies]
