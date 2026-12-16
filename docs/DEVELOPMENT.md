@@ -7,15 +7,17 @@ Status: current as of 2026-12-16.
 `rust-toolchain.toml` pins Rust 1.94.0 with rustfmt and clippy. Windows
 needs the MSVC C++ build tools; CMake and NASM build the vendored SIMD
 libjpeg-turbo, and the tokenizer builds Oniguruma with the C compiler.
+
 `tools/build_windows.ps1 <cargo args>` and `bash tools/build_linux.sh <cargo
 args>` find installed tools or fetch checksum-verified local copies of NASM
 and CMake into `artifacts/tools/` (no global changes); without NASM on
 `PATH`, set `ASM_NASM` to the executable. Linux also needs a C compiler and
 GNU make. The Linux helper writes binaries to `target/linux/release` by
 default, so use that folder in place of `target/release` after
-`bash tools/build_linux.sh build --release --locked`. On macOS,
-`brew install cmake` provides CMake. `cargo build --no-default-features`
-drops the three default features below.
+`bash tools/build_linux.sh build --release --locked`.
+
+On macOS, `brew install cmake` provides CMake. `cargo build
+--no-default-features` drops the three default features below.
 
 ### Cargo features
 
@@ -51,10 +53,11 @@ The build writes two executables: `focr`, the command line, which
 under its former name. The research commands (profiles, timed benchmarks,
 agreement, traces, Gram capture) are `focr eval`. The command line lives in
 the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
-`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`. Page images
-without a subcommand run `run` (`focr page.png` is `focr run page.png`), so
-recognition options cannot precede a subcommand. The product commands print
-the plan and the tuner's choices (decode threads, automatic batch size,
+`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
+
+Page images without a subcommand run `run` (`focr page.png` is
+`focr run page.png`), so recognition options cannot precede a subcommand.
+The product commands print the plan and the tuner's choices (decode threads, automatic batch size,
 pipeline split) only under `-v`; `focr eval` always prints them, and `-q`
 silences its notes.
 
@@ -66,16 +69,21 @@ Run the gate from the repository root:
 bash tools/check.sh
 ```
 
-`tools/check.ps1` is the Windows equivalent. The gate runs
-`cargo fmt --all -- --check`, `rustdoc-checker src --strict --mode docs` (when
-installed), `cargo clippy --release --all-targets --locked -- -D warnings`,
-`cargo test --release --tests --locked`, and `python tools/check_links.py`.
-With `--smoke` it also rebuilds the
-binary and checks the exact-mode CPU smoke trace hash pinned for the platform
-(`e2dad223…` on x86-64 Windows, `659144c9…` on x86-64 Linux), requiring the
-pinned GPU smoke fixture. Lints: `Cargo.toml`
-sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn (denied in the check),
-`clippy.toml` allows eight arguments, `rustfmt.toml` sets a 120-column width.
+`tools/check.ps1` is the Windows equivalent. The gate runs:
+
+- `cargo fmt --all -- --check`
+- `rustdoc-checker src --strict --mode docs` (when installed)
+- `cargo clippy --release --all-targets --locked -- -D warnings`
+- `cargo test --release --tests --locked`
+- `python tools/check_links.py`
+
+With `--smoke` it also rebuilds the binary and checks the exact-mode CPU
+smoke trace hash pinned for the platform (`e2dad223…` on x86-64 Windows,
+`659144c9…` on x86-64 Linux), requiring the pinned GPU smoke fixture.
+
+Lints: `Cargo.toml` sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn
+(denied in the check), `clippy.toml` allows eight arguments, `rustfmt.toml`
+sets a 120-column width.
 
 The gate and CI test in release, where clap compiles out its definition
 checks, so `cli::args_tests::the_definition_passes_clap_debug_asserts`
@@ -113,26 +121,31 @@ token-parity gates are separate checks.
   dequantized products, fast exp against the platform exp over the softmax
   domain, the split cache against the compact kernel over its decoded values
   at one position chunk (rotated caches with the rotation as the only pre-
-  and post-transform). A fast path without such a test does not ship. The
-  FP32 tiles' static softmax keeps no reference order, so its Portable and
+  and post-transform). A fast path without such a test does not ship.
+
+  The FP32 tiles' static softmax keeps no reference order, so its Portable and
   NEON instantiations and both x86 tile widths are compared with a scalar
   oracle of their own
   (`kernels::attention::prefill64::static_shift::tests`), and
   `kernels::tests::fp32_static_softmax_is_near_exact_default_and_never_exact`
   checks that the default plans it for 16-bit bodies only, that the knob
   sets it for 16- and 8-bit bodies, and that an FP32 body never takes it.
+
   The prefill stages are also compared bitwise across pool sizes
   (`model::pool_tests`, `kernels::tests`), which the page pipeline's second
   pool relies on. A synthetic multilayer forward compares prefix-buffer
   hand-off with independent layer buffers through sealing and the next
   decode step, including a mixed Q8/Q16 cache; a partial first prefix must
   fail before cache mutation. INT16 panel oracles also cover tiny and
-  subnormal activation groups. The AVX-512 oracles (the 16-lane prefill tiles
+  subnormal activation groups.
+
+  The AVX-512 oracles (the 16-lane prefill tiles
   with either softmax, the BF16 attention and its static softmax, the INT16
   VNNI panels, the verification rows under `auto`) return early, or drop their
   AVX-512 arm, on a CPU without AVX-512 F/BW/VL/VNNI/BF16, hosted CI runners
   included; the ignored `kernels::tests::host_runs_every_avx512_kernel`
   checks that the local CPU can exercise all of those kernels.
+
   The ignored tokenizer-decode and RoPE checks additionally need
   `artifacts/reference/tokenizer-cleanup-v1/fixture.json` and
   `artifacts/reference/rope-operators.safetensors`, respectively; neither is
@@ -169,8 +182,9 @@ token-parity gates are separate checks.
   helpers of these files and of `tests/run_cli.rs` and
   `tests/negative_inputs.rs` pass `--no-config`, so no test reads a
   developer's config file; they pass `--offline` too, or name a model folder
-  or a proxy that cannot download, so none reaches the network. The unit
-  tests drive the download store with scripted in-memory sources and the
+  or a proxy that cannot download, so none reaches the network.
+
+  The unit tests drive the download store with scripted in-memory sources and the
   lookup with temporary folders; the one test that downloads
   (`cli::fetch::tests::live_download_resumes_and_verifies`, about 20 MB) is
   ignored and needs `FOCR_FETCH_LIVE_DIR`.
@@ -378,9 +392,12 @@ AGREE_BIN=$B/focr AGREE_REFERENCE=$REF AGREE_ARGS="--reference-topk $A/fp32-topk
 runs one `agree` per arm with `--exp fast --backend avx2`. It scores against
 upstream's file unless `AGREE_REFERENCE` names another report, so leave that
 variable out only when `REF` is upstream's; `AGREE_BIN` defaults to
-`target/release/focr`, else `focr.exe`. The FP32 top-K run has 0 flips by
-construction; an arm's `kl_mean` is KL(FP32 ‖ arm) over the top 32 tokens
-per step. The scripts in `tools/` (`agree_queue.sh`, `make_gptq_overlay.sh`,
+`target/release/focr`, else `focr.exe`.
+
+The FP32 top-K run has 0 flips by construction; an arm's `kl_mean` is
+KL(FP32 ‖ arm) over the top 32 tokens per step.
+
+The scripts in `tools/` (`agree_queue.sh`, `make_gptq_overlay.sh`,
 `m4_check.sh`, and the smoke trace of `check.sh` and `check.ps1`) run `focr`
 with `--no-config`, so a developer's config file never reaches them; in
 `agree_queue.sh` the flag comes first, so `AGREE_EXTRA` can still name a
@@ -391,6 +408,7 @@ with `--no-config`, so a developer's config file never reaches them; in
 rotated-cache arms in MODES.md, and upstream's 24,262-step fast-mode
 result, ran before that default, on FP32 projection panels; add
 `AGREE_EXTRA="--tune prefill-projections=fp32"` to reproduce them.
+
 16-bit arms take near-exact's default static softmax in the FP32 tiles
 (`avx2-static` under `--backend avx2`). The 7700X near-exact and 16-bit
 rotated-cache arms in MODES.md, and upstream's 24,262-step near-exact
@@ -500,14 +518,17 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 ```
 
 The page needs the restored corpus. Choose a new `OUT` for another run;
-`bench` refuses an existing report. `--tune phases=1` prints the forward
-phase split, with a `seal` phase, and on Linux memory samples, `memory
-<label>: rss=<MB> hwm=<MB> anon=<MB> file=<MB>`, at load, preprocess,
-embed, layers 5, 10, 15 and 20, forward, sealed, released and decode;
-`run --batch-size 4` with phase timing also reports the verifier phases by
-packed row count. The `batch drafts` line counts all proposed tree nodes
-and the matching children along the verified paths, excluding the bonus token.
-Its elapsed time covers draft updates, proposals and packing.
+`bench` refuses an existing report.
+
+`--tune phases=1` prints the forward phase split, with a `seal` phase, and
+on Linux memory samples, `memory <label>: rss=<MB> hwm=<MB> anon=<MB>
+file=<MB>`, at load, preprocess, embed, layers 5, 10, 15 and 20, forward,
+sealed, released and decode; `run --batch-size 4` with phase timing also
+reports the verifier phases by packed row count. The `batch drafts` line
+counts all proposed tree nodes and the matching children along the verified
+paths, excluding the bonus token. Its elapsed time covers draft updates,
+proposals and packing.
+
 `--tune prefill-profile=1` prints prefill-attention stage cycles. Use
 explicit profiles or `--model-file` and runner flags to measure the
 configuration you intend.
@@ -544,45 +565,52 @@ checks with weights: smoke trace, token agreement, a speed report.
 
 `--exp exact|fast` selects the online prefill exp; the static tiles' fixed
 polynomials and NEON's polynomial exp do not change with it.
-`--tune key=value` (repeatable) takes `prefill-bf16=off|attention` (BF16
-prefill attention in fast mode, default `attention`),
-`prefill-projections=fp32|i16` (FP32 or INT16
-activations in fast mode's prefill projections, default `i16`; see
-[MODES.md](MODES.md#int16-projections-and-static-softmax)),
-`prefill-softmax=online|static` (the online softmax or the static one
-without running maximum in fast mode's BF16 prefill attention, default
-`static`; same section), `prefill-softmax-fp32=online|static` (the same
-choice in the FP32 prefill tiles of 16- and 8-bit bodies on x86; by
-default static for 16-bit bodies and online for 8-bit ones; it does not
-affect a BF16 plan or that plan's FP32 fallback calls, but it selects the
-near-exact rerun's softmax under `--escalate`; see
-[MODES.md](MODES.md#static-softmax-in-the-fp32-tiles)),
-`split-chunks=1..4` (position chunks of the split cache scan),
-`decode-exp=exact|fast` (the exp of decode attention over split caches;
-overrides the cache-mode and `--exp` default; pin it when comparing caches, see
-[MODES.md](MODES.md#rotated-kv-cache-experimental)), `kv-layers=0,3` (whole
-layers at Q8 in a Q16 or `q4r` cache; see
-[MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental)),
-`phases=1` (phase split of forwards on stderr, with a `seal` phase, and on
-Linux memory samples), `prefill-profile=1` (prefill attention stage
-cycles), the draft head's `draft-backoff=N`, `draft-window=N`,
-`draft-kv=f32|q8` and `draft-gate=token|path`, and the adaptive escalation
-probes `routed-margin-floor=F` (minimum mean top-2 logit margin over the first
-64 tokens of an adaptive routed attempt before `FinishReason::LowConfidence`
-reruns; `0` disables) and `strict-digits=N` (minimum count of low-margin
-`L_top1 - L_top2 < 1.25` digits on a `w4` tabular page before `--escalate`
-rereads it in `fast` mode; `0` disables); any other key, such as
-`prefill-bf16-w16`, is an error. Only the four `prefill-bf16`,
-`prefill-projections` and `prefill-softmax*` knobs, `split-chunks`,
-`decode-exp` and `kv-layers` change single-pass rounding (`routed-margin-floor`
-and `strict-digits` only decide whether an adaptive attempt reruns or
-escalates), `split-chunks` and
-`decode-exp` that of split-cache decode attention and `kv-layers` the
-precision of the listed layers' caches; the others schedule or measure
-(`Tuning` in `src/config/tuning.rs`).
+`--tune key=value` (repeatable) takes:
+
+- `prefill-bf16=off|attention` (BF16 prefill attention in fast mode, default
+  `attention`)
+- `prefill-projections=fp32|i16` (FP32 or INT16 activations in fast mode's
+  prefill projections, default `i16`; see
+  [MODES.md](MODES.md#int16-projections-and-static-softmax))
+- `prefill-softmax=online|static` (the online softmax or the static one
+  without running maximum in fast mode's BF16 prefill attention, default
+  `static`; same section)
+- `prefill-softmax-fp32=online|static` (the same choice in the FP32 prefill
+  tiles of 16- and 8-bit bodies on x86; by default static for 16-bit bodies
+  and online for 8-bit ones; it does not affect a BF16 plan or that plan's
+  FP32 fallback calls, but it selects the near-exact rerun's softmax under
+  `--escalate`; see
+  [MODES.md](MODES.md#static-softmax-in-the-fp32-tiles))
+- `split-chunks=1..4` (position chunks of the split cache scan)
+- `decode-exp=exact|fast` (the exp of decode attention over split caches;
+  overrides the cache-mode and `--exp` default; pin it when comparing
+  caches, see [MODES.md](MODES.md#rotated-kv-cache-experimental))
+- `kv-layers=0,3` (whole layers at Q8 in a Q16 or `q4r` cache; see
+  [MODES.md](MODES.md#whole-layer-q8-in-the-q16-cache-experimental))
+- `phases=1` (phase split of forwards on stderr, with a `seal` phase, and on
+  Linux memory samples)
+- `prefill-profile=1` (prefill attention stage cycles)
+- the draft head's `draft-backoff=N`, `draft-window=N`, `draft-kv=f32|q8`
+  and `draft-gate=token|path`
+- the adaptive escalation probes `routed-margin-floor=F` (minimum mean top-2
+  logit margin over the first 64 tokens of an adaptive routed attempt before
+  `FinishReason::LowConfidence` reruns; `0` disables) and `strict-digits=N`
+  (minimum count of low-margin `L_top1 - L_top2 < 1.25` digits on a `w4`
+  tabular page before `--escalate` rereads it in `fast` mode; `0` disables)
+
+Any other key, such as `prefill-bf16-w16`, is an error. Only the four
+`prefill-bf16`, `prefill-projections` and `prefill-softmax*` knobs,
+`split-chunks`, `decode-exp` and `kv-layers` change single-pass rounding
+(`routed-margin-floor` and `strict-digits` only decide whether an adaptive
+attempt reruns or escalates), `split-chunks` and `decode-exp` that of
+split-cache decode attention and `kv-layers` the precision of the listed
+layers' caches; the others schedule or measure (`Tuning` in
+`src/config/tuning.rs`).
+
 `--kv-cache compact|f32-split|q16|q8|q8r|q4r` (`focr` run and doctor)
 replaces the KV half of the resolved profile; the plan and every result
 name the profile that runs, a research one unless it is a mode's own.
+
 These flags are hidden from `--help` and configured through CLI arguments.
 Apart from the environment a program usually honours (`NO_COLOR` and
 `CLICOLOR` for colour, `DISPLAY` and `WAYLAND_DISPLAY` for the clipboard,

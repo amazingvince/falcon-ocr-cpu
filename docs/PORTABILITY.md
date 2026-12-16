@@ -34,9 +34,11 @@ the INT8 head screen, Q16/Q8 caches). On high-bandwidth machines the decode
 bottleneck moves to dequantization: those need integer dot products
 (SDOT/I8MM on ARM, VNNI on x86) with per-token activation quantization, a
 lossy step that would be validated by token agreement like the others.
+
 Thread handoffs must be cheap everywhere (the spin team); dynamic task
-claiming already tolerates heterogeneous cores. `HostInfo` counts
-performance cores: Intel's P-cores (`/sys/devices/cpu_core`), Apple's
+claiming already tolerates heterogeneous cores.
+
+`HostInfo` counts performance cores: Intel's P-cores (`/sys/devices/cpu_core`), Apple's
 `perflevel0` cores, Windows' highest efficiency class, and on other Linux
 hosts the cores whose `cpu_capacity` is at least half the largest, so an
 Arm SoC with several big-core tiers counts all of them and leaves out only
@@ -70,11 +72,12 @@ attention (token-identical to the platform exp on all calibration pages)
 and in fast mode's decode attention over its 8-bit cache. FP32 static tiles
 use that polynomial's unchecked core; BF16 static softmax uses its own
 bounded exp approximation
-([MODES.md](MODES.md#int16-projections-and-static-softmax)). On x86 the other
-decode attention and traces use a vector exp that matches the platform's
-`f32::exp`, with scalar fallback for uncertain lanes. RoPE also uses `powf`
-and `sin_cos`. UCRT, glibc and Apple libm can differ, so platform-exact
-arithmetic is not a cross-platform bitwise guarantee. The
+([MODES.md](MODES.md#int16-projections-and-static-softmax)).
+
+On x86 the other decode attention and traces use a vector exp that matches
+the platform's `f32::exp`, with scalar fallback for uncertain lanes. RoPE
+also uses `powf` and `sin_cos`. UCRT, glibc and Apple libm can differ, so
+platform-exact arithmetic is not a cross-platform bitwise guarantee. The
 [trace-hash gates](DEVELOPMENT.md#the-check) are therefore pinned per
 platform, for x86-64 Windows and x86-64 Linux. NEON always uses the
 polynomial exp.
@@ -114,11 +117,13 @@ run the projections through the `gemm` crate. Fast mode's static softmax
 needs AVX512-BF16 and AVX512BW; a CPU with AVX512-BF16 but not AVX512BW keeps
 the online softmax, and every other CPU keeps its FP32 prefill attention.
 `--tune prefill-projections=fp32` and `--tune prefill-softmax=online` select
-the previous kernels on any CPU. The generic FP32 static-softmax
-implementation has Portable and NEON oracles, but recognition enables it only
-on x86 with AVX2 and FMA; aarch64, `--backend scalar` and exact mode keep the
-online softmax whatever `--tune prefill-softmax-fp32` says, so near-exact's
-prefill rounding differs between x86 and aarch64.
+the previous kernels on any CPU.
+
+The generic FP32 static-softmax implementation has Portable and NEON
+oracles, but recognition enables it only on x86 with AVX2 and FMA; aarch64,
+`--backend scalar` and exact mode keep the online softmax whatever
+`--tune prefill-softmax-fp32` says, so near-exact's prefill rounding differs
+between x86 and aarch64.
 
 ## Allocator and memory samples
 
@@ -155,10 +160,12 @@ The build is Rust 1.94.0 with the default features and no
 `cargo build --release --locked --bins` took 135 s with a warm compiler cache
 and printed no warning. `cargo install --path . --locked --root DIR` installs
 `focr` and `falcon-ocr`, and the installed `focr`, run from another folder,
-reads the model from the per-user cache. The download worked over Wi-Fi with
-the built-in TLS roots: a transfer killed with SIGKILL at 35 MB of the 94 MB
-draft head resumed at 35 MB on the next run and verified, and a second
-process started during a download waited on the lock and downloaded nothing.
+reads the model from the per-user cache.
+
+The download worked over Wi-Fi with the built-in TLS roots: a transfer
+killed with SIGKILL at 35 MB of the 94 MB draft head resumed at 35 MB on the
+next run and verified, and a second process started during a download
+waited on the lock and downloaded nothing.
 
 Verified there:
 
@@ -209,9 +216,11 @@ and `decode_allocations`. It probes memory bandwidth with a single-thread
 numpy read, and, given the journal page and `artifacts/model`, benchmarks the
 FP32 reference and W8+Q8 profiles with the phase split at the
 performance-core and all-core thread counts (on Linux the `hw.` keys it reads
-with `sysctl` do not exist, so both counts fall back to `nproc`). It does not
-run token agreement on the calibration pages. The Linux aarch64 results above
-came from running the product commands directly, not from this script.
+with `sysctl` do not exist, so both counts fall back to `nproc`).
+
+It does not run token agreement on the calibration pages. The Linux aarch64
+results above came from running the product commands directly, not from this
+script.
 
 `--backend auto` selects NEON; the panel GEMM, prefill tiles, decode
 attention, cache scans and the fused row all have NEON instantiations.

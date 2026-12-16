@@ -25,10 +25,13 @@ The exception-column and rotated-cache results use the Ryzen 7 7700X's own
 FP32 reference: the 52 pages of its calibration lock outside the capture
 set, 22,726 steps at up to 512 per page. On this set the reference profile
 has 0 flips, near-exact 1 (KL 7.1e-8) and fast mode 67 (KL 3.0e-4). Compare
-these arms with each other, not with the 24,262-step results. KL is over
-each step's 32 most likely FP32 tokens (`focr eval agree
+these arms with each other, not with the 24,262-step results.
+
+KL is over each step's 32 most likely FP32 tokens (`focr eval agree
 --reference-topk`); every arm uses `tools/agree_queue.sh`'s flags (`--exp
-fast --backend avx2`). Those arms ran before fast mode's INT16 prefill
+fast --backend avx2`).
+
+Those arms ran before fast mode's INT16 prefill
 projections and near-exact's static softmax became defaults, so the 8-bit
 arms used FP32 projection panels and the 16-bit arms the online softmax.
 [DEVELOPMENT.md](DEVELOPMENT.md#token-agreement) gives the commands for
@@ -92,7 +95,9 @@ to the portable polynomial exp, which changes rounding but no token against
 the platform exp on all 67 calibration pages (93,249 tokens); x86 traces use
 the platform exp. The FP32 static tiles use the same polynomial without its
 range checks; BF16 static softmax uses its own bounded exp approximation
-([below](#int16-projections-and-static-softmax)). Fast mode also uses the
+([below](#int16-projections-and-static-softmax)).
+
+Fast mode also uses the
 portable polynomial in decode attention over its 8-bit cache, as the NEON
 kernels always do (`--tune decode-exp=exact|fast` overrides): teacher-forced
 on the 55 anchor pages up to 8,192 steps (78,282 steps) it has 94 flips
@@ -137,10 +142,14 @@ scales per 64 inputs. `tools/make_gptq_overlay.sh` builds
 activation Gram matrices (mean XᵀX) of every projection input on 12
 calibration pages (`tools/gptq-calibration-pages.txt`, `focr eval
 capture-gram`), then GPTQ-quantizes the 88 body matrices with act-order
-(`tools/w8_variants.py --method gptq --act-order`). The projection inputs are
+(`tools/w8_variants.py --method gptq --act-order`).
+
+The projection inputs are
 extremely anisotropic: one input channel of the layer-10 FFN output
 projection (`W2`) carries 614,663× the median energy, which is why plain
-rounding drifts three times as much. The overlay used for the published fast
+rounding drifts three times as much.
+
+The overlay used for the published fast
 file has SHA-256 `60808bbf…`; its codes and scales are included in that
 packed file. Without an overlay, `--allow-rtn` quantizes round-to-nearest at
 load (2.7 → 8.6 flips per 1,000 steps). Build instructions are in
@@ -163,12 +172,15 @@ fused FFN gate/up projection (`W13`) 18 KB, against about 1.7 MB more for a
 whole W2 kept in BF16.
 
 Every product uses the FP32 columns. FP32 projection panels and other large
-products have them in place. Fast mode's INT16 panels (`panel-i16-vnni` or
+products have them in place.
+
+Fast mode's INT16 panels (`panel-i16-vnni` or
 `panel-i16-avx2`, as for any 8-bit body in groups of 64) zero the exception
 inputs before each group's activation step, so a huge input does not
 coarsen its group, and add their row-scaled FP32 products to the tile after
 the integer groups, in ascending column order, before the output is stored,
 gated or added; `--tune prefill-projections=fp32` restores the FP32 panels.
+
 Decode adds one fused multiply-add per exception column and output row
 after the 8-bit kernel, in ascending column order, so draft verification
 stays bitwise the single-row steps. `doctor` and every result's plan count
@@ -302,11 +314,15 @@ factor multiplies the step). The GPTQ codes are sign-extended into INT16
 panels, so a group's dot product is an exact INT32 sum
 (64 × 32,767 × 127 < 2^31). Per group and output the sum converts to FP32
 and joins the accumulator as `fma(sum, s_w · s_a, acc)`, in ascending group
-order. The AVX512-VNNI kernel (`vpdpwssd`, plan label `panel-i16-vnni`; the
+order.
+
+The AVX512-VNNI kernel (`vpdpwssd`, plan label `panel-i16-vnni`; the
 `auto` backend on CPUs with AVX512F and VNNI) and the AVX2 kernel
 (`vpmaddwd`, `panel-i16-avx2`; other x86 CPUs with AVX2, and `--backend
 avx2`) agree bit for bit with each other and with a scalar oracle, because
-the integer part is exact. The panels hold 8-bit codes in groups of 64,
+the integer part is exact.
+
+The panels hold 8-bit codes in groups of 64,
 with any [exception columns](#exception-columns-experimental) beside them in
 FP32. A W8 overlay in groups of 32, or a matrix whose shape or code width
 does not fit, keeps FP32 panels, and the plan says so
@@ -343,7 +359,9 @@ weights keep their GPTQ codes, so activation rounding is the only new
 projection error. The static softmax adds the polynomial's 7.5e-5, below
 the up to 2^-8 that BF16 rounding gives every
 probability before PV, and the rounded denominator cancels the common part
-of that rounding. The binding limit on scores is the denominator: summed
+of that rounding.
+
+The binding limit on scores is the denominator: summed
 over a page-long row of 16,384 keys, it overflows FP32 once scores pass
 about 80 (ln(FLT_MAX / 16,384) ≈ 79), so the bound of 8 leaves a factor of
 ten.
@@ -404,7 +422,9 @@ is one character of hard-to-read text, judged against the image: on the
 wiki screenshot old reads the hexadecimal line
 `464fdaf1672d7bef5e891c6e227/` exactly and new drops one `f`; on the book
 scan new reads the margin label "String for Rip Cord Support" and old
-"Sting for". Of the 24 anchor pages that differ, CER (distance to one
+"Sting for".
+
+Of the 24 anchor pages that differ, CER (distance to one
 reference text, not a quality verdict) is lower for new on 10, higher on
 11 and equal on 3. The nine deep-fried test images are token-identical in
 7 cases and have text similarity 0.993 and 0.999 in the other two. Micro
@@ -438,7 +458,9 @@ was registered before either arm had output on its pages: 156 English
 OmniDocBench pages from the router development pool, one per document
 family and none from a family in corpus v1-v3 or the English gate (formulas
 42, tables 41, multi-column 30, other 43), with figure regions that have no
-ground truth painted white on 66. Both arms ran `--max-new-tokens 4096`;
+ground truth painted white on 66.
+
+Both arms ran `--max-new-tokens 4096`;
 the reference is the previous fast defaults. The criteria are the English
 gate's: overall micro CER at most 0.25 pt above the reference, at most
 1.0 pt above it in every category with at least 10 pages where the
@@ -476,7 +498,9 @@ runs for 16-bit bodies on x86 CPUs with AVX2 and FMA; the plan names it
 `avx512-wide-static` under the `auto` backend on CPUs with AVX-512F, and
 `avx2-static` under `--backend avx2` and on CPUs without AVX-512F; the two
 agree bit for bit. Exact mode's FP32 body, aarch64 and `--backend scalar`
-keep the online softmax. The 16-bit profiles of `focr eval` (`--profile
+keep the online softmax.
+
+The 16-bit profiles of `focr eval` (`--profile
 w16-body*`) take the static tiles by default too.
 
 `--tune prefill-softmax-fp32=online|static` (under `eval` too) sets the FP32
@@ -485,11 +509,15 @@ near-exact's previous kernels (`avx512-wide`, `avx2`). `static` gives the
 static tiles to fast mode's attention where that runs in FP32
 (`--backend avx2`, CPUs without AVX512-BF16, `--tune prefill-bf16=off`),
 which keeps the online softmax by default because the gate ran near-exact
-only. On fast mode's anchor with `--backend avx2` and the GPTQ overlay, the
+only.
+
+On fast mode's anchor with `--backend avx2` and the GPTQ overlay, the
 static softmax leaves agreement unchanged: 65 flips in 22,726 steps for
 both, mean KL 3.03e-4 against 3.01e-4
 (`artifacts/fast-fp32-static-2026-11-03/`); no held-out gate has tested it
-there. The kernel is in
+there.
+
+The kernel is in
 [ARCHITECTURE.md](ARCHITECTURE.md#kernels-one-source-per-operation-instantiated-per-isa).
 It is not bitwise the online softmax: it always evaluates the polynomial
 exp of `--exp fast` (the automatic configuration's), and on the score
@@ -509,10 +537,14 @@ quoted there.
 Both FP32 softmaxes flip the same step (step 329 of page
 `40408ccf4389cd81`, to the same token) and no other. KL rises 1.3%; per
 page the static softmax's KL is 0.90 to 1.53 times the online one's,
-median 1.00, and lower on 29 of the 52 pages. On the `auto` backend
+median 1.00, and lower on 29 of the 52 pages.
+
+On the `auto` backend
 (`avx512-wide`, `avx512-wide-static`), pages `705b5079f112131e` and
 `40408ccf4389cd81` give each softmax the same per-page flips and KL as
-`--backend avx2`, as the bitwise equal tile widths require. Tokens held:
+`--backend avx2`, as the bitwise equal tile widths require.
+
+Tokens held:
 on the journal page the static softmax gives near-exact's 1,140 tokens
 ending at EOS on either tile width, and the smoke page gives the receipt's
 17 tokens with `--tune prefill-softmax-fp32=static` in near-exact
@@ -599,7 +631,9 @@ candidate's change:
 | Tables | 40 | 24.145% | 0 | +0.905 pt |
 
 The static softmax is token-identical to the reference on all 207 pages,
-so every stop is the reference's. BF16 attention fails three criteria:
+so every stop is the reference's.
+
+BF16 attention fails three criteria:
 +0.503 pt overall against the limit of +0.25, slides and other above the
 per-category limit of +1.0 pt, and the repetition stop's exact rule ends
 two pages where the reference ends at EOS (`de20643911b0421c`, slides;
@@ -684,12 +718,18 @@ Source: `reference/english-gate-v1-masked-results.json`.
 Near-exact (the default) produced exactly FP32's tokens on all 118 English
 gate pages (110,516 tokens, figure-masked, the default settings of the
 time, with the online softmax), so on printed English fast mode's cost is
-its difference from FP32: 93 of the 118 pages token-identical; half of the
-other 25 differ by at most 6 characters (a fifth only in whitespace,
-quotes or markdown); 112 pages within 0.5 pt of the near-exact CER against
-the ground truth, 3 worse and 3 better (2 each by more than 2 pt,
-tiny-print pages where one early token changes the rest); -0.11 pt
-overall; no loops. For about 1.7× the speed that is no measurable loss on
+its difference from FP32:
+
+- 93 of the 118 pages token-identical;
+- half of the other 25 differ by at most 6 characters (a fifth only in
+  whitespace, quotes or markdown);
+- 112 pages within 0.5 pt of the near-exact CER against the ground truth,
+  3 worse and 3 better (2 each by more than 2 pt, tiny-print pages where
+  one early token changes the rest);
+- -0.11 pt overall;
+- no loops.
+
+For about 1.7× the speed that is no measurable loss on
 printed English.
 
 The cost shows on hard pages: on the held-out set's handwriting and
@@ -721,6 +761,7 @@ pixels (default 24, at that resize's scale) around the content; the second
 resize and the patches then run unchanged on the cut page. Text keeps its size
 in pixels and only the image token count drops, which shortens prefill
 (attention grows with the square of the token count) and every decode step.
+
 PAD must be below `--max-dimension`, since a larger padding never crops the
 page; with `auto` it must be below 768, so that it can crop a page routed to
 any size.
@@ -956,7 +997,9 @@ every patch carries ink, and the dropped patch count otherwise) plus
 
 The stop (`--stop-repetition`, on by default) has two rules. Either ends
 the page with `finish_reason: "repetition"`; output before the stop is
-unchanged (`tests/modes.rs`), but the page ends early. The exact rule fires
+unchanged (`tests/modes.rs`), but the page ends early.
+
+The exact rule fires
 once the output repeats a cycle of at most 128 tokens for at least
 `max(256, 4 × cycle)` tokens. On the calibration pages it never fired on a
 page that ends normally and cut decode work by about a third. It also ends
@@ -966,13 +1009,17 @@ better: CER 1.90 → 0.83), so there the default output is shorter than
 FP32's.
 
 The counting rule ends loops whose lines differ only in numbers that count,
-such as `44 女 …`, `45 女 …`. The pinned tokenizer gives every digit its own
+such as `44 女 …`, `45 女 …`.
+
+The pinned tokenizer gives every digit its own
 token (`OcrTokenizer::load` checks IDs 539-548; the ignored
 `pinned_tokenizer_prompt_and_decode` checks that a date and a grouped number
 encode into them digit by digit, with no digit in any other token), so the
 rule reads each run of digit tokens as one number and compares each symbol, a
 number or another token, with the one a period of at most 128 symbols
-earlier. Other tokens must be equal, each number must differ from its
+earlier.
+
+Other tokens must be equal, each number must differ from its
 counterpart a period earlier by the same step in every cycle, and at least
 one step must be nonzero, which leaves exact loops to the exact rule. The
 window restarts at a step change. The rule fires once a window holds 128
@@ -1098,12 +1145,15 @@ after refreshing the model directory.
 `w16-body`, `w16-body-kv-q16`, `w16-body-kv-q8`, `w16-body-kv-q8r`,
 `w16-body-kv-q4r`, `w8-body`, `w8-body-split-f32`, `w8-body-kv-q16`,
 `w8-body-kv-q8`, `w8-body-kv-q8r`, `w8-body-kv-q4r`. Only the three above are
-modes of the CLI. Its hidden `--kv-cache compact|f32-split|q16|q8|q8r|q4r`
+modes of the CLI.
+
+The CLI's hidden `--kv-cache compact|f32-split|q16|q8|q8r|q4r`
 (run and doctor only; `eval` refuses it, as it does `--mode`) replaces the
 KV half of whatever profile the other flags resolve to, packed files
 included: `--mode fast --kv-cache q8r` runs `w8-body-kv-q8r`, and the
-result's `mode` (null), `precision` and `plan` name that profile. With
-`--model-file`, `focr eval --profile` likewise picks the cache for the
+result's `mode` (null), `precision` and `plan` name that profile.
+
+With `--model-file`, `focr eval --profile` likewise picks the cache for the
 file's weights (it must name them), and its reports record the profile that
 ran and the file. The checkpoint loader's `--w8-artifact`, `--keep-fp32` and
 `--weights-bf16` are refused beside `--model-file`, as is `capture-gram`,
@@ -1148,16 +1198,23 @@ fast mode, and its flips stay within noise (22 → 22, 67 → 61), as the static
 study of the pinned weights predicted
 ([research/kv-rotation](../research/kv-rotation/README.md)): the cache
 blocks are nearly Gaussian except the temporal key halves of late layers.
-None of the three uses holds up: `q8r` would gain fast mode a few percent of
-KL at no measurable decode cost; on near-exact's weights `q8r` decodes 21%
-faster per token (7% with the draft head), but an 8-bit cache, rotated or
-not, flips 18 times where `q16` flips once; and `q4r` (whose 4-bit codes now
-unpack via 512-bit vector shifts in `load64_wide`/`load32_wide` on AVX-512 and
-`Simd::load_i4_32` on AVX2 and NEON, whereas the earlier 7700X run unpacked
-bytes to 8-bit loads on 8-lane paths) was 15% slower per token than `q8`
-in that 7700X run and multiplies fast mode's flips by 5 and its KL by 30
-([PERFORMANCE.md](PERFORMANCE.md#kv-caches-and-exception-columns) has the
-timing). The profiles stay for research.
+
+None of the three uses holds up:
+
+- `q8r` would gain fast mode a few percent of KL at no measurable decode
+  cost;
+- on near-exact's weights `q8r` decodes 21% faster per token (7% with the
+  draft head), but an 8-bit cache, rotated or not, flips 18 times where
+  `q16` flips once;
+- `q4r` (whose 4-bit codes now unpack via 512-bit vector shifts in
+  `load64_wide`/`load32_wide` on AVX-512 and `Simd::load_i4_32` on AVX2 and
+  NEON, whereas the earlier 7700X run unpacked bytes to 8-bit loads on 8-lane
+  paths) was 15% slower per token than `q8` in that 7700X run and multiplies
+  fast mode's flips by 5 and its KL by 30
+  ([PERFORMANCE.md](PERFORMANCE.md#kv-caches-and-exception-columns) has the
+  timing).
+
+The profiles stay for research.
 
 ### Whole-layer Q8 in the Q16 cache (experimental)
 

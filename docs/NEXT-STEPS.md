@@ -42,9 +42,9 @@ work, followed by research proposals.
   the first weights run on Apple Silicon (an M4) and on Windows on Arm; the
   weight-backed ignored gates (`tests/modes.rs` and the others), `focr eval`
   and w4 mode on aarch64; and trace-hash pins for aarch64, which has none.
-  The generic static-softmax NEON tiles are test
-  instantiations, not recognition defaults; enabling them needs native token
-  qualification.
+
+  The generic static-softmax NEON tiles are test instantiations, not
+  recognition defaults; enabling them needs native token qualification.
 
 ## Proposals (not implemented)
 
@@ -92,7 +92,9 @@ journal page's projection time from 2.4 to 1.2 s on the 7700X for +1.2% KL,
 where BF16 projections cost +19%
 ([PERFORMANCE.md](PERFORMANCE.md#int16-projections-and-static-softmax)).
 One piece is left: a NEON kernel, since aarch64 keeps the FP32 panels for
-fast mode. The measurement on a Radxa Orion O6 shows what it would buy: fast
+fast mode.
+
+The measurement on a Radxa Orion O6 shows what it would buy: fast
 mode's prefill there is the same FP32 path as near-exact's (315 s against
 317 s on the 10 validation pages), its 8-bit decode gains only 4% (47.0
 against 45.4 tokens/s) and its one advantage is 350 MB less memory

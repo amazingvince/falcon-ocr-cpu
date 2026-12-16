@@ -160,32 +160,41 @@ that sees every token the runner accepts: an atomic count and, from
 another thread `drain`s in the order they were accepted. `Generation`
 reports each token right after pushing it, so observing never changes a
 token, and it allocates only if a reader lets more than 16,384 pile up (the
-ignored `decode_allocations` gate attaches a streaming handle). The handle
-sees every page the runner decodes: pages decoded together interleave, and
-attempts that a page later replaces (a router safety-net rerun, the tiles of
-a multi-column rescue) are counted too. Only a run that decodes one page at a
-time and never revises it can therefore show a page's text as it decodes.
+ignored `decode_allocations` gate attaches a streaming handle).
+
+The handle sees every page the runner decodes: pages decoded together
+interleave, and attempts that a page later replaces (a router safety-net
+rerun, the tiles of a multi-column rescue) are counted too. Only a run that
+decodes one page at a time and never revises it can therefore show a page's
+text as it decodes.
 
 The command line's status thread wakes every 100 ms, reads the count or
 drains the tap, and redraws. To stream text it feeds the drained IDs to
 `tokenizer::TextStream` (`tokenizer/stream.rs`), which turns a page's IDs
 into text incrementally: `push` appends the text a burst of IDs made final
-and `finish` appends the rest and resets the stream for the next page. The
-pinned decoder maps each token to bytes on its own and applies one lossy
+and `finish` appends the rest and resets the stream for the next page.
+
+The pinned decoder maps each token to bytes on its own and applies one lossy
 UTF-8 conversion to the concatenation, so text is released once it no longer
 ends in U+FFFD. It then passes streaming forms of the clean-up that `decode`
-makes, in the same order: removal of `<|end_of_query|>`, removal of
-`<|end_of_text|>` from that output, and Python's `str.strip`. Each holds back
-only the tail that could still begin a stop spelling, or whitespace that may
-turn out to be trailing. The chunks therefore concatenate to exactly
-`OcrTokenizer::decode` of all the IDs, and the text streamed so far is
-always a prefix of it, so nothing streamed is ever taken back. When a page
-ends, the sink writes what its text has beyond the streamed prefix; were the
-streamed text not a prefix (the stream rules that out), a warning says so and
-the whole text follows. A multi-page run's dim page headers are printed by
-the stream as each page's text starts; the runs that do not stream have the
-page report print them (see "On stderr" under [long runs](#long-runs)).
-While a page streams, other diagnostics wait.
+makes, in the same order:
+
+- removal of `<|end_of_query|>`,
+- removal of `<|end_of_text|>` from that output, and
+- Python's `str.strip`.
+
+Each holds back only the tail that could still begin a stop spelling, or
+whitespace that may turn out to be trailing. The chunks therefore
+concatenate to exactly `OcrTokenizer::decode` of all the IDs, and the text
+streamed so far is always a prefix of it, so nothing streamed is ever taken
+back.
+
+When a page ends, the sink writes what its text has beyond the streamed
+prefix; were the streamed text not a prefix (the stream rules that out), a
+warning says so and the whole text follows. A multi-page run's dim page
+headers are printed by the stream as each page's text starts; the runs that
+do not stream have the page report print them (see "On stderr" under
+[long runs](#long-runs)). While a page streams, other diagnostics wait.
 
 ## Long runs
 
@@ -215,21 +224,32 @@ library checks it against (`--batch-size 13`, `--speculate 8`,
 `--max-new-tokens 0`, `--max-dimension 17`, an unknown `--tune` knob) is
 `clap`'s own error, naming the flag: the flag's parser and the library's
 `validate` read one statement of the bound, such as `BatchSize::RANGE` or
-`GenerationOptions::NEW_TOKENS`. `args::parse` refuses what `clap` cannot
-see in the flags alone (`-o` with `--resume`, among others), and the checks
-that need the inputs or another flag's value find the rest as the typed
-error `args::Usage`, which `cli::main` prints as `clap` prints its own (the
-`error:` line, the usage and the hint): stdin named twice, an image on stdin
-beside other inputs, `--list -` with an image on stdin, stdin a terminal,
-`--escalate` or `--resume` with an image on stdin, an input given twice
-under `--resume`, a name two inputs share under `--output-dir`, an input
-that is not UTF-8 where a record must name it, `--adaptive` beside
-`--max-dimension`, a `--min-dimension` or `--crop-margins=PAD` that does not
-fit the smallest maximum dimension a page runs at, `--prefill-threads` above
-`--threads`, `--threads 0` under `eval`, and `--escalate` beside
-`--stop-repetition=false`. An empty stdin, a file that is missing,
-unreadable or undecodable, a display or records file that disk refuses, and
-a failed page are failures, not usage errors, and exit 1.
+`GenerationOptions::NEW_TOKENS`.
+
+`args::parse` refuses what `clap` cannot see in the flags alone (`-o` with
+`--resume`, among others), and the checks that need the inputs or another
+flag's value find the rest as the typed error `args::Usage`, which
+`cli::main` prints as `clap` prints its own (the `error:` line, the usage
+and the hint):
+
+- stdin named twice,
+- an image on stdin beside other inputs,
+- `--list -` with an image on stdin,
+- stdin a terminal,
+- `--escalate` or `--resume` with an image on stdin,
+- an input given twice under `--resume`,
+- a name two inputs share under `--output-dir`,
+- an input that is not UTF-8 where a record must name it,
+- `--adaptive` beside `--max-dimension`,
+- a `--min-dimension` or `--crop-margins=PAD` that does not fit the smallest
+  maximum dimension a page runs at,
+- `--prefill-threads` above `--threads`,
+- `--threads 0` under `eval`, and
+- `--escalate` beside `--stop-repetition=false`.
+
+An empty stdin, a file that is missing, unreadable or undecodable, a display
+or records file that disk refuses, and a failed page are failures, not usage
+errors, and exit 1.
 
 Every usage error is coloured as `--color`, else the config file's `color`,
 says. An error in parsing comes before the file is read, so `args::exit`
@@ -249,15 +269,17 @@ reports as an error rather than as nothing), the copied image is tried: its
 RGBA8 pixels go through `SourceImage::from_rgba8`, named `<clipboard>`, and
 run alone like a piped image, with the same refusals. `from_rgba8` takes the
 first resize of an 8-bit RGBA PNG, so the alpha channel is resized
-premultiplied and dropped by the RGB conversion, not composited. With
-neither files nor an image the run fails, naming each step that failed with
-an error rather than finding nothing, so that a lost X server reads
-differently from an empty clipboard. On Linux and the BSDs the clipboard is
-read over X11: the run fails before `arboard` is called when `DISPLAY` is
-unset, saying there is no graphical session (neither variable set) or that
-the Wayland session has no XWayland (only `WAYLAND_DISPLAY` set). A build
-without the feature still parses `-c` and fails at run time, telling the
-user to pipe the file in.
+premultiplied and dropped by the RGB conversion, not composited.
+
+With neither files nor an image the run fails, naming each step that failed
+with an error rather than finding nothing, so that a lost X server reads
+differently from an empty clipboard.
+
+On Linux and the BSDs the clipboard is read over X11: the run fails before
+`arboard` is called when `DISPLAY` is unset, saying there is no graphical
+session (neither variable set) or that the Wayland session has no XWayland
+(only `WAYLAND_DISPLAY` set). A build without the feature still parses `-c`
+and fails at run time, telling the user to pipe the file in.
 
 **Records.** Each page gives one JSON record, in input order: `path` (the
 input as given) and `page` (its 0-based index among the inputs), the
@@ -271,14 +293,20 @@ after the pages before it, and pages after it that `--batch-size N` or
 `--json` as its record on one line. On a pipe or in a file, a form-feed line
 (`\f`) goes before every text page but the first, so a one-page run prints
 exactly its text and a newline; a page that failed under `--keep-going`
-keeps its place as an empty page, and in JSON gives its error record. On a
-terminal, text streams as each page decodes when nothing can revise a page
-or interleave it with another: the display is stdout (not `-o` or
-`--output-dir`) showing text, there is no routing (`--max-dimension auto`
-or `adaptive`, `--adaptive`), no `--escalate`, batch size 1 (`--pipeline` is
-fine), and no page was taken over from a held file under `--resume`
-([progress and streaming](#progress-and-text-streaming)). The terminal then
-gets the bytes a pipe would, less the form feeds.
+keeps its place as an empty page, and in JSON gives its error record.
+
+On a terminal, text streams as each page decodes when nothing can revise a
+page or interleave it with another
+([progress and streaming](#progress-and-text-streaming)):
+
+- the display is stdout (not `-o` or `--output-dir`) showing text,
+- there is no routing (`--max-dimension auto` or `adaptive`, `--adaptive`),
+- there is no `--escalate`,
+- the batch size is 1 (`--pipeline` is fine), and
+- no page was taken over from a held file under `--resume`.
+
+The terminal then gets the bytes a pipe would, less the form feeds.
+
 `-o FILE` receives what stdout would, form feeds included, and `-o -` is
 stdout. FILE is created, or replaced, when the first page is written to it,
 a failed first page under `--keep-going` included (its empty page keeps its
@@ -286,22 +314,28 @@ place); a run that writes no page leaves an existing FILE as it was and
 creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
 or `.json` with `--json`, and no file for a page that failed; DIR is created
 when missing, and the input name is the file name without its extension, so
-`a/p.png` and `b/p.jpg` both want `p.txt`. Checked before the model loads:
-`-o` is not a directory and its folder exists; an existing regular FILE
-opens for writing (without truncating it); `-o` and every `--output-dir`
-target are none of the run's inputs, `--list` file or records file, which
-existing regular files compare by file identity (device and inode on Unix,
-through the `same-file` crate), so a hard link to an input is refused, and a
-file that does not exist yet by path, a link to it counting as that file; and
-`--output-dir` gives every input a file of its own, compared the same way:
-two inputs of one name (case-folded on macOS and Windows) are a usage error,
-and two names that DIR already holds as links to one file are a failure. Once
-the model is found, the same targets are compared with the files the run
-loads (the weights, the tokenizer files, the draft heads and the config file,
-and with `--escalate` those of the rereads), since the weights stay mapped
-while the model runs. `-o` with `--resume` is a usage error as well: a
-resumed run writes only the pages it reads, so `-o` would replace the earlier
-output with them.
+`a/p.png` and `b/p.jpg` both want `p.txt`.
+
+Checked before the model loads:
+
+- `-o` is not a directory and its folder exists;
+- an existing regular FILE opens for writing (without truncating it);
+- `-o` and every `--output-dir` target are none of the run's inputs,
+  `--list` file or records file, which existing regular files compare by
+  file identity (device and inode on Unix, through the `same-file` crate),
+  so a hard link to an input is refused, and a file that does not exist yet
+  by path, a link to it counting as that file; and
+- `--output-dir` gives every input a file of its own, compared the same way:
+  two inputs of one name (case-folded on macOS and Windows) are a usage
+  error, and two names that DIR already holds as links to one file are a
+  failure.
+
+Once the model is found, the same targets are compared with the files the
+run loads (the weights, the tokenizer files, the draft heads and the config
+file, and with `--escalate` those of the rereads), since the weights stay
+mapped while the model runs. `-o` with `--resume` is a usage error as well:
+a resumed run writes only the pages it reads, so `-o` would replace the
+earlier output with them.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops
@@ -324,68 +358,83 @@ widest instruction set the kernels use, the prefill threads, the drafter and
 the load time, and a row under it says what is read and where the text goes
 (`12 pages -> out/`, `<stdin> -> book.txt`). Each page gets a line once it
 is written: `done`, `stopped` with the reason or `failed`, then its number,
-output tokens, time, decode rate and path. Every stderr line that numbers a
-page uses the page lines' `N/TOTAL`, counting from 1 (`ui::page_label`:
-`page 2/3 (x.png)` in the repetition-stop and kept-escalation warnings, the
-queued-for-escalation notes and the streamed-text mismatch warning), while
-the JSON records keep their 0-based `page`. A page that failed under
-`--keep-going` has one line of its own, an error that `-q` still shows:
-`failed`, its number, its path and the reason after it. A run of several
-pages ends with a summary of the pages done, failed, skipped and not run,
-the elapsed time and pages per hour; a run of one page ends with that
-page's line alone, which adds the time to its first token. While a run goes
-on, a terminal shows a status line above which every other line prints: a
-bytes bar while the model downloads, the load, then each page's prefill and
-decode with its tokens and rate (a batched run shows the pages finished and
-the run's tokens and rate instead) and `escalate` for the rereads. It is not
-drawn under `-q`, when stderr is not a terminal or when the terminal is a
-dumb one (`TERM` unset or `dumb`). On Unix, Ctrl-C, SIGTERM, SIGHUP and
-Ctrl-\ (SIGQUIT) clear it, or end a line of streamed text, before the
-program dies by the signal it got (`cli/ui/status.rs` writes the clearing
-bytes with `write(2)`, restores the default disposition and re-raises the
-signal, so a shell reports 130, 143, 129 and 131, and SIGQUIT still dumps
-core where cores are enabled); a signal that was ignored when the program
-started stays ignored. While a page's text streams, the line is cleared and
-every other line waits for the page's end. On a terminal, every page of a
-multi-page text run gets a dim `page N/TOTAL  path` header before its text,
-whether the text streams or is written at the page's end (`RunJob::run`
-decides it once: text on a terminal's stdout and more than one page this run
-reads, so `N` and `TOTAL` count the pages it reads; a streaming run hands
-the headers to the stream, any other to the page report, and a failed page
-has none). The pages' lines are dim, except a failed page's, which keeps its
-red `failed`. A failed run prints one `error:` line, the causes joined by
-`: `, and exits 1; a usage error exits 2 (listed under
-[long runs](#long-runs)); a closed stdout pipe ends the run with exit status
-1 and no message.
+output tokens, time, decode rate and path.
+
+**Page numbers.** Every stderr line that numbers a page uses the page
+lines' `N/TOTAL`, counting from 1 (`ui::page_label`: `page 2/3 (x.png)` in
+the repetition-stop and kept-escalation warnings, the queued-for-escalation
+notes and the streamed-text mismatch warning), while the JSON records keep
+their 0-based `page`.
+
+**Failed pages and the summary.** A page that failed under `--keep-going`
+has one line of its own, an error that `-q` still shows: `failed`, its
+number, its path and the reason after it. A run of several pages ends with a
+summary of the pages done, failed, skipped and not run, the elapsed time and
+pages per hour; a run of one page ends with that page's line alone, which
+adds the time to its first token.
+
+**The status line.** While a run goes on, a terminal shows a status line
+above which every other line prints: a bytes bar while the model downloads,
+the load, then each page's prefill and decode with its tokens and rate (a
+batched run shows the pages finished and the run's tokens and rate instead)
+and `escalate` for the rereads. It is not drawn under `-q`, when stderr is
+not a terminal or when the terminal is a dumb one (`TERM` unset or `dumb`).
+
+On Unix, Ctrl-C, SIGTERM, SIGHUP and Ctrl-\ (SIGQUIT) clear it, or end a
+line of streamed text, before the program dies by the signal it got
+(`cli/ui/status.rs` writes the clearing bytes with `write(2)`, restores the
+default disposition and re-raises the signal, so a shell reports 130, 143,
+129 and 131, and SIGQUIT still dumps core where cores are enabled); a signal
+that was ignored when the program started stays ignored. While a page's text
+streams, the line is cleared and every other line waits for the page's end.
+
+**Page headers and failure.** On a terminal, every page of a multi-page
+text run gets a dim `page N/TOTAL  path` header before its text, whether the
+text streams or is written at the page's end (`RunJob::run` decides it once:
+text on a terminal's stdout and more than one page this run reads, so `N`
+and `TOTAL` count the pages it reads; a streaming run hands the headers to
+the stream, any other to the page report, and a failed page has none). The
+pages' lines are dim, except a failed page's, which keeps its red `failed`.
+A failed run prints one `error:` line, the causes joined by `: `, and exits
+1; a usage error exits 2 (listed under [long runs](#long-runs)); a closed
+stdout pipe ends the run with exit status 1 and no message.
 
 **Diagnostic levels.** Every line the library and the command line print on
 stderr goes through `diag::emit` (`src/diag.rs`) at a level that its call
-site states with a macro: `error!` for a failure that ends the command,
-`warning!` when the run goes on but something was lost, shortened, skipped,
-repaired or degraded, or the user should know, `note!` for progress,
-results, hints and anything a flag asked for, and `detail!` for what the
-automatic configuration chose. A page that failed under `--keep-going` has a
-level of its own, shown wherever an error is and unlabelled, since its line
-starts with `failed`. A line is its text alone: the writers put the
-`error: ` or `warning: ` label of its level before it, and nothing infers a
-level from a line's text. Some messages that a reader may take for notes
-are warnings, so `-q` keeps them: the unverified-weights notice, fast mode's
-round-to-nearest notice, `max_new_tokens lowered to N`, the repair of a
-records file whose last record was cut short, finished pages that were not
-written, and `--pipeline` falling back to prefilling between decodes. A
-program may install one
-writer (`diag::set_writer`, the first call wins); `cli::main` installs
-`cli/ui.rs`'s once the arguments and the config file are read. That writer
-alone decides which levels show and how a line looks: `-q` shows errors,
-failed pages and warnings, the default adds notes, and `-v` adds details
-(the plan rows, the decode tuner's choice, the automatic batch size and the
-pipeline split), which `focr eval` always shows. Colour (`--color`; `auto`
-follows `NO_COLOR`, `CLICOLOR` and whether stderr is a terminal) styles only
-a line's prefix and only on stderr, so an uncoloured line is the line itself.
-The writer can hold lines back while a page's text streams and write every
-line through the status line's suspend. With no writer installed (the
-library alone, unit tests) each line goes to stderr behind its level's
-label, and a closed stderr drops it instead of panicking.
+site states with a macro:
+
+- `error!` for a failure that ends the command,
+- `warning!` when the run goes on but something was lost, shortened,
+  skipped, repaired or degraded, or the user should know,
+- `note!` for progress, results, hints and anything a flag asked for, and
+- `detail!` for what the automatic configuration chose.
+
+A page that failed under `--keep-going` has a level of its own, shown
+wherever an error is and unlabelled, since its line starts with `failed`. A
+line is its text alone: the writers put the `error: ` or `warning: ` label
+of its level before it, and nothing infers a level from a line's text. Some
+messages that a reader may take for notes are warnings, so `-q` keeps them:
+
+- the unverified-weights notice,
+- fast mode's round-to-nearest notice,
+- `max_new_tokens lowered to N`,
+- the repair of a records file whose last record was cut short,
+- finished pages that were not written, and
+- `--pipeline` falling back to prefilling between decodes.
+
+A program may install one writer (`diag::set_writer`, the first call wins);
+`cli::main` installs `cli/ui.rs`'s once the arguments and the config file
+are read. That writer alone decides which levels show and how a line looks:
+`-q` shows errors, failed pages and warnings, the default adds notes, and
+`-v` adds details (the plan rows, the decode tuner's choice, the automatic
+batch size and the pipeline split), which `focr eval` always shows. Colour
+(`--color`; `auto` follows `NO_COLOR`, `CLICOLOR` and whether stderr is a
+terminal) styles only a line's prefix and only on stderr, so an uncoloured
+line is the line itself. The writer can hold lines back while a page's text
+streams and write every line through the status line's suspend. With no
+writer installed (the library alone, unit tests) each line goes to stderr
+behind its level's label, and a closed stderr drops it instead of
+panicking.
 
 **The records file.** `--records FILE` appends the records to FILE,
 flushed after every page, whatever the display shows. Checked with the
@@ -422,20 +471,27 @@ follows its leading NULs, and the pages of the records it replaced run
 again (a file with damaged lines and no record is refused).
 
 A record that ran with different settings is kept and skipped with a
-warning naming the difference: the mode or precision, the GPTQ overlay or
-round-to-nearest weights, `--max-dimension`, `--min-dimension`,
-`--max-new-tokens`, crop padding or `--prune-patches`, `--stop-repetition` (with the stop on,
-a record whose plan lacks `repetition_counting` warns as "repetition stop
-without counting loops"), `--exp`,
-the prefill attention (BF16 or the FP32 tiles, each with the online or the
-static softmax; NEON; scalar), BF16 or INT16 projections (the AVX2 and
-AVX-512 forms of the FP32 tiles, and of the INT16 panels, count as one), a
-pinned `--tune decode-exp`, the `--tune kv-layers` set, the effective
-`--tune split-chunks`, `--tune routed-margin-floor`, `--tune strict-digits` or
-the build's image decoder; a record without `options` counts as one that ran
-with different settings. Automatic
-chunking matches an explicit mode default, and compact caches ignore the
-split-cache knob. A near-exact record naming online attention
+warning naming the difference:
+
+- the mode or precision,
+- the GPTQ overlay or round-to-nearest weights,
+- `--max-dimension`, `--min-dimension`, `--max-new-tokens`, crop padding or
+  `--prune-patches`,
+- `--stop-repetition` (with the stop on, a record whose plan lacks
+  `repetition_counting` warns as "repetition stop without counting loops"),
+- `--exp`,
+- the prefill attention (BF16 or the FP32 tiles, each with the online or the
+  static softmax; NEON; scalar),
+- BF16 or INT16 projections (the AVX2 and AVX-512 forms of the FP32 tiles,
+  and of the INT16 panels, count as one),
+- a pinned `--tune decode-exp`, the `--tune kv-layers` set, the effective
+  `--tune split-chunks`, `--tune routed-margin-floor` or
+  `--tune strict-digits`, or
+- the build's image decoder.
+
+A record without `options` counts as one that ran with different settings.
+Automatic chunking matches an explicit mode default, and compact caches
+ignore the split-cache knob. A near-exact record naming online attention
 (`avx512-wide` or `avx2`) therefore warns when resumed with the static
 softmax default.
 
@@ -452,17 +508,18 @@ records that predicted prefill plan for fast runs using the same planner,
 host and configuration as the actual rerun, even when the fast body has a
 partial overlay. Resume reads the attention kind from this field. An
 escalation-specific attention label appears in warnings only for
-mismatching escalated records. For a run with BF16
-attention, `prefill-softmax-fp32` therefore tells apart only escalated
-records. The fast attempt's prefill must match the run's own attention and
-projections, by the kinds above, since they decide which pages escalate.
-An escalated record written before the weights or the attempt's prefill
-kernels were recorded matches any weights or any prefill kernels. On resume
-with `--escalate`, a warning counts fast-mode records that the repetition stop
-ended without a near-exact rerun, since their pages are skipped. A resumed
-run without `--escalate` warns when the records contain escalated ones:
-completed pages stay skipped, while later looping pages keep their fast
-result unless escalation is enabled.
+mismatching escalated records. For a run with BF16 attention,
+`prefill-softmax-fp32` therefore tells apart only escalated records. The
+fast attempt's prefill must match the run's own attention and projections,
+by the kinds above, since they decide which pages escalate. An escalated
+record written before the weights or the attempt's prefill kernels were
+recorded matches any weights or any prefill kernels.
+
+On resume with `--escalate`, a warning counts fast-mode records that the
+repetition stop ended without a near-exact rerun, since their pages are
+skipped. A resumed run without `--escalate` warns when the records contain
+escalated ones: completed pages stay skipped, while later looping pages keep
+their fast result unless escalation is enabled.
 
 For W4, resume also compares the packed tensor digest. Two files produced
 from the same checkpoint and overlay can have different packed tensors.
@@ -498,20 +555,24 @@ rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
 low optical coverage or low digit margins (`strict-digits`) can trigger a
 `fast` reread. A loop, low confidence, an unclosed table or substantial
 coverage loss on that reread can trigger `near-exact`. Reaching the token
-cap alone does not trigger another rung. Escalation runs after the primary
-pass drops its runner and loads one model at a time. Each reread uses the
-primary pass's pipeline setting and fixed batch size. With
-`--batch-size auto`, each rung chooses a batch size for its model and page
-count.
+cap alone does not trigger another rung.
+
+Escalation runs after the primary pass drops its runner and loads one model
+at a time. Each reread uses the primary pass's pipeline setting and fixed
+batch size. With `--batch-size auto`, each rung chooses a batch size for its
+model and page count.
+
 Escalation reruns keep outer `crop_margins` (when not already uncropped by a
 safety-net fallback) with `prune_patches: None` so stock `fast` and
 `near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the
 run's backend and tuning and selects the stock draft head. It clears the W4
 overlay's Q8 layer mask, and a NearExact reread honors explicit
-`--tune kv-layers`. The rerun plans the target mode's kernels: INT16/BF16 or FP32
-panels for `fast`, and FP32 projection panels plus FP32 tiles with the static
-softmax for `near-exact`, unless `--tune prefill-softmax-fp32=online` asks for
-the online one.
+`--tune kv-layers`. The rerun plans the target mode's kernels:
+
+- INT16/BF16 or FP32 panels for `fast`, and
+- FP32 projection panels plus FP32 tiles with the static softmax for
+  `near-exact`, unless `--tune prefill-softmax-fp32=online` asks for the
+  online one.
 
 The near-exact result replaces the record, keeping the fast attempt in
 `escalated_from` (`mode`, `finish_reason`, `output_tokens`, `total_ms`,
@@ -601,22 +662,26 @@ The FP32 tiles' static softmax shares the generic `tile_head` loop with the
 online form, selected by a const softmax mode. Portable, AVX2 and NEON
 instantiate the same arithmetic; the AVX-512 form uses wider QK, PV and
 softmax operations. Its deployed plan labels are `avx2-static` and
-`avx512-wide-static`. It rests on the bound that fast mode's uses: the
-per-head RMS norms keep every score `q · k / 8` within [-8, 8], so
-`exp(score)` needs no shift. The running maximum, the block-maximum pass, the
-rescales of the output rows and denominators and the separate denominator
-pass disappear; one pass after QK computes each probability, zeroes the
-masked lanes (scores of -inf; a NaN score stays NaN, as in the online tiles
-and the scalar oracle) and adds the probability to its query's denominator in
-key order. QK and PV are the online tiles' lane kernels (8 lanes, or 16 under
-`auto` with AVX-512F) for every tile shape, including the short tiles that
-the online tiles send through `gemm`. The 8-lane exp uses
-`Simd::exp_unchecked`, `simd::exp_poly`'s operation sequence without its
-range checks. The 16-lane specialization keeps that polynomial and uses
-`vscalefps` for its power-of-two scale. Both forms are bitwise `exp_poly`
-for |score| <= 87, whatever `ExpMode` says (the checked form had
-[no measured speedup](PERFORMANCE.md#rejected-or-unadopted)). The argument
-is the score itself, where the online tiles round `score - max`
+`avx512-wide-static`.
+
+It rests on the bound that fast mode's uses: the per-head RMS norms keep
+every score `q · k / 8` within [-8, 8], so `exp(score)` needs no shift. The
+running maximum, the block-maximum pass, the rescales of the output rows and
+denominators and the separate denominator pass disappear; one pass after QK
+computes each probability, zeroes the masked lanes (scores of -inf; a NaN
+score stays NaN, as in the online tiles and the scalar oracle) and adds the
+probability to its query's denominator in key order.
+
+QK and PV are the online tiles' lane kernels (8 lanes, or 16 under `auto`
+with AVX-512F) for every tile shape, including the short tiles that the
+online tiles send through `gemm`. The 8-lane exp uses `Simd::exp_unchecked`,
+`simd::exp_poly`'s operation sequence without its range checks. The 16-lane
+specialization keeps that polynomial and uses `vscalefps` for its
+power-of-two scale. Both forms are bitwise `exp_poly` for |score| <= 87,
+whatever `ExpMode` says (the checked form had
+[no measured speedup](PERFORMANCE.md#rejected-or-unadopted)).
+
+The argument is the score itself, where the online tiles round `score - max`
 first, so the two softmaxes are not bitwise equal. Scores must stay below
 about 80 in magnitude, beyond which a page-long row's denominator overflows;
 the norms leave a factor of ten. The 8- and 16-lane forms agree bit for bit
@@ -630,18 +695,21 @@ projection and attention kernels a body, a CPU, the backend and the
 `Tuning::prefill_softmax_fp32` is an `Option` whose `None`, the default
 (serialized as `null`), means static for a 16-bit body and online for every
 other, and whose explicit `online` or `static` applies to 16- and 8-bit
-bodies alike when BF16 attention is inactive. The static tiles then run only
-where the quantized panels do, for 16- and 8-bit bodies on x86 CPUs with AVX2
-and FMA, outside `--backend scalar`; exact mode's FP32 body never takes them,
-and aarch64's NEON plans keep the online form; their static instantiation is
-currently covered by kernel oracles rather than enabled for recognition. So
-near-exact plans `avx512-wide-static` under `auto` on CPUs with AVX-512F and
-`avx2-static` under `--backend avx2` or without AVX-512F, and fast mode's
-FP32 attention stays `avx512-wide` or `avx2` unless asked. BF16 attention
-goes to 8-bit bodies only, under `auto` on AVX512-BF16 CPUs with
-`prefill-bf16` on. Traces, linear-input captures and prefills of at most 8
-rows keep the online softmax, and so does every plan with BF16 attention,
-including its calls that fall back to the FP32 tiles.
+bodies alike when BF16 attention is inactive.
+
+The static tiles then run only where the quantized panels do, for 16- and
+8-bit bodies on x86 CPUs with AVX2 and FMA, outside `--backend scalar`;
+exact mode's FP32 body never takes them, and aarch64's NEON plans keep the
+online form; their static instantiation is currently covered by kernel
+oracles rather than enabled for recognition. So near-exact plans
+`avx512-wide-static` under `auto` on CPUs with AVX-512F and `avx2-static`
+under `--backend avx2` or without AVX-512F, and fast mode's FP32 attention
+stays `avx512-wide` or `avx2` unless asked.
+
+BF16 attention goes to 8-bit bodies only, under `auto` on AVX512-BF16 CPUs
+with `prefill-bf16` on. Traces, linear-input captures and prefills of at
+most 8 rows keep the online softmax, and so does every plan with BF16
+attention, including its calls that fall back to the FP32 tiles.
 
 `prefill_plan` gives the INT16 projections to an 8-bit or 4-bit body whose
 every matrix the panels hold (`QuantLinear::fits_i16_panels`: 8-bit codes in
@@ -739,10 +807,12 @@ Under the `auto` backend on CPUs with AVX-512F and AVX-512VL besides the
 behind the dispatch and the plan's `wide_rows`), `quant/kv/wide.rs` runs
 each row's QK and PV on 512-bit vectors that hold two 8-lane vectors, with
 the 8-lane kernels' FMA chains and `Simd::sum` reduction tree, so the rows
-stay bitwise the same. Drafts come from n-gram matches in the output so far
-or, with `--draft-head`, from a trained head that reads the outputs of
-target layers 2, 11 and 19 at every verified position (captured during the
-forward) and drafts while its top token's probability is at least 0.35.
+stay bitwise the same.
+
+Drafts come from n-gram matches in the output so far or, with
+`--draft-head`, from a trained head that reads the outputs of target layers
+2, 11 and 19 at every verified position (captured during the forward) and
+drafts while its top token's probability is at least 0.35.
 
 The [repetition stop](MODES.md#loops-and-the-repetition-stop) can end a
 page before EOS or the output budget.
@@ -766,98 +836,119 @@ The command line chooses the model folder before loading the weights
 file's `model`, which only recognition and `doctor` read; a DIR that is a
 file is refused as not a folder. With `auto`, the default, the lookup takes
 the first folder that can serve the command, judged by the loader's own
-checks: `resolve_weights` (the mode's packed file, or the checkpoint, which
-is `model.safetensors` and its `config.json`, with the GPTQ overlay for
-fast), then `check_tokenizer` for every command but `inspect` and `pack`
-(`tokenizer.json` and `tokenizer_config.json`, both of which the runner
-reads), then the near-exact weights under `--escalate`. For a runner or
-`doctor`, `--drafter head` and `--drafter both` without `--draft-head`
-also require the mode's published head beside the weights. W4 escalation
-then needs the W4 head for the first pass and the shared head for rereads.
-The default drafter can use n-grams when the local head is absent.
+checks, in this order:
 
-The lookup tries `./artifacts/model` first, then the per-user cache folder.
-The cache serves the published model once it holds every file the mode
-reads at its published size. Those files (`fetch::files_for`) are the mode's
-packed file, its draft head, `tokenizer.json` and `tokenizer_config.json`.
-`--escalate` adds the near-exact packed file and draft head, and in w4
-mode, whose first reread runs in fast mode, the fast packed file too. A
-folder found another way serves a w4 run without the fast file, and its
-rereads then go straight to near-exact, with a note. The cache folder is
+- `resolve_weights` (the mode's packed file, or the checkpoint, which is
+  `model.safetensors` and its `config.json`, with the GPTQ overlay for
+  fast),
+- `check_tokenizer` for every command but `inspect` and `pack`
+  (`tokenizer.json` and `tokenizer_config.json`, both of which the runner
+  reads), and
+- the near-exact weights under `--escalate`.
+
+For a runner or `doctor`, `--drafter head` and `--drafter both` without
+`--draft-head` also require the mode's published head beside the weights.
+W4 escalation then needs the W4 head for the first pass and the shared head
+for rereads. The default drafter can use n-grams when the local head is
+absent.
+
+**The cache folder.** The lookup tries `./artifacts/model` first, then the
+per-user cache folder. The cache serves the published model once it holds
+every file the mode reads at its published size. Those files
+(`fetch::files_for`) are the mode's packed file, its draft head,
+`tokenizer.json` and `tokenizer_config.json`. `--escalate` adds the
+near-exact packed file and draft head, and in w4 mode, whose first reread
+runs in fast mode, the fast packed file too. A folder found another way
+serves a w4 run without the fast file, and its rereads then go straight to
+near-exact, with a note. The cache folder is
 `<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
 the user cache folder from `dirs::cache_dir`: `$XDG_CACHE_HOME` or `~/.cache`
 on Linux, `~/Library/Caches` on macOS and the local AppData folder on
 Windows.
 
-A folder that exists and fails those checks for another reason than holding
-no model at all is passed over, and named once with the loader's reason: in
-a warning, which `-q` still shows, when the command reads another folder, at
-the end of the error when none serves the command, and in `doctor` (the row
-`model: passed over DIR: reason`, the JSON field `model_lookup.passed_over`).
-So a stray `model.safetensors` without its `config.json`, or a packed file
-without the tokenizer beside it, does not hide the cache folder or the
-download. With `--model-file F`, the file names the weights and its profile
-decides the mode; the tokenizer comes from F's own folder when that holds
-both tokenizer files, else from `./artifacts/model`, else from the cache
-folder. The published head stays beside F regardless of the tokenizer
+**Passed-over folders.** A folder that exists and fails those checks for
+another reason than holding no model at all is passed over, and named once
+with the loader's reason: in a warning, which `-q` still shows, when the
+command reads another folder, at the end of the error when none serves the
+command, and in `doctor` (the row `model: passed over DIR: reason`, the JSON
+field `model_lookup.passed_over`). So a stray `model.safetensors` without
+its `config.json`, or a packed file without the tokenizer beside it, does
+not hide the cache folder or the download.
+
+**Named files.** With `--model-file F`, the file names the weights and its
+profile decides the mode; the tokenizer comes from F's own folder when that
+holds both tokenizer files, else from `./artifacts/model`, else from the
+cache folder. The published head stays beside F regardless of the tokenizer
 folder, and nothing downloads. With `--w8-artifact`, `--w4-artifact` or
 `pack`, which read the FP32 checkpoint, only `./artifacts/model` can serve,
 and nothing downloads either. `focr doctor` reports the folders looked in,
 the one used and how it was found, and each of the mode's files in the cache
-folder (rows, or the `model_lookup` field of its JSON report, in which a path
-that is not UTF-8 is written lossily, as `src/lossy.rs` does for every path
-in the report).
+folder (rows, or the `model_lookup` field of its JSON report, in which a
+path that is not UTF-8 is written lossily, as `src/lossy.rs` does for every
+path in the report).
 
-Only recognition downloads. When no folder serves the request, recognition
-can complete a missing or partial cache if the published files suffice.
-This requires a valid request without `--model-file`, `--w8-artifact` or
-`--w4-artifact`, a build with the downloader and a platform that provides
-a cache directory. The offline setting disables downloads. Recognition first
-checks its flags, outputs and inputs, reading and decoding an image on stdin
-or the clipboard, so that a run that cannot start downloads nothing and
-takes no lock; then it downloads what the cache folder lacks; then it looks
-up the draft head, the weights and the escalation plans there. In every
-other case a missing model is an error that names the command to fetch it:
-the `hf download … --revision … --local-dir …` command for the published files
-(also at the end of a failed download; on Unix the folder is single-quoted,
-so the shell expands nothing in it), or `scripts/fetch_reference.py` for the
-checkpoint that `pack` and `eval` read. `inspect`, `pack` and `trace` say
-that they do not download rather than blaming `--offline`, and `pack` asks
-for the FP32 checkpoint. A file of the folder the lookup chose that fails to
-load (the weights, the tokenizer or the draft head, in a run or in `doctor
---load`, which loads them as a run does) names the folder, the file and
-`--model DIR`: the loaders mark their errors with the file's folder
+**Downloading.** Only recognition downloads. When no folder serves the
+request, recognition can complete a missing or partial cache if the
+published files suffice. This requires:
+
+- a valid request without `--model-file`, `--w8-artifact` or
+  `--w4-artifact`,
+- a build with the downloader, and
+- a platform that provides a cache directory.
+
+The offline setting disables downloads. Recognition first checks its flags,
+outputs and inputs, reading and decoding an image on stdin or the clipboard,
+so that a run that cannot start downloads nothing and takes no lock; then it
+downloads what the cache folder lacks; then it looks up the draft head, the
+weights and the escalation plans there.
+
+In every other case a missing model is an error that names the command to
+fetch it: the `hf download … --revision … --local-dir …` command for the
+published files (also at the end of a failed download; on Unix the folder is
+single-quoted, so the shell expands nothing in it), or
+`scripts/fetch_reference.py` for the checkpoint that `pack` and `eval` read.
+`inspect`, `pack` and `trace` say that they do not download rather than
+blaming `--offline`, and `pack` asks for the FP32 checkpoint.
+
+**Files that do not load.** A file of the folder the lookup chose that fails
+to load (the weights, the tokenizer or the draft head, in a run or in
+`doctor --load`, which loads them as a run does) names the folder, the file
+and `--model DIR`: the loaders mark their errors with the file's folder
 (`auto::FolderFile`), and every other error stays as it is. For a cached
 file that has its published size but does not load, the error says to
 delete it so that recognition downloads it again, or, when it would not
 (`--offline`, or a build without the `download` feature), to fetch it again
 by hand with the `hf download` command.
 
-A file streams into `<name>.part` while it is hashed, and takes its own name
-only once its size and SHA-256 match the table of the eight published files
-(`PUBLISHED` in `cli/fetch.rs`) at revision `8a9f909dd6f7…` of
-`BEE-spoke-data/falcon-ocr-v1.5-cpu`. A part resumes with a range request (a
-server that ignores the range restarts the file). A failed attempt is
-retried after 1, 2, 4 and 8 s, at once after an attempt that made progress,
-and the download gives up after five attempts in a row without progress. An
-exclusive lock on `.focr-download.lock` in the folder lets concurrent
-processes share it. Recognition takes it before it announces a download in
-a warning that `-q` still shows: a waiting process prints a warning too,
-then announces and fetches only what is still missing, and nothing when the
-other process fetched it all; the wait, like the download, stays out of the
-load time. A status line shows each file as a bytes bar; elsewhere a
-progress line follows at most every 30 s.
+**The transfer.** A file streams into `<name>.part` while it is hashed, and
+takes its own name only once its size and SHA-256 match the table of the
+eight published files (`PUBLISHED` in `cli/fetch.rs`) at revision
+`8a9f909dd6f7…` of `BEE-spoke-data/falcon-ocr-v1.5-cpu`. A part resumes
+with a range request (a server that ignores the range restarts the file). A
+failed attempt is retried after 1, 2, 4 and 8 s, at once after an attempt
+that made progress, and the download gives up after five attempts in a row
+without progress.
 
-Requests go through `ureq` with rustls and the Mozilla root certificates
-bundled in the binary (`webpki-roots`; the system's certificate store is not
-read, so a proxy that intercepts TLS fails the certificate check). The agent
-is configured `https_only`, so every request and each of the up to 10
-redirects it follows must be `https://`; a redirect to `http://` fails
-before any connection. It takes a proxy from the first of `ALL_PROXY`,
-`all_proxy`, `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY` and `http_proxy`
-whose value is a valid proxy URL (ureq's order), and honours `NO_PROXY`.
-Only HTTP and HTTPS proxies are used, and the Windows system proxy is not
-read. This build has no SOCKS support and ureq would only log a warning and
+**The lock.** An exclusive lock on `.focr-download.lock` in the folder lets
+concurrent processes share it. Recognition takes it before it announces a
+download in a warning that `-q` still shows: a waiting process prints a
+warning too, then announces and fetches only what is still missing, and
+nothing when the other process fetched it all; the wait, like the download,
+stays out of the load time. A status line shows each file as a bytes bar;
+elsewhere a progress line follows at most every 30 s.
+
+**Requests and proxies.** Requests go through `ureq` with rustls and the
+Mozilla root certificates bundled in the binary (`webpki-roots`; the
+system's certificate store is not read, so a proxy that intercepts TLS fails
+the certificate check). The agent is configured `https_only`, so every
+request and each of the up to 10 redirects it follows must be `https://`; a
+redirect to `http://` fails before any connection. It takes a proxy from the
+first of `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`,
+`HTTP_PROXY` and `http_proxy` whose value is a valid proxy URL (ureq's
+order), and honours `NO_PROXY`. Only HTTP and HTTPS proxies are used, and
+the Windows system proxy is not read.
+
+This build has no SOCKS support and ureq would only log a warning and
 connect directly, so `Hub::new` (`fetch::check_source` runs it before the
 download is announced) fails when that proxy is SOCKS4, SOCKS4A, SOCKS5 or
 SOCKS5h and `NO_PROXY` does not exempt `huggingface.co`; the error names the
