@@ -80,20 +80,14 @@ adds `-q` still accepts a `-q`.
   config file) or the file that keeps held pages; so is stdout redirected to
   one of them (`--records book.jsonl > book.jsonl`). An `--output-dir` must
   be a folder that can be made, and a page file that exists in it a file
-  that can be written. Whether a new folder or file can be written is not
-  checked, since that would create it before the run has a page: such a run
-  fails at its first page.
+  that can be written. A new folder or file that cannot be written fails
+  the run at its first page.
 - A command whose stderr is redirected to a regular file that it reads,
   loads or writes (`focr --list pages.txt 2>> pages.txt`, `-o out.json
-  2>> out.json`, `--records book.jsonl 2>> book.jsonl`, a page's file, an
-  input, the config file, a model file, or what `pack`, `trace` and `eval`
-  write) is refused before it prints anything, as every command is: a
-  line in that file would break it. It exits 1 and writes nothing to
-  stderr, not the refusal either, which goes to stdout only when stdout is
-  a terminal. The files are compared by identity as above, so a link or
-  another spelling of the file counts. A malformed command line is
-  rejected by the parser before the command is known, and prints its usage
-  error wherever stderr goes.
+  2>> out.json`, `--records book.jsonl 2>> book.jsonl`, or what `pack`,
+  `trace` and `eval` write) is refused, under any name of that file: it
+  exits 1 and writes nothing to stderr, and the refusal is printed on
+  stdout when that is a terminal.
 
 ## Diagnostics and exit status
 
@@ -275,7 +269,8 @@ prints the plan with a run. `doctor` answers a request that `run` refuses
 before it looks for a model as `run` does: a usage error (a decode team
 above the pool) exits 2 with the same message, and any other refusal (a
 `--draft-head` that is not a file, a cache layout the mode cannot take)
-exits 0 with `plan: none (reason)`, as it does for a missing draft head. Model and thread selection:
+exits 0 with `plan: none (reason)`, as it does for a missing draft head.
+Model and thread selection:
 [automatic configuration](ARCHITECTURE.md#automatic-configuration).
 
 ## Books and PDFs
@@ -304,10 +299,9 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   anything is written to it, and the same command then reads it anew.
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
-  none matches). A page recorded twice counts by its last record. A run with a record of every input prints its summary and
-  exits 0 without loading a model, so it cannot tell whether those records
-  ran with other settings and does not warn of it. `-o` does not go with
-  `--resume`.
+  none matches). A page recorded twice counts by its last record. A run
+  with a record of every input prints its summary and exits 0 without
+  loading a model. `-o` does not go with `--resume`.
 - `--keep-going` records a page that fails and goes on to the rest. Use a
   new records file to reread completed pages with changed settings.
 - Inputs and outputs are checked before the model loads, so a wrong path
@@ -317,8 +311,8 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   runs of a 17-token page decoded at 6.5 tokens/s each, against 91 alone).
 - A run stops when its terminal hangs up. Started without one, as in
   `ssh host focr …`, nothing signals it when the connection drops, and it
-  runs until its inputs are done (observed over Tailscale SSH), so give long
-  remote runs `--records` and continue a killed one with `--resume`.
+  runs until its inputs are done, so give long remote runs `--records` and
+  continue a killed one with `--resume`.
 - `--pipeline` prefills the next page while the current one decodes; on a
   scanned book it gave 12-20% more pages per hour
   ([PERFORMANCE.md](PERFORMANCE.md#book-runs)). `--batch-size N` decodes

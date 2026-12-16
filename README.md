@@ -71,10 +71,9 @@ The build needs:
 | Windows | The MSVC C++ build tools; in a clone, `tools/build_windows.ps1 build --release` fetches checksum-verified CMake and NASM when they are not installed |
 
 To build without CMake and NASM, add `--no-default-features --features
-download,clipboard` (checked on Linux). JPEG then decodes through
-`zune-jpeg`, which gives the pixels of libjpeg-turbo, and so of Pillow, the
-decoder the model was run with, on every file tested (it refuses
-arithmetic-coded files).
+download,clipboard`. JPEG then decodes through `zune-jpeg`, which the
+tests hold to the pixels of libjpeg-turbo, and so of Pillow, the decoder
+the model was run with; it refuses arithmetic-coded files.
 [Development](docs/DEVELOPMENT.md#toolchain) has the build helpers and the
 Cargo features.
 
@@ -167,9 +166,7 @@ point.
 - **Fidelity** counts the steps at which a mode picks another token than
   FP32 does when both are given the same text so far
   ([the metric](docs/MODES.md#the-metric)). The counts are from a Ryzen 9
-  7950X. With the current prefill kernels, on a Ryzen 7 7700X's own
-  22,726-step set, fast mode differs at 66 steps and near-exact at one
-  ([the three modes](docs/MODES.md#the-three-gated-modes)).
+  7950X ([the three modes](docs/MODES.md#the-three-gated-modes)).
 - **Time and memory** are for the 1418 × 1224 sample page, about 1,300
   tokens of text, on a Ryzen 7 7700X (8 cores) under Linux: medians of
   three runs with 8 decode threads
