@@ -41,12 +41,20 @@ pub(crate) struct RunArgs {
     /// separated by a form-feed line, as on a pipe.
     #[arg(
         short = 'o',
-        long,
         value_name = "FILE",
         conflicts_with = "output_dir",
         help_heading = "Output"
     )]
     pub(crate) output: Option<PathBuf>,
+    /// Refused: `--output` was recognition's long name for `-o`.
+    ///
+    /// Recognition once had `--output FILE` for the `--records` journal,
+    /// which appends, and a command copied from there would replace the
+    /// journal with page text if it were `-o`. The flag exists only so that
+    /// [`parse`](super::args::parse) can refuse it with a message saying
+    /// which flag to use; it is hidden and never read as a value.
+    #[arg(long = "output", value_name = "FILE", hide = true)]
+    pub(crate) legacy_output: Option<PathBuf>,
     /// Write each page to its own file in DIR.
     ///
     /// DIR is created if missing. Each file is named after its input's file

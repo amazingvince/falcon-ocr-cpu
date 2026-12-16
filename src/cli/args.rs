@@ -276,6 +276,17 @@ where
     cli.model.settle(&command, &args);
     cli.config.settle(&command, &args);
     cli.runner.tune = given_values(&command, &args, "tune").map_err(|error| error.format(&mut command))?;
+    let recognition = match &cli.command {
+        Some(Command::Product(ProductCommand::Run(run))) => Some(run),
+        _ => None,
+    };
+    if cli.run.iter().chain(recognition).any(|run| run.legacy_output.is_some()) {
+        return Err(command.error(
+            ErrorKind::UnknownArgument,
+            "--output is not a flag of recognition: --records FILE appends one record per page, \
+             -o FILE replaces FILE with the pages",
+        ));
+    }
     let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(
@@ -391,7 +402,8 @@ where
 }
 
 /// The first recognition argument given at the top level, as the command
-/// line spells it (`--list`, or `<IMAGES>` for the positional).
+/// line spells it (`--list`, `-o` for a flag with no long name, or
+/// `<IMAGES>` for the positional).
 fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
     let group = <RunArgs as Args>::group_id().expect("RunArgs has an argument group");
     let Some(id) = matches
@@ -401,9 +413,10 @@ fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
         return "a recognition option".to_owned();
     };
     match command.get_arguments().find(|arg| arg.get_id() == id) {
-        Some(arg) => match arg.get_long() {
-            Some(long) => format!("--{long}"),
-            None => format!("<{}>", id.as_str().to_uppercase()),
+        Some(arg) => match (arg.get_long(), arg.get_short()) {
+            (Some(long), _) => format!("--{long}"),
+            (None, Some(short)) => format!("-{short}"),
+            (None, None) => format!("<{}>", id.as_str().to_uppercase()),
         },
         None => id.to_string(),
     }

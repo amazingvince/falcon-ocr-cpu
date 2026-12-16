@@ -316,3 +316,33 @@ fn the_last_colour_or_config_file_colours_a_usage_error() {
     // --color still beats the file, whichever comes last.
     assert!(!coloured(&[word("--color"), word("never"), word("--config"), always]));
 }
+
+/// `--output` was the journal's name once, and `-o` replaces its file: a
+/// command that still says `--output book.jsonl` is refused, and the
+/// journal it names is left as it was.
+#[test]
+fn the_old_output_spelling_is_refused_and_leaves_the_journal_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("book.jsonl");
+    let record = "{\"page\":\"a.png\",\"text\":\"kept\"}\n";
+    std::fs::write(&journal, record).unwrap();
+    std::fs::write(directory.path().join("pages.txt"), "a.png\n").unwrap();
+    for form in [&["--output", "book.jsonl"][..], &["--output=book.jsonl"]] {
+        let output = focr(&directory)
+            .args(["--list", "pages.txt"])
+            .args(form)
+            .output()
+            .unwrap();
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{errors}");
+        assert!(
+            errors.contains(
+                "--output is not a flag of recognition: --records FILE appends one record per page, \
+                 -o FILE replaces FILE with the pages"
+            ),
+            "{errors}"
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read_to_string(&journal).unwrap(), record, "{form:?}");
+    }
+}

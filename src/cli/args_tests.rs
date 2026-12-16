@@ -14,6 +14,7 @@ use super::{
 use crate::Mode;
 
 mod given;
+mod legacy_output;
 mod model_dir;
 mod ranges;
 
@@ -165,7 +166,6 @@ fn short_help_leaves_the_tuning_options_to_long_help() {
     for everyday in [
         "--list",
         "--clipboard",
-        "--output",
         "--output-dir",
         "--json",
         "--model",
@@ -188,9 +188,11 @@ fn short_help_leaves_the_tuning_options_to_long_help() {
         assert!(!short.contains(&tuning), "{tuning} in -h");
         assert!(long.contains(&tuning), "{tuning} not in --help: {long:?}");
     }
-    for hidden in ["--exp", "--tune", "--cache-layout", "--kv-cache"] {
+    // `-o` has no long name: recognition's `--output` is refused, and hidden.
+    for hidden in ["--exp", "--tune", "--cache-layout", "--kv-cache", "--output"] {
         assert!(!long.contains(&hidden), "{hidden} in --help");
     }
+    assert!(help(&["-h"]).contains("  -o <FILE>  "), "-o not in -h");
 }
 
 #[test]
@@ -303,7 +305,7 @@ fn a_subcommand_name_after_an_image_or_dashes_or_as_a_value_is_not_a_subcommand(
         assert_eq!(run.images, paths(&[image]), "{arguments:?}");
     }
     // A flag's value is never a subcommand.
-    let (_, run, _) = recognition(&["--output", "run", "p.png"]);
+    let (_, run, _) = recognition(&["-o", "run", "p.png"]);
     assert_eq!(run.output, Some(PathBuf::from("run")));
     assert_eq!(run.images, paths(&["p.png"]));
 }
@@ -318,7 +320,7 @@ fn recognition_options_before_a_subcommand_are_refused_by_name() {
             "--max-new-tokens",
             "run",
         ),
-        (&["--output", "o.jsonl", "eval", "doctor"], "--output", "eval"),
+        (&["-o", "o.txt", "eval", "doctor"], "-o", "eval"),
     ] {
         let (kind, message) = usage_error(arguments);
         assert_eq!(kind, ErrorKind::ArgumentConflict, "{arguments:?}");
@@ -412,10 +414,6 @@ fn the_later_of_two_opposite_flags_wins_across_a_subcommand() {
         (&["-v", "run", "p.png", "-q", "-ov"], (true, false, text, out("v"))),
         // `-o q`: the value is no flag either.
         (&["-q", "run", "p.png", "-v", "-o", "q"], (false, true, text, out("q"))),
-        (
-            &["-q", "run", "p.png", "-v", "--output", "q"],
-            (false, true, text, out("q")),
-        ),
         // A short before the one that takes a value counts.
         (
             &["-v", "run", "p.png", "-qo", "out.txt"],
@@ -436,10 +434,7 @@ fn the_later_of_two_opposite_flags_wins_across_a_subcommand() {
     assert_eq!(run.images, paths(&["--json", "-v"]));
     // A value that would start like a flag is clap's usage error.
     let (_, message) = usage_error(&["p.png", "-o", "-q"]);
-    assert!(
-        message.contains("a value is required for '--output <FILE>'"),
-        "{message}"
-    );
+    assert!(message.contains("a value is required for '-o <FILE>'"), "{message}");
 }
 
 /// `--model DIR`, `--model=DIR` and `--offline` go on either side of a
@@ -697,7 +692,7 @@ fn options_that_collect_values_keep_collecting() {
     assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"]);
     assert_eq!(run.images, paths(&["--tune", "x"]));
     for value in [
-        &["run", "p.png", "--output=--tune"][..],
+        &["run", "p.png", "--output-dir=--tune"][..],
         &["p.png", "-o--tune"],
         &["--config=--tune", "doctor"],
     ] {
@@ -708,7 +703,7 @@ fn options_that_collect_values_keep_collecting() {
     // Only after `=` or in a cluster: on its own it is no value.
     let (_, message) = usage_error(&["--list", "--tune", "phases=1", "p.png"]);
     assert!(message.contains("a value is required for '--list <FILE>'"), "{message}");
-    let (_, run, _) = recognition(&["--list", "a.txt", "--list", "b.txt", "-o", "x", "--output", "y"]);
+    let (_, run, _) = recognition(&["--list", "a.txt", "--list", "b.txt", "-o", "x", "-o", "y"]);
     assert_eq!((run.list, run.output), (Some("b.txt".into()), Some("y".into())));
 }
 
@@ -799,7 +794,7 @@ fn output_flags_take_their_shapes() {
     assert_eq!(run.output_dir, Some(PathBuf::from("pages")));
     assert!(run.resume);
     // `-o -` is stdout, as if -o were not given: --resume goes with it.
-    for arguments in [&["p.png", "-o", "-"][..], &["run", "p.png", "--output=-"]] {
+    for arguments in [&["p.png", "-o", "-"][..], &["run", "p.png", "-o-"]] {
         assert_eq!(recognition(arguments).1.output, None, "{arguments:?}");
     }
     let (_, run, _) = recognition(&["p.png", "-o", "-", "--records", "r.jsonl", "--resume"]);

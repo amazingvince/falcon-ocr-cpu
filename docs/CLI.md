@@ -58,7 +58,9 @@ adds `-q` still accepts a `-q`.
   record carries the `plan` it ran with: the model, the kernels and the
   threads.
 - `-o FILE` receives what stdout would, created or replaced at the first
-  page (`-o -` is stdout).
+  page (`-o -` is stdout). `-o` has no long name: `--output` is a usage
+  error for recognition, which names `--records` and `-o`, so that an old
+  command that meant the journal cannot replace it.
 - `--output-dir DIR` writes `<input name>.txt` per page (`.json` with
   `--json`), named after the input's file name without its extension, so
   `a/p.png` and `b/p.jpg` collide.

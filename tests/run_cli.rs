@@ -632,7 +632,7 @@ fn the_display_is_checked_before_the_model_loads_and_written_after() {
             &[valid, "-o", "./records.jsonl", "--records", arg(&records)],
             "is the --records file",
         ),
-        (&[valid, "--output", valid], "is the input"),
+        (&[valid, "-o", valid], "is the input"),
     ] {
         let output = case.run(&[], run);
         assert_eq!(output.status.code(), Some(1), "{run:?}");
