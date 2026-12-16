@@ -66,14 +66,22 @@ adds `-q` still accepts a `-q`.
   `a/p.png` and `b/p.jpg` collide. Beside `--records`, a page whose file
   exists and is the file of another input recorded there (`a/p.png` done
   by an earlier run, `b/p.png` now) is refused the same way, with or
-  without `--resume`. A run killed while it writes a page can leave a
-  hidden `.focr-<number>-<number>.partial` file in DIR, which can be
+  without `--resume`. A page that fails under `--keep-going` leaves no page
+  file: one that an earlier run wrote is removed. A page file that is a
+  link keeps the link, and the file it points to is replaced or removed. A
+  run killed while it writes a page can leave a hidden
+  `.focr-<number>-<number>.partial` file beside the page file, which can be
   deleted.
 - `--records FILE` appends each page's record ([Books and
   PDFs](#books-and-pdfs)).
 - A page is shown, then recorded. A write error on a file or on stdout stops
   the run with one `error:` line naming the file (or `stdout`) and exit 1,
-  and the page gets no record, so `--resume` runs it again.
+  and the page gets no record, so `--resume` runs it again. Pages that
+  finished but did not reach the output because the run stopped first are
+  counted in one warning, `N finished page(s) are not in the output`, which
+  says which of them `book.jsonl.held` keeps for `--resume` to take over and
+  which `--resume` reads again; the summary line counts them as `N not
+  written`.
 - A stdout pipe that closes ends the run quietly with exit 1, or, beside
   `--records`, with one warning and exit 0.
 - Before the model loads, an output is refused when it is, under any name,
@@ -81,9 +89,14 @@ adds `-q` still accepts a `-q`.
   page's output, a file the run loads (a model file, a draft head, the
   config file) or the file that keeps held pages. An `--output-dir` must
   be a folder that can be made, and a page file that exists in it a file
-  that can be written. `-o FILE` must be a name a file can have, in a
-  folder that exists (for a link, the folder of what it points to). A new
-  folder or file that cannot be written fails the run at its first page.
+  that can be written. `-o FILE` and `--records FILE` must be names a file
+  can have, in a folder that exists (for a link, the folder of what it
+  points to). `pack --output` and `trace --output`, and the `.json` file
+  beside a trace, must be files that can be created or replaced, in a
+  folder that exists; the `eval` report, top-K dump, trace and sidecar, and
+  Gram folder must be names that are not taken, in folders that exist or
+  can be made. A new folder or file that cannot be written fails the run at
+  its first page.
 - Stdout and stderr are not written into the command's own files: what it
   reads or writes, under any name (an input, a page a list names, the
   `--list`, `--records`, `-o` or config file, a page file, what `pack`,
@@ -174,7 +187,8 @@ group-64 or GPTQ INT8 group-64; the
 
 - A folder that cannot serve is named once with the reason, in a warning, in
   the final error and in `doctor`.
-- `--model DIR` uses DIR as it is.
+- `--model DIR` uses DIR as it is. A DIR that lacks the weights or a
+  tokenizer file is refused, with the command that fetches what is missing.
 - `--model-file F` takes its tokenizer from F's folder when that holds both
   files, else from the first of `./artifacts/model` and the cache folder
   that holds them. The published draft head still comes from F's folder.
@@ -339,9 +353,13 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   written to it, and the same command then reads it anew.
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
-  none matches). A page recorded twice counts by its last record. A run
-  with a record of every input prints its summary and exits 0 without
-  loading a model. `-o` does not go with `--resume`.
+  none matches, and one names an input that is the file of a record, or of
+  a held result, under another spelling). A page recorded twice counts by
+  its last record. A resumed run warns, with a count, when pages it skips
+  were recorded with other settings than this run's (another mode,
+  resolution or output cap, say); they stay skipped. A run with a record of
+  every input prints its summary and exits 0 without loading a model. `-o`
+  does not go with `--resume`.
 - `--keep-going` records a page that fails and goes on to the rest. Use a
   new records file to reread completed pages with changed settings.
 - Inputs and outputs are checked before the model loads, so a wrong path
@@ -383,7 +401,7 @@ Record format, held pages and resume matching:
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: `RAYON_NUM_THREADS` when it is a positive integer, else all logical CPUs; an explicit `--threads N` wins); decode team (default auto; a number above the pool is a usage error) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
-| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. An `F` that is not a file fails before the model is looked up. |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. An `F` that is not a file, or not a draft head, fails before the model is looked up. `focr eval` does not look for the published head, so its `head` and `both` need `--draft-head F`. |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
 | `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
 | `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
