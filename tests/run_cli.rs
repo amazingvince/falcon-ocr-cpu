@@ -423,12 +423,20 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
         "--escalate needs a near-exact model",
     );
     fabricate_packed(&models.join("falcon-ocr-v1.5-int16-g64.safetensors"), "w16-body-kv-q16");
-    // Missing escalation `tokenizer.json` is rejected up front before Pass 1 loads.
-    assert_error(
-        &case.run_with(&models, &["--mode", "fast"], &[valid, "--escalate"]),
-        "--escalate needs tokenizer.json for the near-exact model",
-    );
-    fs::write(models.join("tokenizer.json"), b"{}").unwrap();
+    // A missing escalation tokenizer file is rejected up front before Pass 1 loads.
+    for (lacks, file) in [
+        ("tokenizer.json and", "tokenizer.json"),
+        ("tokenizer_config.json", "tokenizer_config.json"),
+    ] {
+        assert_error(
+            &case.run_with(&models, &["--mode", "fast"], &[valid, "--escalate"]),
+            &format!(
+                "--escalate needs the tokenizer of its near-exact model: {} lacks {lacks}",
+                models.display()
+            ),
+        );
+        fs::write(models.join(file), b"{}").unwrap();
+    }
     // The records file is neither created nor repaired when the check fails.
     let output = case.path("out.jsonl");
     let failed = case.run_with(&models, &[], &[valid, "--escalate", "--records", arg(&output)]);

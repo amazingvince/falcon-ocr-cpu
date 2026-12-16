@@ -7,7 +7,7 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
     product::apply_mode_defaults,
@@ -17,7 +17,7 @@ use super::{
 use crate::{
     GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
     auto::{
-        DEFAULT_OVERLAY, HostInfo, ModelFacts, ModelRequest, WeightsPlan, load_model, model_files_dir,
+        DEFAULT_OVERLAY, HostInfo, ModelFacts, ModelRequest, WeightsPlan, check_tokenizer, load_model, model_files_dir,
         recommend_batch_size, with_default_draft_head,
     },
     preprocess::BlankPatchPrune,
@@ -25,15 +25,29 @@ use crate::{
     runner::{ControlFlow, SharedDraftHead, escalate},
 };
 
-/// Validate `--escalate` and locate its escalation weights (`(fast, near_exact)`)
-/// before loading the primary model (validates headers and `tokenizer.json` up
-/// front without reading weight tensors).
+/// The fast-mode and near-exact weights (`(fast, near_exact)`) that
+/// `--escalate` rereads the pages of a run of `plan` with, before the
+/// primary model loads: a run in another mode is refused
+/// ([`check_escalates`]), the rereads are those of [`reread_plans`], and a
+/// w4 run without fast-mode weights says in a note that its rereads go
+/// straight to near-exact.
 pub(crate) fn escalation_plans(
     plan: &WeightsPlan,
     request: &ModelRequest<'_>,
 ) -> Result<(Option<WeightsPlan>, WeightsPlan)> {
+    check_escalates(plan)?;
+    let (fast, near_exact) = reread_plans(plan, request)?;
+    if plan.mode == Some(Mode::W4) && fast.is_none() {
+        note!("note: no fast-mode weights found; --escalate will escalate w4 pages directly to near-exact");
+    }
+    Ok((fast, near_exact))
+}
+
+/// Refuse `--escalate` for a run of `plan` that is not in fast or w4 mode,
+/// whatever the folder.
+pub(crate) fn check_escalates(plan: &WeightsPlan) -> Result<()> {
     match plan.mode {
-        Some(Mode::Fast | Mode::W4) => {}
+        Some(Mode::Fast | Mode::W4) => Ok(()),
         Some(mode) => bail!(
             "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
             mode.label()
@@ -45,20 +59,23 @@ pub(crate) fn escalation_plans(
             plan.profile.label()
         ),
     }
+}
+
+/// The rereads of a fast or w4 run of `plan` from the folder of `request`,
+/// `(fast, near_exact)`: what a folder must hold to serve `--escalate`,
+/// which the model lookup checks each candidate folder with and the run
+/// prepares its rereads with. The near-exact weights must resolve and pass
+/// [`check_reread`]; so must, for w4, the fast-mode weights when the folder
+/// (or the `--model-file`'s) holds any, and a folder without them serves
+/// with no fast reread. Reads headers only and prints nothing.
+pub(crate) fn reread_plans(
+    plan: &WeightsPlan,
+    request: &ModelRequest<'_>,
+) -> Result<(Option<WeightsPlan>, WeightsPlan)> {
     // Only the model files are shared: the escalation runners get their own
     // weights and cache (no --w8-artifact, no --kv-cache).
     let near_exact = escalate::near_exact_weights(request).context("--escalate needs a near-exact model")?;
-    ModelFacts::from_plan(&near_exact).context("--escalate near-exact model header is invalid")?;
-    let near_tok = near_exact
-        .source
-        .tokenizer_dir(request.model_dir)
-        .join("tokenizer.json");
-    ensure!(
-        near_tok.is_file(),
-        "--escalate needs tokenizer.json for the near-exact model (missing {})",
-        near_tok.display()
-    );
-
+    check_reread(&near_exact, request, "near-exact")?;
     let fast = if plan.mode == Some(Mode::W4) {
         let fast_packed = Mode::Fast.packed_file_name().unwrap_or_default();
         let beside_fast = request
@@ -72,27 +89,31 @@ pub(crate) fn escalation_plans(
                 && request.model_dir.join(DEFAULT_OVERLAY).is_file());
         match escalate::fast_weights(request) {
             Ok(fast_plan) => {
-                ModelFacts::from_plan(&fast_plan).context("--escalate fast model header is invalid")?;
-                let fast_tok = fast_plan.source.tokenizer_dir(request.model_dir).join("tokenizer.json");
-                ensure!(
-                    fast_tok.is_file(),
-                    "--escalate needs tokenizer.json for the fast model (missing {})",
-                    fast_tok.display()
-                );
+                check_reread(&fast_plan, request, "fast")?;
                 Some(fast_plan)
             }
             Err(error) if has_fast_candidate => {
                 return Err(error.context("--escalate fast model is invalid"));
             }
-            Err(_) => {
-                note!("note: no fast-mode weights found; --escalate will escalate w4 pages directly to near-exact");
-                None
-            }
+            Err(_) => None,
         }
     } else {
         None
     };
     Ok((fast, near_exact))
+}
+
+/// Check the `label` mode's reread weights `plan` from the folder of
+/// `request`: their header reads, and the folder the reread takes its
+/// tokenizer from holds both tokenizer files ([`check_tokenizer`]). A
+/// missing tokenizer is named as the reread's, not left a
+/// [`MissingTokenizer`](crate::auto::MissingTokenizer), which the lookup
+/// takes for that of the run's own weights.
+fn check_reread(plan: &WeightsPlan, request: &ModelRequest<'_>, label: &str) -> Result<()> {
+    ModelFacts::from_plan(plan).with_context(|| format!("--escalate {label} model header is invalid"))?;
+    check_tokenizer(&plan.source, request.model_dir)
+        .map_err(|missing| anyhow!("--escalate needs the tokenizer of its {label} model: {missing}"))?;
+    Ok(())
 }
 
 /// Grouping key `(max_dimension, crop_margins, prune_patches, route_policy)` for

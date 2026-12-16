@@ -873,7 +873,10 @@ checks, in this order:
 - `check_tokenizer` for every command but `inspect` and `pack`
   (`tokenizer.json` and `tokenizer_config.json`, both of which the runner
   reads), and
-- the near-exact weights under `--escalate`.
+- under `--escalate`, the rereads as the run prepares them
+  (`cli/escalate.rs`, `reread_plans`): the near-exact weights and, in w4
+  mode, the fast weights when the folder holds any, each with a header that
+  reads and both tokenizer files where that reread takes them from.
 
 For a runner or `doctor`, `--drafter head` and `--drafter both` without
 `--draft-head` also require the mode's published head beside the weights.

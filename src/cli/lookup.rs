@@ -21,6 +21,7 @@ use serde::Serialize;
 use super::{
     args::{ModelDir, ProductCommand},
     config::{Settings, Source},
+    escalate::{check_escalates, reread_plans},
     fetch::{self, Event, Published, REPO, REVISION},
     ui::Status,
 };
@@ -30,10 +31,11 @@ use crate::{
         request_mode, resolve_weights,
     },
     diag,
-    runner::escalate::near_exact_weights,
     tokenizer::OcrTokenizer,
 };
 
+#[cfg(test)]
+mod escalation_tests;
 mod notes;
 #[cfg(test)]
 mod tests;
@@ -141,7 +143,8 @@ pub(crate) struct Lookup {
     /// at all).
     passed: Vec<Passed>,
     /// When no folder serves the command: why the first one looked in
-    /// does not.
+    /// does not; with `--model-file`, the first that fails for another
+    /// reason than lacking the tokenizer, if one does.
     failure: Option<anyhow::Error>,
     /// What named the folder with [`Found::Explicit`], as the report says
     /// it: `--model`, or the config file's key.
@@ -236,11 +239,59 @@ pub(crate) fn find(
                         reason: format!("{error:#}"),
                     });
                 }
-                lookup.failure.get_or_insert(error);
+                // With --model-file, a folder that holds the tokenizer but
+                // fails for another reason (the rereads of --escalate) says
+                // more than one that lacks it.
+                let more = reads == Reads::ModelFile
+                    && !error.is::<MissingTokenizer>()
+                    && lookup
+                        .failure
+                        .as_ref()
+                        .is_some_and(|first| first.is::<MissingTokenizer>());
+                if more {
+                    lookup.failure = Some(error);
+                } else {
+                    lookup.failure.get_or_insert(error);
+                }
             }
         }
     }
     lookup
+}
+
+/// A check of what a folder holds, which fails over what it lacks.
+pub(crate) type FolderCheck<'a> = &'a dyn Fn(&Path) -> Result<()>;
+
+/// Check that `dir` serves `request`, whose folder it replaces, as the
+/// loader and the run decide it: the weights resolve ([`resolve_weights`]);
+/// for a command that builds a `runner`, the folder the tokenizer comes
+/// from holds both files ([`check_tokenizer`]) and `heads`, the check of
+/// the draft heads required beside the weights, passes; and with
+/// `escalate`, a fast or w4 run's rereads resolve from it as the run
+/// prepares them ([`reread_plans`]). A run in a mode that does not
+/// escalate fails over that once its folder is chosen, not here.
+pub(crate) fn serves(
+    dir: &Path,
+    request: &ModelRequest<'_>,
+    runner: bool,
+    escalate: bool,
+    heads: Option<FolderCheck<'_>>,
+) -> Result<()> {
+    let request = ModelRequest {
+        model_dir: dir,
+        ..request.clone()
+    };
+    let plan = resolve_weights(&request)?;
+    if runner {
+        check_tokenizer(&plan.source, dir)?;
+    }
+    if escalate && check_escalates(&plan).is_ok() {
+        reread_plans(&plan, &request)?;
+    }
+    if let Some(heads) = heads {
+        heads(dir)?;
+    }
+    Ok(())
 }
 
 impl Lookup {
@@ -281,25 +332,10 @@ impl Lookup {
         // Only commands that build a runner need a tokenizer and draft
         // heads. Doctor reports what a run would need.
         let runner = !matches!(command, Command::Other("inspect" | "pack"));
-        let check = |dir: &Path| -> Result<()> {
-            let request = ModelRequest {
-                model_dir: dir,
-                ..request.clone()
-            };
-            let plan = resolve_weights(&request)?;
-            if runner {
-                check_tokenizer(&plan.source, dir)?;
-            }
-            if escalate {
-                near_exact_weights(&request)?;
-            }
-            // With --model-file the head stays beside the named weights.
-            // Trying another tokenizer folder cannot supply it.
-            if runner && reads != Reads::ModelFile {
-                check_heads(dir)?;
-            }
-            Ok(())
-        };
+        // With --model-file the head stays beside the named weights. Trying
+        // another tokenizer folder cannot supply it.
+        let heads = (runner && reads != Reads::ModelFile).then_some(&check_heads as FolderCheck<'_>);
+        let check = |dir: &Path| serves(dir, request, runner, escalate, heads);
         let valid = match reads {
             Reads::Published => request_mode(request).is_ok(),
             Reads::ModelFile => file_plan.is_some_and(|plan| plan.is_ok()),

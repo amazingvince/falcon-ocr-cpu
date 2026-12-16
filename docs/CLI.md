@@ -128,9 +128,11 @@ group-64 or GPTQ INT8 group-64; the
 - `--model auto`, the default, tries `./artifacts/model` first, then the
   per-user cache, and uses the first that can serve the command.
 - Recognition needs the mode's weights and both tokenizer files. With
-  `--drafter head` or `both` and no `--draft-head`, it also needs the mode's
-  draft head beside the weights. A W4 run with `--escalate` then needs both
-  the W4 head and the shared head for rereads.
+  `--escalate` it also needs the near-exact weights for rereads and, in w4
+  mode, readable fast weights if the folder holds any, each with both
+  tokenizer files. With `--drafter head` or `both` and no `--draft-head`,
+  it also needs the mode's draft head beside the weights. A W4 run with
+  `--escalate` then needs both the W4 head and the shared head for rereads.
 - The cache folder is `falcon-ocr/8a9f909dd6f7` under:
 
   | Platform | Cache root |
