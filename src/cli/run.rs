@@ -400,8 +400,13 @@ impl RunJob {
     }
 
     /// End a run that reads no page ([`RunJob::reads_nothing`]): the
-    /// summary, every page skipped.
-    pub(crate) fn skip(&self) {
+    /// summary, every page skipped. A held file whose pages all have their
+    /// records has done its job and goes, as at the end of a run that reads
+    /// pages ([`book::Held::finish`]).
+    pub(crate) fn skip(self) {
+        if let Some(held) = self.held {
+            held.finish(|path| self.existing.done.contains(path));
+        }
         note!(
             "{}",
             Summary {

@@ -796,6 +796,35 @@ fn a_resumed_escalation_warns_once_of_loops_it_will_not_reread() {
     assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
 }
 
+/// A resumed run with a record of every input loads no model, and removes
+/// the held file when every page in it has its record, as a run that reads
+/// pages does; one holding a page without a record stays.
+#[test]
+fn a_resumed_run_with_every_page_done_removes_a_settled_held_file() {
+    let case = Case::new();
+    let journal = record("valid.png");
+    case.write("book.jsonl", journal.as_bytes());
+    let name: Vec<String> = "book.jsonl".bytes().map(|byte| byte.to_string()).collect();
+    let header = format!("{{\"falcon_ocr_held_v1\":[{}]}}\n", name.join(","));
+    let resume = [
+        "--mode",
+        "fast",
+        "--escalate",
+        "--resume",
+        "--records",
+        "book.jsonl",
+        "valid.png",
+    ];
+    let unsettled = format!("{header}{}", record("other.png"));
+    for (held, removed) in [(format!("{header}{journal}"), true), (unsettled, false)] {
+        case.write("book.jsonl.held", held.as_bytes());
+        let skipped = output(&mut case.run(&resume));
+        assert!(skipped.status.success(), "{}", String::from_utf8_lossy(&skipped.stderr));
+        assert_eq!(!case.path("book.jsonl.held").exists(), removed, "{held}");
+        assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
+    }
+}
+
 /// `--output-dir` names a page's file after its input's file name and the
 /// records name a page by its input's path, so a later run of `b/page.png`
 /// would replace `pages/page.json`, the file of `a/page.png`, which a

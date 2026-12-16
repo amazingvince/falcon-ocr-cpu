@@ -626,8 +626,9 @@ could have produced is used, by the comparison above; any other is counted
 in a warning and its page runs again, as does a page that failed under
 `--keep-going` while it was held back. A run interrupted during the
 escalation pass repeats that pass on resume. The held file is removed when a
-run ends with every held page's record in the records file, and kept when
-the run stops before that or cannot write the records. A held file is
+run ends with every held page's record in the records file, a resumed run
+that reads no page included, and kept when the run stops before that or
+cannot write the records. A held file is
 appended to and removed only while it holds exactly what the run read from
 it and appended to it (`book::Held` keeps their SHA-256), so one changed
 since by another run is left as it is. If the held file itself cannot be

@@ -181,8 +181,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // model is looked up for it, so it cannot say which records ran
     // otherwise than this run would (`book::resume_warning` compares them
     // with the resolved plan); it says only what its records file shows.
-    if let Some(job) = job.as_ref().filter(|job| job.reads_nothing()) {
-        job.skip();
+    if job.as_ref().is_some_and(|job| job.reads_nothing()) {
+        if let Some(job) = job {
+            job.skip();
+        }
         return Ok(());
     }
     // The mode determines which head is required, independently of the
