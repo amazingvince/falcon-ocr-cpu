@@ -629,6 +629,7 @@ explain the repetition-only policy and its measured effect.
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
 | `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level its call site states (error, failed page, warning, note or detail), to the one writer a program may install ([diagnostic levels](#long-runs)) |
 | `lossy.rs` | Serializing a path with `to_string_lossy`, so that a path that is not UTF-8 does not fail a JSON report |
+| `published.rs` | The published model files: the repository, its pinned revision, the file table, which files a mode reads, and the `hf download` and `scripts/fetch_reference.py` commands every message gives |
 | `preprocess/`, `tokenizer.rs`, `tokenizer/stream.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids; `TextStream`, which turns a page's token ids into text incrementally ([progress and streaming](#progress-and-text-streaming)) |
 | `router/` | [Resolution routing](#resolution-routing): 26- and 30-feature layout statistics, embedded `trees.json` and `trees_w4.json`, adaptive resolution/pruning choice and safety net |
 | `model/` | `Model` (mapped weights, `Weight`, `Layer`), `body.rs` (what the prefill plan and byte budgets read about the body matrices: `body_bits`, `exception_bytes`, `i16_misfit`), `load.rs` (checkpoint and profile loaders, `MemoryReport`), `packed.rs` (kernel-ready files, including zero-copy `BF16` embeddings/head in `MixedW4`), `cache.rs` (`Session`, `LayerCache`, `seal_layer`, workspaces, `FeatureCapture`: the layer outputs a draft head reads), `fused.rs` (the fused prefill QKV row and the panel-GEMM projections), `rope.rs` (rotary factors, `split_norm_rope`), `profile.rs` (phase clocks, Linux memory samples) |
@@ -661,7 +662,7 @@ implement.
 | `cli/input.rs`, `cli/input/clipboard.rs` | The inputs: paths, `--list`, stdin, and the clipboard behind the `clipboard` feature |
 | `cli/sink.rs` | Where each page goes: stdout, `-o`, `--output-dir` and the `--records` file, the display written before the record; the checks before the model loads (file identity); the closed-stdout error |
 | `cli/lookup.rs` | The model folder lookup (the first folder that can serve the command, the folders passed over), the notes a download prints, and what `doctor` reports of both |
-| `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The pinned file table and cache folder; the verified, resumable download; the HTTPS source behind the `download` feature |
+| `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The cache folder (the file table is `published.rs`'s); the verified, resumable download; the HTTPS source behind the `download` feature |
 | `cli/ui.rs`, `cli/ui/status.rs`, `cli/ui/stream.rs` | The diagnostics writer, banner and page lines; the live status line; the page text streamed to a terminal |
 | `cli/eval/` | The research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree` |
 
@@ -952,11 +953,14 @@ weights and the escalation plans there.
 
 In every other case a missing model is an error that names the command to
 fetch it: the `hf download … --revision … --local-dir …` command for the
-published files (also at the end of a failed download; on Unix the folder is
+published files (also at the end of a failed download, for a missing GPTQ
+or QAT file, and in the library's own errors; on Unix the folder is
 single-quoted, so the shell expands nothing in it), or
-`scripts/fetch_reference.py` for the checkpoint that `pack` and `eval` read.
-`inspect`, `pack` and `trace` say that they do not download rather than
-blaming `--offline`, and `pack` asks for the FP32 checkpoint.
+`scripts/fetch_reference.py --output DIR` for the checkpoint that `pack`
+and `eval` read. One module, `published.rs`, holds the repository, its
+pinned revision, the file table and both commands. `inspect`, `pack` and
+`trace` say that they do not download rather than blaming `--offline`, and
+`pack` asks for the FP32 checkpoint.
 
 **Files that do not load.** A file of the folder the lookup chose that fails
 to load (the weights, the tokenizer or the draft head, in a run or in
@@ -972,7 +976,7 @@ command for the two tokenizer files.
 
 **The transfer.** A file streams into `<name>.part` while it is hashed, and
 takes its own name only once its size and SHA-256 match the table of the
-eight published files (`PUBLISHED` in `cli/fetch.rs`) at revision
+eight published files (`PUBLISHED` in `published.rs`) at revision
 `8a9f909dd6f7…` of `BEE-spoke-data/falcon-ocr-v1.5-cpu`. A part resumes
 with a range request (a server that ignores the range restarts the file). A
 failed attempt is retried after 1, 2, 4 and 8 s, at once after an attempt

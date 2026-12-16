@@ -19,7 +19,11 @@ use super::{
     store::{Body, Failure, LOCK_FILE, Source, fetch_all, lock},
     *,
 };
-use crate::{auto::with_default_draft_head, config::RunnerConfig};
+use crate::{
+    auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, Mode, with_default_draft_head},
+    config::RunnerConfig,
+    published::PUBLISHED,
+};
 
 /// `size` deterministic bytes and a table entry that pins them.
 fn sample(name: &'static str, size: usize) -> (Vec<u8>, Published) {

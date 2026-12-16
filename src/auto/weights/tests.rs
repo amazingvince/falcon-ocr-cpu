@@ -13,6 +13,7 @@ use crate::{
     auto::doctor,
     config::{Drafter, RunnerConfig},
     model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
+    published::quoted,
     quant::Profile,
 };
 
@@ -54,7 +55,7 @@ fn a_checkpoint_without_its_config_is_named_before_the_load() {
             "{} holds model.safetensors but not its config.json; python scripts/fetch_reference.py --output {} \
              fetches both",
             root.display(),
-            root.display()
+            quoted(root)
         )
     );
     let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
@@ -96,7 +97,7 @@ fn pack_without_a_checkpoint_asks_for_the_checkpoint() {
             "no FP32 checkpoint (model.safetensors and config.json) in {}: download it with python \
              scripts/fetch_reference.py --output {}",
             root.display(),
-            root.display()
+            quoted(root)
         )
     );
     write_checkpoint_stub(root);
@@ -114,8 +115,10 @@ fn a_missing_w4_model_names_only_its_packed_file() {
     .to_string();
     assert_eq!(
         message,
-        "no w4 model in models: download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
-         falcon-ocr-v1.5-int4-qat-g32.safetensors --local-dir models (or pass --model-file)"
+        "no w4 model in models: download the packed files: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
+         falcon-ocr-v1.5-int4-qat-g32.safetensors falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json \
+         tokenizer_config.json --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir models (or pass \
+         --model-file)"
     );
 }
 

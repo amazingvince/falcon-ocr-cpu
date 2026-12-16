@@ -9,7 +9,8 @@ use anyhow::anyhow;
 use super::{Command, Folders, Found, Lookup, Reads, find, mode_of_weights};
 use crate::{
     auto::{FolderFile, MissingModel, Mode, ModelRequest},
-    cli::fetch::{self, REVISION, quoted},
+    cli::fetch::{self, REVISION},
+    published::quoted,
     quant::{Kv, Profile, Weights},
 };
 

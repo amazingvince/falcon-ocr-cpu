@@ -31,6 +31,8 @@ use crate::{
         request_mode, resolve_weights,
     },
     diag,
+    model::Model,
+    published,
     quant::Weights,
     tokenizer::OcrTokenizer,
 };
@@ -531,30 +533,26 @@ impl Lookup {
     /// that fetches them into the folder that lacks them. `None` for any
     /// other error, which stays as it is.
     fn explain(&self, error: &anyhow::Error) -> Option<anyhow::Error> {
-        let MissingModel { mode, dir } = error.downcast_ref::<MissingModel>()?;
-        let dir_text = dir.display();
+        let missing = error.downcast_ref::<MissingModel>()?;
         if self.command == Command::Other("pack") {
             return Some(anyhow!(
-                "pack reads the FP32 checkpoint (model.safetensors and config.json), which {dir_text} lacks: \
-                 download it with python scripts/fetch_reference.py --output {dir_text}"
+                "pack reads the FP32 checkpoint ({} and {}), which {} lacks: download it with {}",
+                Model::CHECKPOINT,
+                Model::CHECKPOINT_CONFIG,
+                missing.dir.display(),
+                published::fetch_reference_command(&missing.dir)
             ));
         }
         if self.reads != Reads::Published {
             return None;
         }
-        let lacks = fetch::missing(dir, &self.files);
-        let mut message = format!(
-            "no {} model in {dir_text}: download the packed files: {} (or pass --model-file)",
-            self.mode.label(),
-            fetch::manual_command(dir, if lacks.is_empty() { &self.files } else { &lacks })
-        );
-        // w4 reads its QAT weights, not the checkpoint.
-        if *mode != Some(Mode::W4) {
-            message.push_str(&format!(
-                "; or download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir_text}"
-            ));
-        }
-        Some(anyhow!(message))
+        // The published files the run reads that the folder lacks.
+        let lacks = fetch::missing(&missing.dir, &self.files);
+        Some(anyhow!(missing.advice(if lacks.is_empty() {
+            &self.files
+        } else {
+            &lacks
+        })))
     }
 
     /// Why no folder serves the command, and what to do about it. The

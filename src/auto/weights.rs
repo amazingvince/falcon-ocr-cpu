@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     config::{Drafter, RunnerConfig},
     model::{Model, WeightsSource},
+    published::{Published, fetch_reference_command, files_for, manual_command, packed_file},
     quant::{Kv, Profile, Weights},
     tokenizer::OcrTokenizer,
 };
@@ -379,11 +380,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         );
         if !dir.join(Model::CHECKPOINT).is_file() {
             bail!(
-                "--w4-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
-                 python scripts/fetch_reference.py --output {}, or drop --w4-artifact to use a packed w4 file",
+                "--w4-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with {}, or drop \
+                 --w4-artifact to use a packed w4 file",
                 path.display(),
                 dir.display(),
-                dir.display()
+                fetch_reference_command(dir)
             );
         }
         ensure!(path.is_file(), "W4 overlay missing: {}", path.display());
@@ -509,11 +510,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         && !dir.join(Model::CHECKPOINT).is_file()
     {
         bail!(
-            "--w8-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
-             python scripts/fetch_reference.py --output {}, or drop --w8-artifact to use a packed fast file",
+            "--w8-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with {}, or drop \
+             --w8-artifact to use a packed fast file",
             overlay.display(),
             dir.display(),
-            dir.display()
+            fetch_reference_command(dir)
         );
     }
     // `pack` reads the checkpoint whatever the mode: no packed file serves it.
@@ -529,17 +530,17 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         ensure!(
             overlay.is_some() || request.allow_rtn,
             "fast mode needs the GPTQ overlay {} (round-to-nearest quantization triples the changed tokens): \
-             download falcon-ocr-v1.5-int8-gptq-g64.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into the model \
-             directory, build the overlay with tools/make_gptq_overlay.sh, or pass --allow-rtn",
-            dir.join(DEFAULT_OVERLAY).display()
+             download the packed fast file with {}, build the overlay with tools/make_gptq_overlay.sh, or pass \
+             --allow-rtn",
+            dir.join(DEFAULT_OVERLAY).display(),
+            manual_command(dir, &[packed_file(Mode::Fast)])
         );
     }
     if mode == Mode::W4 {
         bail!(
-            "w4 mode needs QAT weights (4-bit round-to-nearest is not supported): download \
-             falcon-ocr-v1.5-int4-qat-g32.safetensors from BEE-spoke-data/falcon-ocr-v1.5-cpu into {}, \
-             or pass --w4-artifact <overlay> with the FP32 checkpoint",
-            dir.display()
+            "w4 mode needs QAT weights (4-bit round-to-nearest is not supported): download the packed w4 file \
+             with {}, or pass --w4-artifact <overlay> with the FP32 checkpoint",
+            manual_command(dir, &[packed_file(Mode::W4)])
         );
     }
     Ok(WeightsPlan {
@@ -579,11 +580,11 @@ fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
     match Model::CHECKPOINT_FILES.map(|name| dir.join(name).is_file()) {
         [true, true] => Ok(()),
         [true, false] => bail!(
-            "{} holds {} but not its {}; python scripts/fetch_reference.py --output {} fetches both",
+            "{} holds {} but not its {}; {} fetches both",
             dir.display(),
             Model::CHECKPOINT,
             Model::CHECKPOINT_CONFIG,
-            dir.display()
+            fetch_reference_command(dir)
         ),
         [false, _] => Err(MissingModel {
             mode,
@@ -606,34 +607,41 @@ pub struct MissingModel {
     pub dir: PathBuf,
 }
 
-impl std::fmt::Display for MissingModel {
-    /// `no <mode> model in <dir>: ` and the download remedies: the mode's
-    /// packed file, and the FP32 checkpoint for every mode but w4, which
-    /// cannot use it alone. Without a mode, `no FP32 checkpoint in <dir>`.
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl MissingModel {
+    /// The message, with `files` as the published files to download:
+    /// `no <mode> model in <dir>: ` and the download remedies, the pinned
+    /// `hf download` command for `files` ([`manual_command`]) and the FP32
+    /// checkpoint's command for every mode but w4, which cannot use it
+    /// alone. Without a mode, `no FP32 checkpoint (…) in <dir>` and its
+    /// command. `focr`'s lookup passes the files the folder lacks of those
+    /// a run reads; [`Display`](std::fmt::Display) passes all the mode's.
+    pub(crate) fn advice(&self, files: &[&Published]) -> String {
         let dir = self.dir.display();
+        let checkpoint = fetch_reference_command(&self.dir);
         let Some(mode) = self.mode else {
-            return write!(
-                f,
-                "no FP32 checkpoint (model.safetensors and config.json) in {dir}: download it with python \
-                 scripts/fetch_reference.py --output {dir}"
+            return format!(
+                "no FP32 checkpoint ({} and {}) in {dir}: download it with {checkpoint}",
+                Model::CHECKPOINT,
+                Model::CHECKPOINT_CONFIG
             );
         };
-        write!(f, "no {mode} model in {dir}: ")?;
-        if let Some(name) = mode.packed_file_name() {
-            write!(
-                f,
-                "download the packed file: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {name} \
-                 --local-dir {dir} (or pass --model-file)"
-            )?;
-        }
+        let mut message = format!(
+            "no {mode} model in {dir}: download the packed files: {} (or pass --model-file)",
+            manual_command(&self.dir, files)
+        );
         if mode != Mode::W4 {
-            write!(
-                f,
-                "; or download the FP32 checkpoint: python scripts/fetch_reference.py --output {dir}"
-            )?;
+            message.push_str(&format!("; or download the FP32 checkpoint: {checkpoint}"));
         }
-        Ok(())
+        message
+    }
+}
+
+impl std::fmt::Display for MissingModel {
+    /// [`MissingModel::advice`] with every published file a run in the mode
+    /// reads ([`files_for`]).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let files = self.mode.map_or_else(Vec::new, |mode| files_for(mode, false));
+        f.write_str(&self.advice(&files))
     }
 }
 

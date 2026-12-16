@@ -136,8 +136,13 @@ impl Model {
             serde_json::from_slice(&config_bytes).with_context(|| format!("parsing {}", config_path.display()))?;
         config.validate()?;
         let path = dir.join(Self::CHECKPOINT);
-        let file = File::open(&path)
-            .with_context(|| format!("opening {}; run scripts/fetch_reference.py first", path.display()))?;
+        let file = File::open(&path).with_context(|| {
+            format!(
+                "opening {}; run {} first",
+                path.display(),
+                crate::published::fetch_reference_command(dir)
+            )
+        })?;
         // SAFETY: read-only mapping lives with Model (when mapped); API documents
         // that backing files must remain unchanged. Every typed tensor view is
         // checked for alignment and size.

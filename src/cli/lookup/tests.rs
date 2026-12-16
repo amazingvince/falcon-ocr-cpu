@@ -15,10 +15,11 @@ use super::{Command, Folders, Found, Lookup, Notes, Reads, find};
 use crate::{
     auto::{FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest},
     cli::{
-        fetch::{Event, Published, REVISION, quoted},
+        fetch::{Event, Published, REVISION},
         ui::Status,
     },
     diag::Level,
+    published::quoted,
 };
 
 /// Small stand-ins for a mode's published files.
@@ -418,7 +419,7 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
              checkpoint: python scripts/fetch_reference.py --output {}",
             explicit.display(),
             command(&explicit),
-            explicit.display()
+            quoted(&explicit)
         )
     );
     // w4 cannot use the checkpoint alone.
@@ -434,7 +435,7 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
             "pack reads the FP32 checkpoint (model.safetensors and config.json), which {} lacks: download it with \
              python scripts/fetch_reference.py --output {}",
             explicit.display(),
-            explicit.display()
+            quoted(&explicit)
         )
     );
     // Weights named by a flag are left as the library words them.

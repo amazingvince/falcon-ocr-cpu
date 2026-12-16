@@ -73,6 +73,8 @@ pub mod model;
 pub mod packed_kernels;
 /// Page decoding, resizing, cropping and patch construction.
 pub mod preprocess;
+/// The published model files and the commands that fetch model files.
+mod published;
 mod repetition;
 /// Image statistics and the opt-in resolution router.
 pub mod router;
