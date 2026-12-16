@@ -171,7 +171,9 @@ them:
 
 ```sh
 pip install huggingface_hub
-hf download BEE-spoke-data/falcon-ocr-v1.5-cpu --local-dir models/falcon-ocr-cpu
+hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
+  --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 \
+  --local-dir models/falcon-ocr-cpu
 focr --model models/falcon-ocr-cpu doctor --load
 focr --model models/falcon-ocr-cpu page.png
 focr --model models/falcon-ocr-cpu --mode fast page.png
