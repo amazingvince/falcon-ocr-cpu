@@ -15,7 +15,7 @@ use super::{
     config::Settings,
     escalate::{deferred_escalation, escalation_plans, escalation_refusal},
     lookup::{LOCAL, Lookup},
-    preflight::{Refusals, check_runner_request, doctor_refusal},
+    preflight::{Refusals, check_product_request, doctor_refusal},
     print_doctor,
     run::RunJob,
     run_args::RunArgs,
@@ -152,16 +152,16 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // a missing head.
     let refusal = match command {
         ProductCommand::Run(run) => {
-            check_runner_request(&base_config, named_profile, run.prefill_threads)?;
+            check_product_request(&base_config, named_profile, run.prefill_threads)?;
             None
         }
         ProductCommand::Trace(trace) => {
-            check_runner_request(&base_config, named_profile, None)?;
+            check_product_request(&base_config, named_profile, None)?;
             // The trace's files and stdout, which its flags alone decide.
             check_trace(&trace.fixture, &trace.output)?;
             None
         }
-        ProductCommand::Doctor(_) => doctor_refusal(check_runner_request(&base_config, named_profile, None))?,
+        ProductCommand::Doctor(_) => doctor_refusal(check_product_request(&base_config, named_profile, None))?,
         ProductCommand::Pack(_) | ProductCommand::Inspect => None,
     };
     // `run` checks its options, its outputs and its inputs (reading and

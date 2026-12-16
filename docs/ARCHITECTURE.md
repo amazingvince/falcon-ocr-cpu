@@ -898,8 +898,12 @@ with every other check of the runner configuration that needs no model in
 one function, `cli::preflight::check_runner_request`: the layouts,
 `RunnerConfig::validate`, the named draft head and the decode team and
 prefill count against the pool. The layouts come first, so that a request
-gets one message on every host. `Runner::new` keeps its own checks as the
-library's guard.
+gets one message on every host. The product commands check `--drafter
+head` or `both` without `--draft-head` as n-gram until the lookup has
+chosen a folder, because they draft from the published head beside it
+(`check_product_request`); `focr eval` has no such head and refuses the
+request there, before it looks for a model. `Runner::new` keeps its own
+checks as the library's guard.
 
 ## Decode machinery
 

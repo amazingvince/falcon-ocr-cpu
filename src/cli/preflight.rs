@@ -33,9 +33,9 @@ fn check_draft_head(config: &RunnerConfig) -> Result<()> {
 /// - the cache and weight layouts and `--tune kv-layers` that the flags'
 ///   `profile` cannot take (`None` for a `--model-file`, whose recorded
 ///   profile is known once it is read);
-/// - [`RunnerConfig::validate`], for a head drafter without `--draft-head`
-///   as the drafter of the published head beside the model, which is looked
-///   for with the model files;
+/// - [`RunnerConfig::validate`], which refuses a head drafter without a
+///   draft head file ([`check_product_request`] supplies the published head
+///   beside the model for the commands that look for one);
 /// - a `--draft-head` that is not a file;
 /// - `prefill_threads` and a fixed `--decode-threads` team against the
 ///   pool the runner builds ([`HostInfo::pool_threads`]), which are
@@ -53,15 +53,7 @@ pub(crate) fn check_runner_request(
     if let Some(profile) = profile {
         config.check_layouts(profile, ModelConfig::LAYERS)?;
     }
-    RunnerConfig {
-        drafter: if config.draft_head.is_some() {
-            config.drafter
-        } else {
-            Drafter::Ngram
-        },
-        ..config.clone()
-    }
-    .validate()?;
+    config.validate()?;
     check_draft_head(config)?;
     // The runner's pool, sized as the runner sizes it.
     let pool = HostInfo::detect().pool_threads(config.threads);
@@ -81,6 +73,32 @@ pub(crate) fn check_runner_request(
         );
     }
     Ok(())
+}
+
+/// [`check_runner_request`] for the product commands, which draft from the
+/// published head beside the model when `--drafter head` or `both` comes
+/// without `--draft-head` (`auto::with_default_draft_head`): they do not know
+/// that head until the lookup has chosen the folder, which checks that it is
+/// there, so the drafter is checked as n-gram until then. `focr eval` has no
+/// such head and calls [`check_runner_request`] as it is.
+pub(crate) fn check_product_request(
+    config: &RunnerConfig,
+    profile: Option<Profile>,
+    prefill_threads: Option<usize>,
+) -> Result<()> {
+    let drafter = if config.draft_head.is_some() {
+        config.drafter
+    } else {
+        Drafter::Ngram
+    };
+    check_runner_request(
+        &RunnerConfig {
+            drafter,
+            ..config.clone()
+        },
+        profile,
+        prefill_threads,
+    )
 }
 
 /// What `doctor` makes of the `result` of [`check_runner_request`]: a

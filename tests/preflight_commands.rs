@@ -77,12 +77,20 @@ const REFUSED: [Refused; 6] = [
     },
 ];
 
-/// Flags in range, which no command refuses before the lookup.
-const ACCEPTED: [&[&str]; 3] = [
+/// Flags in range, which no command refuses before the lookup. The last two
+/// name a head drafter without a draft head: the product commands look for
+/// the published head beside the model that the lookup finds.
+const ACCEPTED: [&[&str]; 5] = [
     &["--decode-threads", "1"],
     &["--threads", "2", "--decode-threads", "2"],
     &["--mode", "near-exact", "--tune", "kv-layers=0"],
+    &["--drafter", "head"],
+    &["--drafter", "both"],
 ];
+
+/// What `RunnerConfig::validate` says of a head drafter without a draft head
+/// file, which `focr eval` has no published head to supply.
+const NO_HEAD_FILE: &str = "the draft-head drafters need a draft head file";
 
 /// `focr --offline <flags> trace --fixture fixture.json --output t.safetensors`.
 fn trace(sandbox: &Sandbox, flags: &[&str]) -> Output {
@@ -173,7 +181,7 @@ fn requests_in_range_reach_the_lookup_in_run_trace_and_doctor() {
         assert!(error.unwrap_or_default().contains(NO_MODEL), "doctor {flags:?}");
     }
     // `trace` runs in exact mode, which takes the `kv-layers` of no cache.
-    for flags in &ACCEPTED[..2] {
+    for flags in ACCEPTED[..2].iter().chain(&ACCEPTED[3..]) {
         let output = trace(&sandbox, flags);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "trace {flags:?}: {stderr}");
@@ -219,6 +227,17 @@ fn eval_commands_refuse_the_requests_of_the_product_commands() {
             "--draft-head missing-head.safetensors does not exist",
             &format!("eval {command:?}"),
         );
+        // `eval` has no published head beside its model to draft from: a
+        // head drafter needs `--draft-head` before any model is looked for.
+        for drafter in ["head", "both"] {
+            let no_head = eval(&["--drafter", drafter]);
+            refused(
+                &no_head,
+                1,
+                NO_HEAD_FILE,
+                &format!("eval --drafter {drafter} {command:?}"),
+            );
+        }
         // In range, the command goes on to its own checks and then the model.
         let accepted = eval(&["--threads", "2", "--decode-threads", "2"]);
         let stderr = String::from_utf8_lossy(&accepted.stderr);
@@ -227,6 +246,12 @@ fn eval_commands_refuse_the_requests_of_the_product_commands() {
     }
     let output = sandbox.focr(&["eval", "--threads", "2", "--decode-threads", "4", "doctor"]);
     refused(&output, 2, "--decode-threads must be 1..=2", "eval doctor");
+    // The same message, from the same check, as the other commands give.
+    let output = sandbox.focr(&["eval", "--drafter", "head", "doctor"]);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["plan"], Value::Null);
+    assert_eq!(report["error"], NO_HEAD_FILE);
     let output = sandbox.focr(&[
         "eval",
         "--drafter",
