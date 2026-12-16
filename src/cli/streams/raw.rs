@@ -20,7 +20,7 @@ use clap::CommandFactory;
 use super::{
     super::{
         args::{self, Cli, Format, ModelDir},
-        config::{self, ConfigArgs, State},
+        config::{self, ConfigArgs, Loaded, State},
         fetch,
         files::{self, Named},
         lookup::LOCAL,
@@ -30,7 +30,7 @@ use super::{
 
 /// The files the command line `args` (the program name first) names, as
 /// far as can be told without parsing it ([`raw`](self)).
-pub(super) fn files(args: &[OsString]) -> Files {
+pub(super) fn files(args: &[OsString], loaded: Option<Loaded>) -> Files {
     let mut command = Cli::command();
     command.build();
     let given = args::given(&command, args);
@@ -40,7 +40,7 @@ pub(super) fn files(args: &[OsString]) -> Files {
     for (id, value) in given.values {
         named.push(named_by(&id, trace, PathBuf::from(value)));
     }
-    let loaded = config::load(&ConfigArgs::of_arguments(&command, args));
+    let loaded = loaded.unwrap_or_else(|| config::load(&ConfigArgs::of_arguments(&command, args)));
     if loaded.state != State::Disabled {
         named.extend(loaded.path.map(Named::File));
     }

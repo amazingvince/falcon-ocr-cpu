@@ -254,10 +254,10 @@ fn error_color(args: &[OsString]) -> clap::ColorChoice {
     if let Some(color) = given_values(&command, args, "color").ok().and_then(last) {
         return color;
     }
-    super::config::load(&ConfigArgs::of_arguments(&command, args))
-        .values
-        .color
-        .unwrap_or_default()
+    let loaded = super::config::load(&ConfigArgs::of_arguments(&command, args));
+    let color = loaded.values.color.unwrap_or_default();
+    super::streams::usage_config(loaded);
+    color
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked

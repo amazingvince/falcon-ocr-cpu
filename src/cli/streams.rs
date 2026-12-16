@@ -30,6 +30,7 @@ use anyhow::{Result, bail};
 
 use super::{
     args::Format,
+    config::Loaded,
     sink::{self, FileId, Identity, Streams, identity, page_file},
 };
 use crate::{book, diag};
@@ -132,6 +133,8 @@ struct Own {
     /// Whether the command line parsed, so that the files it names are
     /// known from it rather than from `args`.
     parsed: bool,
+    /// The config already read to colour a parser error, if any.
+    usage_config: Option<Loaded>,
     /// Stdin as a regular file, until it is known as one of the files.
     stdin: Option<FileId>,
     /// Stdout as a regular file.
@@ -150,6 +153,7 @@ impl Own {
         Self {
             args,
             parsed: false,
+            usage_config: None,
             stdin: streams.stdin,
             stdout: streams.stdout.map(Identity::File),
             stderr: streams.stderr.map(Identity::File),
@@ -255,7 +259,7 @@ impl Own {
     /// ([`raw::files`]), and then the inputs still to come.
     fn settle(&mut self) -> Result<(), StderrIsOutput> {
         if !self.parsed {
-            let files = raw::files(&self.args);
+            let files = raw::files(&self.args, self.usage_config.take());
             self.add_files(files)?;
         }
         self.read_later()
@@ -329,6 +333,14 @@ pub(crate) fn start(args: &[OsString]) {
 pub(crate) fn parsed() {
     if let Some(own) = own().as_mut() {
         own.parsed = true;
+    }
+}
+
+/// Keep the config read for a usage error for the file check at exit.
+/// Reading it again can block on a pipe or lose the model folder it named.
+pub(crate) fn usage_config(loaded: Loaded) {
+    if let Some(own) = own().as_mut() {
+        own.usage_config = Some(loaded);
     }
 }
 

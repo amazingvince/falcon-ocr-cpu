@@ -874,7 +874,9 @@ argument each value is given to and the operands are those clap's matches
 would hold, which the unit tests of `args/given.rs` check against clap;
 `streams/raw.rs` names each path as the parsed command would, applies
 `Named::add` with the operands as the inputs, and adds the config file the
-arguments select and the model folders. An operand, or the value of an
+arguments select and the model folders. The file check reuses the config
+read for the error's colour, even when it came from a pipe.
+An operand, or the value of an
 option that names no folder, counts as itself, so a log beside a page is
 none of the command's. A panic before the release settles the same way.
 

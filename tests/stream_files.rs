@@ -137,6 +137,26 @@ impl Case {
     }
 }
 
+/// Reading the config from a pipe for the colour leaves nothing for
+/// a second read. The same config must protect the model's files.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_parser_error_uses_the_same_config_for_colour_and_model_files() {
+    use std::io::Write;
+
+    let case = Case::new();
+    let tokenizer = case.write("m/tokenizer.json", b"{}\n");
+    let mut child = case
+        .focr(&["--config", "/dev/stdin", "--offline", "--bad-flag"])
+        .stdin(Stdio::piped())
+        .stderr(case.append("m/tokenizer.json"))
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "model = '{}'", case.path("m").display()).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    assert_eq!(fs::read(tokenizer).unwrap(), b"{}\n");
+}
+
 /// The flags that make recognition a usage error after the arguments
 /// parse.
 const TOO_SMALL: [&str; 4] = ["--min-dimension", "200", "--max-dimension", "128"];

@@ -18,6 +18,7 @@ fn own(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Ow
     Own {
         args: Vec::new(),
         parsed: true,
+        usage_config: None,
         stdin: stdin.map(file),
         stdout: stdout.map(|path| Identity::File(file(path))),
         stderr: stderr.map(|path| Identity::File(file(path))),
