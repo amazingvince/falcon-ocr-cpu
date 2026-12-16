@@ -376,6 +376,12 @@ pub enum DecodeThreads {
 impl DecodeThreads {
     /// The sizes of a `Fixed` team (a runner also caps it at its threads).
     pub const FIXED: RangeFrom<usize> = 1..;
+
+    /// The sizes of a `Fixed` team that a runner with a pool of `pool`
+    /// threads takes: at least one, and at most its own.
+    pub fn counts(pool: usize) -> RangeInclusive<usize> {
+        1..=pool
+    }
 }
 impl std::str::FromStr for DecodeThreads {
     type Err = String;
@@ -855,6 +861,13 @@ mod tests {
             .validate();
             assert_eq!(parsed.is_ok(), valid.is_ok(), "{team}");
         }
+    }
+    #[test]
+    fn a_fixed_decode_team_fits_its_pool() {
+        assert_eq!(DecodeThreads::counts(4), 1..=4);
+        assert!(DecodeThreads::counts(4).contains(&4));
+        assert!(!DecodeThreads::counts(1).contains(&2));
+        assert!(!DecodeThreads::counts(4).contains(&0));
     }
     #[test]
     fn phase_packing_is_opt_in_and_rejects_incompatible_dispatch() {

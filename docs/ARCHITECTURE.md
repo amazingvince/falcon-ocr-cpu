@@ -243,7 +243,9 @@ and the hint):
 - `--adaptive` beside `--max-dimension`,
 - a `--min-dimension` or `--crop-margins=PAD` that does not fit the smallest
   maximum dimension a page runs at,
-- `--prefill-threads` above `--threads`,
+- `--prefill-threads` or a fixed `--decode-threads` above `--threads`
+  (`DecodeThreads::counts` and `Pipeline::prefill_thread_counts` give the
+  range, which the runner checks again),
 - `--threads 0` under `eval`, and
 - `--escalate` beside `--stop-repetition=false`.
 

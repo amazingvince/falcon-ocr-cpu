@@ -22,7 +22,7 @@ use super::{
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
     book::{self, Existing, Summary},
-    config::Drafter,
+    config::{DecodeThreads, Drafter},
     runner::{ControlFlow, Progress, escalate::needs_escalation_with_tuning},
 };
 
@@ -209,14 +209,25 @@ impl RunJob {
         }
         .validate()?;
         // The runner's pool: --threads, or every logical CPU.
-        let counts = Pipeline::prefill_thread_counts(match config.threads {
+        let pool = match config.threads {
             0 => crate::cpu::logical_cpus(),
             threads => threads,
-        });
+        };
+        let counts = Pipeline::prefill_thread_counts(pool);
         ensure!(
             prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
             Usage(format!("--prefill-threads must be {counts:?}, the runner's threads"))
         );
+        if let DecodeThreads::Fixed(team) = config.decode_threads {
+            let counts = DecodeThreads::counts(pool);
+            ensure!(
+                counts.contains(&team),
+                Usage(format!(
+                    "--decode-threads must be {counts:?}, the size of the pool that --threads sets (every logical CPU \
+                     by default)"
+                ))
+            );
+        }
         ensure!(
             !*escalate || config.repetition_stop,
             Usage(

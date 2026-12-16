@@ -232,9 +232,10 @@ impl Runner {
         let decode = match config.decode_threads {
             DecodeThreads::Auto => Decode::Auto(Box::new(auto_threads(host, pool_threads, speculation.is_some())?)),
             DecodeThreads::Fixed(threads) => {
+                let counts = DecodeThreads::counts(pool_threads);
                 ensure!(
-                    (1..=pool_threads).contains(&threads),
-                    "decode threads must be between 1 and the runner's thread count"
+                    counts.contains(&threads),
+                    "decode threads must be {counts:?}, the runner's threads"
                 );
                 Decode::Fixed(crate::team::Team::new(threads)?)
             }
