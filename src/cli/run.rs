@@ -323,6 +323,12 @@ impl RunJob {
         {
             warning!("{warning}");
         }
+        // With or without --resume: either way the run would replace the
+        // file of a page the records say is done.
+        if let Some(path) = records.as_deref() {
+            let runs = |input: &Path| !(*resume && existing.done.contains(input.to_string_lossy().as_ref()));
+            target.check_recorded(&inputs, runs, path, &existing.done, format)?;
+        }
         // Said here, from the records read before the model loads, so that
         // a resumed run with a record of every input, which loads none,
         // says it too.

@@ -345,6 +345,12 @@ Checked before the model loads:
   two inputs of one name (case-folded on macOS and Windows) are a usage
   error, and two names that DIR already holds as links to one file are a
   failure;
+- with `--records`, a page the run reads does not replace an existing page
+  file that is also the file of another input with a successful record
+  there (`a/p.png` recorded, `b/p.png` run, both `p.txt`), with or without
+  `--resume`: a usage error naming both inputs and the file
+  (`Target::check_recorded`). A page's file whose record names the page
+  itself, or whose record failed or never landed, is the page's own;
 - the nearest existing folder of DIR is a directory, the records file is
   not DIR or a folder above it, and a page file that exists is not a
   directory and opens for writing. Whether DIR, or the folder of a new `-o`

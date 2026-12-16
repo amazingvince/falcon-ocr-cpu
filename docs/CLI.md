@@ -63,7 +63,10 @@ adds `-q` still accepts a `-q`.
   command that meant the journal cannot replace it.
 - `--output-dir DIR` writes `<input name>.txt` per page (`.json` with
   `--json`), named after the input's file name without its extension, so
-  `a/p.png` and `b/p.jpg` collide.
+  `a/p.png` and `b/p.jpg` collide. Beside `--records`, a page whose file
+  exists and is the file of another input recorded there (`a/p.png` done
+  by an earlier run, `b/p.png` now) is refused the same way, with or
+  without `--resume`.
 - `--records FILE` appends each page's record ([Books and
   PDFs](#books-and-pdfs)).
 - A page is shown, then recorded. A write error on a file or on stdout stops

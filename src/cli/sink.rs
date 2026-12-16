@@ -23,6 +23,7 @@ use crate::{
     book::{append, record_line},
 };
 
+mod pages;
 /// Where a path lands once the run has made its folders.
 mod resolve;
 /// A run whose stderr is one of its output files.
@@ -225,7 +226,7 @@ impl Target {
                 inputs
                     .iter()
                     .filter(|_| piped.is_none())
-                    .filter_map(|input| page_file(dir, input, format))
+                    .filter_map(|input| pages::page_file(dir, input, format))
             });
             let inputs = inputs.iter().filter(|_| piped.is_none()).cloned();
             inputs.chain(pages).collect()
@@ -317,7 +318,7 @@ impl Target {
         let mut written: HashMap<Identity, (&Path, PathBuf)> = HashMap::new();
         let mut files = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let Some(file) = page_file(dir, input, format) else {
+            let Some(file) = pages::page_file(dir, input, format) else {
                 bail!(Usage(format!(
                     "--output-dir names each file after its input, and {} has no file name",
                     input.display()
@@ -533,18 +534,6 @@ impl Write for Replace {
     fn flush(&mut self) -> io::Result<()> {
         self.file()?.flush()
     }
-}
-
-/// The file `--output-dir dir` writes the page of `input` in `format` to:
-/// the input's name without its extension and the format's. `None` for an
-/// input with no file name.
-fn page_file(dir: &Path, input: &Path, format: Format) -> Option<PathBuf> {
-    let mut name = input.file_stem()?.to_owned();
-    name.push(match format {
-        Format::Text => ".txt",
-        Format::Json => ".json",
-    });
-    Some(dir.join(name))
 }
 
 /// The folder `path` is in: its parent, or `.` for a bare file name.

@@ -795,3 +795,55 @@ fn a_resumed_escalation_warns_once_of_loops_it_will_not_reread() {
     assert!(!String::from_utf8_lossy(&plain.stderr).contains(warning));
     assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
 }
+
+/// `--output-dir` names a page's file after its input's file name and the
+/// records name a page by its input's path, so a later run of `b/page.png`
+/// would replace `pages/page.json`, the file of `a/page.png`, which a
+/// resumed run then skips: refused as a usage error, with or without
+/// `--resume`, in both formats. A page's own file is rewritten when its
+/// record is missing (shown before a crash) or failed.
+#[test]
+fn a_page_file_of_a_recorded_input_is_not_replaced_by_another_input() {
+    let case = Case::new();
+    for page in ["a/page.png", "b/page.png", "other.png"] {
+        fs::create_dir_all(case.path(page).parent().unwrap()).unwrap();
+        case.page(page);
+    }
+    let done = format!("{}{}", record("a/page.png"), record("other.png"));
+    let failed = format!(
+        "{}{{\"path\":\"a/page.png\",\"page\":0,\"error\":\"boom\"}}\n",
+        record("other.png")
+    );
+    for (extension, format) in [("json", Some("--json")), ("txt", None)] {
+        let file = format!("pages/page.{extension}");
+        let shown = case.write(&file, b"the page of a/page.png\n");
+        let run = |journal: &str, resume: bool, inputs: &[&str]| {
+            case.write("journal.jsonl", journal.as_bytes());
+            let mut command = case.run(&["--records", "journal.jsonl", "--output-dir", "pages"]);
+            command.args(format).args(resume.then_some("--resume")).args(inputs);
+            let output = output(&mut command);
+            assert_eq!(fs::read_to_string(case.path("journal.jsonl")).unwrap(), journal);
+            output
+        };
+        for resume in [true, false] {
+            let refused = run(&done, resume, &["b/page.png", "other.png"]);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{stderr}");
+            let expected = format!(
+                "--output-dir: {} would replace {}, the file of a/page.png, which has a record in journal.jsonl",
+                Path::new("b/page.png").display(),
+                Path::new("pages").join(format!("page.{extension}")).display()
+            );
+            assert!(stderr.contains(&expected), "{stderr}");
+            assert_eq!(fs::read(&shown).unwrap(), b"the page of a/page.png\n");
+        }
+        // The page's own record, no record (shown before a crash) or a
+        // failed one: its file is its own.
+        fails(&run(&done, false, &["a/page.png"]), NO_MODEL);
+        fails(&run(&record("other.png"), true, &["a/page.png", "other.png"]), NO_MODEL);
+        fails(&run(&failed, true, &["a/page.png", "other.png"]), NO_MODEL);
+        // No such file in the folder: nothing to replace.
+        fs::remove_file(&shown).unwrap();
+        fails(&run(&done, true, &["b/page.png", "other.png"]), NO_MODEL);
+    }
+}
