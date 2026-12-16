@@ -277,15 +277,21 @@ before it looks for a model as `run` does: a usage error (a decode team
 above the pool) exits 2 with the same message, and any other refusal (a
 `--draft-head` that is not a draft head, a cache layout the mode cannot
 take, a model folder without the tokenizer files) exits 0 with `plan: none
-(reason)`, as it does for a missing draft head. `focr eval doctor` reports
-what the `eval` command that runs a model would print for the same request,
-in the words of its own flags.
+(reason)`, as it does for a missing draft head.
 That refusal is the whole report, in the text and in `--json`: nothing is
 computed from a plan, so `--probe` shows the memory bandwidth but no decode
 floor, the model lookup lists no download, and `--batch-size auto` prints no
 batch size. The host, the files found in the folder and the folders looked in
-stay. Model and thread selection:
+stay. `focr eval doctor` reports what the `eval` command that runs a model
+would print for the same request, in the words of its own flags. Model and
+thread selection:
 [automatic configuration](ARCHITECTURE.md#automatic-configuration).
+
+In the `--json` report, `plan` is `null` exactly when there is no plan, and
+`error` then says why. `error` beside a plan is a warning, not a refusal: it
+names what the plan could not read (an overlay whose header does not read) or
+a problem that does not stop a `--model-file` plan (no tokenizer files beside
+it); the text report prints it as `warning:`.
 
 ## Books and PDFs
 
