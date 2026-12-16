@@ -324,18 +324,21 @@ place); a run that writes no page leaves an existing FILE as it was and
 creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
 or `.json` with `--json`, and no file for a page that failed (an earlier
 run's file of that page is removed once the failure is recorded, as `-o`
-holds none of its text); DIR is
-created when missing, and the input name is the file name without its
-extension, so `a/p.png` and `b/p.jpg` both want `p.txt`. A page file is
-written whenever it can be at all, and replaced whole or not at all where a
-rename can replace it (`sink::pages::write_page_file`): the page is written
-to `.focr-<process id>-<count>.partial` in the folder of the resolved page
+holds none of its text); DIR is created when missing, and the input name is
+the file name without its extension, so `a/p.png` and `b/p.jpg` both want
+`p.txt`. A page file is written whenever it can be at all, and replaced
+whole or not at all where a rename can replace it
+(`sink::pages::write_page_file`): the page is written to
+`.focr-<process id>-<count>.partial` in the folder of the resolved page
 file, a name whose length does not depend on the page's, then renamed over
 it, so a failed write (a full disk) leaves an earlier run's file, which its
-record still describes, as it was. Where no temporary file can be made in
-the folder or the rename is refused, and where the page file exists and is
-no regular file (a link to `/dev/null`), the page is written in place, as a
-plain write does: a page that has been read is not lost to the route. A
+record still describes, as it was. A run killed between that write and the
+rename leaves the temporary file beside the old page file; no later run
+reads or removes it, and it can be deleted. Where no temporary file can be
+made in the folder or the rename is refused, and where the page file exists
+and is no regular file (a link to `/dev/null`), the page is written in
+place, as a plain write does: a page that has been read is not lost to the
+route. A
 page file that is a link keeps the link, and the file at its end is the
 page's: a finished page replaces it and a failed page removes it (when it
 is a regular file). A regular page file that exists and cannot be opened
@@ -684,9 +687,10 @@ in their place, without being read again. Such an input is not checked
 before the model loads, unlike every other input: a usable held result
 needs no page file, which may be gone, and whether the result is usable is
 known only from the loaded runner's plan, so the input is checked then,
-when its held result cannot be used (a missing one fails after the load). Only a held record that this run
-could have produced is used, by the comparison above; any other is counted
-in a warning and its page runs again. A page whose last record is a
+when its held result cannot be used (a missing one fails after the load).
+Only a held record that this run could have produced is used, by the
+comparison above; any other is counted in a warning and its page runs
+again. A page whose last record is a
 failure lacks a successful record, so its held result is taken over like
 any other: a page that failed under `--keep-going` in a run after it was
 held (its image since damaged) gets its held result written, not read

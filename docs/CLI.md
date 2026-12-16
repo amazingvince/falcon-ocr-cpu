@@ -66,7 +66,9 @@ adds `-q` still accepts a `-q`.
   `a/p.png` and `b/p.jpg` collide. Beside `--records`, a page whose file
   exists and is the file of another input recorded there (`a/p.png` done
   by an earlier run, `b/p.png` now) is refused the same way, with or
-  without `--resume`.
+  without `--resume`. A run killed while it writes a page can leave a
+  hidden `.focr-<number>-<number>.partial` file in DIR, which can be
+  deleted.
 - `--records FILE` appends each page's record ([Books and
   PDFs](#books-and-pdfs)).
 - A page is shown, then recorded. A write error on a file or on stdout stops
