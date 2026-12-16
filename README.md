@@ -71,9 +71,8 @@ The build needs:
 | Windows | The MSVC C++ build tools; in a clone, `tools/build_windows.ps1 build --release` fetches checksum-verified CMake and NASM when they are not installed |
 
 To build without CMake and NASM, add `--no-default-features --features
-download,clipboard`. JPEG then decodes through `zune-jpeg`, which the
-tests hold to the pixels of libjpeg-turbo, and so of Pillow, the decoder
-the model was run with; it refuses arithmetic-coded files.
+download,clipboard`. JPEG then decodes through `zune-jpeg` in place of
+libjpeg-turbo, and arithmetic-coded JPEG files are refused.
 [Development](docs/DEVELOPMENT.md#toolchain) has the build helpers and the
 Cargo features.
 
@@ -144,9 +143,8 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 - `--records` appends each page's JSON record to the file as soon as the
   page is done, and `--resume` skips the pages that have one.
 - `--keep-going` records a page that fails and goes on to the rest.
-- Run one `focr` at a time. Its threads spin while they wait for one
-  another, so two runs that share the cores are each far slower than one
-  alone.
+- Run one `focr` at a time: two runs that share the cores are each far
+  slower than one alone.
 
 [Books and PDFs](docs/CLI.md#books-and-pdfs) in the reference has the rest:
 how pages are matched on resume, pipelined and batched pages, rereading
@@ -165,34 +163,30 @@ point.
 
 - **Fidelity** counts the steps at which a mode picks another token than
   FP32 does when both are given the same text so far
-  ([the metric](docs/MODES.md#the-metric)). The counts are from a Ryzen 9
-  7950X ([the three modes](docs/MODES.md#the-three-gated-modes)).
-- **Time and memory** are for the 1418 × 1224 sample page, about 1,300
-  tokens of text, on a Ryzen 7 7700X (8 cores) under Linux: medians of
-  three runs with 8 decode threads
-  ([peak memory](docs/PERFORMANCE.md#peak-memory)).
-- **On Arm,** a 12-core board reads a 10-page set in near-exact at about
-  51 s per page, where the 7700X takes about 16 s
-  ([Radxa Orion O6](docs/PERFORMANCE.md#on-a-radxa-orion-o6)). Fast mode's
-  speed comes from x86 kernels, so there it saves memory and little time.
-- **Handwriting and degraded scans** call for near-exact: fast mode failed
-  its held-out tests on them.
+  ([the metric](docs/MODES.md#the-metric)).
+- **Time and memory** are for a 1418 × 1224 page with about 1,300 tokens of
+  text on an 8-core desktop CPU, a Ryzen 7 7700X.
+  [Performance](docs/PERFORMANCE.md) has the measurements for each host.
+- **On Arm,** a page takes about three times as long on a 12-core board as
+  on that desktop ([Radxa Orion O6](docs/PERFORMANCE.md#on-a-radxa-orion-o6)).
+  Fast mode's speed comes from x86 kernels, so on Arm it saves memory and
+  little time.
+- **Handwriting and degraded scans** call for near-exact.
 
 A fourth, experimental mode, `--mode w4` (342 MB), runs retrained mixed 4-
-and 8-bit weights; its text differs from the three above and no held-out
-test qualifies it. [Modes](docs/MODES.md) has the numbers behind the table,
-the model files of each mode and the options that change what the model
-sees (resolution, margin cropping).
+and 8-bit weights; its text differs from the three above.
+[Modes](docs/MODES.md) has the numbers behind the table, the model files of
+each mode and the options that change what the model sees (resolution,
+margin cropping).
 
-## Platform support
+## Platforms
 
-| | Windows x86-64 | Linux x86-64 | macOS / Linux aarch64 |
-|---|---|---|---|
-| Builds and tests in CI | yes | yes (plus an aarch64 cross check) | macOS arm64: library tests |
-| Runs the model | measured | measured (under WSL, and natively on a Ryzen 7 7700X) | measured on Linux (a Radxa Orion O6) |
-| Kernels | AVX2, AVX-512 tiles, AVX512-BF16 and INT16 projections (fast) | same | NEON (fast mode's BF16 and INT16 kernels are x86-only) |
-
-[Portability](docs/PORTABILITY.md) has what was verified on each.
+`focr` runs on Windows and Linux on x86-64, and on Linux and macOS on
+aarch64. It picks its kernels for the CPU when it starts: AVX2, or AVX-512
+where the CPU supports it, on x86-64, and NEON on aarch64; an x86-64 CPU
+without AVX2 runs slower portable code. `focr doctor` prints what it found.
+[Portability](docs/PORTABILITY.md) has the instruction sets and what limits
+speed on each class of CPU.
 
 ## Library
 
@@ -212,26 +206,16 @@ fn main() -> anyhow::Result<()> {
 }
 ```
 
-`Model::load_mode` finds the packed file or the checkpoint in the folder you
-name; `Model::load_packed` and `Model::load` are the explicit loaders. The
+`Model::load_mode` finds the model files in the folder you name. The
 library never downloads: the cache lookup and the download belong to the
 command line, and [the model folder](docs/CLI.md#the-model-folder) says how
 to fetch the files into a folder yourself.
 
-`RunnerConfig::default()` selects automatic tuning and n-gram drafts; to
-discover the published draft head as the CLI does, pass the config, model
-directory and `Option<Mode>` to
-[`auto::with_default_draft_head`](src/auto/mod.rs) with `explicit` set to
-`false`, or set `draft_head` and `drafter` yourself.
-`RunnerConfig::reference()` uses the platform exp, full head, no speculation
-or repetition stop, and a pool-sized decode team.
-
-`Runner` owns its thread pool. `recognize_file` reads a page from a file,
-`recognize_bytes` a PNG or JPEG held in memory and `recognize_source` a page
-decoded beforehand (`preprocess::decode_bytes`, `SourceImage::from_rgba8`);
-each returns an `OcrResult` carrying its `plan`. The multi-page entry points
-and the progress handle are described under
-[multi-page execution](docs/ARCHITECTURE.md#multi-page-execution).
+`recognize_file` reads a page from a file and `recognize_bytes` a PNG or
+JPEG held in memory; each returns an `OcrResult` with the text, the tokens,
+the timings and the plan of the run.
+[The library](docs/ARCHITECTURE.md#the-library) has the other loaders, the
+two configurations, the draft head and the multi-page entry points.
 
 ## Documentation
 
@@ -258,8 +242,3 @@ libjpeg-turbo.
 - [Technical report](https://arxiv.org/abs/2603.27365)
 - [Pinned official repository](https://github.com/tiiuae/Falcon-Perception/tree/c457916c9974efbacfa91f0f6ecc2c49c6543e56)
 - [Kernel-ready model files](https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu), which `focr` downloads
-- [Artifact hashes](reference/manifest.json), [GPU package pins](requirements/reference.txt), `Cargo.lock`
-
-The model revision is `fe757d59ecd79d4d68760162306a70a015761ad9`; its weight
-SHA-256 is `3df91e403dc48794bf1c48511e75c3508b1cc52df599dcc15f1080d46101ab16`.
-Downloaded weights and generated traces are ignored by Git.

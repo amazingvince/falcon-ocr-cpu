@@ -4,11 +4,19 @@ Status: current as of 2026-12-16.
 
 ## Model contract
 
-The runner implements the pinned Falcon-OCR v1.5 checkpoint (revision
-`fe757d59…`, weight SHA-256 `3df91e40…`, both in `reference/manifest.json`):
-22 layers, hidden width 768, 16 query heads, 8 KV heads, head dimension 64,
-FFN width 2304, vocabulary 65,536, context 16,384. The query width is 1,024,
-not the hidden width.
+The runner implements the pinned Falcon-OCR v1.5 checkpoint: 22 layers,
+hidden width 768, 16 query heads, 8 KV heads, head dimension 64, FFN width
+2304, vocabulary 65,536, context 16,384. The query width is 1,024, not the
+hidden width.
+
+The model revision is `fe757d59ecd79d4d68760162306a70a015761ad9` and the
+weight SHA-256 is
+`3df91e403dc48794bf1c48511e75c3508b1cc52df599dcc15f1080d46101ab16`; they are
+`MODEL_REVISION` and `WEIGHTS_SHA256` in `src/config.rs` and the
+`model_revision` and `weights_sha256` keys of `reference/manifest.json`,
+which also holds the artifact hashes. The GPU package pins are in
+`requirements/reference.txt` and the crate pins in `Cargo.lock`. Downloaded
+weights and generated traces are ignored by Git.
 
 QKV weights are `[2048, 768]`; the FFN gate and up rows are interleaved in
 `[4608, 768]` and combine as `ReLU(gate)² · up`. Learned attention sinks
@@ -108,6 +116,40 @@ It still measures confidence when repetition stopping is disabled.
 Unclosed tables and low optical coverage can also trigger a dense reread.
 A dense multi-column page keeps the ordinary repetition window even when
 it qualifies for gutter tiling (`preprocess/gutter.rs`).
+
+## The library
+
+`Model::load_mode(dir, mode)` loads one mode's weights from a folder: the
+published packed file when the folder holds one, else the FP32 checkpoint
+(fast mode then needs its GPTQ overlay), with exact mode on the split FP32
+cache. `Model::load_packed(path, verify)` maps one kernel-ready file, and
+`Model::load(dir)` loads and verifies the pinned FP32 checkpoint. The
+library never downloads: the cache lookup and the download belong to the
+command line ([model lookup and download](#model-lookup-and-download)), and
+[the model folder](CLI.md#the-model-folder) says how to fetch the files into
+a folder.
+
+`RunnerConfig::default()` is the automatic configuration: every logical CPU
+for prefill, a tuned decode team, the screened head, speculation with
+document drafts, the repetition stop, the fast exp and n-gram drafts, with no
+draft head. The command line finds the published head by passing the
+config, the model directory and an `Option<Mode>` to
+`auto::with_default_draft_head` (`src/auto/weights.rs`), which sets
+`draft_head` and `drafter` when the directory holds the head of that mode
+(the w4 head for `Mode::W4`), speculation is on and its `explicit` argument
+is `false`; a library caller gets the same by passing `explicit = false`, or
+sets `draft_head` and `drafter` itself. `RunnerConfig::reference()` is the
+configuration of CPU traces and the numerical gates: the platform exp, the
+full head, no speculation, document drafts or repetition stop, and one
+decode team the size of a 16-thread pool.
+
+`Runner::new(model, model_dir, config)` builds the runner's thread pool,
+which the runner owns, and loads the tokenizer from `model_dir`.
+`recognize_file` reads a page from a file, `recognize_bytes` takes a PNG or
+JPEG held in memory, and `recognize_source` a page decoded beforehand
+(`preprocess::decode_bytes`, `SourceImage::from_rgba8`); each returns an
+`OcrResult` that carries its `plan`. The multi-page entry points and the
+progress handle follow in [multi-page execution](#multi-page-execution).
 
 ### Multi-page execution
 

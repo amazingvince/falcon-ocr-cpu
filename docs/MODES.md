@@ -82,9 +82,9 @@ the 7700X flips the same single step of that anchor as the online softmax
 and takes the journal page's transformer prefill from 7.9 to 7.2 s
 ([PERFORMANCE.md](PERFORMANCE.md#near-exact-prefill-attention)).
 
-The journal-page times above are measured on the Ryzen 9 7950X (Windows 11)
-without the draft head. Their near-exact and fast measurements use FP32
-projection panels and the online softmax.
+The flip counts and the journal-page times above are measured on the Ryzen 9
+7950X (Windows 11), the times without the draft head. Their near-exact and
+fast measurements use FP32 projection panels and the online softmax.
 
 Every mode maps its packed file when present. Without one, exact reads the
 FP32 checkpoint; near-exact and fast quantize it at load, and fast needs its

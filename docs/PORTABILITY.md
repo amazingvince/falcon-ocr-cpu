@@ -12,6 +12,18 @@ Silicon or Windows on Arm machine has run the model.
 - Targets: x86 AVX2/FMA, AVX-512 (as `auto` on AVX-512F and AVX512-BF16
   CPUs), aarch64 NEON, and a scalar fallback.
 
+## Platform support
+
+| | Windows x86-64 | Linux x86-64 | macOS and Linux aarch64 |
+|---|---|---|---|
+| Builds and tests in CI | yes (`windows` job) | yes (`ubuntu` job), plus an aarch64 cross check that compiles the NEON kernels | macOS arm64 (`macos-arm64` job): the library tests and a release build |
+| Runs the model | measured (Ryzen 9 7950X, Windows 11) | measured, under WSL and natively on a Ryzen 7 7700X | measured on Linux (a Radxa Orion O6); not run on macOS |
+| Kernels | AVX2, AVX-512 tiles, AVX512-BF16 and INT16 projections (fast mode) | same | NEON; fast mode's BF16 and INT16 kernels are x86-only |
+
+[What has run on aarch64](#what-has-run-on-aarch64) has the verification of
+the aarch64 column, and the [kernel inventory](#kernel-inventory) the
+kernels.
+
 ## What limits speed on each class of CPU
 
 Decode streams every weight and the whole image KV cache once per token: its

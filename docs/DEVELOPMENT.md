@@ -22,9 +22,10 @@ On macOS, `brew install cmake` provides CMake. `cargo build
 ### Cargo features
 
 - `turbojpeg` (default): libjpeg-turbo, which decodes JPEG byte for byte as
-  the pinned Pillow does and needs CMake and NASM. Without it `zune-jpeg`
-  decodes JPEG, and CMake and NASM are not needed; PNG is unaffected. The
-  crate does not promise libjpeg-turbo's bytes, so its version is pinned
+  the pinned Pillow does, the decoder the model was run with, and needs
+  CMake and NASM. Without it `zune-jpeg` decodes JPEG, and CMake and NASM
+  are not needed; PNG is unaffected. The crate does not promise
+  libjpeg-turbo's bytes, and so not Pillow's, so its version is pinned
   exactly (`=0.5.17`) and the unit tests hold it to them: the 16 JPEG
   fixtures under `tests/fixtures/images` (grayscale, CMYK and YCCK,
   progressive, restart markers, qualities 10, 75 and 100, and 4:4:4, 4:2:2,

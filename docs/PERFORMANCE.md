@@ -408,8 +408,9 @@ interleaved rounds of fresh processes, `--model artifacts/packed
 in the second round, on a quiet host (largest unrelated process 2.8% CPU).
 
 The journal page is capped at 300 tokens (`--max-new-tokens 300`) and the
-1418 × 1224 sample page (`falcon-ocr-comparison.png`) runs at the default
-budget. Peak RSS comes from `/usr/bin/time -v`, and MB is 10^6 bytes.
+1418 × 1224 sample page (`falcon-ocr-comparison.png`, about 1,300 output
+tokens: 1,295 in near-exact) runs at the default budget. Peak RSS comes from
+`/usr/bin/time -v`, and MB is 10^6 bytes.
 
 Medians, baseline → per-layer sealing; tokens were identical in every pair.
 `prefill_ms` is the like-for-like prefill column: `transformer_prefill_ms`
@@ -423,6 +424,11 @@ includes sealing in the per-layer build and excludes it in the baseline:
 | fast | sample | 1,760 → 769 | 0.437 | 4,099 → 3,834 | 0.935 | 5.30 → 5.20 | 11,026 → 10,638 | 0.965 | 544k → 240k |
 | exact | journal | 2,216 → 1,918 | 0.866 | 8,268 → 8,219 | 0.994 | 13.73 → 13.88 | 12,500 → 12,526 | 1.002 | 584k → 544k |
 | exact | sample | 2,842 → 1,958 | 0.689 | 9,387 → 8,787 | 0.936 | 14.53 → 14.70 | 28,567 → 27,941 | 0.978 | 815k → 577k |
+
+On the sample page, per-layer sealing gives the totals and peak memory the
+README's mode table quotes: 18.8 s and 1.1 GB in near-exact, 10.6 s and 0.8 GB
+in fast mode, and 27.9 s and 2.0 GB in exact mode. They are medians of three
+runs on the Ryzen 7 7700X (8 cores) under Linux, with 8 decode threads.
 
 The timing columns carry scatter. An earlier sweep of the same binaries on
 a busier host gave total ratios of 0.990 and 0.978 in near-exact (journal,
@@ -759,7 +765,8 @@ decode 195 s (53.2 tokens/s), 511 s wall, peak resident memory 1,601 MB,
 automatic decode team of 8. On the Ryzen 7 7700X at the same commit (one run
 on a desktop in use): prefill 73 s, decode 82 s (125.9 tokens/s), 157 s in
 total, team of 6. The board is 4.3 times slower in prefill and 2.4 times
-slower in decode on these pages.
+slower in decode on these pages: about 51 s per page against about 16 s on
+the 7700X, 3.3 times as long in total.
 
 The three modes on the board at `955733e`, before the core-count fix below:
 
