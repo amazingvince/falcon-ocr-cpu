@@ -431,8 +431,8 @@ fn a_partial_download_and_the_download_lock_get_no_line() {
 
 /// A run whose stderr is a file that is none of its own writes its lines
 /// there as they happen: the download's announcement lands before the
-/// download gives up.
-#[cfg(unix)]
+/// download gives up. Only a build with the downloader announces one.
+#[cfg(all(unix, feature = "download"))]
 #[test]
 fn the_download_is_announced_while_it_runs() {
     use std::time::{Duration, Instant};

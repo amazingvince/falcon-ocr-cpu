@@ -22,10 +22,17 @@ mod lookup_sandbox;
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
 use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox, failure};
+#[path = "support/downloader.rs"]
+mod downloader;
 
-/// Whether `stderr` is the refusal of a lookup that no folder serves.
+/// Whether `stderr` is the refusal of a lookup that no folder serves: it
+/// says why nothing is downloaded, which a build without the downloader
+/// says in its own words.
 fn no_model(stderr: &str) -> bool {
-    stderr.contains(" model in ") && (stderr.contains("does not download") || stderr.contains("rules out downloading"))
+    stderr.contains(" model in ")
+        && (stderr.contains("does not download")
+            || stderr.contains("rules out downloading")
+            || stderr.contains(downloader::NO_DOWNLOADER))
 }
 
 /// The published packed file of exact mode and its size.
