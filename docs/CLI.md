@@ -325,7 +325,9 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 - `--keep-going` records a page that fails and goes on to the rest. Use a
   new records file to reread completed pages with changed settings.
 - Inputs and outputs are checked before the model loads, so a wrong path
-  fails before inference starts.
+  fails before inference starts. Under `--resume`, an input with a held
+  result is checked once the model is loaded, and only when that result
+  cannot be used: a missing input then fails after the load.
 - Run one `focr` at a time: decode threads busy-wait, so two runs sharing
   the cores are each far slower (on a 12-core Arm board, two concurrent
   runs of a 17-token page decoded at 6.5 tokens/s each, against 91 alone).

@@ -670,7 +670,11 @@ without a regular records file keeps no held file.
 
 `--resume` takes over the held first attempts of the pages that still lack a
 record: a page that was queued is queued again, and the others are written
-in their place, without being read again. Only a held record that this run
+in their place, without being read again. Such an input is not checked
+before the model loads, unlike every other input: a usable held result
+needs no page file, which may be gone, and whether the result is usable is
+known only from the loaded runner's plan, so the input is checked then,
+when its held result cannot be used (a missing one fails after the load). Only a held record that this run
 could have produced is used, by the comparison above; any other is counted
 in a warning and its page runs again, as does a page that failed under
 `--keep-going` while it was held back. A run interrupted during the

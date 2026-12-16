@@ -354,7 +354,13 @@ impl RunJob {
                 warning!("{warning}");
             }
         }
-        // The model's resolved plan determines which held records can be reused.
+        // An input with a held result under --resume is not checked here: a
+        // usable held result is written without reading the page, so its
+        // file need not exist any more, and whether the result is usable is
+        // known only from the loaded runner's plan (`book::Run`). The run
+        // checks such an input once the plan is known, where its held result
+        // cannot be used (`RunJob::run`), so a missing one fails after the
+        // model loads.
         let mut todo_count = 0_usize;
         for input in &inputs {
             if !(*resume && existing.done.contains(input.to_string_lossy().as_ref())) {
