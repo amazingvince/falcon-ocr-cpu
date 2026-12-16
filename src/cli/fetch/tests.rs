@@ -22,7 +22,7 @@ use super::{
 use crate::{
     auto::{DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, Mode, with_default_draft_head},
     config::RunnerConfig,
-    published::PUBLISHED,
+    published::{PUBLISHED, published},
 };
 
 /// `size` deterministic bytes and a table entry that pins them.

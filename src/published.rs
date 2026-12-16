@@ -136,6 +136,14 @@ pub(crate) fn manual_command(dir: &Path, files: &[&Published]) -> String {
     format!("{command} --revision {REVISION} --local-dir {}", quoted(dir))
 }
 
+/// [`manual_command`] for the published tokenizer files among `names`
+/// ([`OcrTokenizer::FILES`](crate::tokenizer::OcrTokenizer::FILES), or the
+/// ones a folder lacks).
+pub(crate) fn tokenizer_command(dir: &Path, names: &[&str]) -> String {
+    let files: Vec<_> = names.iter().filter_map(|name| published(name)).collect();
+    manual_command(dir, &files)
+}
+
 /// The command that fetches the FP32 checkpoint, with its config and
 /// tokenizer, into `dir`: `python scripts/fetch_reference.py --output <dir>`.
 pub(crate) fn fetch_reference_command(dir: &Path) -> String {

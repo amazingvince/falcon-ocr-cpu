@@ -547,7 +547,7 @@ impl Lookup {
         match &self.cache {
             Some(cache) if self.reads == Reads::ModelFile => format!(
                 "delete that file and fetch it again with: {}",
-                fetch::manual_command(cache, &tokenizer_files())
+                published::tokenizer_command(cache, &OcrTokenizer::FILES)
             ),
             Some(cache) if !self.may_download() => format!(
                 "delete that file and fetch it again with: {}",
@@ -691,7 +691,7 @@ impl Lookup {
              folder that holds them, or fetch them beside the file with: {}",
             OcrTokenizer::FILES.join(" and "),
             places.join(", "),
-            fetch::manual_command(&beside, &tokenizer_files())
+            published::tokenizer_command(&beside, &OcrTokenizer::FILES)
         )
     }
 
@@ -871,14 +871,6 @@ impl fmt::Display for Report {
         }
         Ok(())
     }
-}
-
-/// The published tokenizer files ([`OcrTokenizer::FILES`]).
-fn tokenizer_files() -> Vec<&'static Published> {
-    OcrTokenizer::FILES
-        .iter()
-        .filter_map(|name| fetch::published(name))
-        .collect()
 }
 
 /// `bytes` in decimal units: whole kB below 1 MB, else whole MB.

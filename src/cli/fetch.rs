@@ -20,7 +20,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use crate::published::{Published, REPO, REVISION, files_for, manual_command, published};
+pub(crate) use crate::published::{Published, REPO, REVISION, files_for, manual_command};
 pub(crate) use store::Lock;
 
 /// Attempts in a row that add no bytes to a file before its download gives
