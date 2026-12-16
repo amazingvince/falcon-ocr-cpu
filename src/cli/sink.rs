@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -77,35 +77,105 @@ fn stdout_error(error: io::Error) -> anyhow::Error {
 /// The display of a run as its flags name it: checked before the model
 /// loads ([`Target::new`]) and opened after it ([`Target::open`]).
 pub(crate) enum Target {
-    /// Standard output.
-    Stdout,
+    /// Standard output, with its [`Identity`] when it is a regular file.
+    Stdout(Option<Identity>),
     /// `-o FILE`.
     File(PathBuf),
     /// `--output-dir DIR`, and the file of each input in it, by input index.
     Dir(PathBuf, Vec<PathBuf>),
 }
 
+/// The process's standard streams as the display's checks see them: the
+/// [`FileId`] of each that is a regular file (`< page.png`, `> out.txt`,
+/// `2>> log`). A pipe, a terminal or a device is `None`, and is never
+/// compared with anything.
+#[derive(Default)]
+pub(crate) struct Streams {
+    /// Standard input.
+    pub(crate) stdin: Option<FileId>,
+    /// Standard output.
+    pub(crate) stdout: Option<FileId>,
+    /// Standard error.
+    pub(crate) stderr: Option<FileId>,
+}
+
+impl Streams {
+    /// This process's streams.
+    #[cfg(unix)]
+    pub(crate) fn of_process() -> Self {
+        Self {
+            stdin: stream_file(io::stdin()),
+            stdout: stream_file(io::stdout()),
+            stderr: stream_file(io::stderr()),
+        }
+    }
+
+    /// This process's streams.
+    #[cfg(not(unix))]
+    pub(crate) fn of_process() -> Self {
+        Self {
+            stdin: stream_file(same_file::Handle::stdin()),
+            stdout: stream_file(same_file::Handle::stdout()),
+            stderr: stream_file(same_file::Handle::stderr()),
+        }
+    }
+}
+
+/// The identity of the open `stream` when it is a regular file, read
+/// through a duplicate of its descriptor, which leaves the stream as it is.
+#[cfg(unix)]
+fn stream_file(stream: impl std::os::fd::AsFd) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let duplicate = stream.as_fd().try_clone_to_owned().ok()?;
+    let metadata = File::from(duplicate).metadata().ok()?;
+    metadata.is_file().then(|| (metadata.dev(), metadata.ino()))
+}
+
+/// The identity of the standard stream `handle` when it is a regular file.
+#[cfg(not(unix))]
+fn stream_file(handle: io::Result<same_file::Handle>) -> Option<FileId> {
+    let handle = handle.ok()?;
+    let regular = handle.as_file().metadata().is_ok_and(|metadata| metadata.is_file());
+    regular.then_some(handle)
+}
+
+/// Whether `run` reads stdin: `-` among its images (which the parser adds
+/// when nothing else is given and stdin holds data) or `--list -`.
+fn reads_stdin(run: &RunArgs) -> bool {
+    let dash = |path: &Path| path.as_os_str() == "-";
+    !run.clipboard && (run.images.iter().any(|image| dash(image)) || run.list.as_deref().is_some_and(dash))
+}
+
 impl Target {
     /// The display `run` asks for, for `inputs` shown in `format`, checked:
     /// `-o` names a file, in a folder that exists, that is none of the
     /// run's other files (an input, the `--list` file, the `--records`
-    /// file) and that can be written if it exists; `--output-dir` is a
-    /// directory or missing, and gives every input a file of its own that
-    /// is none of those either. Files are compared by [`identity`], so a
-    /// link is the file it links, and two names in the directory that are
-    /// links to one file are one file. `piped` names where the one input
-    /// came from when it is a page held in memory (`stdin`), which has no
-    /// file name for `--output-dir`. Nothing is created or changed.
-    pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], piped: Option<&str>, format: Format) -> Result<Self> {
-        if run.output.is_none() && run.output_dir.is_none() {
-            return Ok(Self::Stdout);
-        }
+    /// file, the file stdin reads when the run reads it) and that can be
+    /// written if it exists; `--output-dir` is a directory or can be made
+    /// one, is not the `--records` file or below it, and gives every input
+    /// a file of its own that is none of those either, nor a directory,
+    /// and can be written if it exists. Stdout as the display, when
+    /// `streams` says it is a regular file, is none of those files either,
+    /// and stderr as a regular file is not the `--records` file. Files are
+    /// compared by [`identity`], so a link is the file it links, and two
+    /// names in the directory that are links to one file are one file.
+    /// `piped` names where the one input came from when it is a page held
+    /// in memory (`stdin`), which has no file name for `--output-dir`.
+    /// Nothing is created or changed.
+    pub(crate) fn new(
+        run: &RunArgs,
+        inputs: &[PathBuf],
+        piped: Option<&str>,
+        format: Format,
+        streams: Streams,
+    ) -> Result<Self> {
         if let Some(origin) = piped {
             ensure!(
                 run.output_dir.is_none(),
                 Usage(format!("{origin} has no file name; use -o FILE"))
             );
         }
+        let Streams { stdin, stdout, stderr } = streams;
         // The files the display must not replace, by `identity`.
         let mut others: HashMap<Identity, String> = inputs
             .iter()
@@ -116,7 +186,24 @@ impl Target {
             others.insert(identity(list), format!("the --list file {}", list.display()));
         }
         if let Some(records) = &run.records {
-            others.insert(identity(records), format!("the --records file {}", records.display()));
+            let id = identity(records);
+            // Messages appended among the records would leave a file that
+            // `--resume` refuses. Stderr and stdout may share a file
+            // (`> log 2>&1`), so they are not compared.
+            if let Some(stderr) = stderr
+                && Identity::File(stderr) == id
+            {
+                bail!(
+                    "stderr is the --records file {}, where the run's messages would break the records",
+                    records.display()
+                );
+            }
+            others.insert(id, format!("the --records file {}", records.display()));
+        }
+        if let Some(stdin) = stdin.filter(|_| reads_stdin(run)) {
+            others
+                .entry(Identity::File(stdin))
+                .or_insert_with(|| "the file stdin reads".to_owned());
         }
         if let Some(path) = &run.output {
             ensure!(
@@ -145,13 +232,47 @@ impl Target {
             return Ok(Self::File(path.clone()));
         }
         let Some(dir) = &run.output_dir else {
-            return Ok(Self::Stdout);
+            let stdout = stdout.map(Identity::File);
+            if let Some(other) = stdout.as_ref().and_then(|stdout| others.get(stdout)) {
+                bail!("stdout is {other}, which the display would write into");
+            }
+            return Ok(Self::Stdout(stdout));
         };
-        ensure!(
-            !dir.exists() || dir.is_dir(),
-            "--output-dir {} is not a directory",
-            dir.display()
-        );
+        // DIR is made by `create_dir_all` once the model has loaded: the
+        // nearest of its folders that exists must be a directory, and the
+        // --records file, created before it, must not be DIR or a folder
+        // above it. Whether that folder can be written is not probed: that
+        // would create something before the run has a page, and a folder
+        // that cannot be written fails the run at its first page.
+        if let Some(records) = &run.records {
+            ensure!(
+                !place(dir).starts_with(place(records)),
+                "--records {} is the --output-dir folder {} or a folder above it",
+                records.display(),
+                dir.display()
+            );
+        }
+        let existing = dir.ancestors().find_map(|folder| {
+            let folder = if folder.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                folder
+            };
+            std::fs::metadata(folder)
+                .ok()
+                .map(|metadata| (folder, metadata.is_dir()))
+        });
+        match existing {
+            Some((folder, false)) if folder == dir.as_path() => {
+                bail!("--output-dir {} is not a directory", dir.display())
+            }
+            Some((folder, false)) => bail!(
+                "--output-dir {}: {} is not a directory",
+                dir.display(),
+                folder.display()
+            ),
+            _ => {}
+        }
         let extension = match format {
             Format::Text => "txt",
             Format::Json => "json",
@@ -198,24 +319,46 @@ impl Target {
             if let Some(other) = others.get(&id) {
                 bail!("--output-dir would write {}, which is {other}", file.display());
             }
+            // A page's file that exists is a file that can be written, as
+            // -o's is, so that the run does not fail after reading the page.
+            match std::fs::metadata(&file) {
+                Ok(metadata) if metadata.is_dir() => {
+                    bail!("--output-dir would write {}, which is a directory", file.display())
+                }
+                Ok(metadata) if metadata.is_file() => {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(&file)
+                        .with_context(|| format!("--output-dir would write {}", file.display()))?;
+                }
+                _ => {}
+            }
             written.entry(id).or_insert((input, file.clone()));
             files.push(file);
         }
         Ok(Self::Dir(dir.clone(), files))
     }
 
-    /// Refuse a display file that is one of `loaded`, the files the run
-    /// loads its model and settings from, which are known only once the
-    /// model is found: a page written there would replace a file that
-    /// stays mapped while the model runs.
-    pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
-        let loaded: HashMap<Identity, &Path> = loaded.iter().map(|file| (identity(file), file.as_path())).collect();
+    /// Refuse a display file, or stdout as a regular file, that is one of
+    /// `files`, which are `what` the message calls them: the files the run
+    /// loads its model and settings from, known only once the model is
+    /// found (a page written there would replace a file that stays mapped
+    /// while the model runs).
+    pub(crate) fn check_loaded(&self, files: &[PathBuf], what: &str) -> Result<()> {
+        let loaded: HashMap<Identity, &Path> = files.iter().map(|file| (identity(file), file.as_path())).collect();
         match self {
-            Self::Stdout => {}
+            Self::Stdout(stdout) => {
+                if let Some(file) = stdout.as_ref().and_then(|stdout| loaded.get(stdout)) {
+                    bail!(
+                        "stdout is {}, {what}, which the display would write into",
+                        file.display()
+                    );
+                }
+            }
             Self::File(path) => {
                 if let Some(file) = loaded.get(&identity(path)) {
                     bail!(
-                        "-o {} is {}, a file the run loads, which -o would replace",
+                        "-o {} is {}, {what}, which -o would replace",
                         path.display(),
                         file.display()
                     );
@@ -225,7 +368,7 @@ impl Target {
                 for file in files {
                     if let Some(loaded) = loaded.get(&identity(file)) {
                         bail!(
-                            "--output-dir would write {}, which is {}, a file the run loads",
+                            "--output-dir would write {}, which is {}, {what}",
                             file.display(),
                             loaded.display()
                         );
@@ -240,7 +383,7 @@ impl Target {
     /// `--output-dir` folder with a separator after it (`out/`).
     pub(crate) fn name(&self) -> String {
         match self {
-            Self::Stdout => "stdout".to_owned(),
+            Self::Stdout(_) => "stdout".to_owned(),
             Self::File(path) => path.display().to_string(),
             Self::Dir(dir, _) => {
                 let dir = dir.display().to_string();
@@ -255,7 +398,7 @@ impl Target {
     /// Whether the display is stdout and stdout is a terminal, where a
     /// page's text can stream as it decodes ([`Out::Streamed`]).
     pub(crate) fn is_terminal(&self) -> bool {
-        matches!(self, Self::Stdout) && io::stdout().is_terminal()
+        matches!(self, Self::Stdout(_)) && io::stdout().is_terminal()
     }
 
     /// Open the display once the model has loaded: stdout as it is (with
@@ -264,7 +407,7 @@ impl Target {
     /// `--output-dir` folder created when missing.
     pub(crate) fn open(self) -> Result<Out<Box<dyn Write>>> {
         Ok(match self {
-            Self::Stdout => {
+            Self::Stdout(_) => {
                 let stdout = io::stdout();
                 let terminal = stdout.is_terminal();
                 Out::Write {
@@ -367,29 +510,35 @@ pub(crate) fn folder(path: &Path) -> &Path {
 
 /// What a path names, so that every name of one file compares equal.
 #[derive(PartialEq, Eq, Hash)]
-enum Identity {
+pub(crate) enum Identity {
     /// An existing regular file, by what the file system identifies it
     /// with ([`file_id`]): its hard links and every spelling of its path
     /// share it.
     File(FileId),
     /// Anything else, above all a file not created yet: its path resolved
-    /// ([`resolved`]).
+    /// ([`resolved`]) and case-folded where file names ignore case
+    /// ([`fold`]).
     Path(PathBuf),
 }
 
 /// What the file system identifies a file with: its device and inode
 /// numbers.
 #[cfg(unix)]
-type FileId = (u64, u64);
+pub(crate) type FileId = (u64, u64);
 
 /// What the file system identifies a file with: an open handle, which
 /// compares by volume and file index.
 #[cfg(not(unix))]
-type FileId = same_file::Handle;
+pub(crate) type FileId = same_file::Handle;
 
-/// The [`Identity`] of `path`.
+/// The [`Identity`] of `path`: the regular file at the path it resolves
+/// to, else that path.
 fn identity(path: &Path) -> Identity {
-    file_id(path).map_or_else(|| Identity::Path(resolved(path)), Identity::File)
+    let resolved = resolved(path);
+    match file_id(&resolved) {
+        Some(id) => Identity::File(id),
+        None => Identity::Path(PathBuf::from(fold(resolved.as_os_str()))),
+    }
 }
 
 /// Whether `a` and `b` name one file ([`Identity`]), created or not.
@@ -397,51 +546,82 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
     identity(a) == identity(b)
 }
 
+/// `path` resolved and case-folded as [`Identity::Path`] holds it, to tell
+/// whether one path is in a folder another names.
+fn place(path: &Path) -> PathBuf {
+    PathBuf::from(fold(resolved(path).as_os_str()))
+}
+
+/// The identity of the regular file at `path` ([`same_file`]), if it is
+/// one. On Unix it comes from the file's metadata, without opening it, so
+/// that a file that cannot be read (mode 0200) is identified too, and a
+/// run of thousands of inputs holds no descriptors.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<FileId> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok().filter(|metadata| metadata.is_file())?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
 /// The identity of the regular file at `path` ([`same_file`]), if it is
 /// one that can be opened. Only a regular file is opened: opening a named
-/// pipe would wait for a writer. On Unix the numbers are kept and the file
-/// is closed, so that a run of thousands of inputs holds no descriptors.
+/// pipe would wait for a writer.
+#[cfg(not(unix))]
 fn file_id(path: &Path) -> Option<FileId> {
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }
-    let handle = same_file::Handle::from_path(path).ok()?;
-    #[cfg(unix)]
-    let id = (handle.dev(), handle.ino());
-    #[cfg(not(unix))]
-    let id = handle;
-    Some(id)
+    same_file::Handle::from_path(path).ok()
 }
 
-/// `path` resolved, so that two spellings of one path compare equal: the
-/// file resolved (links, `.` and `..`), or, when it does not exist, its
-/// resolved folder joined with its name; case-folded where file names
-/// ignore case ([`fold`]). A link to a file that does not exist is that
-/// file, which writing the link would create.
+/// `path` resolved, so that two spellings of one path compare equal, as
+/// the path will name a file once the run has created its folders: the
+/// file resolved (links, `.` and `..`), or, when it does not exist, the
+/// longest part of the path that exists resolved and the rest followed by
+/// name, a `..` cancelling the folder before it, as it does in the plain
+/// directories `create_dir_all` makes (`generated/../a.txt` is `a.txt`).
+/// A link to a file that does not exist is that file, which writing the
+/// link would create.
 fn resolved(path: &Path) -> PathBuf {
     /// The links followed to a file that does not exist, which ends a loop
     /// of them: as many as Linux follows in one path.
     const LINKS: usize = 40;
     let mut path = path.to_owned();
     let mut links = 0;
-    let resolved = loop {
+    loop {
         if let Ok(resolved) = std::fs::canonicalize(&path) {
-            break resolved;
+            return resolved;
         }
         match std::fs::read_link(&path) {
             Ok(target) if links < LINKS => {
                 links += 1;
                 path = folder(&path).join(target);
             }
-            _ => {
-                break match (std::fs::canonicalize(folder(&path)), path.file_name()) {
-                    (Ok(folder), Some(name)) => folder.join(name),
-                    _ => path,
-                };
+            _ => break,
+        }
+    }
+    let components: Vec<Component> = path.components().collect();
+    for exists in (0..components.len()).rev() {
+        let prefix: PathBuf = components[..exists].iter().collect();
+        let prefix = match prefix.as_os_str().is_empty() {
+            true => PathBuf::from("."),
+            false => prefix,
+        };
+        let Ok(mut resolved) = std::fs::canonicalize(&prefix) else {
+            continue;
+        };
+        for component in &components[exists..] {
+            match component {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                other => resolved.push(other),
             }
         }
-    };
-    PathBuf::from(fold(resolved.as_os_str()))
+        return resolved;
+    }
+    path
 }
 
 /// `name` as the file system compares names: lower-cased on macOS and

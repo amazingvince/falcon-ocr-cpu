@@ -312,6 +312,9 @@ mod tests {
         // Either would fail only after the run, with the report unwritten.
         let error = check(Some("./report.json")).unwrap_err().to_string();
         assert_eq!(error, "the top-K dump and the report are one file");
+        // Also through a folder that does not exist.
+        let error = check(Some("x/../report.json")).unwrap_err().to_string();
+        assert_eq!(error, "the top-K dump and the report are one file");
         file("old.json");
         let error = check(Some("old.json")).unwrap_err().to_string();
         assert_eq!(error, "top-K dump already exists");

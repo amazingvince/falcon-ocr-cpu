@@ -321,21 +321,33 @@ Checked before the model loads:
 - `-o` is not a directory and its folder exists;
 - an existing regular FILE opens for writing (without truncating it);
 - `-o` and every `--output-dir` target are none of the run's inputs,
-  `--list` file or records file, which existing regular files compare by
-  file identity (device and inode on Unix, through the `same-file` crate),
-  so a hard link to an input is refused, and a file that does not exist yet
-  by path, a link to it counting as that file; and
+  `--list` file, records file or, when the run reads stdin, the file stdin
+  is redirected from. Existing regular files compare by file identity
+  (device and inode from the file's metadata on Unix, so that a file that
+  cannot be read is identified too; a `same-file` handle elsewhere), so a
+  hard link to an input is refused, and a file that does not exist yet by
+  path, a link to it counting as that file. A path through folders not made
+  yet is taken as it will be once they are, a `..` cancelling the folder
+  before it (`generated/../pages.txt` is `pages.txt`);
 - `--output-dir` gives every input a file of its own, compared the same way:
   two inputs of one name (case-folded on macOS and Windows) are a usage
   error, and two names that DIR already holds as links to one file are a
-  failure.
+  failure;
+- the nearest existing folder of DIR is a directory, the records file is
+  not DIR or a folder above it, and a page file that exists is not a
+  directory and opens for writing. Whether DIR, or the folder of a new `-o`
+  file, can be written is not probed, which would create something before
+  the run has a page: the run then fails at its first page;
+- stdout, when it is the display and a regular file, is none of those
+  files, and stderr as a regular file is not the records file (stdout and
+  stderr may share one). A pipe, a terminal or a device is not compared.
 
-Once the model is found, the same targets are compared with the files the
-run loads (the weights, the tokenizer files, the draft heads and the config
-file, and with `--escalate` those of the rereads), since the weights stay
-mapped while the model runs. `-o` with `--resume` is a usage error as well:
-a resumed run writes only the pages it reads, so `-o` would replace the
-earlier output with them.
+Once the model is found, the same targets and stdout as a file are compared
+with the files the run loads (the weights, the tokenizer files, the draft
+heads and the config file, and with `--escalate` those of the rereads),
+since the weights stay mapped while the model runs. `-o` with `--resume` is
+a usage error as well: a resumed run writes only the pages it reads, so `-o`
+would replace the earlier output with them.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops

@@ -1,7 +1,8 @@
 //! Unit tests for the sink: each display, the form-feed rule, failed pages
 //! under `--keep-going`, `--output-dir` names and the display checks made
-//! before the model loads, the records file beside a display, a display
-//! that fails, and the closed-pipe error.
+//! before the model loads (with paths through folders not made yet in
+//! `places.rs`, and the standard streams in `streams.rs`), the records file
+//! beside a display, a display that fails, and the closed-pipe error.
 use std::{
     collections::HashSet,
     fs,
@@ -14,6 +15,11 @@ use crate::{
     cli::args::{Action, ProductCommand, parse},
     diag,
 };
+
+/// Where an output will be once the run has made its folders.
+mod places;
+/// The standard streams as files.
+mod streams;
 
 /// The `run` arguments of `focr run` followed by `arguments`.
 fn run_args(arguments: &[&str]) -> RunArgs {
@@ -30,12 +36,18 @@ fn run_args(arguments: &[&str]) -> RunArgs {
     }
 }
 
-/// [`Target::new`] for `focr run` with `arguments` and the images `inputs`.
+/// [`Target::new`] for `focr run` with `arguments` and the images `inputs`,
+/// its standard streams none of them a file.
 fn target(arguments: &[&str], inputs: &[&Path], format: Format) -> Result<Target> {
+    target_with(arguments, inputs, format, Streams::default())
+}
+
+/// [`target`] with the standard streams `streams`.
+fn target_with(arguments: &[&str], inputs: &[&Path], format: Format, streams: Streams) -> Result<Target> {
     let mut command_line = arguments.to_vec();
     command_line.extend(inputs.iter().map(|input| arg(input)));
     let inputs: Vec<PathBuf> = inputs.iter().map(|input| input.to_path_buf()).collect();
-    Target::new(&run_args(&command_line), &inputs, None, format)
+    Target::new(&run_args(&command_line), &inputs, None, format, streams)
 }
 
 /// The message of the error `target` gives for these arguments.
@@ -279,7 +291,7 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     // `-o -` is stdout.
     assert!(matches!(
         target(&["-o", "-"], &[&page], Format::Text).unwrap(),
-        Target::Stdout
+        Target::Stdout(None)
     ));
     // An existing file that cannot be written is refused, unchanged.
     let locked = dir.path().join("locked.txt");
@@ -320,7 +332,10 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     let message = refusal(&["-o", arg(&list), "--list", arg(&list)], &[&page], Format::Text);
     assert!(message.contains("is the --list file"), "{message}");
     // Neither flag: stdout.
-    assert!(matches!(target(&[], &[&page], Format::Text).unwrap(), Target::Stdout));
+    assert!(matches!(
+        target(&[], &[&page], Format::Text).unwrap(),
+        Target::Stdout(None)
+    ));
 }
 
 #[test]
@@ -457,7 +472,10 @@ fn a_display_file_is_none_of_the_files_the_run_loads() {
     let loaded = [weights.clone(), dir.path().join("model/tokenizer.json")];
     let refusal = |arguments: &[&str], format| {
         let display = target(arguments, &[&page], format).unwrap();
-        format!("{:#}", display.check_loaded(&loaded).unwrap_err())
+        format!(
+            "{:#}",
+            display.check_loaded(&loaded, "a file the run loads").unwrap_err()
+        )
     };
     let message = refusal(&["-o", arg(&weights)], Format::Text);
     assert!(
@@ -482,7 +500,7 @@ fn a_display_file_is_none_of_the_files_the_run_loads() {
     // Anything else passes, and stdout has no file.
     for arguments in [&["--output-dir", arg(&model)][..], &["-o", arg(&file("out.txt"))], &[]] {
         let display = target(arguments, &[&page], Format::Text).unwrap();
-        display.check_loaded(&loaded).unwrap();
+        display.check_loaded(&loaded, "a file the run loads").unwrap();
     }
 }
 
@@ -491,8 +509,16 @@ fn a_page_from_stdin_goes_to_stdout_or_to_dash_o_only() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.txt");
     let stdin = [PathBuf::from("<stdin>")];
-    let piped = |arguments: &[&str]| Target::new(&run_args(arguments), &stdin, Some("stdin"), Format::Text);
-    assert!(matches!(piped(&["-"]).unwrap(), Target::Stdout));
+    let piped = |arguments: &[&str]| {
+        Target::new(
+            &run_args(arguments),
+            &stdin,
+            Some("stdin"),
+            Format::Text,
+            Streams::default(),
+        )
+    };
+    assert!(matches!(piped(&["-"]).unwrap(), Target::Stdout(None)));
     assert!(matches!(piped(&["-", "-o", arg(&out)]).unwrap(), Target::File(_)));
     let pages = dir.path().join("pages");
     let error = piped(&["-", "--output-dir", arg(&pages)]).err().unwrap();

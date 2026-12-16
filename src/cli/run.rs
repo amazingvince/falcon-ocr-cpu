@@ -16,7 +16,7 @@ use super::{
     escalate::DeferredEscalation,
     input::{self, Inputs, PipedPage},
     run_args::RunArgs,
-    sink::{self, Out, Sink, StdoutClosed, Target},
+    sink::{self, Out, Sink, StdoutClosed, Streams, Target},
     ui::{self, Status, Stream, Tokens},
 };
 use crate::{
@@ -255,7 +255,13 @@ impl RunJob {
                 ))
             );
         }
-        let target = Target::new(run, &inputs, page.as_ref().map(|page| page.origin), format)?;
+        let target = Target::new(
+            run,
+            &inputs,
+            page.as_ref().map(|page| page.origin),
+            format,
+            Streams::of_process(),
+        )?;
         // A record names its input by its path, as text: a path that is not
         // UTF-8 would lose bytes, and could then share a record with another
         // (which a resumed run would skip).
@@ -378,7 +384,7 @@ impl RunJob {
     /// Refuse a display that would replace one of `loaded`, the files the
     /// run loads ([`Target::check_loaded`]).
     pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
-        self.target.check_loaded(loaded)
+        self.target.check_loaded(loaded, "a file the run loads")
     }
 
     /// What the run reads and where its text goes, as the banner's second
