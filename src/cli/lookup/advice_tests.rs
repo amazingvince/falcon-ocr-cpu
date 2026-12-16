@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::anyhow;
 
-use super::{Command, Folders, Found, Lookup, Reads, find, mode_of_weights};
+use super::{Command, Folders, Found, Lookup, Reads, find};
 use crate::{
     auto::{FolderFile, MissingModel, Mode, ModelRequest},
     cli::fetch::{self, REVISION},
@@ -61,11 +61,11 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
 #[test]
 fn a_packed_file_s_weights_name_the_files_doctor_counts() {
     for mode in [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4] {
-        assert_eq!(mode_of_weights(mode.profile(false).weights), Some(mode));
+        assert_eq!(Mode::of_weights(mode.profile(false).weights), Some(mode));
     }
     let research = Profile::new(Weights::Int8, Kv::Q8Rot);
     assert_eq!(Mode::of_profile(research), None);
-    assert_eq!(mode_of_weights(research.weights), Some(Mode::Fast));
+    assert_eq!(Mode::of_weights(research.weights), Some(Mode::Fast));
 }
 
 /// A `--model-file` whose tokenizer comes from the cache folder never

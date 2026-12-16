@@ -444,17 +444,21 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     assert_error(&failed, &format!("{ESCALATE_MODES}near-exact (the default)"));
     assert!(!output.exists());
     // A research KV cache makes a file's mode a research profile, which is
-    // not escalated (without a file the flags alone say so, as a usage error:
-    // `tests/negative_inputs.rs`); the fast mode's own cache is still fast
-    // mode (the check then passes and the header-only file fails to load).
+    // not escalated, with the message the flags alone give (there as a
+    // usage error: `tests/negative_inputs.rs`; here, once the file is read,
+    // an error); the fast mode's own cache is still fast mode (the check
+    // then passes and the header-only file fails to load).
     let fast = models.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors");
+    let refused = case.run_with(
+        &models,
+        &["--model-file", arg(&fast), "--kv-cache", "q16"],
+        &[valid, "--escalate"],
+    );
+    assert_eq!(refused.status.code(), Some(1));
     assert_error(
-        &case.run_with(
-            &models,
-            &["--model-file", arg(&fast), "--kv-cache", "q16"],
-            &[valid, "--escalate"],
-        ),
-        "this run is the research profile w8-body-kv-q16",
+        &refused,
+        "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to a fast \
+         --model-file with --kv-cache q16, which runs the research profile w8-body-kv-q16",
     );
     assert_error(
         &case.run_with(&models, &["--mode", "fast", "--kv-cache", "q8"], &[valid, "--escalate"]),

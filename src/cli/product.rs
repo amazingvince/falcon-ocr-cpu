@@ -9,12 +9,11 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
-use clap::ValueEnum;
 
 use super::{
     args::{Cli, Format, ProductCommand, TraceArgs, Usage},
     config::Settings,
-    escalate::{deferred_escalation, escalation_plans},
+    escalate::{deferred_escalation, escalation_plans, escalation_refusal},
     lookup::{LOCAL, Lookup},
     print_doctor,
     run::{RunJob, check_draft_head},
@@ -144,7 +143,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // The request of every load the command makes: the lookup's, the
     // doctor's and the run's; the lookup replaces its folder.
     let local = model_request(cli, command, mode, Path::new(LOCAL));
-    let product = &cli.product;
     let base_config = runner_config(cli, command)?;
     // `run` checks its options, its outputs and its inputs (reading and
     // decoding an image on stdin or the clipboard), and `--escalate` its
@@ -171,26 +169,15 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     {
         base_config.check_layouts(profile, ModelConfig::LAYERS)?;
     }
+    // Before the lookup, with the profile the flags name, so that nothing
+    // downloads for a refused run (a usage error); `escalation_plans`
+    // checks a --model-file's once it is read.
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
-    if escalate && let Some(profile) = named_profile {
-        let named = mode.or(product.w4_artifact.as_ref().map(|_| Mode::W4));
-        let base = named.unwrap_or(Mode::NearExact);
-        let resolved = Mode::of_profile(profile);
-        if !matches!(resolved, Some(Mode::Fast | Mode::W4)) {
-            let cache = match (product.kv_cache, resolved) {
-                (Some(kv), None) => format!(
-                    " with --kv-cache {}, which runs the research profile {profile}",
-                    kv.to_possible_value()
-                        .map_or_else(String::new, |value| value.get_name().to_owned())
-                ),
-                _ => String::new(),
-            };
-            bail!(Usage(format!(
-                "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to \
-                 --mode {base}{}{cache}",
-                if named.is_none() { " (the default)" } else { "" }
-            )));
-        }
+    if escalate
+        && let Some(profile) = named_profile
+        && let Some(refusal) = escalation_refusal(profile, &local)
+    {
+        bail!(Usage(refusal));
     }
     // A resumed run that has a record of every input reads no page. No
     // model is looked up for it, so it cannot say which records ran

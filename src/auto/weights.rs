@@ -199,6 +199,14 @@ impl Mode {
         }
     }
 
+    /// The mode whose own profile has `weights`, whatever the KV cache: the
+    /// mode of a kernel-ready file's weights.
+    pub fn of_weights(weights: Weights) -> Option<Self> {
+        [Self::Exact, Self::NearExact, Self::Fast, Self::W4]
+            .into_iter()
+            .find(|mode| mode.profile(false).weights == weights)
+    }
+
     /// File name of the published kernel-ready model file for this mode.
     pub fn packed_file_name(self) -> Option<&'static str> {
         match self {

@@ -33,7 +33,6 @@ use crate::{
     diag,
     model::Model,
     published,
-    quant::Weights,
     tokenizer::OcrTokenizer,
 };
 
@@ -290,7 +289,7 @@ pub(crate) fn serves(
     if runner {
         check_tokenizer(&plan.source, dir)?;
     }
-    if escalate && check_escalates(&plan).is_ok() {
+    if escalate && check_escalates(&plan, &request).is_ok() {
         reread_plans(&plan, &request)?;
     }
     // `heads` checks that a required head is there, not that it opens: a
@@ -325,7 +324,7 @@ impl Lookup {
         let file_mode = file_plan
             .as_ref()
             .and_then(|plan| plan.as_ref().ok())
-            .and_then(|plan| mode_of_weights(plan.profile.weights));
+            .and_then(|plan| Mode::of_weights(plan.profile.weights));
         let mode = file_mode.or(request.mode).unwrap_or(Mode::NearExact);
         let reads = if request.model_file.is_some() {
             Reads::ModelFile
@@ -843,13 +842,6 @@ impl fmt::Display for Report {
         }
         Ok(())
     }
-}
-
-/// The mode whose published packed file holds `weights`.
-fn mode_of_weights(weights: Weights) -> Option<Mode> {
-    [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4]
-        .into_iter()
-        .find(|mode| mode.profile(false).weights == weights)
 }
 
 /// The published tokenizer files ([`OcrTokenizer::FILES`]).

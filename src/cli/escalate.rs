@@ -7,7 +7,8 @@ use std::{
     time::Instant,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
+use clap::ValueEnum;
 
 use super::{
     product::apply_mode_defaults,
@@ -21,7 +22,7 @@ use crate::{
         with_default_draft_head,
     },
     preprocess::BlankPatchPrune,
-    quant::Kv,
+    quant::{Kv, Profile},
     runner::{ControlFlow, SharedDraftHead, escalate},
 };
 
@@ -35,7 +36,7 @@ pub(crate) fn escalation_plans(
     plan: &WeightsPlan,
     request: &ModelRequest<'_>,
 ) -> Result<(Option<WeightsPlan>, WeightsPlan)> {
-    check_escalates(plan)?;
+    check_escalates(plan, request)?;
     let (fast, near_exact) = reread_plans(plan, request)?;
     if plan.mode == Some(Mode::W4) && fast.is_none() {
         note!("note: no fast-mode weights found; --escalate will escalate w4 pages directly to near-exact");
@@ -43,22 +44,43 @@ pub(crate) fn escalation_plans(
     Ok((fast, near_exact))
 }
 
-/// Refuse `--escalate` for a run of `plan` that is not in fast or w4 mode,
-/// whatever the folder.
-pub(crate) fn check_escalates(plan: &WeightsPlan) -> Result<()> {
-    match plan.mode {
-        Some(Mode::Fast | Mode::W4) => Ok(()),
-        Some(mode) => bail!(
-            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is {} already",
-            mode.label()
-        ),
-        // A research profile (`--kv-cache` other than the mode's own) is
-        // compared with, not replaced by, the near-exact model.
-        None => bail!(
-            "--escalate rereads fast-mode or w4-mode pages in near-exact mode; this run is the research profile {}",
-            plan.profile.label()
-        ),
+/// Refuse `--escalate` for a run of `plan` from `request` that is not in
+/// fast or w4 mode, whatever the folder ([`escalation_refusal`]).
+pub(crate) fn check_escalates(plan: &WeightsPlan, request: &ModelRequest<'_>) -> Result<()> {
+    match escalation_refusal(plan.profile, request) {
+        Some(refusal) => Err(anyhow!(refusal)),
+        None => Ok(()),
     }
+}
+
+/// Why `--escalate` does not apply to a run of `profile` from `request`, or
+/// `None` when it does: it rereads fast and w4 pages in near-exact mode, so
+/// a run in another mode, or of a research profile (`--kv-cache` other
+/// than the mode's own), which is compared with the near-exact model and not
+/// replaced by it, is refused. The message names the weights as the
+/// request does: `--mode`, the default near-exact, or a `--model-file`.
+/// The product commands check it before the lookup, with the profile the
+/// flags name, and once the weights resolve.
+pub(crate) fn escalation_refusal(profile: Profile, request: &ModelRequest<'_>) -> Option<String> {
+    let weights = |mode: Mode| match request.model_file {
+        Some(_) => format!("a {mode} --model-file"),
+        None if request.mode.is_none() && request.w4_artifact.is_none() => format!("--mode {mode} (the default)"),
+        None => format!("--mode {mode}"),
+    };
+    let run = match (Mode::of_profile(profile), request.kv_cache) {
+        (Some(Mode::Fast | Mode::W4), _) => return None,
+        (Some(mode), _) => weights(mode),
+        (None, Some(kv)) => format!(
+            "{} with --kv-cache {}, which runs the research profile {profile}",
+            weights(Mode::of_weights(profile.weights).unwrap_or(Mode::NearExact)),
+            kv.to_possible_value()
+                .map_or_else(String::new, |value| value.get_name().to_owned())
+        ),
+        (None, None) => format!("the research profile {profile}"),
+    };
+    Some(format!(
+        "--escalate applies to --mode fast and --mode w4, whose pages it rereads in near-exact mode, not to {run}"
+    ))
 }
 
 /// The rereads of a fast or w4 run of `plan` from the folder of `request`,
