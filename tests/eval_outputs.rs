@@ -1,8 +1,9 @@
 //! The files the research commands (`focr eval`) write, never replaced: a
 //! report, a top-K dump, a trace with its sidecar and a Gram folder that
 //! exists are refused before the model is looked for, whatever the name is
-//! spelled like. No weights: a check made before the lookup is reached with
-//! an absent model folder.
+//! spelled like, and so is an output of theirs, `pack` or `trace` that
+//! cannot be made. No weights: a check made before the lookup is reached
+//! with an absent model folder.
 use std::{fs, process::Command};
 
 #[path = "support/output_case.rs"]
@@ -100,4 +101,101 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
     fails(&refused, "output directory already exists");
     assert!(!case.path("missing").exists());
     assert!(!case.path("nowhere").exists());
+}
+
+/// The longest file name the file system holding `dir` takes.
+#[cfg(unix)]
+fn name_max(dir: &std::path::Path) -> usize {
+    let path = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let max = unsafe { libc::pathconf(path.as_ptr(), libc::_PC_NAME_MAX) };
+    assert!(max > 0, "pathconf(_PC_NAME_MAX) of {}", dir.display());
+    max as usize
+}
+
+/// Every command that writes an output once its work is done (the `eval`
+/// reports, dump, trace and Grams, after the whole timed run; `pack` and
+/// `trace` after the load) refuses before the model is looked for an
+/// output that cannot be made: a name longer than the file system takes,
+/// a loop of links or a file on the way, a link to nothing on the way, a
+/// file name ending in a separator, and for `pack` and `trace`, which make
+/// no folder, a folder that does not exist (the `eval` commands make
+/// theirs). A free name, the control, gets past every check, and no
+/// refusal makes anything.
+#[cfg(unix)]
+#[test]
+fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
+    use std::os::unix::fs::symlink;
+
+    let case = Case::new();
+    let fixture = case.write("fixture.safetensors", b"fixture\n");
+    let fixture = arg(&fixture);
+    let reference = case.write("reference.json", b"{}\n");
+    let reference = arg(&reference);
+    case.write("file.txt", b"a file\n");
+    symlink("lb", case.path("la")).unwrap();
+    symlink("la", case.path("lb")).unwrap();
+    symlink("nowhere/x", case.path("dangling")).unwrap();
+    let long = "n".repeat(name_max(case.directory.path()) + 1);
+    let build = |command: &str, name: &str| -> Command {
+        match command {
+            "bench" => case.run(&["eval", "bench", "--report", name, "valid.png"]),
+            "agree" => case.run(&["eval", "agree", "--reference", reference, "--report", name, "valid.png"]),
+            "agree --dump-topk" => case.run(&[
+                "eval",
+                "agree",
+                "--reference",
+                reference,
+                "--report",
+                "fresh.json",
+                "--dump-topk",
+                name,
+                "valid.png",
+            ]),
+            "capture-gram" => case.run(&["eval", "capture-gram", "--output", name, "valid.png"]),
+            "eval trace" => case.run(&["eval", "trace", "--fixture", fixture, "--output", name]),
+            "trace" => case.run(&["trace", "--fixture", fixture, "--output", name]),
+            _ => case.run(&["pack", "--output", name]),
+        }
+    };
+    // (command, makes its folders, its output is a folder)
+    let commands = [
+        ("bench", true, false),
+        ("agree", true, false),
+        ("agree --dump-topk", true, false),
+        ("capture-gram", true, true),
+        ("eval trace", true, false),
+        ("trace", false, false),
+        ("pack", false, false),
+    ];
+    for (command, makes_folders, folder) in commands {
+        // (name, refused, what the refusal says)
+        let names = [
+            (long.as_str(), true, "File name too long"),
+            ("la/out", true, "Too many levels of symbolic links"),
+            ("file.txt/out", true, ""),
+            ("dangling/out", true, ""),
+            ("new/", !folder, "a name that ends in a separator can only be a folder"),
+            ("new/sub/out", !makes_folders, "does not exist"),
+            ("free-out", false, ""),
+        ];
+        for (name, refused, says) in names {
+            let ran = output(&mut build(command, name));
+            let stderr = String::from_utf8_lossy(&ran.stderr);
+            let shown = &name[..name.len().min(40)];
+            assert_eq!(ran.status.code(), Some(1), "{command} {shown}: {stderr}");
+            // A refusal names the output; any other failure (the absent
+            // model, the stub reference) does not.
+            assert_eq!(
+                stderr.contains(&format!(" {name}")),
+                refused,
+                "{command} {shown}: {stderr}"
+            );
+            assert!(!refused || stderr.contains(says), "{command} {shown}: {stderr}");
+            assert!(
+                !case.path("new").exists() && !case.path("nowhere").exists(),
+                "{command} {shown}"
+            );
+        }
+    }
 }

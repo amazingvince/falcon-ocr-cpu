@@ -346,7 +346,9 @@ for writing is refused before the model loads.
 
 Checked before the model loads:
 
-- every output, `-o`, `--records`, DIR and each page file, is asked of the
+- every output, `-o`, `--records`, DIR and each page file, `pack` and
+  `trace` outputs and the `eval` reports, top-K dump, trace and sidecar and
+  Gram folder (`src/cli/sink/creatable.rs`), is asked of the
   file system without creating anything (`sink::resolve::destination`): it
   exists, or it is "not found" and can be created by name; any other answer
   (a loop of links, a name longer than the file system takes, a file on the
@@ -389,8 +391,9 @@ Checked before the model loads:
   not DIR or a folder above it, and a page file that exists is not a
   directory and opens for writing. Every one of these questions about DIR
   and its page files, and the existence checks of the `eval` reports, traces
-  and Gram folders (whose folders the run also makes), is asked of the
-  resolved path (`sink::metadata` and `sink::exists`, which read
+  and Gram folders (whose folders the run also makes, so they are walked as
+  DIR is: `sink::creatable::unmakeable`), is asked of the
+  resolved path (`sink::resolve::metadata` and `exists`, which read
   `resolved`), the path the write will hit, never of the path as written:
   `missing/../pages`, with `missing` absent, is `pages` once the run makes
   `missing`, and a file that exists there is found. `-o` and `--records` do

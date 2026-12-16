@@ -23,14 +23,16 @@ use crate::{
     book::{append, record_line},
 };
 
+mod creatable;
 mod pages;
 /// Where a path lands once the run has made its folders.
 mod resolve;
 #[cfg(test)]
 mod tests;
 
+use creatable::Unmakeable;
+pub(crate) use creatable::{check_creatable, check_new_output, check_replaceable};
 pub(crate) use pages::page_file;
-pub(crate) use resolve::exists;
 use resolve::{metadata, resolved};
 
 /// The error of a command whose stdout is a pipe that its reader closed
@@ -254,39 +256,14 @@ impl Target {
                 dir.display()
             );
         }
-        // The nearest of DIR's names that is taken decides. A link to
-        // nothing is taken (its name exists) and is no folder: `mkdir` does
-        // not follow a link at the name it makes, so `create_dir_all` fails
-        // on it ("File exists") whether or not the folder of its target
-        // exists, and no folder is made through it.
-        let existing = dir.ancestors().find_map(|folder| {
-            let folder = if folder.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                folder
-            };
-            match metadata(folder) {
-                Ok(metadata) => Some((folder, Some(metadata.is_dir()))),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound && exists(folder) => Some((folder, None)),
-                Err(_) => None,
-            }
-        });
-        match existing {
-            Some((folder, Some(false))) if folder == dir.as_path() => {
+        // The nearest of DIR's names that is taken decides whether
+        // `create_dir_all` can make it ([`creatable::unmakeable`]).
+        match creatable::unmakeable(dir) {
+            Some(Unmakeable::NotDirectory(folder)) if folder == dir.as_path() => {
                 bail!("--output-dir {} is not a directory", dir.display())
             }
-            Some((folder, Some(false))) => bail!(
-                "--output-dir {}: {} is not a directory",
-                dir.display(),
-                folder.display()
-            ),
-            Some((folder, None)) => bail!(
-                "--output-dir {}: {} is a link to {}, which does not exist, and no folder is made through a link",
-                dir.display(),
-                folder.display(),
-                resolved(folder).display()
-            ),
-            _ => {}
+            Some(problem) => bail!("--output-dir {}: {problem}", dir.display()),
+            None => {}
         }
         // Any other reason the file system gives why DIR cannot be there (a
         // loop of links, a name too long) is the refusal, in its words. The
@@ -522,50 +499,6 @@ impl Write for Replace {
     fn flush(&mut self) -> io::Result<()> {
         self.file()?.flush()
     }
-}
-
-/// Refuse `path`, which the option `flag` names (`-o`, `--records`) and the
-/// run opens to create or extend without making its folder, when no file
-/// can exist where that open lands, which would otherwise fail the run once
-/// the model has loaded. The file system is asked about the destination
-/// ([`resolve::destination`]): it must exist (the callers check what kind
-/// of file it is and that it can be written) or be "not found" with the
-/// folder it would be created in existing, both the one the path names and,
-/// for a link, the one its target is in (a link to a file that does not
-/// exist opens, and creates, that file: [`resolved`]); any other answer is
-/// the refusal, with the system's reason. A name that ends in a separator
-/// is refused first: the file system answers "not found" for it in a
-/// folder that exists, but only a folder can have it.
-/// Whether that folder can be written is not probed: a probe would create
-/// something before the run is known to start, and such a folder fails the
-/// run when the file is first written.
-pub(crate) fn check_creatable(flag: &str, path: &Path) -> Result<()> {
-    ensure!(
-        !path
-            .as_os_str()
-            .as_encoded_bytes()
-            .last()
-            .is_some_and(|&byte| std::path::is_separator(byte as char)),
-        "{flag} {}: a name that ends in a separator can only be a folder",
-        path.display()
-    );
-    if let Err(error) = resolve::destination(path) {
-        bail!("{flag} {}: {error}", path.display());
-    }
-    // `-o` and `--records` make no folder, so the folder as written must
-    // exist too: `missing/../a.txt` opens nothing while `missing` is absent.
-    let landing = resolved(path);
-    let missing = [folder(path), folder(&landing)]
-        .into_iter()
-        .find(|folder| !folder.is_dir());
-    if let Some(missing) = missing {
-        bail!(
-            "{flag} {}: the folder {} does not exist",
-            path.display(),
-            missing.display()
-        );
-    }
-    Ok(())
 }
 
 /// The folder `path` is in: its parent, or `.` for a bare file name.

@@ -160,10 +160,18 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             check_product_request(&base_config, named_profile, None)?;
             // The trace's files, which its flags alone decide.
             check_trace(&trace.fixture, &trace.output)?;
+            sink::check_replaceable("trace --output", &trace.output)?;
+            sink::check_replaceable("the trace's result", &trace_result(&trace.output))?;
             None
         }
         ProductCommand::Doctor(_) => doctor_refusal(check_product_request(&base_config, named_profile, None))?,
-        ProductCommand::Pack(_) | ProductCommand::Inspect => None,
+        // The packed file is written once the model has loaded and been
+        // packed, which a file that cannot be written there would waste.
+        ProductCommand::Pack(pack) => {
+            sink::check_replaceable("pack --output", &pack.output)?;
+            None
+        }
+        ProductCommand::Inspect => None,
     };
     // `run` checks its options, its outputs and its inputs (reading and
     // decoding an image on stdin or the clipboard), and `--escalate` its

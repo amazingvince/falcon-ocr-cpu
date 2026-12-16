@@ -48,11 +48,12 @@ impl CaptureGramArgs {
         }
     }
 
-    /// Refuse an existing output directory, a profile other than the FP32
+    /// Refuse an output directory that exists or cannot be made
+    /// ([`sink::check_new_output`]), a profile other than the FP32
     /// reference, options a page cannot run with (a usage error for sizes
     /// that do not fit) and a missing image before the model loads.
     pub(super) fn check(&self, profile: Profile) -> Result<()> {
-        ensure!(!sink::exists(&self.output), "output directory already exists");
+        sink::check_new_output("output directory", &self.output, true)?;
         ensure!(
             profile == Profile::REFERENCE,
             "capture the Gram with the FP32 reference profile"

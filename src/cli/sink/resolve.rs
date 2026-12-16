@@ -93,7 +93,7 @@ pub(super) fn destination(path: &Path) -> io::Result<Option<fs::Metadata>> {
 /// included, which `create_new` and `create_dir` refuse as they refuse a
 /// file. This is the check before a command writes an output that must not
 /// exist yet; the file at the end of a link is not asked about.
-pub(crate) fn exists(path: &Path) -> bool {
+pub(super) fn exists(path: &Path) -> bool {
     match (path.parent(), path.file_name()) {
         (Some(folder), Some(name)) => fs::symlink_metadata(resolved(folder).join(name)).is_ok(),
         _ => metadata(path).is_ok(),

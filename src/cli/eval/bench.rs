@@ -2,7 +2,7 @@
 //! written as a telemetry report.
 use std::{path::PathBuf, time::Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::Args;
 
 use super::{
@@ -65,11 +65,11 @@ impl BenchArgs {
         options
     }
 
-    /// Refuse what would fail after the model loads: an existing report,
-    /// invalid options (--min-dimension above the cap, a usage error) or a
-    /// missing image.
+    /// Refuse what would fail after the model loads: a report that exists
+    /// or cannot be made ([`sink::check_new_output`]), invalid options
+    /// (--min-dimension above the cap, a usage error) or a missing image.
     pub(super) fn check(&self) -> Result<()> {
-        ensure!(!sink::exists(&self.report), "report already exists");
+        sink::check_new_output("report", &self.report, false)?;
         check_options(&self.options())?;
         check_images(&self.images)
     }

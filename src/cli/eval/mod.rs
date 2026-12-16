@@ -255,10 +255,9 @@ pub(super) fn execute(
         Job::Agree(agree) => Checked::Agree(agree, agree.check()?),
         Job::Trace(trace) => {
             ensure!(trace.fixture.is_file(), "missing fixture");
-            ensure!(
-                !sink::exists(&trace.output) && !sink::exists(&super::product::trace_result(&trace.output)),
-                "trace or sidecar already exists"
-            );
+            for file in [&trace.output, &super::product::trace_result(&trace.output)] {
+                sink::check_new_output("trace or sidecar", file, false)?;
+            }
             super::product::check_trace(&trace.fixture, &trace.output)?;
             Checked::Trace(trace)
         }

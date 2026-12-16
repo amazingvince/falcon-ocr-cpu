@@ -83,17 +83,18 @@ impl AgreeArgs {
     }
 
     /// Refuse before the model loads what would fail once pages have run:
-    /// an existing report, an existing `--dump-topk` file or one that is
-    /// the report, a missing image, options a page cannot run with, two
+    /// a report or `--dump-topk` file that exists or cannot be made
+    /// ([`sink::check_new_output`]), a dump that is the report, a missing
+    /// image, options a page cannot run with, two
     /// images that share a page ID (the reference names a page by the
     /// folder of its image), and a reference report or `--reference-topk`
     /// file that is missing, unreadable or lacks a page or steps of it.
     /// The reference files are read here, once, and the pages with what
     /// they hold are returned for [`run`].
     pub(super) fn check(&self) -> Result<Vec<Page>> {
-        ensure!(!sink::exists(&self.report), "report already exists");
+        sink::check_new_output("report", &self.report, false)?;
         if let Some(dump) = &self.dump_topk {
-            ensure!(!sink::exists(dump), "top-K dump already exists");
+            sink::check_new_output("top-K dump", dump, false)?;
             ensure!(
                 !sink::same_file(dump, &self.report),
                 "the top-K dump and the report are one file"
