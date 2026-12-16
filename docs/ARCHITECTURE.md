@@ -367,44 +367,58 @@ Checked before the model loads:
   not make their folder, so their checks ask the path as written. Whether
   DIR, or the folder of a new `-o` file, can be written is not probed, which
   would create something before the run has a page: the run then fails at
-  its first page;
-- stdout, when it is the display and a regular file, is none of those
-  files. A pipe, a terminal or a device is not compared (stdout and stderr
-  may share a file); and
+  its first page; and
 - with `--escalate` or `--resume`, the display is not the held file the run
   would save pages in (`<records>.held`, or `.held.v1` when another file
   holds that name).
 
-Once the model is found, the same targets, stdout as a file and the records
-file are compared with the files the run loads (the weights, the tokenizer
-files, the draft heads and the config file, also when it does not exist
-yet but not under `--no-config`, which reads none, and with `--escalate` those of the rereads). The weights stay mapped
-while the model runs, and a blank config file or an empty head reads as an
-empty records file. `pack` and `trace` compare what they write with the
-model's files, the config file and, for `trace`, the draft head, and `trace`
-(also under `eval`) refuses a stdout that is its trace or its sidecar, where
-it prints the result (`check_trace`, before the lookup). `-o` with
-`--resume` is a usage error as well: a resumed run writes only the pages it
-reads, so `-o` would replace the earlier output with them.
+Once the model is found, the same targets and the records file are compared
+with the files the run loads (the weights, the tokenizer files, the draft
+heads and the config file, also when it does not exist yet but not under
+`--no-config`, which reads none, and with `--escalate` those of the
+rereads). The weights stay mapped while the model runs, and a blank config
+file or an empty head reads as an empty records file. `pack` and `trace`
+compare what they write with the model's files, the config file and, for
+`trace`, the draft head. `-o` with `--resume` is a usage error as well: a
+resumed run writes only the pages it reads, so `-o` would replace the
+earlier output with them.
 
-Stderr is checked first, in three steps, each as soon as its files are
-known and before any line is printed (`sink::guard_stderr`, with
-`cli/files.rs` listing what the arguments name): the files the arguments
-name (images, `--list`, `--records` and its held files, `-o`, `pack`'s and
-`trace`'s outputs and fixture, `eval`'s reports and images, `--model-file`,
-the overlays, `--draft-head`, the config file) and the names a model folder
-serves from (the published files, the checkpoint, the tokenizer, the default
-overlay) in each folder the lookup may use, before the config file is
-applied and anything is printed; then the inputs, the file stdin reads and
-the page files of `--output-dir` (`Target::new`); then the files of the
-model the lookup found, with those of the rereads and the draft heads. A
-stderr that is a regular file and is any of them is the typed error
-`StderrIsOutput`: `diag::seal` makes every later line a no-op, and
-`cli::main` exits 1 without a word, printing the refusal to stdout only when
-that is a terminal. What remains open is a stderr that is a file a model
-folder holds under a name outside that list (it is then caught when the lookup
-has found its files, after the lines the lookup printed), and the parser's
-own usage errors, which come before the command is known.
+Stdout and stderr are compared with every file the command reads, loads or
+writes (`cli/streams.rs`). The set is built as the command learns it
+(`streams::know`): first from the arguments and the config file
+(`cli/files.rs`), which name the files (images, `--list`, `--records` and
+its held files, `-o` and the page file of each image under `--output-dir`,
+`pack`'s and `trace`'s outputs and fixture, `eval`'s reports and images,
+`--model-file`, the overlays, `--draft-head`, the config file, the file
+stdin is when the run reads it) and each folder a model may be read from:
+`--model DIR`, else `./artifacts/model` and the cache folder, `eval`'s
+folder and the folder of `--model-file`, each with every regular file
+directly in it, whatever its name, so that the files the lookup can choose,
+a partial download and the download lock are known before the lookup runs.
+Recognition then adds the inputs a `--list` file, stdin or the clipboard
+names, with their page files (`streams::know_inputs`); every other command
+has its whole set once the arguments are read. When stderr is a regular
+file, `diag` holds every line in memory from the start of `cli::main`, the
+parser's usage errors included (`diag::hold`). A file
+of the set that is stderr drops the held lines and every later one
+(`diag::seal`), and the command ends with the typed error `StderrIsOutput`:
+exit 1 without a word, the refusal printed on stdout only when that is a
+terminal. Once the set is complete (`streams::complete`, before the model
+lookup, so that a download and the load show as they happen) the held lines
+are written in order, and a command that prints on stdout (every one but
+`pack`, and recognition with `-o` or `--output-dir`) refuses a stdout that
+is a regular file of the set, with an `error:` line and exit 1. A command
+that ends before its set is complete settles at its exit
+(`streams::finish`): recognition reads the `--list` files and a list on
+stdin (up to 16 MiB each), and a command line that did not parse counts
+every argument that names a file, the files of a folder an argument names,
+the paths a small text file among them lists, the config file and the model
+folder its `model` names, and the default model folders (`streams/raw.rs`).
+A panic before the release settles the same way. What stays open: the
+files the clipboard holds are known only once a run has read it, a list on
+stdin is read at an exit only on Unix (elsewhere a read would move the
+offset that stdin shares with the shell), and lines held when a signal ends
+the command before the release are lost.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops

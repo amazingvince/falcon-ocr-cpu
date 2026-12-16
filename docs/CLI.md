@@ -83,11 +83,15 @@ adds `-q` still accepts a `-q`.
   that can be written. A new folder or file that cannot be written fails
   the run at its first page.
 - A command whose stderr is redirected to a regular file that it reads,
-  loads or writes (`focr --list pages.txt 2>> pages.txt`, `-o out.json
-  2>> out.json`, `--records book.jsonl 2>> book.jsonl`, or what `pack`,
+  loads or writes (`focr --list pages.txt 2>> pages.txt`, a page that list
+  names, `-o out.json 2>> out.json`, `--records book.jsonl 2>> book.jsonl`,
+  the config file, any file in a model folder it may use, or what `pack`,
   `trace` and `eval` write) is refused, under any name of that file: it
-  exits 1 and writes nothing to stderr, and the refusal is printed on
-  stdout when that is a terminal.
+  exits 1 and writes nothing to stderr, not even a usage error, and the
+  refusal is printed on stdout when that is a terminal. Redirected to any
+  other file, stderr gets the lines a pipe would. `doctor`, `inspect`,
+  `trace` and the `eval` commands refuse a stdout redirected to such a file
+  with an `error:` line and exit 1.
 
 ## Diagnostics and exit status
 
