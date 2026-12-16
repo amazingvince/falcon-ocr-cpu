@@ -112,7 +112,9 @@ impl Sandbox {
             .env("HOME", self.path("home"))
             .env("XDG_CACHE_HOME", &self.xdg_cache)
             .env_remove("NO_PROXY")
-            .env_remove("no_proxy");
+            .env_remove("no_proxy")
+            .env_remove("RAYON_NUM_THREADS")
+            .env_remove("RAYON_RS_NUM_CPUS");
         for proxy in [
             "ALL_PROXY",
             "all_proxy",

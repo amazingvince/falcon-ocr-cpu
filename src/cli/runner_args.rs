@@ -17,7 +17,8 @@ use crate::{
 #[derive(Args, Clone, Debug, Default)]
 #[command(next_help_heading = "Performance")]
 pub(crate) struct RunnerArgs {
-    /// Prefill and pool threads [default: all logical CPUs; 16 under `eval`].
+    /// Prefill and pool threads [default: RAYON_NUM_THREADS, else all logical
+    /// CPUs; 16 under `eval`].
     #[arg(long, value_name = "N", global = true, hide_short_help = true)]
     pub(crate) threads: Option<usize>,
     /// Kernels: `auto` takes the fastest this CPU runs (AVX-512F / AVX2 decode,

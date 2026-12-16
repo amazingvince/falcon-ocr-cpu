@@ -76,6 +76,63 @@ fn a_decode_team_larger_than_the_pool_is_refused_before_the_lookup() {
     }
 }
 
+/// The pool without `--threads` is the one the runner builds, which
+/// `RAYON_NUM_THREADS` sizes: a decode team or a prefill count above it is
+/// refused before the lookup and before the journal is created, and one
+/// within it, or any with an explicit `--threads`, is not.
+#[test]
+fn the_default_pool_is_the_one_rayon_is_told_to_build() {
+    let sandbox = Sandbox::new();
+    let journal = sandbox.path("work/book.jsonl");
+    let with = |threads: &str, flags: &[&str]| {
+        sandbox.focr_with(
+            &[("RAYON_NUM_THREADS", threads)],
+            &[&["--offline"], flags, &["page.png"]].concat(),
+        )
+    };
+    for (threads, flags, flag) in [
+        ("1", &["--decode-threads", "2"][..], "--decode-threads"),
+        ("1", &["--pipeline", "--prefill-threads", "2"], "--prefill-threads"),
+        (
+            "1",
+            &["--pipeline", "--prefill-threads", "2", "--records", "book.jsonl"],
+            "--prefill-threads",
+        ),
+        ("2", &["--decode-threads", "3"], "--decode-threads"),
+        (
+            "2",
+            &["--pipeline", "--prefill-threads", "3", "--records", "book.jsonl"],
+            "--prefill-threads",
+        ),
+        ("1", &["--threads", "0", "--decode-threads", "2"], "--decode-threads"),
+    ] {
+        let output = with(threads, flags);
+        refused(&sandbox, &output, 2, &[flag]);
+        assert!(!journal.exists(), "{flags:?} created the journal");
+    }
+    for (threads, flags) in [
+        ("1", &["--decode-threads", "1"][..]),
+        ("1", &["--decode-threads", "pool"]),
+        ("2", &["--decode-threads", "2"]),
+        (
+            "2",
+            &["--pipeline", "--prefill-threads", "2", "--records", "book.jsonl"],
+        ),
+        // An explicit --threads beats the environment, in both directions.
+        ("1", &["--threads", "2", "--decode-threads", "2"]),
+        ("1", &["--threads", "2", "--pipeline", "--prefill-threads", "2"]),
+        ("2", &["--threads", "1", "--decode-threads", "1"]),
+        // A zero or unreadable variable is no count: the logical CPUs are.
+        ("0", &["--decode-threads", "2"]),
+        ("many", &["--decode-threads", "2"]),
+    ] {
+        // The test host has at least two logical CPUs for the last two.
+        reached_lookup(&with(threads, flags));
+    }
+    let output = with("2", &["--threads", "1", "--decode-threads", "2"]);
+    refused(&sandbox, &output, 2, &["--decode-threads", "--threads"]);
+}
+
 /// A draft head that the run drafts from must be a file, and a message
 /// names it; `--drafter ngram` leaves it unread, and the published head
 /// that no flag names is looked for with the model.

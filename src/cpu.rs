@@ -35,6 +35,32 @@ pub fn logical_cpus() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+/// The size of the compute pool for a `requested` thread count, given the
+/// `logical` CPUs the process may use. A request above zero wins. Otherwise
+/// the pool is what Rayon would build for itself: `RAYON_NUM_THREADS` when
+/// it is a positive integer, else the deprecated `RAYON_RS_NUM_CPUS` under
+/// the same rule (a zero `RAYON_NUM_THREADS` skips it), else `logical`. The
+/// runner gives Rayon this number, and every check and plan row that needs
+/// the pool's size reads it here, so they cannot disagree with the pool.
+pub fn pool_threads(requested: usize, logical: usize) -> usize {
+    pool_threads_in(requested, logical, |name| std::env::var(name).ok())
+}
+
+/// [`pool_threads`] with the environment read through `var`.
+fn pool_threads_in(requested: usize, logical: usize, var: impl Fn(&str) -> Option<String>) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    let parsed = |name| var(name).and_then(|value| value.parse::<usize>().ok());
+    match parsed("RAYON_NUM_THREADS") {
+        Some(0) => logical,
+        Some(threads) => threads,
+        None => parsed("RAYON_RS_NUM_CPUS")
+            .filter(|&threads| threads > 0)
+            .unwrap_or(logical),
+    }
+}
+
 /// Physical cores, or the logical CPU count when the topology is unknown.
 pub fn physical_cores() -> usize {
     let logical = logical_cpus();
@@ -535,6 +561,34 @@ pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> anyho
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pool_is_the_request_then_rayons_environment_then_the_logical_cpus() {
+        let pool = |requested, env: &[(&str, &str)]| {
+            super::pool_threads_in(requested, 16, |name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert_eq!(pool(0, &[]), 16);
+        assert_eq!(pool(3, &[]), 3);
+        // An explicit count beats the environment, however the variable reads.
+        assert_eq!(pool(2, &[("RAYON_NUM_THREADS", "1")]), 2);
+        assert_eq!(pool(2, &[("RAYON_NUM_THREADS", "x")]), 2);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "1")]), 1);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "40")]), 40);
+        // Zero and text are not a count: zero means the default (and skips the
+        // deprecated variable), text falls through to it.
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "0")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "0"), ("RAYON_RS_NUM_CPUS", "3")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "many")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", " 2")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "many"), ("RAYON_RS_NUM_CPUS", "3")]), 3);
+        assert_eq!(pool(0, &[("RAYON_RS_NUM_CPUS", "5")]), 5);
+        assert_eq!(pool(0, &[("RAYON_RS_NUM_CPUS", "0")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "2"), ("RAYON_RS_NUM_CPUS", "5")]), 2);
+    }
+
     #[test]
     fn bandwidth_probe_returns_one_positive_figure_per_pass() {
         let passes = super::read_bandwidth_gb_s(8 << 20, 2, 3).unwrap();

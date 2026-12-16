@@ -238,12 +238,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         let bytes = crate::cpu::available_memory_bytes().map_or(MAX_PROBE_BYTES, |avail| {
             (avail / 4).clamp(MIN_PROBE_BYTES, MAX_PROBE_BYTES)
         }) as usize;
-        let threads = if config.threads == 0 {
-            host.physical_cores
-        } else {
-            host.physical_cores.min(config.threads)
-        }
-        .max(1);
+        let threads = host.physical_cores.min(host.pool_threads(config.threads)).max(1);
         let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5)?;
         let median_gb_per_s = crate::median::median(&gb_per_s);
         Some(ProbeReport {

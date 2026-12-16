@@ -569,7 +569,9 @@ pub enum Drafter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunnerConfig {
-    /// Maximum threads in the owned compute pool. Zero selects logical CPUs.
+    /// Maximum threads in the owned compute pool. Zero selects
+    /// `RAYON_NUM_THREADS` when it is a positive integer, else the logical
+    /// CPUs ([`crate::cpu::pool_threads`]).
     pub threads: usize,
     /// Maximum active requests. Prefill is independent; decoding shares projections.
     pub batch_size: usize,

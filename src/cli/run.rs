@@ -227,11 +227,8 @@ impl RunJob {
         }
         .validate()?;
         check_draft_head(config)?;
-        // The runner's pool: --threads, or every logical CPU.
-        let pool = match config.threads {
-            0 => crate::cpu::logical_cpus(),
-            threads => threads,
-        };
+        // The runner's pool, sized as the runner sizes it.
+        let pool = crate::auto::HostInfo::detect().pool_threads(config.threads);
         let counts = Pipeline::prefill_thread_counts(pool);
         ensure!(
             prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
@@ -242,8 +239,8 @@ impl RunJob {
             ensure!(
                 counts.contains(&team),
                 Usage(format!(
-                    "--decode-threads must be {counts:?}, the size of the pool that --threads sets (every logical CPU \
-                     by default)"
+                    "--decode-threads must be {counts:?}, the size of the pool that --threads sets (RAYON_NUM_THREADS, \
+                     else every logical CPU, by default)"
                 ))
             );
         }

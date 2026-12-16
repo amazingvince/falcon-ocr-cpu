@@ -219,6 +219,14 @@ output tokens. The runner picks kernels for the host, uses all logical CPUs
 for prefill, and tunes the decode team to the smallest within 2% of the
 fastest.
 
+The size of the pool is `--threads N` when N is above 0. Otherwise it is
+`RAYON_NUM_THREADS` when that is a positive integer (the rule Rayon itself
+applies, which also reads the deprecated `RAYON_RS_NUM_CPUS` after it), and
+otherwise every logical CPU the process may use (the CPUs of its affinity
+mask, so `taskset` narrows it). The flag checks (`--decode-threads`,
+`--prefill-threads`), the plan and the pool all read this one number, and
+the runner gives it to Rayon explicitly.
+
 **Drafting.** By default the runner drafts up to four tokens per step and
 verifies each against the model's greedy choice.
 
@@ -309,7 +317,7 @@ Record format, held pages and resume matching:
 | `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest of the packed file that loads, this one or the mode's file in the model folder, first |
 | `--mode exact\|near-exact\|fast\|w4` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one; `w4` is experimental QAT-retrained (`--w4-artifact F`, different text, no held-out gate) |
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
-| `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: all logical CPUs); decode team (default auto; a number above the pool is a usage error) |
+| `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: `RAYON_NUM_THREADS` when it is a positive integer, else all logical CPUs; an explicit `--threads N` wins); decode team (default auto; a number above the pool is a usage error) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
 | `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. An `F` that is not a file fails before the model is looked up. |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |

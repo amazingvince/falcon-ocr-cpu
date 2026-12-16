@@ -305,11 +305,7 @@ impl Resolved {
     pub fn new(host: &HostInfo, config: &RunnerConfig, facts: &ModelFacts, tokenizer_dir: &Path) -> Self {
         let profile = facts.profile;
         let simd = config.backend.simd();
-        let threads = if config.threads == 0 {
-            host.logical_cpus
-        } else {
-            config.threads
-        };
+        let threads = host.pool_threads(config.threads);
         let decode = match config.decode_threads {
             DecodeThreads::Fixed(n) => DecodePlan::Fixed(n),
             DecodeThreads::Pool => DecodePlan::Fixed(threads),

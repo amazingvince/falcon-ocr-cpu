@@ -650,9 +650,9 @@ name the profile that runs, a research one unless it is a mode's own.
 These flags are hidden from `--help` and configured through CLI arguments.
 Apart from the environment a program usually honours (`NO_COLOR` and
 `CLICOLOR` for colour, `DISPLAY` and `WAYLAND_DISPLAY` for the clipboard,
-the proxy variables for downloads, and the user's cache and config
-folders), environment-variable controls belong to tests and probes,
-including the [workspace and KV diagnostics](#diagnostic-environment-controls).
+the proxy variables for downloads, `RAYON_NUM_THREADS` for the pool size
+and the user's cache and config folders), environment-variable controls
+belong to tests and probes, including the [workspace and KV diagnostics](#diagnostic-environment-controls).
 
 ## Diagnostic environment controls
 

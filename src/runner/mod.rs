@@ -208,13 +208,17 @@ impl Runner {
                 crate::head_screen::MAX_ROWS
             );
         }
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(config.threads).build()?;
+        // The pool's size is resolved here, not left to Rayon, so that the
+        // preflight and the plan, which read the same number, name this pool.
+        let host = crate::auto::HostInfo::detect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(host.pool_threads(config.threads))
+            .build()?;
         let tokenizer = OcrTokenizer::load(model_dir)?;
         if config.weight_layout == WeightLayout::PhasePacked {
             model.prepare_phase_packed();
         }
         let pool_threads = pool.current_num_threads();
-        let host = crate::auto::HostInfo::detect();
         let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir);
         let speculation = config
             .speculation
