@@ -207,6 +207,14 @@ impl Mode {
             .find(|mode| mode.profile(false).weights == weights)
     }
 
+    /// The mode that `--mode` (`mode`) and `--w4-artifact` select together:
+    /// `mode`, else w4 when a W4 overlay is named, else `None` (the caller's
+    /// default, near-exact). Every place that needs the mode before a
+    /// request's folder is read takes it here.
+    pub fn selected(mode: Option<Self>, w4_artifact: Option<&Path>) -> Option<Self> {
+        mode.or(w4_artifact.map(|_| Self::W4))
+    }
+
     /// File name of the published kernel-ready model file for this mode.
     pub fn packed_file_name(self) -> Option<&'static str> {
         match self {

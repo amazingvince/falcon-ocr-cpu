@@ -79,11 +79,7 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
                 cli.model.model_file.is_none(),
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
-            if cli.product.w4_artifact.is_some() && mode.is_none() {
-                Some(Mode::W4)
-            } else {
-                Some(mode.unwrap_or(Mode::NearExact))
-            }
+            Some(Mode::selected(mode, cli.product.w4_artifact.as_deref()).unwrap_or(Mode::NearExact))
         }
         (_, mode) => mode,
     })
@@ -98,7 +94,7 @@ fn flag_profile(request: &ModelRequest<'_>) -> Option<Profile> {
     if request.model_file.is_some() {
         return None;
     }
-    let mode = request.mode.or(request.w4_artifact.map(|_| Mode::W4));
+    let mode = Mode::selected(request.mode, request.w4_artifact);
     let own = mode.unwrap_or(Mode::NearExact).profile(request.split_exact);
     Some(request.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv)))
 }

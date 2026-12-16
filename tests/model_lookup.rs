@@ -882,3 +882,43 @@ fn doctor_writes_a_cache_path_that_is_not_utf8_lossily() {
     let dir = record["model_lookup"]["cache"]["dir"].as_str().unwrap();
     assert!(dir.ends_with("bad\u{fffd}/falcon-ocr/8a9f909dd6f7"), "{dir}");
 }
+
+/// `--w4-artifact` without `--mode` selects w4, so the lookup counts the w4
+/// files, as the plan says: the record's mode and file list are those of an
+/// explicit `--mode w4`, not near-exact's.
+#[test]
+fn an_overlay_alone_selects_the_w4_files_as_the_mode_does() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path("work");
+    fs::write(work.join("model.safetensors"), b"stub").unwrap();
+    fs::write(work.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    let data = [0u8; 384];
+    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &data).unwrap();
+    let metadata = std::collections::HashMap::from([
+        ("format".to_owned(), "falcon-ocr-w4g32-asym-v1".to_owned()),
+        ("group_size".to_owned(), "32".to_owned()),
+        ("kv_q8_layers".to_owned(), "0,21".to_owned()),
+    ]);
+    safetensors::serialize_to_file(
+        vec![("layers.0.attention.wo.qweight", view)],
+        Some(metadata),
+        &work.join("qat.safetensors"),
+    )
+    .unwrap();
+    let base = ["--offline", "--model", ".", "--w4-artifact", "qat.safetensors"];
+    let implicit = sandbox.doctor(&base);
+    let explicit = sandbox.doctor(&[&base[..], &["--mode", "w4"]].concat());
+    for record in [&implicit, &explicit] {
+        assert_eq!(record["plan"]["mode"], "w4", "{record}");
+        assert_eq!(record["model_lookup"]["mode"], "w4", "{record}");
+    }
+    assert_eq!(implicit["model_lookup"]["cache"], explicit["model_lookup"]["cache"]);
+    let names: Vec<_> = implicit["model_lookup"]["cache"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"falcon-ocr-v1.5-int4-qat-g32.safetensors"), "{names:?}");
+    assert!(!names.contains(&NEAR_EXACT[0]), "{names:?}");
+}

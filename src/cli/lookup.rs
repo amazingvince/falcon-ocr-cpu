@@ -325,7 +325,9 @@ impl Lookup {
             .as_ref()
             .and_then(|plan| plan.as_ref().ok())
             .and_then(|plan| Mode::of_weights(plan.profile.weights));
-        let mode = file_mode.or(request.mode).unwrap_or(Mode::NearExact);
+        let mode = file_mode
+            .or(Mode::selected(request.mode, request.w4_artifact))
+            .unwrap_or(Mode::NearExact);
         let reads = if request.model_file.is_some() {
             Reads::ModelFile
         } else if request.w8_artifact.is_some() || request.w4_artifact.is_some() || request.from_checkpoint {
