@@ -19,7 +19,7 @@ use serde::Serialize;
 use crate::{GenerationOptions, OcrResult};
 pub use held::{Held, Taken, held_candidates, held_path};
 pub use resume::{
-    Existing, Kernels, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
+    Existing, Kernels, Pages, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
     read_output, resume_warning, scan_output, this_run,
 };
 

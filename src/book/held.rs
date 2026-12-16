@@ -6,8 +6,8 @@
 //! would lose them all. Each such page (the queued one included, as its first
 //! attempt) is therefore appended to `<output>.held` as it finishes, in the
 //! output's own record format. A resumed run takes those results over instead
-//! of reading their pages again; a run that writes every held page removes
-//! the file.
+//! of reading their pages again; a run after which the last record of every
+//! held page is a successful one removes the file.
 
 use std::{
     collections::HashMap,
@@ -19,7 +19,12 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 
-use super::{Run, append, fingerprint::Fingerprint, record_line, resume::record_run};
+use super::{
+    Run, append,
+    fingerprint::Fingerprint,
+    record_line,
+    resume::{is_success, record_run},
+};
 use crate::{GenerationOptions, OcrResult};
 
 /// The held file of the output at `output`: `<output>.held`, beside it.
@@ -174,8 +179,7 @@ impl Held {
             if !needs(path) {
                 continue;
             }
-            let result = (record.contains_key("text")
-                && !record.contains_key("error")
+            let result = (is_success(record)
                 && !record.contains_key("escalated_from")
                 && record_run(record).is_some_and(|run| run.matches(this)))
             .then(|| serde_json::from_value::<OcrResult>(Value::Object(record.clone())).ok())
@@ -249,9 +253,9 @@ impl Held {
     }
 
     /// Every page this run held has its record in the output: remove the
-    /// file, unless an earlier run left in it a page that is not `settled`
-    /// (one the output has no record of and this run did not read), which a
-    /// later `--resume` can still take over.
+    /// file, unless it holds a page that is not `settled` (one whose last
+    /// record in the output, this run's included, is not a successful one:
+    /// [`super::Pages`]), which a later `--resume` can still take over.
     pub fn finish(self, settled: impl Fn(&str) -> bool) {
         if self.failed || !self.owned || !self.found.keys().chain(self.saved.values()).all(|path| settled(path)) {
             return;

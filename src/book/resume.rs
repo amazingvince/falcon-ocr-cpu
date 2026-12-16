@@ -2,11 +2,13 @@
 //! it is repaired after a crash, and how its records ran compared with this
 //! run.
 mod output;
+mod pages;
 
 use std::collections::{BTreeMap, HashSet};
 
 pub(crate) use output::Source;
 pub use output::{is_file_or_missing, open_output, open_output_checked, read_output, scan_output};
+pub use pages::Pages;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -564,6 +566,11 @@ fn w4_eos_record_would_escalate(record: &Map<String, Value>) -> bool {
     )
 }
 
+/// Whether `record` is a successful one: it has a `text` and no `error`.
+pub(super) fn is_success(record: &Map<String, Value>) -> bool {
+    record.contains_key("text") && !record.contains_key("error")
+}
+
 impl Existing {
     /// Count `record`, the last record of its input ([`scan_output`]), when
     /// it is a successful one.
@@ -571,7 +578,7 @@ impl Existing {
         let Some(path) = record.get("path").and_then(Value::as_str) else {
             return;
         };
-        if !record.contains_key("text") || record.contains_key("error") {
+        if !is_success(record) {
             return;
         }
         self.done.insert(path.to_owned());

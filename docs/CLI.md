@@ -325,7 +325,8 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 - Records are written in input order, so pages that finish behind one queued
   for escalation wait for its reread. They are saved in `book.jsonl.held` as
   they finish, `--resume` takes them over instead of reading them again, and
-  the file is removed once their records are written.
+  the file is removed once the last record of each of its pages is a
+  successful one.
 
 Record format, held pages and resume matching:
 [long runs](ARCHITECTURE.md#long-runs).

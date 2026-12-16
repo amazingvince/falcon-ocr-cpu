@@ -818,16 +818,14 @@ impl RunJob {
         drop(status);
         let buffered = count_buffered_pass1(&slots, next_emit);
         match held.into_inner() {
-            // Every held page has its record: the held file has done its job.
+            // Every held page has its record: the held file has done its job,
+            // but for the pages whose last record, this run's included, is a
+            // failure, which a later --resume takes over from it.
             Some(held) if buffered == 0 && !write_failed => {
-                let written = existing.as_ref().map(|existing| &existing.done);
-                let inputs: std::collections::HashSet<&str> = todo[..next_emit]
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !error_records.contains(index))
-                    .filter_map(|(_, (_, input))| input.to_str())
-                    .collect();
-                held.finish(|path| written.is_some_and(|written| written.contains(path)) || inputs.contains(path));
+                let none = HashSet::new();
+                let before = existing.map_or(&none, |existing| &existing.done);
+                let pages = slots::pages_after(before, &todo[..next_emit], &error_records);
+                held.finish(|path| pages.is_done(path));
             }
             Some(held) if buffered > 0 && write_failed && held.saving() => warning!(
                 "{buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"

@@ -1,7 +1,6 @@
 //! Reading the output file that `--resume` continues, and opening it for
 //! appending after repairing what a crash left in it.
 use std::{
-    collections::HashMap,
     fs::{File, OpenOptions},
     io::{ErrorKind, Seek, SeekFrom, Write},
     path::Path,
@@ -10,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
-use super::Existing;
+use super::{Existing, Pages, is_success};
 use crate::book::fingerprint::Fingerprint;
 
 /// Read an output file's text: the last record of each input path, counted
@@ -27,10 +26,10 @@ use crate::book::fingerprint::Fingerprint;
 /// order mark (an editor's) is kept and skipped.
 pub fn scan_output(text: &str) -> Existing {
     let mut existing = Existing::default();
-    // The last record of each input decides its state: a page that failed
-    // after it succeeded runs again, and one reread in another mode counts
-    // in that mode only.
-    let mut last = HashMap::new();
+    // The last record of each input decides its state ([`Pages`]): a page
+    // that failed after it succeeded runs again, and one reread in another
+    // mode counts in that mode only.
+    let mut pages = Pages::default();
     let bom = if text.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
@@ -48,7 +47,7 @@ pub fn scan_output(text: &str) -> Existing {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                last.insert(path, record);
+                pages.settle(&path, is_success(&record).then_some(record));
                 records += 1;
                 true
             }
@@ -72,8 +71,8 @@ pub fn scan_output(text: &str) -> Existing {
     {
         existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
     }
-    for record in last.values() {
-        existing.add(record);
+    for (_, record) in pages.into_done() {
+        existing.add(&record);
     }
     existing.keep = start;
     existing.unterminated = start > bom && !text[..start].ends_with('\n');

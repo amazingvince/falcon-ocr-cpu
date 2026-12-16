@@ -1,12 +1,18 @@
 //! The pages of a run between recognition and the output: each finished,
 //! queued or failed page waits in its slot until every earlier page has
 //! been written, so records stay in input order.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 
 use super::super::{sink::Sink, ui};
-use crate::{FinishReason, Mode, OcrResult, book::Summary};
+use crate::{
+    FinishReason, Mode, OcrResult,
+    book::{self, Summary},
+};
 
 /// How a run reports the pages it writes on stderr: a line per page
 /// ([`ui::page_line`]), or for a run of one page, that page's line alone at
@@ -162,6 +168,24 @@ pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize)
     })
 }
 
+/// The pages of the records file after this run's records: those `before`
+/// holds done (the file's successful records when the run started), then
+/// the record of each page of `written`, the run's pages whose records were
+/// written, in order, a failed one where `failed` holds its index. The last
+/// record of a page decides ([`book::Pages`]), as a later `--resume` reads
+/// the file.
+pub(crate) fn pages_after(
+    before: &HashSet<String>,
+    written: &[(usize, &PathBuf)],
+    failed: &HashSet<usize>,
+) -> book::Pages {
+    let mut pages = book::Pages::of_done(before);
+    for (index, (_, path)) in written.iter().enumerate() {
+        pages.settle(&path.to_string_lossy(), (!failed.contains(&index)).then_some(()));
+    }
+    pages
+}
+
 /// Keep the escalation requests that can reach the output in input order.
 pub(crate) fn keep_writable_escalations(slots: &[Option<PageSlot>], next_emit: usize, pending: &mut Vec<usize>) {
     let end = (next_emit..slots.len())
@@ -205,3 +229,6 @@ pub(crate) fn print_tuning(result: &OcrResult) {
         detail!("{tuning}");
     }
 }
+
+#[cfg(test)]
+mod tests;
