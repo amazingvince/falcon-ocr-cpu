@@ -994,6 +994,36 @@ fn a_page_file_that_is_a_directory_is_refused_through_a_folder_not_made_yet() {
     assert!(!case.path("missing").exists());
 }
 
+/// A page whose record names it under another spelling is the owner of its
+/// own page file: it reruns (the record is compared as written) and writes
+/// that file, and is not told to rename itself. Another input is still
+/// refused.
+#[test]
+fn an_input_respelled_against_its_record_may_rewrite_its_own_page_file() {
+    let case = Case::new();
+    fs::create_dir_all(case.path("a")).unwrap();
+    fs::create_dir_all(case.path("b")).unwrap();
+    case.page("a/page.png");
+    let journal = record("a/page.png");
+    case.write("journal.jsonl", journal.as_bytes());
+    let shown = case.write("pages/page.txt", b"the page of a\n");
+    let mut command = case.run(&["--records", "journal.jsonl", "--resume", "--output-dir", "pages"]);
+    command.arg("./a/page.png");
+    let accepted = output(&mut command);
+    let stderr = String::from_utf8_lossy(&accepted.stderr);
+    assert_eq!(accepted.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("under another name"), "{stderr}");
+    assert!(stderr.contains(NO_MODEL), "{stderr}");
+    assert_eq!(fs::read(&shown).unwrap(), b"the page of a\n");
+    assert_eq!(fs::read_to_string(case.path("journal.jsonl")).unwrap(), journal);
+    // Control: another input of that file name is refused.
+    case.page("b/page.png");
+    let mut command = case.run(&["--records", "journal.jsonl", "--resume", "--output-dir", "pages"]);
+    command.arg("b/page.png");
+    let refused = output(&mut command);
+    assert_eq!(refused.status.code(), Some(2));
+}
+
 /// A folder that is not made yet before a `..` (`missing/../pages`) is
 /// `pages` once the run makes it, and the ownership of the page file in it
 /// is checked there, not where it does not exist as written. Nothing is

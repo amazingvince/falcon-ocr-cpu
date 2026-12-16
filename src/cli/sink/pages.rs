@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use super::{Identity, Target, identity, metadata};
+use super::{Identity, Target, identity, metadata, same_file};
 use crate::cli::args::{Format, Usage};
 
 /// The file `--output-dir DIR` writes the page of `input` to:
@@ -46,8 +46,17 @@ impl Target {
     /// input's file name and a record after the input's path, so `a/p.png`
     /// done by one run and `b/p.png` run by the next both write `p.txt`, and
     /// a resumed run would skip `a/p.png` with `b/p.png`'s text in its
-    /// file. A page whose own record names it may rewrite its file: one
-    /// shown before a crash kept its record from landing runs again.
+    /// file. A page whose own record names it, under whatever spelling of
+    /// its path (`./a/p.png` beside the record of `a/p.png`: the same
+    /// file), may rewrite its file: one shown before a crash kept its record
+    /// from landing runs again.
+    ///
+    /// Only a page file that exists is protected. A record gives the path of
+    /// its input and not the `--output-dir` of the run that wrote it, so
+    /// whether a file that is not there was `a/p.png`'s page, deleted, or
+    /// belongs to a run with another folder cannot be told from the records
+    /// and the naming rule; refusing on the guess would block runs that
+    /// replace nothing.
     pub(crate) fn check_recorded(
         &self,
         inputs: &[PathBuf],
@@ -72,10 +81,11 @@ impl Target {
             if !runs(input) || !metadata(file).is_ok_and(|metadata| metadata.is_file()) {
                 continue;
             }
-            let own = input.to_string_lossy();
+            // A record that names the input itself, under whatever
+            // spelling (`./a/p.png` beside `a/p.png`), is the input's own.
             let Some(other) = owners
                 .get(&identity(file))
-                .and_then(|paths| paths.iter().filter(|path| **path != own).min())
+                .and_then(|paths| paths.iter().filter(|path| !same_file(Path::new(path), input)).min())
             else {
                 continue;
             };

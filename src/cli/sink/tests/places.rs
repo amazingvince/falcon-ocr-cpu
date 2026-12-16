@@ -195,7 +195,7 @@ fn an_output_dir_through_a_folder_not_created_yet_is_checked_where_it_lands() {
     let book = path("book.jsonl");
     let check = |dir: &Path| {
         let display = target(&["--output-dir", arg(dir)], &[&b], Format::Json).unwrap();
-        display.check_recorded(&[b.clone()], |_| true, &book, &recorded, Format::Json)
+        display.check_recorded(std::slice::from_ref(&b), |_| true, &book, &recorded, Format::Json)
     };
     for dir in [path("pages"), through.clone()] {
         let error = check(&dir).unwrap_err();
