@@ -266,6 +266,46 @@ fn resume_refuses_dash_o_and_needs_no_model_when_every_page_has_a_record() {
     );
 }
 
+/// The files a run loads are known once its model is found. A display that
+/// would replace one of them, which the weights stay mapped from, is refused
+/// before the model loads; here the checkpoint is a stub that cannot load.
+#[test]
+fn a_display_that_is_a_file_the_run_loads_is_refused_before_the_load() {
+    let cases = FileCases::new();
+    let directory = cases.valid.parent().unwrap();
+    let model = directory.join("model");
+    fs::create_dir(&model).unwrap();
+    fs::write(model.join("model.safetensors"), b"stub").unwrap();
+    fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    fs::hard_link(model.join("model.safetensors"), directory.join("alias.txt")).unwrap();
+    fs::copy(&cases.valid, directory.join("tokenizer.png")).unwrap();
+    let run = |arguments: &[&str]| {
+        cli()
+            .current_dir(directory)
+            .args(["--model", "model", "--mode", "exact"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    for arguments in [
+        // The weights, under their name and another; a tokenizer file; the
+        // published draft head's place; the file --output-dir names.
+        &["valid.png", "-o", "model/model.safetensors"][..],
+        &["valid.png", "-o", "alias.txt"],
+        &["valid.png", "-o", "model/tokenizer_config.json"],
+        &["valid.png", "-o", "model/falcon-ocr-v1.5-draft-head.safetensors"],
+        &["tokenizer.png", "--json", "--output-dir", "model"],
+    ] {
+        let output = run(arguments);
+        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
+        assert_cli_error(output, "a file the run loads");
+    }
+    // Any other file is accepted, and the run goes on to the load.
+    assert_cli_error(run(&["valid.png", "-o", "out.txt"]), "loading the FP32 checkpoint");
+    assert_eq!(fs::read(model.join("model.safetensors")).unwrap(), b"stub");
+    assert!(!directory.join("out.txt").exists());
+}
+
 /// Inputs and flags that cannot go together exit 2 before anything loads,
 /// printed as clap's usage errors are; what stdin or a file holds is no
 /// usage error, and exits 1.

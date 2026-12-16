@@ -443,6 +443,50 @@ fn a_symbolic_link_is_the_file_it_names_created_or_not() {
 }
 
 #[test]
+fn a_display_file_is_none_of_the_files_the_run_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let page = file("tokenizer.png");
+    // What the run loads: weights that exist, and a file looked for.
+    let weights = file("model/weights.safetensors");
+    let loaded = [weights.clone(), dir.path().join("model/tokenizer.json")];
+    let refusal = |arguments: &[&str], format| {
+        let display = target(arguments, &[&page], format).unwrap();
+        format!("{:#}", display.check_loaded(&loaded).unwrap_err())
+    };
+    let message = refusal(&["-o", arg(&weights)], Format::Text);
+    assert!(
+        message.contains("a file the run loads, which -o would replace"),
+        "{message}"
+    );
+    // Another name of the weights, and another spelling of a missing file.
+    let alias = dir.path().join("alias.txt");
+    fs::hard_link(&weights, &alias).unwrap();
+    let message = refusal(&["-o", arg(&alias)], Format::Text);
+    assert!(
+        message.contains("weights.safetensors, a file the run loads"),
+        "{message}"
+    );
+    let spelled = dir.path().join("model/../model/tokenizer.json");
+    refusal(&["-o", arg(&spelled)], Format::Json);
+    // --output-dir names tokenizer.json after tokenizer.png.
+    let model = dir.path().join("model");
+    let message = refusal(&["--output-dir", arg(&model)], Format::Json);
+    assert!(message.contains("--output-dir would write"), "{message}");
+    assert!(message.contains("a file the run loads"), "{message}");
+    // Anything else passes, and stdout has no file.
+    for arguments in [&["--output-dir", arg(&model)][..], &["-o", arg(&file("out.txt"))], &[]] {
+        let display = target(arguments, &[&page], Format::Text).unwrap();
+        display.check_loaded(&loaded).unwrap();
+    }
+}
+
+#[test]
 fn a_page_from_stdin_goes_to_stdout_or_to_dash_o_only() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out.txt");

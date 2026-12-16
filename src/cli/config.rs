@@ -326,6 +326,11 @@ impl Settings {
         self.output.value.unwrap_or(default)
     }
 
+    /// The config file, read or looked for; none under `--no-config`.
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// The error that stops a command other than `doctor` and `eval doctor`
     /// when the config file is broken: `config file PATH: WHY`.
     pub(crate) fn error(&self) -> Option<anyhow::Error> {

@@ -204,6 +204,38 @@ impl Target {
         Ok(Self::Dir(dir.clone(), files))
     }
 
+    /// Refuse a display file that is one of `loaded`, the files the run
+    /// loads its model and settings from, which are known only once the
+    /// model is found: a page written there would replace a file that
+    /// stays mapped while the model runs.
+    pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
+        let loaded: HashMap<Identity, &Path> = loaded.iter().map(|file| (identity(file), file.as_path())).collect();
+        match self {
+            Self::Stdout => {}
+            Self::File(path) => {
+                if let Some(file) = loaded.get(&identity(path)) {
+                    bail!(
+                        "-o {} is {}, a file the run loads, which -o would replace",
+                        path.display(),
+                        file.display()
+                    );
+                }
+            }
+            Self::Dir(_, files) => {
+                for file in files {
+                    if let Some(loaded) = loaded.get(&identity(file)) {
+                        bail!(
+                            "--output-dir would write {}, which is {}, a file the run loads",
+                            file.display(),
+                            loaded.display()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Where the display goes, in full: `stdout`, the `-o` file, or the
     /// `--output-dir` folder with a separator after it (`out/`).
     pub(crate) fn name(&self) -> String {

@@ -375,6 +375,12 @@ impl RunJob {
         Ok(Some((file, existing)))
     }
 
+    /// Refuse a display that would replace one of `loaded`, the files the
+    /// run loads ([`Target::check_loaded`]).
+    pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
+        self.target.check_loaded(loaded)
+    }
+
     /// What the run reads and where its text goes, as the banner's second
     /// row says it: `scans/page-0001.png -> stdout`, `12 pages -> out/`,
     /// `<stdin> -> book.txt`. Paths are given in full.

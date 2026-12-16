@@ -2,7 +2,11 @@
 //! model request and runner configuration its flags make, the checks before
 //! the model loads, and what each command does with the loaded model
 //! (`pack`, `inspect` and `trace` here; `run` in [`RunJob`]).
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Result, bail, ensure};
 use clap::ValueEnum;
@@ -26,6 +30,7 @@ use crate::{
     config::Drafter,
     model::WeightsSource,
     quant::Profile,
+    tokenizer::OcrTokenizer,
     trace::TensorTrace,
 };
 
@@ -228,8 +233,14 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     let plan = lookup.resolve(&request)?;
     // A file `pack` or `trace` writes is none of those it reads.
     match &work {
-        Work::Pack(output) => check_pack(&plan.source, output)?,
-        Work::Runner(RunnerWork::Trace(trace)) => check_trace(&trace.fixture, &trace.output)?,
+        Work::Pack(output) => check_written("pack", output, &model_files(&plan, &lookup.dir))?,
+        Work::Runner(RunnerWork::Trace(trace)) => {
+            check_trace(&trace.fixture, &trace.output)?;
+            let loaded = model_files(&plan, &lookup.dir);
+            for written in [&trace.output, &trace.output.with_extension("json")] {
+                check_written("trace", written, &loaded)?;
+            }
+        }
         _ => {}
     }
     if matches!(work, Work::Runner(_)) {
@@ -269,6 +280,24 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Some(job) if job.escalate => Some(escalation_plans(&plan, &request)?),
         _ => None,
     };
+    if let Some(job) = job {
+        // A page's file is none of the files the run loads: the model of
+        // the run and of its rereads, the draft heads and the config file.
+        // The --records file is left out on purpose. It is only appended
+        // to, and `RunJob::new` has already refused one that holds anything
+        // but records (`book::read_output`), which every such file does.
+        let rereads = escalation_plan
+            .iter()
+            .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]));
+        let mut loaded: Vec<PathBuf> = std::iter::once(&plan)
+            .chain(rereads)
+            .flat_map(|plan| model_files(plan, &lookup.dir))
+            .collect();
+        loaded.extend(config.draft_head.clone());
+        loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
+        loaded.extend(settings.path().map(Path::to_owned));
+        job.check_loaded(&loaded)?;
+    }
     warn_of_looser_weights(&plan);
     // `inspect` verifies whatever it loads; a checkpoint load always does.
     let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
@@ -357,20 +386,34 @@ pub(super) fn warn_of_looser_weights(plan: &WeightsPlan) {
     }
 }
 
-/// Refuse a `pack --output` that is a file the weights load from (`source`),
-/// which the packed file would replace.
-fn check_pack(source: &WeightsSource, output: &Path) -> Result<()> {
-    let read = match source {
+/// The files the weights of `source` load from: the packed file, or the
+/// checkpoint's two files and its overlay.
+fn weights_files(source: &WeightsSource) -> Vec<PathBuf> {
+    match source {
         WeightsSource::Packed { path } => vec![path.clone()],
         WeightsSource::Checkpoint { dir, overlay, .. } => [dir.join("model.safetensors"), dir.join("config.json")]
             .into_iter()
             .chain(overlay.clone())
             .collect(),
-    };
-    if let Some(file) = read.iter().find(|file| sink::same_file(file, output)) {
+    }
+}
+
+/// The files a model of `plan` loads from: its weights ([`weights_files`])
+/// and the tokenizer files that serve them, `dir` being the lookup's folder.
+fn model_files(plan: &WeightsPlan, dir: &Path) -> Vec<PathBuf> {
+    let tokenizer = plan.source.tokenizer_dir(dir);
+    let mut files = weights_files(&plan.source);
+    files.extend(OcrTokenizer::FILES.map(|name| tokenizer.join(name)));
+    files
+}
+
+/// Refuse `written`, a file that `command` (`pack` or `trace`) would replace,
+/// when it is one of `loaded`, the files the command's model loads from.
+fn check_written(command: &str, written: &Path, loaded: &[PathBuf]) -> Result<()> {
+    if let Some(file) = loaded.iter().find(|file| sink::same_file(file, written)) {
         bail!(
-            "pack --output {} is {}, which the model loads from",
-            output.display(),
+            "{command} would write {}, which is {}, a file the model loads from",
+            written.display(),
             file.display()
         );
     }
@@ -494,16 +537,18 @@ mod tests {
             rtn: false,
         };
         file("model.safetensors");
+        let loaded = weights_files(&checkpoint);
         for name in ["model.safetensors", "./config.json", "overlay.safetensors"] {
-            let message = refusal(check_pack(&checkpoint, &dir.path().join(name)));
-            assert!(message.contains("which the model loads from"), "{message}");
+            let message = refusal(check_written("pack", &dir.path().join(name), &loaded));
+            assert!(message.starts_with("pack would write "), "{message}");
+            assert!(message.contains("a file the model loads from"), "{message}");
         }
-        check_pack(&checkpoint, &dir.path().join("packed.safetensors")).unwrap();
-        let packed = WeightsSource::Packed {
+        check_written("pack", &dir.path().join("packed.safetensors"), &loaded).unwrap();
+        let packed = weights_files(&WeightsSource::Packed {
             path: file("near.safetensors"),
-        };
-        assert!(check_pack(&packed, &dir.path().join("./near.safetensors")).is_err());
-        check_pack(&packed, &dir.path().join("fast.safetensors")).unwrap();
+        });
+        assert!(check_written("trace", &dir.path().join("./near.safetensors"), &packed).is_err());
+        check_written("trace", &dir.path().join("fast.safetensors"), &packed).unwrap();
         // trace: the trace or the result beside it is the fixture, and a
         // trace named as its own result.
         let fixture = file("fixture.safetensors");

@@ -295,9 +295,13 @@ through the `same-file` crate), so a hard link to an input is refused, and a
 file that does not exist yet by path, a link to it counting as that file; and
 `--output-dir` gives every input a file of its own, compared the same way:
 two inputs of one name (case-folded on macOS and Windows) are a usage error,
-and two names that DIR already holds as links to one file are a failure. `-o`
-with `--resume` is a usage error as well: a resumed run writes only the pages
-it reads, so `-o` would replace the earlier output with them.
+and two names that DIR already holds as links to one file are a failure. Once
+the model is found, the same targets are compared with the files the run
+loads (the weights, the tokenizer files, the draft heads and the config file,
+and with `--escalate` those of the rereads), since the weights stay mapped
+while the model runs. `-o` with `--resume` is a usage error as well: a
+resumed run writes only the pages it reads, so `-o` would replace the earlier
+output with them.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops
