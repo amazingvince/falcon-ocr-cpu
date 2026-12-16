@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_SHA256, ModelConfig, WEIGHTS_SHA256};
 
-use super::{Layer, Model, Store, Weight, rope::temporal_factors};
+use super::{Layer, Model, Store, Weight, keep::kept_fp32, rope::temporal_factors};
 
 /// Format of W8 overlays (`tools/convert_w8.py`, `tools/w8_variants.py`):
 /// per body matrix `{name}.__w8_codes` (I8 `[out, in]`) and
@@ -686,7 +686,7 @@ pub struct MemoryReport {
 }
 
 /// Names of the body matrices a W8 overlay may hold, layer by layer.
-fn body_matrix_names(layers: usize) -> Vec<String> {
+pub(super) fn body_matrix_names(layers: usize) -> Vec<String> {
     (0..layers)
         .flat_map(|i| super::packed::BODY.map(|name| format!("layers.{i}.{name}.weight")))
         .collect()
@@ -960,40 +960,6 @@ pub(super) fn round_bf16_bits(bits: u32) -> u32 {
         return bits;
     }
     (bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) & 0xFFFF_0000
-}
-
-/// Whether the loader keeps the body matrix `name` in FP32 for `keep_fp32`
-/// (`--keep-fp32`): a pattern matches it.
-fn kept_fp32(keep_fp32: &[String], name: &str) -> bool {
-    keep_fp32.iter().any(|pattern| glob_match(pattern, name))
-}
-
-/// Whether the loader keeps any of the `layers` layers' body matrices in
-/// FP32 for `keep_fp32`: the body is then not uniformly quantized
-/// ([`Model::body_bits`] finds none), as a plan can tell from the names
-/// alone.
-pub(crate) fn keeps_body_fp32(keep_fp32: &[String], layers: usize) -> bool {
-    body_matrix_names(layers).iter().any(|name| kept_fp32(keep_fp32, name))
-}
-
-/// `*` in `pattern` matches any run of characters; everything else literally.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == name;
-    }
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !name.starts_with(first) || !name[first.len()..].ends_with(last) {
-        return false;
-    }
-    let mut rest = &name[first.len()..name.len() - last.len()];
-    for part in &parts[1..parts.len() - 1] {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    true
 }
 
 #[cfg(test)]
