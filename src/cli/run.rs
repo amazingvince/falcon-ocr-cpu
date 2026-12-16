@@ -218,18 +218,11 @@ impl RunJob {
         );
         if let Some(path) = records.as_deref() {
             ensure!(!path.is_dir(), "--records {} is a directory", path.display());
-            // The file itself is created after the model loads; a missing
-            // folder would only fail then. Whether the folder can be written
-            // is not probed: a probe would create something before the run is
-            // known to start, and a folder that cannot be written fails the
-            // run when the file is created.
-            let folder = sink::folder(path);
-            ensure!(
-                folder.is_dir(),
-                "--records {}: the folder {} does not exist",
-                path.display(),
-                folder.display()
-            );
+            // The file itself is opened, and created, after the model loads;
+            // a file that cannot exist there would only fail then. A link to
+            // a missing file in a folder that exists passes: the open creates
+            // the file (`book::open_output_checked`).
+            sink::check_creatable("--records", path)?;
             ensure!(
                 !*resume || book::is_file_or_missing(path),
                 "--resume reads the --records file, and {} is not a regular file",

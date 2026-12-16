@@ -346,9 +346,10 @@ for writing is refused before the model loads.
 
 Checked before the model loads:
 
-- `-o` is not a directory, does not end in a separator (which only a folder
-  can be), and the folder the file is created in exists: the folder its
-  path names and, when it is a link, the folder of the link's target;
+- `-o` and `--records` are not directories, do not end in a separator
+  (which only a folder can be), and the folder the file is created in
+  exists: the folder the path names and, when it is a link, the folder of
+  the link's target (`sink::check_creatable`, one check for both);
 - an existing regular FILE opens for writing (without truncating it);
 - `-o` and every `--output-dir` target are none of the run's inputs,
   `--list` file, records file or, when the run reads stdin, the file stdin
@@ -385,8 +386,8 @@ Checked before the model loads:
   `resolved`), the path the write will hit, never of the path as written:
   `missing/../pages`, with `missing` absent, is `pages` once the run makes
   `missing`, and a file that exists there is found. `-o` and `--records` do
-  not make their folder, so their checks ask the path as written (and `-o`
-  also asks whether the folder of a link's target exists). Whether
+  not make their folder, so their checks ask the path as written (and also
+  whether the folder of a link's target exists). Whether
   DIR, or the folder of a new `-o` file, can be written is not probed, which
   would create something before the run has a page: the run then fails at
   its first page; and

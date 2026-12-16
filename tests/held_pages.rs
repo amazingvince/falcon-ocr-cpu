@@ -110,6 +110,45 @@ fn a_resume_warns_only_about_the_inputs_it_skips() {
     );
 }
 
+/// A `--records` file that cannot exist where its open lands is refused
+/// before the lookup, as `-o` is: a name that ends in a separator.
+#[test]
+fn a_records_file_that_cannot_exist_is_refused_before_the_lookup() {
+    let case = Case::new();
+    let refused = case.run(&["--records", "new/", "note.png"]);
+    let error = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("--records new/: a name that ends in a separator can only be a folder"),
+        "{error}"
+    );
+    assert!(!error.contains("no near-exact model"), "{error}");
+}
+
+/// A `--records` link into a folder that does not exist is refused before
+/// the lookup; a link to a missing file in a folder that exists is not (the
+/// open after the load creates that file), and nothing is created before.
+#[cfg(unix)]
+#[test]
+fn a_records_link_into_a_missing_folder_is_refused_before_the_lookup() {
+    use std::os::unix::fs::symlink;
+
+    let case = Case::new();
+    symlink("nowhere/book.jsonl", case.path("dangling.jsonl")).unwrap();
+    let refused = case.run(&["--records", "dangling.jsonl", "note.png"]);
+    let error = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{error}");
+    assert!(
+        error.contains("--records dangling.jsonl: the folder") && error.contains("nowhere does not exist"),
+        "{error}"
+    );
+    assert!(!error.contains("no near-exact model"), "{error}");
+    symlink("later.jsonl", case.path("later-link.jsonl")).unwrap();
+    let accepted = stderr(&case.run(&["--records", "later-link.jsonl", "note.png"]));
+    assert!(accepted.contains(NO_MODEL), "{accepted}");
+    assert!(!case.path("later.jsonl").exists());
+}
+
 /// A held result is taken over by its input's path as written: a resumed
 /// run that gives the input under another spelling says so, and how to
 /// take the result over.
