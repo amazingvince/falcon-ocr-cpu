@@ -232,6 +232,9 @@ where
 /// with status 2, coloured as [`error_color`] says ([`print_usage`]).
 pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> std::process::ExitCode {
     if !error.use_stderr() {
+        // Help and version have no diagnostics or command files. Release
+        // the empty gate so exit never opens a config or list for them.
+        crate::diag::release();
         let _ = error.print();
         return std::process::ExitCode::SUCCESS;
     }

@@ -142,6 +142,22 @@ impl Case {
 const TOO_SMALL: [&str; 4] = ["--min-dimension", "200", "--max-dimension", "128"];
 
 #[test]
+fn help_and_version_do_not_use_command_files() {
+    let case = Case::new();
+    let log = case.write("artifacts/model/log", b"earlier\n");
+    for flag in ["--help", "--version"] {
+        let ran = case
+            .focr(&["--no-config", "--offline", flag])
+            .stderr(case.append("artifacts/model/log"))
+            .output()
+            .unwrap();
+        assert!(ran.status.success());
+        assert!(!ran.stdout.is_empty());
+        assert_eq!(fs::read(&log).unwrap(), b"earlier\n");
+    }
+}
+
+#[test]
 fn a_page_that_a_list_names_gets_no_line_before_the_list_is_read() {
     let case = Case::new();
     case.write("list.txt", b"# pages\np.png\n");

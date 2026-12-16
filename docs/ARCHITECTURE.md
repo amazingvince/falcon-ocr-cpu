@@ -863,7 +863,9 @@ function words both refusals (`streams::refusal`) and says why the file is
 the command's: one it reads or writes, a path it was given, or a file in a
 model folder it may use, which the stream must leave.
 
-A command that ends before its set is complete settles at its exit
+Help and version write only to stdout and open no command files, even
+when stderr is a file. A command that ends before its set is complete
+settles at its exit
 (`streams::finish`): recognition reads its `--list` files and a list on
 stdin, up to 16 MiB each. A command line that did not parse is read as clap
 reads it (`args::given`): `args::lex` cuts the words with `clap_lex`, the
