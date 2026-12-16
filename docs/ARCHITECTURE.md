@@ -289,8 +289,11 @@ session (neither variable set) or that the Wayland session has no XWayland
 and fails at run time, telling the user to pipe the file in.
 
 **Records.** Each page gives one JSON record, in input order: `path` (the
-input as given) and `page` (its 0-based index among the inputs), the
-`OcrResult` fields, then the generation `options` the run asked for. A page
+input as given) and `page` (its 0-based index among the inputs of that
+invocation), the `OcrResult` fields, then the generation `options` the run
+asked for. `path` identifies a page in a records file; `page` does not,
+since a resumed run with another input list numbers its own inputs and can
+repeat an index an earlier run wrote. A page
 that fails under `--keep-going` gives `{"path", "page", "error"}` and a line
 on stderr. Without `--keep-going` the run stops at the first failing page,
 after the pages before it, and pages after it that `--batch-size N` or
