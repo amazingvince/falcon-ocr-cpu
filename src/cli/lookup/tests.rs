@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{Command, Folders, Found, Lookup, Notes, Reads, find};
+use super::{Command, Folders, Found, Lookup, Notes, Reads, checkpoint_serves, find};
 use crate::{
     auto::{FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest},
     cli::{
@@ -405,6 +405,10 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
         };
         let mut lookup = find(folders, mode, files(), reads, true, |_: &Path| Ok(()));
         lookup.command = command;
+        // What `Lookup::of` records for a run that needs no draft head.
+        if checkpoint_serves(mode, false) {
+            lookup.checkpoint = vec![explicit.clone()];
+        }
         let error: anyhow::Error = MissingModel {
             mode: (reads != Reads::Checkpoint).then_some(mode),
             dir: explicit.clone(),

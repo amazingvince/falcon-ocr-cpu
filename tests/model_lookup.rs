@@ -119,6 +119,39 @@ fn an_explicit_model_folder_fails_with_the_manual_command_and_never_downloads() 
     assert!(!cache.exists());
 }
 
+/// The checkpoint is advised only to a run it would serve once fetched:
+/// not fast mode without `--allow-rtn` (the folder then lacks the GPTQ
+/// overlay), nor a run that needs a draft head (the checkpoint has none).
+#[test]
+fn the_checkpoint_is_advised_only_where_it_would_serve_the_run() {
+    let sandbox = Sandbox::new();
+    let empty = sandbox.path("empty");
+    fs::create_dir(&empty).unwrap();
+    let empty = empty.to_str().unwrap();
+    let advised = |flags: &[&str]| {
+        let stderr = failure(&sandbox.focr(&[&["--model", empty], flags, &["page.png"]].concat()));
+        assert!(
+            stderr.contains("download the packed files: hf download"),
+            "{flags:?}: {stderr}"
+        );
+        stderr.contains("python scripts/fetch_reference.py")
+    };
+    assert!(advised(&[]));
+    assert!(advised(&["--mode", "exact"]));
+    assert!(advised(&["--mode", "fast", "--allow-rtn"]));
+    assert!(advised(&["--drafter", "ngram"]));
+    assert!(!advised(&["--mode", "fast"]));
+    assert!(!advised(&["--mode", "w4"]));
+    for drafter in ["head", "both"] {
+        assert!(!advised(&["--drafter", drafter]), "{drafter}");
+        assert!(!advised(&["--mode", "exact", "--drafter", drafter]), "{drafter}");
+    }
+    // A head named by file is not required beside the weights.
+    let head = sandbox.path("work/head.safetensors");
+    fs::write(&head, b"{}").unwrap();
+    assert!(advised(&["--drafter", "head", "--draft-head", head.to_str().unwrap()]));
+}
+
 /// Without --offline: a run that fails its option, output or input checks
 /// (an image on stdin included, which is read and decoded first) fails
 /// before the lookup could download anything.

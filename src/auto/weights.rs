@@ -544,7 +544,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             .map(Path::to_path_buf)
             .or_else(|| Some(dir.join(DEFAULT_OVERLAY)).filter(|p| p.is_file()));
         ensure!(
-            overlay.is_some() || request.allow_rtn,
+            overlay.is_some() || checkpoint_serves(mode, request.allow_rtn),
             "fast mode needs the GPTQ overlay {} (round-to-nearest quantization triples the changed tokens): \
              download the packed fast file with {}, build the overlay with tools/make_gptq_overlay.sh, or pass \
              --allow-rtn",
@@ -589,6 +589,20 @@ pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
     Ok(mode)
 }
 
+/// Whether a folder that holds only what `scripts/fetch_reference.py` writes
+/// (the FP32 checkpoint, its config and the tokenizer: no packed file, no
+/// overlay, no draft head) serves a run in `mode`, as far as its weights
+/// go. Exact and near-exact read the checkpoint, near-exact quantizing at
+/// load; fast needs a GPTQ overlay, so only `allow_rtn` lets it quantize
+/// round-to-nearest; w4 has no round-to-nearest, only QAT weights.
+pub fn checkpoint_serves(mode: Mode, allow_rtn: bool) -> bool {
+    match mode {
+        Mode::Exact | Mode::NearExact => true,
+        Mode::Fast => allow_rtn,
+        Mode::W4 => false,
+    }
+}
+
 /// Fail unless `dir` holds the FP32 checkpoint the loader reads
 /// ([`Model::CHECKPOINT_FILES`]). Without its weights it fails with
 /// [`MissingModel`].
@@ -626,17 +640,20 @@ pub struct MissingModel {
 impl MissingModel {
     /// The message, with `files` as the published files to download:
     /// `no <mode> model in <dir>: ` and the download remedies, the pinned
-    /// `hf download` command for `files` ([`manual_command`]) and the FP32
-    /// checkpoint's command for every mode but w4, which cannot use it
-    /// alone. Without a mode, `no FP32 checkpoint (…) in <dir>` and its
+    /// `hf download` command for `files` ([`manual_command`]) and, when
+    /// `checkpoint` says the FP32 checkpoint alone would serve the run, its
+    /// command. Without a mode, `no FP32 checkpoint (…) in <dir>` and its
     /// command. `focr`'s lookup passes the files the folder lacks of those
-    /// a run reads; [`Display`](std::fmt::Display) passes all the mode's.
-    pub(crate) fn advice(&self, files: &[&Published]) -> String {
+    /// a run reads, and whether the checkpoint serves the run as given
+    /// ([`checkpoint_serves`], and no draft head required);
+    /// [`Display`](std::fmt::Display) passes all the mode's files and
+    /// `checkpoint_serves` without `--allow-rtn`.
+    pub(crate) fn advice(&self, files: &[&Published], checkpoint: bool) -> String {
         let dir = self.dir.display();
-        let checkpoint = fetch_reference_command(&self.dir);
+        let command = fetch_reference_command(&self.dir);
         let Some(mode) = self.mode else {
             return format!(
-                "no FP32 checkpoint ({} and {}) in {dir}: download it with {checkpoint}",
+                "no FP32 checkpoint ({} and {}) in {dir}: download it with {command}",
                 Model::CHECKPOINT,
                 Model::CHECKPOINT_CONFIG
             );
@@ -645,8 +662,8 @@ impl MissingModel {
             "no {mode} model in {dir}: download the packed files: {} (or pass --model-file)",
             manual_command(&self.dir, files)
         );
-        if mode != Mode::W4 {
-            message.push_str(&format!("; or download the FP32 checkpoint: {checkpoint}"));
+        if checkpoint {
+            message.push_str(&format!("; or download the FP32 checkpoint: {command}"));
         }
         message
     }
@@ -657,7 +674,8 @@ impl std::fmt::Display for MissingModel {
     /// reads ([`files_for`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let files = self.mode.map_or_else(Vec::new, |mode| files_for(mode, false));
-        f.write_str(&self.advice(&files))
+        let checkpoint = self.mode.is_some_and(|mode| checkpoint_serves(mode, false));
+        f.write_str(&self.advice(&files, checkpoint))
     }
 }
 

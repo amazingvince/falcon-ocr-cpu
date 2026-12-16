@@ -27,8 +27,8 @@ use super::{
 };
 use crate::{
     auto::{
-        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer, model_files_dir,
-        request_mode, resolve_weights,
+        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer,
+        checkpoint_serves, model_files_dir, request_mode, resolve_weights,
     },
     diag,
     model::Model,
@@ -165,6 +165,11 @@ pub(crate) struct Lookup {
     /// another process's download let go of the lock. The load time starts
     /// after it.
     pub(crate) downloaded: bool,
+    /// The folders that the FP32 checkpoint alone would make serve the
+    /// request as given ([`checkpoint_serves`], and the draft heads the run
+    /// requires beside the weights): the ones the advice may send to
+    /// `fetch_reference.py`.
+    checkpoint: Vec<PathBuf>,
 }
 
 /// The lookup over `folders`: `explicit` as it is; else the first of the
@@ -207,6 +212,7 @@ pub(crate) fn find(
         command: Command::Recognize,
         downloader: cfg!(feature = "download"),
         downloaded: false,
+        checkpoint: Vec::new(),
     };
     if let Some(dir) = explicit {
         lookup.dir = dir.to_path_buf();
@@ -366,8 +372,19 @@ impl Lookup {
             local: Path::new(LOCAL),
             cache: cache.as_deref(),
         };
+        let checkpoint = if checkpoint_serves(mode, request.allow_rtn) {
+            [folders.explicit, Some(folders.local), folders.cache]
+                .into_iter()
+                .flatten()
+                .filter(|dir| heads.is_none_or(|heads| heads(dir).is_ok()))
+                .map(Path::to_path_buf)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let offline = &settings.offline;
         Self {
+            checkpoint,
             named_by: settings.origin(&settings.model, "--model", "model"),
             offline: offline.value.then(|| match offline.source {
                 Source::Config => format!(
@@ -549,11 +566,10 @@ impl Lookup {
         }
         // The published files the run reads that the folder lacks.
         let lacks = fetch::missing(&missing.dir, &self.files);
-        Some(anyhow!(missing.advice(if lacks.is_empty() {
-            &self.files
-        } else {
-            &lacks
-        })))
+        Some(anyhow!(missing.advice(
+            if lacks.is_empty() { &self.files } else { &lacks },
+            self.checkpoint.contains(&missing.dir)
+        )))
     }
 
     /// Why no folder serves the command, and what to do about it. The

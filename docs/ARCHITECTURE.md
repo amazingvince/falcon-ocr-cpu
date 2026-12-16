@@ -963,7 +963,11 @@ single-quoted, so the shell expands nothing in it, or written in the
 a control character, which bash, zsh and ksh read; a relative folder that
 starts with `-` gets a `./`), or
 `scripts/fetch_reference.py --output DIR` for the checkpoint that `pack`
-and `eval` read. One module, `published.rs`, holds the repository, its
+and `eval` read. Recognition's error offers the checkpoint as the other way
+only where a folder holding just what that script writes would serve the
+run as given: not for fast mode without `--allow-rtn` (no GPTQ overlay),
+w4, or a run that needs a draft head beside the weights
+(`auto::checkpoint_serves` and the draft-head check). One module, `published.rs`, holds the repository, its
 pinned revision, the file table and both commands. `inspect`, `pack` and
 `trace` say that they do not download rather than blaming `--offline`, and
 `pack` asks for the FP32 checkpoint.
