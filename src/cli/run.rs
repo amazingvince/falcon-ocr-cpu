@@ -430,14 +430,14 @@ impl RunJob {
     /// passes as an empty records file, and a record appended to it would
     /// break it.
     pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
-        self.target.check_loaded(loaded, "a file the run loads")?;
+        let loaded = sink::protect(loaded, "a file the run loads");
+        self.target.check_protected(&loaded)?;
         if let Some(records) = &self.records
-            && let Some(file) = loaded.iter().find(|file| sink::same_file(file, records))
+            && let Some(other) = loaded.get(&sink::identity(records))
         {
             bail!(
-                "--records {} is {}, a file the run loads, which records would be appended to",
-                records.display(),
-                file.display()
+                "--records {} is {other}, which records would be appended to",
+                records.display()
             );
         }
         Ok(())

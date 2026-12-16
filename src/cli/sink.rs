@@ -177,7 +177,7 @@ impl Target {
         }
         let Streams { stdin, stdout, stderr } = streams;
         // The files the display must not replace, by `identity`.
-        let mut others: HashMap<Identity, String> = inputs
+        let mut others: Protected = inputs
             .iter()
             .filter(|_| piped.is_none())
             .map(|input| (identity(input), format!("the input {}", input.display())))
@@ -218,9 +218,8 @@ impl Target {
                 path.display(),
                 folder.display()
             );
-            if let Some(other) = others.get(&identity(path)) {
-                bail!("-o {} is {other}, which -o would replace", path.display());
-            }
+            let target = Self::File(path.clone());
+            target.check_protected(&others)?;
             // Opened to write without truncating it, so that only the run's
             // first page replaces it ([`Replace`]).
             if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
@@ -229,14 +228,12 @@ impl Target {
                     .open(path)
                     .with_context(|| format!("-o {}", path.display()))?;
             }
-            return Ok(Self::File(path.clone()));
+            return Ok(target);
         }
         let Some(dir) = &run.output_dir else {
-            let stdout = stdout.map(Identity::File);
-            if let Some(other) = stdout.as_ref().and_then(|stdout| others.get(stdout)) {
-                bail!("stdout is {other}, which the display would write into");
-            }
-            return Ok(Self::Stdout(stdout));
+            let target = Self::Stdout(stdout.map(Identity::File));
+            target.check_protected(&others)?;
+            return Ok(target);
         };
         // DIR is made by `create_dir_all` once the model has loaded: the
         // nearest of its folders that exists must be a directory, and the
@@ -316,9 +313,7 @@ impl Target {
                     input.display()
                 );
             }
-            if let Some(other) = others.get(&id) {
-                bail!("--output-dir would write {}, which is {other}", file.display());
-            }
+            Self::check_dir_file(&file, &others)?;
             // A page's file that exists is a file that can be written, as
             // -o's is, so that the run does not fail after reading the page.
             match std::fs::metadata(&file) {
@@ -345,36 +340,42 @@ impl Target {
     /// found (a page written there would replace a file that stays mapped
     /// while the model runs), or the file that keeps held pages.
     pub(crate) fn check_loaded(&self, files: &[PathBuf], what: &str) -> Result<()> {
-        let loaded: HashMap<Identity, &Path> = files.iter().map(|file| (identity(file), file.as_path())).collect();
+        self.check_protected(&protect(files, what))
+    }
+
+    /// Refuse a display file, or stdout as a regular file, that is one of
+    /// the `protected` files, which the display would replace or write
+    /// into. The one place that words that refusal, for the files known
+    /// before the model loads ([`Target::new`]) and after
+    /// ([`Target::check_loaded`], [`RunJob::check_loaded`]).
+    ///
+    /// [`RunJob::check_loaded`]: super::run::RunJob::check_loaded
+    pub(crate) fn check_protected(&self, protected: &Protected) -> Result<()> {
         match self {
             Self::Stdout(stdout) => {
-                if let Some(file) = stdout.as_ref().and_then(|stdout| loaded.get(stdout)) {
-                    bail!(
-                        "stdout is {}, {what}, which the display would write into",
-                        file.display()
-                    );
+                if let Some(other) = stdout.as_ref().and_then(|stdout| protected.get(stdout)) {
+                    bail!("stdout is {other}, which the display would write into");
                 }
             }
             Self::File(path) => {
-                if let Some(file) = loaded.get(&identity(path)) {
-                    bail!(
-                        "-o {} is {}, {what}, which -o would replace",
-                        path.display(),
-                        file.display()
-                    );
+                if let Some(other) = protected.get(&identity(path)) {
+                    bail!("-o {} is {other}, which -o would replace", path.display());
                 }
             }
             Self::Dir(_, files) => {
                 for file in files {
-                    if let Some(loaded) = loaded.get(&identity(file)) {
-                        bail!(
-                            "--output-dir would write {}, which is {}, {what}",
-                            file.display(),
-                            loaded.display()
-                        );
-                    }
+                    Self::check_dir_file(file, protected)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Refuse the `--output-dir` page file `file` when it is one of the
+    /// `protected` files.
+    fn check_dir_file(file: &Path, protected: &Protected) -> Result<()> {
+        if let Some(other) = protected.get(&identity(file)) {
+            bail!("--output-dir would write {}, which is {other}", file.display());
         }
         Ok(())
     }
@@ -531,9 +532,25 @@ pub(crate) type FileId = (u64, u64);
 #[cfg(not(unix))]
 pub(crate) type FileId = same_file::Handle;
 
+/// The files a display must not replace, by [`Identity`], each with how
+/// a refusal words it (`the input a.png`, `the --records file r.jsonl`).
+pub(crate) type Protected = HashMap<Identity, String>;
+
+/// `files` as [`Protected`] files that are `what` the refusal calls them
+/// (`a file the run loads`). Of two names of one file the first is kept.
+pub(crate) fn protect(files: &[PathBuf], what: &str) -> Protected {
+    let mut protected = Protected::new();
+    for file in files {
+        protected
+            .entry(identity(file))
+            .or_insert_with(|| format!("{}, {what}", file.display()));
+    }
+    protected
+}
+
 /// The [`Identity`] of `path`: the regular file at the path it resolves
 /// to, else that path.
-fn identity(path: &Path) -> Identity {
+pub(crate) fn identity(path: &Path) -> Identity {
     let resolved = resolved(path);
     match file_id(&resolved) {
         Some(id) => Identity::File(id),
