@@ -293,7 +293,7 @@ fn eval_doctor_reports_what_eval_bench_prints() {
     }
     packed_fixture::fabricate_tokenizer(&work.join("withtok"));
     fs::create_dir(work.join("empty")).unwrap();
-    let cases: [(&[&str], &str, &[&str]); 9] = [
+    let cases: [(&[&str], &str, &[&str]); 11] = [
         // A 4-bit profile has no QAT weights here: eval names its own flag.
         (
             &["--profile", "w4-body-kv-q4r", "--model", "withtok"],
@@ -311,6 +311,26 @@ fn eval_doctor_reports_what_eval_bench_prints() {
             &["--model-file", "f.safetensors", "--w8-artifact", overlay],
             "apply to the checkpoint loader, not to --model-file",
             &[],
+        ),
+        // Both the loader and the profile are checked before the runner
+        // can refuse a decode team larger than the pool.
+        (
+            &[
+                "--model-file",
+                "f.safetensors",
+                "--weights-bf16",
+                "--threads",
+                "1",
+                "--decode-threads",
+                "2",
+            ],
+            "apply to the checkpoint loader, not to --model-file",
+            &["--decode-threads"],
+        ),
+        (
+            &["--profile", "w4-body-kv-q4r", "--threads", "1", "--decode-threads", "2"],
+            "requires QAT weights",
+            &["--decode-threads"],
         ),
         // A model folder that is a file: no advice to fetch into it.
         (

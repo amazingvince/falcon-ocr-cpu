@@ -201,10 +201,8 @@ pub(super) fn execute(
                     Some(profile),
                     doctor_refusal(check_runner_request(&config, Some(profile), None))?,
                 ),
-                Err(refused) => {
-                    doctor_refusal(check_runner_request(&config, None, None))?;
-                    (None, Some(refused))
-                }
+                // The other eval commands stop here, before runner checks.
+                Err(refused) => (None, Some(refused)),
             };
             apply_auto_batch_size(&mut config, runner, profile);
             // The same report as `focr doctor`, for the weights
