@@ -48,10 +48,16 @@ pub(super) fn metadata(path: &Path) -> io::Result<fs::Metadata> {
     fs::metadata(resolved(path))
 }
 
-/// Whether anything exists at `path` once the run has made the folders it
-/// lacks ([`metadata`]).
+/// Whether the name `path` is taken once the run has made the folders it
+/// lacks ([`metadata`]): by a file, a folder or a link, a link to nothing
+/// included, which `create_new` and `create_dir` refuse as they refuse a
+/// file. This is the check before a command writes an output that must not
+/// exist yet; the file at the end of a link is not asked about.
 pub(crate) fn exists(path: &Path) -> bool {
-    metadata(path).is_ok()
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => fs::symlink_metadata(resolved(folder).join(name)).is_ok(),
+        _ => metadata(path).is_ok(),
+    }
 }
 
 /// A path walked one name at a time.

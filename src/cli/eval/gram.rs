@@ -1,11 +1,12 @@
 //! `focr eval capture-gram`: the mean `XᵀX` of every body projection input
 //! over free-running calibration pages, the input of GPTQ.
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     time::Instant,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Args;
 
 use super::{
@@ -156,10 +157,16 @@ impl GramCapture {
             self.accumulate(slot, width, &pending);
         }
     }
-    /// Mean `XᵀX / rows` per matrix as float32 `.npy` files.
+    /// Mean `XᵀX / rows` per matrix as float32 `.npy` files in `dir`, which
+    /// must not exist yet: its folders are made, then `dir` itself with
+    /// `create_dir`, and every file is created new, so that a capture never
+    /// replaces another's Grams whatever spelling `dir` has.
     fn save(&mut self, dir: &Path) -> Result<Vec<(String, usize)>> {
         self.flush();
-        std::fs::create_dir_all(dir)?;
+        if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::create_dir(dir).with_context(|| format!("creating {}", dir.display()))?;
         let names = ["attention.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2"];
         let mut written = Vec::new();
         for slot in 0..self.sums.len() {
@@ -179,7 +186,9 @@ impl GramCapture {
             for v in &self.sums[slot] {
                 bytes.extend_from_slice(&((*v / n) as f32).to_le_bytes());
             }
-            std::fs::write(dir.join(format!("{name}.gram.npy")), bytes)?;
+            let path = dir.join(format!("{name}.gram.npy"));
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+            file.write_all(&bytes)?;
             written.push((name, self.rows[slot]));
         }
         Ok(written)
@@ -208,5 +217,30 @@ impl crate::trace::Trace for GramCapture {
     }
     fn tensor(&mut self, _name: &str, _shape: &[usize], _data: &[f32]) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_makes_the_folder_and_never_replaces_the_grams_of_another_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("new/grams");
+        let mut capture = GramCapture::new(1, 2, 2, 2);
+        let written = capture.save(&dir).unwrap();
+        assert_eq!(written.len(), 4);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
+        // The folder is there now, however its name is spelled: nothing in
+        // it is replaced.
+        let file = dir.join("layers.0.attention.wqkv.weight.gram.npy");
+        let kept = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"another capture").unwrap();
+        let again = root.path().join("missing/../new/grams");
+        let error = GramCapture::new(1, 2, 2, 2).save(&again).unwrap_err();
+        assert!(format!("{error:#}").contains("creating"), "{error:#}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"another capture");
+        assert_ne!(kept, b"another capture");
     }
 }

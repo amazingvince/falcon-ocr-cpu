@@ -878,32 +878,119 @@ fn a_page_file_of_a_recorded_input_is_not_replaced_by_another_input() {
 }
 
 /// The research commands make the folder of their reports, traces and Grams
-/// and never replace one that exists: the check asks the path as it will be
-/// once the folders are made, so `missing/..` does not hide the file.
+/// and never replace one that exists: the check asks the name as it will be
+/// once the folders are made, so `missing/..` does not hide the file, and a
+/// link at the name, to nothing too, is taken as `create_new` takes it. Each
+/// refusal comes before the model is looked for and leaves what is there and
+/// makes nothing; the control, a name that is free, gets past every check.
 #[test]
 fn the_eval_outputs_through_a_folder_not_made_yet_are_never_replaced() {
     let case = Case::new();
-    let report = case.write("report.json", b"earlier\n");
-    let trace = case.write("trace.safetensors", b"earlier\n");
-    let sidecar = case.write("trace.json", b"earlier\n");
     let fixture = case.write("fixture.safetensors", b"fixture\n");
-    fs::create_dir(case.path("grams")).unwrap();
-    let refused = output(&mut case.run(&["eval", "bench", "--report", "missing/../report.json", "valid.png"]));
-    fails(&refused, "report already exists");
-    let refused = output(&mut case.run(&[
-        "eval",
-        "trace",
-        "--fixture",
-        arg(&fixture),
-        "--output",
-        "missing/../trace.safetensors",
-    ]));
-    fails(&refused, "trace or sidecar already exists");
-    let refused = output(&mut case.run(&["eval", "capture-gram", "--output", "missing/../grams", "valid.png"]));
-    fails(&refused, "output directory already exists");
-    for (file, kept) in [(&report, "earlier\n"), (&trace, "earlier\n"), (&sidecar, "earlier\n")] {
-        assert_eq!(fs::read_to_string(file).unwrap(), kept);
+    let fixture = arg(&fixture);
+    let reference = case.write("reference.json", b"{}\n");
+    let reference = arg(&reference);
+    let earlier = |name: &str| case.write(name, b"earlier\n");
+    let (report, dump, trace, sidecar) = (
+        earlier("report.json"),
+        earlier("dump.json"),
+        earlier("trace.safetensors"),
+        earlier("trace.json"),
+    );
+    earlier("grams/layers.0.attention.wqkv.weight.gram.npy");
+    // The commands, each with the file name it must not replace, spelled
+    // `missing/../NAME`, which is NAME, and its refusal.
+    let build = |command: &str, name: &str| -> Command {
+        match command {
+            "bench" => case.run(&["eval", "bench", "--report", name, "valid.png"]),
+            "agree" => case.run(&["eval", "agree", "--reference", reference, "--report", name, "valid.png"]),
+            "agree --dump-topk" => case.run(&[
+                "eval",
+                "agree",
+                "--reference",
+                reference,
+                "--report",
+                "fresh.json",
+                "--dump-topk",
+                name,
+                "valid.png",
+            ]),
+            "capture-gram" => case.run(&["eval", "capture-gram", "--output", name, "valid.png"]),
+            _ => case.run(&["eval", "trace", "--fixture", fixture, "--output", name]),
+        }
+    };
+    // The sidecar alone is enough to refuse a trace.
+    earlier("other.json");
+    let commands = [
+        ("bench", "report.json", "report already exists"),
+        ("agree", "report.json", "report already exists"),
+        ("agree --dump-topk", "dump.json", "top-K dump already exists"),
+        ("capture-gram", "grams", "output directory already exists"),
+        ("trace", "trace.safetensors", "trace or sidecar already exists"),
+        ("trace sidecar", "other.safetensors", "trace or sidecar already exists"),
+    ];
+    for (command, name, refusal) in commands {
+        let through = format!("missing/../{name}");
+        for spelling in [name, through.as_str()] {
+            let refused = output(&mut build(command, spelling));
+            fails(&refused, refusal);
+            assert!(!case.path("missing").exists(), "{command} {spelling}");
+        }
+        // A name that is free: past the checks, to what comes next.
+        let free = format!("missing/../free-{name}");
+        let accepted = output(&mut build(command, &free));
+        let stderr = String::from_utf8_lossy(&accepted.stderr);
+        assert_eq!(accepted.status.code(), Some(1), "{command}: {stderr}");
+        assert!(!stderr.contains("already exists"), "{command}: {stderr}");
+        assert!(!case.path("missing").exists(), "{command}: {stderr}");
     }
+    for file in [&report, &dump, &trace, &sidecar] {
+        assert_eq!(fs::read_to_string(file).unwrap(), "earlier\n");
+    }
+    assert_eq!(fs::read_dir(case.path("grams")).unwrap().count(), 1);
+}
+
+/// A link at the name of an output is taken, whatever it leads to: writing
+/// the output with `create_new` would refuse it.
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
+    use std::os::unix::fs::symlink;
+
+    let case = Case::new();
+    symlink("nowhere/deeper", case.path("dangling.json")).unwrap();
+    symlink("nowhere/deeper", case.path("dangling-grams")).unwrap();
+    for name in ["dangling.json", "missing/../dangling.json"] {
+        let refused = output(&mut case.run(&["eval", "bench", "--report", name, "valid.png"]));
+        fails(&refused, "report already exists");
+    }
+    let refused = output(&mut case.run(&["eval", "capture-gram", "--output", "dangling-grams", "valid.png"]));
+    fails(&refused, "output directory already exists");
+    assert!(!case.path("missing").exists());
+    assert!(!case.path("nowhere").exists());
+}
+
+/// The page file of a page that is a directory, through a folder not made
+/// yet, is refused before the model loads, as the plain spelling is.
+#[test]
+fn a_page_file_that_is_a_directory_is_refused_through_a_folder_not_made_yet() {
+    let case = Case::new();
+    fs::create_dir_all(case.path("pages/valid.txt")).unwrap();
+    for dir in ["pages", "missing/../pages"] {
+        let refused = output(&mut case.run(&["--output-dir", dir, "valid.png"]));
+        fails(
+            &refused,
+            &format!(
+                "--output-dir would write {}, which is a directory",
+                Path::new(dir).join("valid.txt").display()
+            ),
+        );
+        assert!(!case.path("missing").exists());
+    }
+    // A file where the folder is to be made.
+    fs::write(case.path("file"), b"").unwrap();
+    let refused = output(&mut case.run(&["--output-dir", "missing/../file", "valid.png"]));
+    fails(&refused, "--output-dir missing/../file is not a directory");
     assert!(!case.path("missing").exists());
 }
 
