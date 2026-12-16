@@ -296,6 +296,13 @@ impl RunJob {
         {
             warning!("{warning}");
         }
+        // Said here, from the records read before the model loads, so that
+        // a resumed run with a record of every input, which loads none,
+        // says it too.
+        let unescalated = records
+            .as_ref()
+            .filter(|_| *resume && *escalate)
+            .and_then(|_| book::escalation_warning(&existing));
         if let Some(path) = records.as_deref().filter(|_| !*resume) {
             let again = inputs
                 .iter()
@@ -331,6 +338,9 @@ impl RunJob {
                 }
                 todo_count += 1;
             }
+        }
+        if let Some(warning) = unescalated {
+            warning!("{warning}");
         }
         Ok(Self {
             inputs,
@@ -493,11 +503,6 @@ impl RunJob {
 
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)
             && let Some(warning) = book::resume_warning(existing, &this)
-        {
-            warning!("{warning}");
-        }
-        if let Some(existing) = existing.as_ref().filter(|_| self.resume && self.escalate)
-            && let Some(warning) = book::escalation_warning(existing)
         {
             warning!("{warning}");
         }

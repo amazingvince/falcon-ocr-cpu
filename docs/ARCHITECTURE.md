@@ -544,7 +544,9 @@ recorded matches any weights or any prefill kernels.
 
 On resume with `--escalate`, a warning counts fast-mode records that the
 repetition stop ended without a near-exact rerun, since their pages are
-skipped. A resumed run without `--escalate` warns when the records contain
+skipped; it comes from the records read before the model loads, so a run
+with a record of every input, which loads none, gives it too. A resumed run
+without `--escalate` warns when the records contain
 escalated ones: completed pages stay skipped, while later looping pages keep
 their fast result unless escalation is enabled.
 

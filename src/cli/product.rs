@@ -136,7 +136,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             )));
         }
     }
-    // A resumed run that has a record of every input reads no page.
+    // A resumed run that has a record of every input reads no page. No
+    // model is looked up for it, so it cannot say which records ran
+    // otherwise than this run would (`book::resume_warning` compares them
+    // with the resolved plan); it says only what its records file shows.
     if let Some(job) = job.as_ref().filter(|job| job.reads_nothing()) {
         job.skip();
         return Ok(());

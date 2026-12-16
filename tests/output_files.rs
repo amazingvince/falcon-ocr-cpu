@@ -477,3 +477,35 @@ fn the_records_file_is_not_the_config_file_not_made_yet() {
     assert!(!case.path("xdg/falcon-ocr/config.toml").exists());
     fails(&run("xdg/falcon-ocr/book.jsonl"), STUB_LOAD);
 }
+
+#[test]
+fn a_resumed_escalation_warns_once_of_loops_it_will_not_reread() {
+    let case = Case::new();
+    let journal =
+        "{\"path\":\"valid.png\",\"page\":0,\"text\":\"t\",\"mode\":\"fast\",\"finish_reason\":\"repetition\"}\n";
+    case.write("book.jsonl", journal.as_bytes());
+    let warning = "the records file holds 1 fast-mode records that the repetition stop ended";
+    let resume = [
+        "--mode",
+        "fast",
+        "--escalate",
+        "--resume",
+        "--records",
+        "book.jsonl",
+        "valid.png",
+    ];
+    // Every input recorded: no model, exit 0, the warning.
+    let skipped = output(&mut case.run(&resume));
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(skipped.status.success(), "{stderr}");
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    // A page still to read: the same warning, once, before the model.
+    case.page("b.png");
+    let partial = output(case.run(&resume).arg("b.png"));
+    let stderr = fails(&partial, "no fast model in");
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    // Without --escalate there is nothing to warn of.
+    let plain = output(&mut case.run(&["--mode", "fast", "--resume", "--records", "book.jsonl", "valid.png"]));
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains(warning));
+    assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
+}

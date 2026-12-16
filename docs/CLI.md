@@ -266,7 +266,9 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
   none matches). A run with a record of every input prints its summary and
-  exits 0 without loading a model, and `-o` does not go with `--resume`.
+  exits 0 without loading a model, so it cannot tell whether those records
+  ran with other settings and does not warn of it. `-o` does not go with
+  `--resume`.
 - `--keep-going` records a page that fails and goes on to the rest. Use a
   new records file to reread completed pages with changed settings.
 - Inputs and outputs are checked before the model loads, so a wrong path
