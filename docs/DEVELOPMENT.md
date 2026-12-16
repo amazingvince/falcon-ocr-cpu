@@ -165,7 +165,7 @@ token-parity gates are separate checks.
   checks (`tests/run_cli.rs`). The router's parity tests (library) compare
   its 26 statistics, both tree scores and the route bit for bit with the
   Python specification on synthetic pages and the decode fixtures. The
-  command line has five more files, each of which runs `focr` from a
+  command line has six more files, each of which runs `focr` from a
   temporary working directory, so no `./artifacts/model` is found, and none
   reaches the network:
   - `tests/config.rs`: the config file end to end, with its own config,
@@ -186,6 +186,11 @@ token-parity gates are separate checks.
   - `tests/diagnostics.rs`: the lines on stderr (`--color`, `NO_COLOR`,
     `-q`, `-v` and what `focr eval` prints), and that `doctor` prints text
     and `eval doctor` JSON by default.
+  - `tests/status_signal.rs` (Linux only): SIGTERM ends a run whose status
+    line is drawn on a pseudo-terminal, with the line cleared when the
+    terminal takes output and promptly when its output is held (`tcflow`,
+    Ctrl-S). The run waits for a download lock that the test holds in a
+    temporary cache folder, behind a proxy that refuses every connection.
 
   Except `tests/config.rs`, which supplies its own config folders, the
   helpers of these files and of `tests/run_cli.rs` and

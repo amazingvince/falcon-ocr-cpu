@@ -385,7 +385,10 @@ line of streamed text, before the program dies by the signal it got
 (`cli/ui/status.rs` writes the clearing bytes with `write(2)`, restores the
 default disposition and re-raises the signal, so a shell reports 130, 143,
 129 and 131, and SIGQUIT still dumps core where cores are enabled); a signal
-that was ignored when the program started stays ignored. While a page's text
+that was ignored when the program started stays ignored. The clearing is
+best effort: the bytes go out only when `poll(2)` says the terminal or pipe
+takes them now, so output held by Ctrl-S, or a full pipe, leaves the line
+as it is and cannot keep the program from dying. While a page's text
 streams, the line is cleared and every other line waits for the page's end.
 
 **Page headers and failure.** On a terminal, every page of a multi-page
