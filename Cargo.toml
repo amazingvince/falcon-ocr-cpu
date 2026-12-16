@@ -98,3 +98,14 @@ all = "warn"
 lto = "thin"
 codegen-units = 1
 debug = 1
+
+# The release profile without link-time optimization, for the edit-and-test
+# loop (`cargo test --profile quick --tests`). Under `release` every test
+# executable optimizes the whole library again after each edit of it; this
+# rebuilds them in about a sixth of the time. The gates, CI and the program
+# that ships stay on `release`.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = 0

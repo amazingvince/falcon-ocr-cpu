@@ -103,6 +103,22 @@ checks, so `cli::args_tests::the_definition_passes_clap_debug_asserts`
 reports as ignored there. Run `cargo test --locked --lib cli::` (a debug
 build) after changing the argument definitions.
 
+One edit of the library makes `cargo test --release --tests` rebuild every
+test executable, and under the release profile (thin LTO, one codegen unit)
+each of them optimizes the whole library again. For the edit-and-test loop,
+the `quick` profile in `Cargo.toml` is the release profile without LTO and
+with 16 codegen units:
+
+```sh
+cargo test --profile quick --locked --tests
+```
+
+On a Ryzen 7 7700X, rebuilding the test executables after one library edit
+took 26 s (206 s of CPU time) under `quick` and 170 s (1,261 s) under
+`release`, and the tests that need no weights pass under both. The gate, CI
+and the weight-backed gates stay on `release`, the profile the program ships
+with.
+
 The Ubuntu CI job also checks public and crate-visible Rust documentation.
 Install the checker and run the same gate locally:
 
