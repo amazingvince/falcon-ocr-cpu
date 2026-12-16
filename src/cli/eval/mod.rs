@@ -169,22 +169,10 @@ pub(super) fn execute(
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
             let config = checked_config(model, runner, opts)?;
-            // The same report as `focr doctor`, for this profile (a model
-            // file's weights with --profile's KV cache), and the weights
-            // `Session::load` reads: an 8-bit profile takes only the overlay
-            // --w8-artifact names.
+            // The same report as `focr doctor`, for the weights
+            // `Session::load` reads.
             return print_doctor(
-                &ModelRequest {
-                    model_dir: model.eval_dir(),
-                    model_file: model.model_file.as_deref(),
-                    profile: opts
-                        .profile
-                        .or(model.model_file.is_none().then_some(Profile::REFERENCE)),
-                    w8_artifact: model.w8_artifact.as_deref(),
-                    allow_research: true,
-                    kv_cache: opts.profile.map(|p| p.kv),
-                    ..Default::default()
-                },
+                &loader_request(model, opts),
                 &config,
                 format,
                 doctor.load,
@@ -270,6 +258,25 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
         "--w8-artifact, --keep-fp32 and --weights-bf16 apply to the checkpoint loader, not to --model-file"
     );
     Ok(config)
+}
+
+/// What the research loader reads, as a model request: this profile (a model
+/// file's weights with --profile's KV cache; an 8-bit profile takes only the
+/// overlay --w8-artifact names) and whether `--verify-model-file` checks the
+/// file's tensors. `eval doctor` reports it.
+fn loader_request<'a>(model: &'a ModelArgs, opts: &EvalOptions) -> ModelRequest<'a> {
+    ModelRequest {
+        model_dir: model.eval_dir(),
+        model_file: model.model_file.as_deref(),
+        profile: opts
+            .profile
+            .or(model.model_file.is_none().then_some(Profile::REFERENCE)),
+        w8_artifact: model.w8_artifact.as_deref(),
+        allow_research: true,
+        kv_cache: opts.profile.map(|p| p.kv),
+        verify: model.verify_model_file,
+        ..Default::default()
+    }
 }
 
 impl<'a> Session<'a> {
@@ -408,6 +415,9 @@ fn check_images(images: &[PathBuf]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

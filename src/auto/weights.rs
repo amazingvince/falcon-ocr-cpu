@@ -233,6 +233,10 @@ pub struct ModelRequest<'a> {
     /// and every result) then names the profile that runs, a research
     /// profile unless it is a mode's own.
     pub kv_cache: Option<Kv>,
+    /// Check every tensor digest of a kernel-ready file when `doctor --load`
+    /// loads it (`--verify-model-file`); the other commands pass the setting
+    /// to [`load_model`] themselves.
+    pub verify: bool,
 }
 
 impl Default for ModelRequest<'_> {
@@ -251,6 +255,7 @@ impl Default for ModelRequest<'_> {
             profile: None,
             allow_research: false,
             kv_cache: None,
+            verify: false,
         }
     }
 }

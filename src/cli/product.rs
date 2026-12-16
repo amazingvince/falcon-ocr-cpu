@@ -211,7 +211,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
-                &request,
+                &ModelRequest {
+                    verify: cli.model.verify_model_file,
+                    ..request
+                },
                 &config,
                 format,
                 doctor.load,

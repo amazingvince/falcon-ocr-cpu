@@ -122,8 +122,9 @@ pub struct Doctor {
 }
 
 /// What `auto` would do for `request` and `config` on this host, without
-/// reading tensors or the tokenizer unless `load`, which loads them and the
-/// draft head `config` drafts from as a run does; `probe` measures memory
+/// reading tensors or the tokenizer unless `load`, which loads them (with
+/// the tensor digests checked when `request.verify`) and the draft head
+/// `config` drafts from as a run does; `probe` measures memory
 /// bandwidth (up to 512 MiB capped to a quarter of available RAM, five
 /// passes).
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
@@ -164,7 +165,7 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 // load fails here as it would there. It is not timed.
                 OcrTokenizer::load(&tokenizer_dir)?;
                 let started = Instant::now();
-                let model = load_model(&weights, false)?;
+                let model = load_model(&weights, request.verify)?;
                 if config.head == HeadMode::Screened {
                     model.prepare_screened_head()?;
                 }

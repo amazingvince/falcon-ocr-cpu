@@ -180,7 +180,8 @@ focr --model models/falcon-ocr-cpu --mode exact page.png
 
 `doctor` shows the host, the model files, what a run would download and the
 plan. `--load` also loads the model, timed, and the tokenizer and draft head
-a run reads.
+a run reads; with `--verify-model-file` it checks the tensor digests of a
+packed file as a run does, so a file that fails them is an error.
 
 ## The config file
 
