@@ -956,7 +956,10 @@ The command line chooses the model folder before loading the weights
 file's `model`, which only recognition and `doctor` read; a DIR that is a
 file is refused as not a folder. With `auto`, the default, the lookup takes
 the first folder that can serve the command, judged by the loader's own
-checks, in this order:
+checks, in this order (a folder that `--model DIR` or a `--model-file`
+names gets the same two, `resolve_weights` and `check_tokenizer`, before any
+weights load, through `resolve_runner_weights`; it is refused where it
+stands, not passed over):
 
 - `resolve_weights` (the mode's packed file, or the checkpoint, which is
   `model.safetensors` and its `config.json`, with the GPTQ overlay for
@@ -973,17 +976,24 @@ For a runner or `doctor`, `--drafter head` and `--drafter both` without
 `--draft-head` also require the mode's published head beside the weights.
 W4 escalation then needs the W4 head for the first pass and the shared head
 for rereads. The default drafter can use n-grams when the local head is
-absent. A `--draft-head` that is not a file is refused before the lookup
-when the run drafts from it (`--drafter head` or `both`, which
-`--draft-head` alone selects), for `run`, `trace` and `doctor` (which
-reports it as the reason there is no plan); `--drafter ngram` does not read
-it.
+absent. A `--draft-head` that is not a file, or whose header the loader
+would refuse (`draft_head::check_header`: the length prefix, the format
+string, the layers and the window, read without the tensors), is refused
+before the lookup when the run drafts from it (`--drafter head` or `both`,
+which `--draft-head` alone selects), for `run`, `trace` and `doctor` (which
+reports it as the reason there is no plan), so that nothing downloads for a
+head that cannot load; `--drafter ngram` does not read it. The published
+head that no flag names is not opened by the lookup: it is looked for with
+the model files and the load reads it.
 
 **The cache folder.** The lookup tries `./artifacts/model` first, then the
 per-user cache folder. The cache serves the published model once it holds
-every file the mode reads at its published size. Those files
-(`fetch::files_for`) are the mode's packed file, its draft head,
-`tokenizer.json` and `tokenizer_config.json`. `--escalate` adds the
+every file the command reads at its published size. For recognition and
+`doctor` those files (`fetch::files_for`) are the mode's packed file, its
+draft head, `tokenizer.json` and `tokenizer_config.json`; `inspect` reads
+the packed file alone and `trace`, which has no draft head, the packed file
+and the tokenizer (`published::files_read`), and the refusal of either names
+and fetches only those. `--escalate` adds the
 near-exact packed file and draft head, and in w4 mode, whose first reread
 runs in fast mode, the fast packed file too. A folder found another way
 serves a w4 run without the fast file, and its rereads then go straight to
@@ -1052,13 +1062,20 @@ w4, or a run that needs a draft head beside the weights
 pinned revision, the file table and both commands. `inspect`, `pack` and
 `trace` say that they do not download rather than blaming `--offline`, and
 `pack` asks for the FP32 checkpoint. A folder that holds only one of the
-checkpoint's two files says which, and that the script fetches both; for
+checkpoint's two files says which, with the command that fetches both; for
 fast mode without a GPTQ overlay or `--allow-rtn`, and for w4 without
 `--w4-artifact`, it adds that a whole checkpoint is not enough and what the
 mode needs besides (`beyond_checkpoint`, the one sentence that a complete
 checkpoint without it gets too). A folder that lacks a tokenizer file says
 which, with the `hf download` command for it, in a lookup, a run and
-`doctor --load` alike (`MissingTokenizer::advice`).
+`doctor` alike (`MissingTokenizer::advice`). A message that gives a command
+ends its clause with it, as the last words of the sentence, so that it pastes
+as it stands; a second command follows after a `;`. A named overlay
+(`--w4-artifact`, `--w8-artifact`) that is not a file is refused first, with
+the same message shape for both, whatever the folder holds, and so is every
+check that the flags alone decide, before the folder is looked at. A model
+folder that is a file is refused as not a folder, by `focr eval` too, before
+any advice that would fetch into it.
 
 **Files that do not load.** A file of the folder the lookup chose that fails
 to load (the weights, the tokenizer or the draft head, in a run or in

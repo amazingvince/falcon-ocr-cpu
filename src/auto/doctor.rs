@@ -97,7 +97,11 @@ pub struct Files {
     /// The tokenizer files ([`OcrTokenizer::FILES`]) in the folder that
     /// serves the active weights, shown as `tokenizer.json`.
     pub tokenizer: FileStatus,
-    /// Published speculative draft head resolved for the active mode.
+    /// The published speculative draft head beside the model files for the
+    /// active mode. Like the packed files, it is a row of the folder's
+    /// inventory, shown whether or not the plan drafts from it (`--speculate
+    /// 0`, `--drafter ngram`); the plan's own head, when it names another
+    /// (`--draft-head`), replaces it.
     #[serde(default = "missing_draft_head")]
     pub draft_head: FileStatus,
 }
@@ -210,6 +214,9 @@ fn files_of(request: &ModelRequest<'_>) -> Files {
             .or_else(|| reads_default_overlay(request).then(|| dir.join(DEFAULT_OVERLAY)))
             .map(FileStatus::of),
         tokenizer: FileStatus::of_set(dir, &OcrTokenizer::FILES),
+        // An inventory row, as the packed files above are: the folder's head
+        // is listed whether or not the plan drafts from it, so that a folder
+        // without one shows it missing before `--drafter head` asks.
         draft_head: FileStatus::of(draft_head_path(&model_files_dir(request), request_uses_w4(request))),
     }
 }

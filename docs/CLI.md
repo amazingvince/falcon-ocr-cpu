@@ -161,7 +161,9 @@ group-64 or GPTQ INT8 group-64; the
   cache and announces it in a warning that `-q` still shows. It does not
   download with `--offline`, `--model DIR`, `--model-file`, `--w8-artifact`
   or `--w4-artifact`.
-- `inspect`, `pack` and `trace` never download.
+- `inspect`, `pack` and `trace` never download. The cache folder serves
+  `inspect` with the weights alone and `trace` with the weights and the
+  tokenizer, and their errors name only those files.
 - A missing model is an error that names the command to fetch it.
 - Downloads use HTTPS only, with built-in root certificates, so a proxy that
   intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,
@@ -269,8 +271,11 @@ decode floor
 prints the plan with a run. `doctor` answers a request that `run` refuses
 before it looks for a model as `run` does: a usage error (a decode team
 above the pool) exits 2 with the same message, and any other refusal (a
-`--draft-head` that is not a file, a cache layout the mode cannot take)
-exits 0 with `plan: none (reason)`, as it does for a missing draft head.
+`--draft-head` that is not a draft head, a cache layout the mode cannot
+take, a model folder without the tokenizer files) exits 0 with `plan: none
+(reason)`, as it does for a missing draft head. `focr eval doctor` reports
+what the `eval` command that runs a model would print for the same request,
+in the words of its own flags.
 That refusal is the whole report, in the text and in `--json`: nothing is
 computed from a plan, so `--probe` shows the memory bandwidth but no decode
 floor, the model lookup lists no download, and `--batch-size auto` prints no
