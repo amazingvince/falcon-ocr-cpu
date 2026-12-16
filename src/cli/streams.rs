@@ -60,14 +60,6 @@ impl std::fmt::Display for StderrIsOutput {
 impl std::error::Error for StderrIsOutput {}
 
 impl StderrIsOutput {
-    /// The refusal of a command whose stderr is `file`.
-    fn new(file: &str) -> Self {
-        Self(format!(
-            "stderr is {file}, a file this command reads or writes, where its messages would be written; redirect \
-             stderr elsewhere"
-        ))
-    }
-
     /// `error` as a [`StderrIsOutput`], with or without context.
     pub(crate) fn caused(error: &anyhow::Error) -> Option<&Self> {
         error.downcast_ref::<Self>()
@@ -98,11 +90,23 @@ pub(crate) struct Later {
     pub(crate) pages: Option<(PathBuf, Format)>,
 }
 
+/// Why a file is one of the command's, as a refusal says it ([`refusal`]).
+pub(crate) enum Why {
+    /// The command reads or writes it.
+    Uses,
+    /// An argument names it where the command expects a folder.
+    Given,
+    /// It is directly in this model folder, which the command may use: the
+    /// lookup may read any file there, and in the cache folder a download
+    /// creates and replaces files.
+    InFolder(PathBuf),
+}
+
 /// A set of the command's own files, as one step of the command knows it.
 #[derive(Default)]
 pub(crate) struct Files {
-    /// The files, by path.
-    pub(crate) paths: Vec<PathBuf>,
+    /// The files, by path, and why each is the command's.
+    pub(crate) paths: Vec<(PathBuf, Why)>,
     /// Whether the file stdin is, if it is one, is among them: the command
     /// reads stdin.
     pub(crate) stdin: bool,
@@ -117,6 +121,8 @@ struct Known {
     identity: Identity,
     /// Its path as given, or `the file stdin reads`.
     name: String,
+    /// Why it is the command's.
+    why: Why,
 }
 
 /// What a command knows of its files and its streams.
@@ -160,19 +166,25 @@ impl Own {
     /// Add `known`: a refusal when it is stderr.
     fn add_known(&mut self, known: Known) -> Result<(), StderrIsOutput> {
         if self.stderr.as_ref() == Some(&known.identity) {
-            return Err(StderrIsOutput::new(&known.name));
+            return Err(StderrIsOutput(refusal("stderr", "its messages", &known)));
         }
         self.known.push(known);
         Ok(())
     }
 
-    /// Add the file at `path`, if it is a regular file: one that does not
-    /// exist is neither stream.
+    /// Add the file at `path`, which the command reads or writes.
     fn add(&mut self, path: &Path) -> Result<(), StderrIsOutput> {
+        self.add_for(path, Why::Uses)
+    }
+
+    /// Add the file at `path`, one of the command's for `why`, if it is a
+    /// regular file: one that does not exist is neither stream.
+    fn add_for(&mut self, path: &Path, why: Why) -> Result<(), StderrIsOutput> {
         match identity(path) {
             identity @ Identity::File(_) => self.add_known(Known {
                 identity,
                 name: path.display().to_string(),
+                why,
             }),
             Identity::Path(_) => Ok(()),
         }
@@ -184,20 +196,28 @@ impl Own {
             Some(stdin) => self.add_known(Known {
                 identity: Identity::File(stdin),
                 name: "the file stdin reads".to_owned(),
+                why: Why::Uses,
             }),
             None => Ok(()),
         }
     }
 
     /// Add `files`: the paths, stdin's file when it is one of them, and the
-    /// inputs still to come.
+    /// inputs still to come. The files of a model folder come last, so
+    /// that a file the command also reads or writes, or was given, is
+    /// refused as that.
     fn add_files(&mut self, files: Files) -> Result<(), StderrIsOutput> {
-        let Files { paths, stdin, later } = files;
+        let Files {
+            mut paths,
+            stdin,
+            later,
+        } = files;
         if stdin {
             self.add_stdin()?;
         }
-        for path in &paths {
-            self.add(path)?;
+        paths.sort_by_key(|(_, why)| matches!(why, Why::InFolder(_)));
+        for (path, why) in paths {
+            self.add_for(&path, why)?;
         }
         let Later { lists, stdin, pages } = later;
         self.later.lists.extend(lists);
@@ -247,14 +267,35 @@ impl Own {
         let Some(stdout) = &self.stdout else {
             return Ok(());
         };
-        if let Some(file) = self.known.iter().find(|known| known.identity == *stdout) {
-            bail!(
-                "stdout is {}, a file this command reads or writes, where its output would be written; redirect stdout \
-                 elsewhere",
-                file.name
-            );
+        let matches = self.known.iter().filter(|known| known.identity == *stdout);
+        let mut matches: Vec<&Known> = matches.collect();
+        matches.sort_by_key(|known| matches!(known.why, Why::InFolder(_)));
+        if let Some(file) = matches.first() {
+            bail!("{}", refusal("stdout", "its output", file));
         }
         Ok(())
+    }
+}
+
+/// The refusal of a command whose `stream` (`stderr` or `stdout`) is
+/// `file`, where `what` it writes there (`its messages`, `its output`)
+/// would land: the one wording of both refusals.
+fn refusal(stream: &str, what: &str, file: &Known) -> String {
+    let name = &file.name;
+    match &file.why {
+        Why::Uses => format!(
+            "{stream} is {name}, a file this command reads or writes, where {what} would be written; redirect \
+             {stream} elsewhere"
+        ),
+        Why::Given => format!(
+            "{stream} is {name}, a path this command was given, where {what} would be written; redirect {stream} \
+             elsewhere"
+        ),
+        Why::InFolder(dir) => format!(
+            "{stream} is {name}, a file in {}, a model folder this command may use, where {what} would be written; \
+             redirect {stream} to a file outside that folder",
+            dir.display()
+        ),
     }
 }
 

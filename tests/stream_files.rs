@@ -357,24 +357,39 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
     let model_file = case.model_file();
     case.write("conf.toml", b"quiet = false\n");
     case.write("w/head.safetensors", b"head");
-    let printed = |file: &str, args: &[&str]| {
+    // What the refusal says the file is: one the command reads, or one in
+    // a model folder it may use, which is to be left.
+    let reads = "a file this command reads or writes, where its output would be written; redirect stdout elsewhere";
+    let in_w = "a file in w, a model folder this command may use, where its output would be written; redirect stdout \
+                to a file outside that folder";
+    let printed = |file: &str, why: &str, args: &[&str]| {
         let before = fs::read(case.path(file)).unwrap();
         let refused = case.focr(args).stdout(case.append(file)).output().unwrap();
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert_eq!(refused.status.code(), Some(1), "{file}: {stderr}");
-        let expected = format!("error: stdout is {file}, a file this command reads or writes, where its output");
+        let expected = format!("error: stdout is {file}, {why}");
         assert!(stderr.contains(&expected), "{file}: {stderr}");
         assert!(fs::read(case.path(file)).unwrap() == before, "{file} was written to");
     };
-    printed("p.png", &["--no-config", "eval", "route", "p.png"]);
+    printed("p.png", reads, &["--no-config", "eval", "route", "p.png"]);
     printed(
         "w/tokenizer.json",
+        in_w,
         &["--no-config", "--offline", "--model-file", model_file, "doctor"],
     );
-    printed("w/config.json", &["--no-config", "--offline", "--model", "w", "doctor"]);
-    printed("conf.toml", &["--offline", "--config", "conf.toml", "eval", "doctor"]);
+    printed(
+        "w/config.json",
+        in_w,
+        &["--no-config", "--offline", "--model", "w", "doctor"],
+    );
+    printed(
+        "conf.toml",
+        reads,
+        &["--offline", "--config", "conf.toml", "eval", "doctor"],
+    );
     printed(
         "w/head.safetensors",
+        reads,
         &[
             "--no-config",
             "--offline",
@@ -385,6 +400,7 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
     );
     printed(
         "w/config.json",
+        in_w,
         &["--no-config", "--offline", "--model-file", model_file, "inspect"],
     );
     // Any other file gets the report.

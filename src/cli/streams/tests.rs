@@ -55,6 +55,35 @@ fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
             book.display()
         )
     );
+    // A file in a model folder is refused as that, and so is the path a
+    // folder argument gives: a file the command reads is refused as such
+    // whatever comes with it.
+    let in_folder = |stderr: &Path, why: Why| {
+        let files = Files {
+            paths: vec![(stderr.to_owned(), why)],
+            ..Files::default()
+        };
+        own(None, Some(stderr), None).add_files(files).unwrap_err().to_string()
+    };
+    assert_eq!(
+        in_folder(&log, Why::InFolder(dir.path().to_owned())),
+        format!(
+            "stderr is {}, a file in {}, a model folder this command may use, where its messages would be written; \
+             redirect stderr to a file outside that folder",
+            log.display(),
+            dir.path().display()
+        )
+    );
+    assert!(in_folder(&log, Why::Given).contains(", a path this command was given, "));
+    let files = Files {
+        paths: vec![
+            (log.clone(), Why::InFolder(dir.path().to_owned())),
+            (log.clone(), Why::Uses),
+        ],
+        ..Files::default()
+    };
+    let refusal = own(None, Some(&log), None).add_files(files).unwrap_err().to_string();
+    assert!(refusal.contains(", a file this command reads or writes, "), "{refusal}");
     // Another name of the file, either way round.
     assert!(own(None, Some(&hard), None).add(&config).is_err());
     assert!(

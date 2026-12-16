@@ -109,6 +109,11 @@ how much it says.
 | 1 | A failure, with one `error:` line |
 | 2 | A usage error, which includes inputs and outputs that cannot go together: stdin named twice, an image beside other inputs, `-o` with `--resume`, a name collision under `--output-dir` |
 
+Exit 1 with nothing on stderr means that stderr is redirected to one of the
+command's own files ([Outputs](#outputs)); the `error:` line that names the
+file, and the folder when the file is in a model folder, is printed on
+stdout when stdout is a terminal. Redirect stderr to another file.
+
 On Unix, these signals clear the status line (unless the terminal's output
 is held, by Ctrl-S for one) and end the program by the signal; a shell
 reports the status shown:

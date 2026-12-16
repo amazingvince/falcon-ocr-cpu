@@ -19,7 +19,7 @@ use super::{
     lookup::LOCAL,
     run_args::RunArgs,
     sink::{folder, page_file, reads_stdin},
-    streams::Files,
+    streams::{Files, Why},
 };
 use crate::book::held_candidates;
 
@@ -51,31 +51,33 @@ impl Named {
     /// files those of `inputs` in `format`.
     fn add(self, inputs: &[PathBuf], format: Format, files: &mut Files) {
         let paths = &mut files.paths;
+        let uses = |path: PathBuf| (path, Why::Uses);
         match self {
-            Self::File(path) => paths.push(path),
+            Self::File(path) => paths.push(uses(path)),
             Self::List(path) => {
-                paths.push(path.clone());
+                paths.push(uses(path.clone()));
                 files.later.lists.push(path);
             }
             Self::Records(path) => {
-                paths.extend(held_candidates(&path));
-                paths.push(path);
+                paths.extend(held_candidates(&path).into_iter().map(uses));
+                paths.push(uses(path));
             }
             Self::ModelFile(path) => {
-                paths.extend(folder_files(folder(&path)));
-                paths.push(path);
+                paths.extend(in_folder(folder(&path)));
+                paths.push(uses(path));
             }
             Self::ModelFolder(dir) => {
-                paths.extend(folder_files(&dir));
-                paths.push(dir);
+                paths.extend(in_folder(&dir));
+                paths.push((dir, Why::Given));
             }
             Self::TraceOutput(path) => {
-                paths.push(path.with_extension("json"));
-                paths.push(path);
+                paths.push(uses(path.with_extension("json")));
+                paths.push(uses(path));
             }
             Self::PageFolder(dir) => {
-                paths.extend(inputs.iter().filter_map(|input| page_file(&dir, input, format)));
-                paths.push(dir.clone());
+                let pages = inputs.iter().filter_map(|input| page_file(&dir, input, format));
+                paths.extend(pages.map(uses));
+                paths.push((dir.clone(), Why::Given));
                 files.later.pages = Some((dir, format));
             }
         }
@@ -159,6 +161,13 @@ fn run_named(run: &RunArgs, named: &mut Vec<Named>) {
     named.extend(run.records.clone().map(Named::Records));
     named.extend(run.output.clone().map(Named::File));
     named.extend(run.output_dir.clone().map(Named::PageFolder));
+}
+
+/// Every regular file directly in the model folder `dir`, as one of the
+/// command's for being there ([`Why::InFolder`]).
+fn in_folder(dir: &Path) -> Vec<(PathBuf, Why)> {
+    let files = folder_files(dir).into_iter();
+    files.map(|file| (file, Why::InFolder(dir.to_owned()))).collect()
 }
 
 /// Every regular file directly in the folder `dir` (through links), by
