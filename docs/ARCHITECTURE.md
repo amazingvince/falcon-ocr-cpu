@@ -325,7 +325,13 @@ creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
 or `.json` with `--json`, and no file for a page that failed (an earlier
 run's file of that page is removed, as `-o` holds none of its text); DIR is
 created when missing, and the input name is the file name without its
-extension, so `a/p.png` and `b/p.jpg` both want `p.txt`.
+extension, so `a/p.png` and `b/p.jpg` both want `p.txt`. A page file is
+replaced whole or not at all (`sink::pages::write_page_file`): the page is
+written to `.<file name>.<process id>.focr-partial` in the folder of the
+resolved page file, then renamed over it, so a failed write (a full disk)
+leaves an earlier run's file, which its record still describes, as it was.
+A page file that is a link keeps the link and gets its target replaced;
+one that exists and cannot be written is not replaced.
 
 Checked before the model loads:
 

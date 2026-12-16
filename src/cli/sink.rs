@@ -735,7 +735,7 @@ impl<W: Write> Sink<W> {
                 let (Some(body), Some(file)) = (body, files.get(page)) else {
                     return Ok(());
                 };
-                let written = std::fs::write(file, format!("{body}\n"));
+                let written = pages::write_page_file(file, &format!("{body}\n"));
                 written.err().map(|error| (error, Some(file.as_path())))
             }
             Out::Streamed(stream) => {

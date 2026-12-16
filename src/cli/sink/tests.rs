@@ -16,6 +16,8 @@ use crate::{
     diag,
 };
 
+/// How an `--output-dir` page file is replaced.
+mod page_file;
 /// Where an output will be once the run has made its folders.
 mod places;
 /// Paths through links behind folders not made yet.
