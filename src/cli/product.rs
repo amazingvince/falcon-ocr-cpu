@@ -226,6 +226,12 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let plan = lookup.resolve(&request)?;
+    // A file `pack` or `trace` writes is none of those it reads.
+    match &work {
+        Work::Pack(output) => check_pack(&plan.source, output)?,
+        Work::Runner(RunnerWork::Trace(trace)) => check_trace(&trace.fixture, &trace.output)?,
+        _ => {}
+    }
     if matches!(work, Work::Runner(_)) {
         check_heads(&files_dir)?;
     }
@@ -351,6 +357,45 @@ pub(super) fn warn_of_looser_weights(plan: &WeightsPlan) {
     }
 }
 
+/// Refuse a `pack --output` that is a file the weights load from (`source`),
+/// which the packed file would replace.
+fn check_pack(source: &WeightsSource, output: &Path) -> Result<()> {
+    let read = match source {
+        WeightsSource::Packed { path } => vec![path.clone()],
+        WeightsSource::Checkpoint { dir, overlay, .. } => [dir.join("model.safetensors"), dir.join("config.json")]
+            .into_iter()
+            .chain(overlay.clone())
+            .collect(),
+    };
+    if let Some(file) = read.iter().find(|file| sink::same_file(file, output)) {
+        bail!(
+            "pack --output {} is {}, which the model loads from",
+            output.display(),
+            file.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuse a `trace` whose files would replace one another: an `--output`
+/// with the extension `.json`, which is the name its result takes, and a
+/// trace or result that is the fixture. `focr eval trace` checks the same.
+pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
+    let result = output.with_extension("json");
+    ensure!(
+        !sink::same_file(output, &result),
+        "trace --output {} is where the trace's result goes; give the trace another extension",
+        output.display()
+    );
+    if let Some(written) = [output, &result]
+        .into_iter()
+        .find(|file| sink::same_file(file, fixture))
+    {
+        bail!("trace would write {}, which is the --fixture file", written.display());
+    }
+    Ok(())
+}
+
 /// `pack`: write `model` as a kernel-ready file at `output`.
 fn pack(model: &Model, output: &Path) -> Result<()> {
     model.prepare_screened_head()?;
@@ -425,5 +470,49 @@ pub(crate) fn runner_config(cli: &Cli, command: &ProductCommand) -> Result<Runne
 pub(crate) fn apply_mode_defaults(config: &mut RunnerConfig, mode: Option<Mode>, default_confidence: bool) {
     if mode == Some(Mode::W4) && default_confidence {
         config.draft_confidence = 0.45;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_and_trace_refuse_an_output_that_is_a_file_they_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let refusal = |result: Result<()>| format!("{:#}", result.unwrap_err());
+        // pack: the checkpoint's two files and its overlay, or the packed
+        // file, under any spelling of the path.
+        let checkpoint = WeightsSource::Checkpoint {
+            dir: dir.path().to_owned(),
+            overlay: Some(file("overlay.safetensors")),
+            rtn: false,
+        };
+        file("model.safetensors");
+        for name in ["model.safetensors", "./config.json", "overlay.safetensors"] {
+            let message = refusal(check_pack(&checkpoint, &dir.path().join(name)));
+            assert!(message.contains("which the model loads from"), "{message}");
+        }
+        check_pack(&checkpoint, &dir.path().join("packed.safetensors")).unwrap();
+        let packed = WeightsSource::Packed {
+            path: file("near.safetensors"),
+        };
+        assert!(check_pack(&packed, &dir.path().join("./near.safetensors")).is_err());
+        check_pack(&packed, &dir.path().join("fast.safetensors")).unwrap();
+        // trace: the trace or the result beside it is the fixture, and a
+        // trace named as its own result.
+        let fixture = file("fixture.safetensors");
+        let message = refusal(check_trace(&fixture, &dir.path().join("./fixture.safetensors")));
+        assert!(message.contains("which is the --fixture file"), "{message}");
+        let message = refusal(check_trace(&file("smoke.json"), &dir.path().join("smoke.safetensors")));
+        assert!(message.contains("smoke.json, which is the --fixture file"), "{message}");
+        let message = refusal(check_trace(&fixture, &dir.path().join("trace.json")));
+        assert!(message.contains("give the trace another extension"), "{message}");
+        check_trace(&fixture, &dir.path().join("trace.safetensors")).unwrap();
     }
 }

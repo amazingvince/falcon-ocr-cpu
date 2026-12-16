@@ -222,6 +222,7 @@ pub(super) fn execute(
                 !trace.output.exists() && !trace.output.with_extension("json").exists(),
                 "trace or sidecar already exists"
             );
+            super::product::check_trace(&trace.fixture, &trace.output)?;
         }
     }
     let session = Session::load(model, opts, config, profile)?;

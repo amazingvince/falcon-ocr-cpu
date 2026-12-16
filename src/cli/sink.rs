@@ -360,6 +360,11 @@ fn identity(path: &Path) -> Identity {
     file_id(path).map_or_else(|| Identity::Path(resolved(path)), Identity::File)
 }
 
+/// Whether `a` and `b` name one file ([`Identity`]), created or not.
+pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
+    identity(a) == identity(b)
+}
+
 /// The identity of the regular file at `path` ([`same_file`]), if it is
 /// one that can be opened. Only a regular file is opened: opening a named
 /// pipe would wait for a writer. On Unix the numbers are kept and the file

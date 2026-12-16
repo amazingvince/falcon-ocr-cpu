@@ -31,7 +31,8 @@ pub(crate) struct AgreeArgs {
     #[arg(long, value_name = "FILE")]
     report: PathBuf,
     /// Write this run's top-K next-token log-probabilities per step
-    /// (JSON), to score other profiles against (run it with FP32).
+    /// (JSON), to score other profiles against (run it with FP32); the
+    /// file must not exist yet.
     #[arg(long, value_name = "FILE")]
     dump_topk: Option<PathBuf>,
     /// Score KL(reference || this profile) per step against a
@@ -41,10 +42,18 @@ pub(crate) struct AgreeArgs {
 }
 
 impl AgreeArgs {
-    /// Refuse an existing report, a missing reference report and a missing
-    /// image before the model loads.
+    /// Refuse an existing report, an existing `--dump-topk` file or one that
+    /// is the report, a missing reference report and a missing image before
+    /// the model loads.
     pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.report.exists(), "report already exists");
+        if let Some(dump) = &self.dump_topk {
+            ensure!(!dump.exists(), "top-K dump already exists");
+            ensure!(
+                !sink::same_file(dump, &self.report),
+                "the top-K dump and the report are one file"
+            );
+        }
         ensure!(self.reference.is_file(), "missing reference report");
         check_images(&self.images)
     }
@@ -271,4 +280,40 @@ pub(super) fn run(session: &Session<'_>, agree: &AgreeArgs) -> Result<()> {
         serde_json::json!({"report":report,"profile":profile,"steps":total_steps,
         "flips":total_flips,"flips_per_1000":per_thousand,"kl_mean":kl_mean}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_top_k_dump_is_a_new_file_that_is_not_the_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"").unwrap();
+            path
+        };
+        let check = |dump: Option<&str>| {
+            AgreeArgs {
+                images: vec![file("page.png")],
+                reference: file("reference.json"),
+                max_steps: 1,
+                max_dimension: 1536,
+                min_dimension: 64,
+                report: dir.path().join("report.json"),
+                dump_topk: dump.map(|dump| dir.path().join(dump)),
+                reference_topk: None,
+            }
+            .check()
+        };
+        check(None).unwrap();
+        check(Some("dump.json")).unwrap();
+        // Either would fail only after the run, with the report unwritten.
+        let error = check(Some("./report.json")).unwrap_err().to_string();
+        assert_eq!(error, "the top-K dump and the report are one file");
+        file("old.json");
+        let error = check(Some("old.json")).unwrap_err().to_string();
+        assert_eq!(error, "top-K dump already exists");
+    }
 }
