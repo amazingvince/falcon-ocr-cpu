@@ -203,3 +203,23 @@ fn a_failed_page_removes_the_file_a_success_would_replace() {
     assert!(fs::symlink_metadata(&null).unwrap().file_type().is_symlink());
     assert!(fs::metadata("/dev/null").is_ok());
 }
+
+/// Predicting where a page might land after making folders must never
+/// authorize replacing or removing an unrelated file at that spelling.
+#[cfg(unix)]
+#[test]
+fn an_unreachable_page_link_neither_overwrites_nor_removes_a_file() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    fs::write(&notes, "keep\n").unwrap();
+    for (name, target) in [("p.txt", "notes/"), ("q.txt", "missing/../notes")] {
+        let page = dir.path().join(name);
+        symlink(target, &page).unwrap();
+        assert!(write_page_file(&page, "page\n").is_err());
+        super::super::pages::remove_page_file(&page).unwrap();
+        assert!(page.is_symlink());
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "keep\n");
+    }
+}

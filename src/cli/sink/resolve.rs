@@ -12,7 +12,7 @@ use std::{
 
 /// The links followed to a file that does not exist, which ends a loop of
 /// them: as many as Linux follows in one path.
-const LINKS: usize = 40;
+pub(super) const LINKS: usize = 40;
 
 /// `path` resolved as the kernel resolves it once `create_dir_all` has made
 /// the folders it lacks, so that two spellings of one path compare equal:

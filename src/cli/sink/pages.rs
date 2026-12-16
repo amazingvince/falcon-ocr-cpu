@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use super::{Identity, Target, identity, metadata, resolved, same_file};
+use super::{Identity, Target, folder, identity, metadata, resolve, same_file};
 use crate::{
     book::Pages,
     cli::args::{Format, Usage},
@@ -43,6 +43,23 @@ pub(super) const PARTIAL_SUFFIX: &str = ".partial";
 /// rename, whose process id this one now has).
 const PARTIAL_TRIES: usize = 8;
 
+/// Follow links at the page's name so a rename keeps the links. The output
+/// folder has already been made. Leave every other component to the file
+/// system: predicting missing folders with [`resolve::resolved`] could turn
+/// an unreachable `missing/../notes` or `notes/` into a different file.
+fn page_target(file: &Path) -> io::Result<PathBuf> {
+    let mut target = file.to_owned();
+    for _ in 0..resolve::LINKS {
+        match fs::symlink_metadata(&target) {
+            Ok(entry) if entry.is_symlink() => target = folder(&target).join(fs::read_link(&target)?),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => return Ok(target),
+        }
+    }
+    // At the limit let the system reject a loop. Never rename over a link.
+    fs::canonicalize(file)
+}
+
 /// Write `text` as the `--output-dir` file `file`, the file of a page that
 /// has been read, so that it is written whenever the file can be written
 /// at all: whenever the existing file can be opened for writing, the one
@@ -70,7 +87,7 @@ const PARTIAL_TRIES: usize = 8;
 /// than losing a page that has been read, which the page's record, never
 /// written after such a failure, then has run again.
 ///
-/// The destination is the resolved one ([`resolved`]): a page file that is
+/// The destination is the one [`page_target`] finds: a page file that is
 /// a link keeps the link and gets its target replaced, the file the output
 /// checks compared with the inputs and the other outputs. A regular file
 /// this process cannot open for writing is not replaced, as [`Target::new`]
@@ -78,7 +95,7 @@ const PARTIAL_TRIES: usize = 8;
 /// Another hard link to the old file keeps the old text, since the rename
 /// puts a new file at the name.
 pub(super) fn write_page_file(file: &Path, text: &str) -> io::Result<()> {
-    let target = resolved(file);
+    let target = page_target(file)?;
     let permissions = match fs::metadata(&target) {
         Ok(metadata) if !metadata.is_file() => return fs::write(&target, text),
         Ok(metadata) => {
@@ -143,7 +160,9 @@ impl Partial {
 /// run where another recorded input owns it, asking about the same resolved
 /// file.
 pub(super) fn remove_page_file(file: &Path) -> Result<()> {
-    let target = resolved(file);
+    let Ok(target) = fs::canonicalize(file) else {
+        return Ok(());
+    };
     if !fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.is_file()) {
         return Ok(());
     }
