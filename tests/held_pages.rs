@@ -109,3 +109,25 @@ fn a_resume_warns_only_about_the_inputs_it_skips() {
         "{skipped}"
     );
 }
+
+/// A held result is taken over by its input's path as written: a resumed
+/// run that gives the input under another spelling says so, and how to
+/// take the result over.
+#[test]
+fn an_input_held_under_another_spelling_is_named() {
+    let case = Case::new();
+    let held = format!(
+        "{}{{\"path\":\"note.png\",\"page\":0,\"text\":\"t\"}}\n",
+        held_header("book.jsonl")
+    );
+    case.write("book.jsonl.held", &held);
+    let respelled = stderr(&case.run(&["--resume", "--records", "book.jsonl", "./note.png"]));
+    assert!(
+        respelled.contains("./note.png (held as note.png)")
+            && respelled.contains("give the input as the held result spells it"),
+        "{respelled}"
+    );
+    assert!(respelled.contains(NO_MODEL), "{respelled}");
+    let as_held = stderr(&case.run(&["--resume", "--records", "book.jsonl", "note.png"]));
+    assert!(!as_held.contains("held as"), "{as_held}");
+}

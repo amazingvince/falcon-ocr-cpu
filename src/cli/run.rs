@@ -348,6 +348,11 @@ impl RunJob {
         // `Held::open` chose, is no display file.
         if let Some(held) = &held {
             target.check_loaded(&[held.path().to_owned()], "the file that keeps held pages for --resume")?;
+            // Held results are matched to inputs by the path as written,
+            // as records are; one held under another spelling is named.
+            if *resume && let Some(warning) = respelled::respelled_held(held, &existing.done, &inputs) {
+                warning!("{warning}");
+            }
         }
         // The model's resolved plan determines which held records can be reused.
         let mut todo_count = 0_usize;

@@ -573,7 +573,11 @@ successful records and no input among them warns, naming one recorded path
 (one with the first input's file name when there is one) and the first
 input, and then runs every page; inputs that are, by file identity, a
 recorded file under another spelling are named instead, each with the
-path its record gives, and run again. Skipped inputs are not read, so they need not exist any
+path its record gives, and run again. A held result (below) is matched to
+an input the same way, by its path as written, and an input that is the
+file of a held result under another spelling is named in a warning that
+says to give the input as the held result spells it; it runs again, and
+the held file stays. Skipped inputs are not read, so they need not exist any
 more, and no input may be listed twice. A run that has a successful record
 of every input prints its summary, every page skipped, and exits 0 right
 after the input and flag checks: no lookup, download or load, so it neither

@@ -160,6 +160,11 @@ impl Held {
         input.to_str().is_some_and(|path| self.found.contains_key(path))
     }
 
+    /// The input paths, as written, that an earlier run left a record of.
+    pub fn paths(&self) -> impl Iterator<Item = &String> {
+        self.found.keys()
+    }
+
     /// Where the held pages are saved.
     pub fn path(&self) -> &Path {
         &self.path
