@@ -133,7 +133,7 @@ Linux only and print nothing elsewhere.
 `focr -c` reaches the clipboard through X11 on Linux, so a Wayland session
 needs XWayland; macOS and Windows use their native clipboards. The per-user
 cache folder for downloaded models and the config folder follow each
-platform's convention ([README](../README.md#command-line) and
+platform's convention ([CLI.md](CLI.md#lookup) and
 [config/config_reference.toml](../config/config_reference.toml) give them).
 Downloads use the built-in TLS root certificates and the proxy variables,
 and do not read the Windows system proxy.

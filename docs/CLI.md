@@ -1,0 +1,311 @@
+# Command line
+
+Status: current as of 2026-12-16.
+
+This is the reference for `focr`: its inputs, outputs, diagnostics, model
+lookup, config file and every flag. The [README](../README.md) has
+installation and first steps. `focr -h` prints examples with the everyday
+options, and `focr --help` every option.
+
+## Commands
+
+```sh
+focr page.png                       # print the text of a page
+focr < page.png                     # read the page from stdin
+ls scans/*.png | focr               # read a list of paths from stdin
+focr -c                             # read the clipboard's image or files
+focr page.png -o page.txt           # write the text to page.txt
+focr scans/*.png --output-dir text  # write one text file per page, in text/
+focr page.png --json                # print the page's JSON record instead
+focr doctor                         # check the host, model files and plan
+```
+
+`focr page.png` is `focr run page.png`: recognition needs no subcommand.
+`falcon-ocr` is the same program under its former name. The subcommands are:
+
+| Command | Does |
+|---|---|
+| `run` | Recognize page images (the default) |
+| `doctor [--json] [--load] [--probe]` | Show the host, model files and plan; `--load` loads the model (timed), the tokenizer and the draft head, and `--probe` measures memory bandwidth and the decode floor ([What a run decides by itself](#what-a-run-decides-by-itself)) |
+| `inspect` | Load and verify the model, then print its config, digest, source and profile |
+| `pack --output F` | Write a packed file |
+| `trace` | Capture tensors |
+| `eval` | Research commands: any weights × KV profile, timed benchmarks with telemetry, token agreement against the FP32 anchor, tensor traces of quantized profiles, GPTQ Gram capture |
+
+A flag may be repeated and an option's later value wins, so an alias that
+adds `-q` still accepts a `-q`.
+
+## Inputs
+
+- Images in the order given, then the paths in `--list FILE` (one per line,
+  trimmed; blank and `#` lines skipped).
+- `-` reads stdin: one image, which must then be the only input, or a list
+  of paths.
+- With no input, a piped or redirected stdin is read as `-`. A terminal,
+  `/dev/null` or a closed stdin is a usage error, so cron and CI never wait.
+- `-c` reads the copied image files, else the copied image (X11; XWayland on
+  Wayland), its alpha dropped, not composited.
+- An image from stdin or the clipboard is named `<stdin>` or `<clipboard>`
+  and cannot go with `--escalate`, `--resume` or `--output-dir`.
+
+## Outputs
+
+- Text goes to stdout, with a form-feed line between pages on a pipe or in a
+  file, as `pdftotext` writes them. On a terminal it streams as each page is
+  recognized, with a dim `page N/TOTAL  path` header per page of several
+  ([when it streams](ARCHITECTURE.md#progress-and-text-streaming)).
+  `--json` prints one record per page instead (`page` counts from 0); each
+  record carries the `plan` it ran with: the model, the kernels and the
+  threads.
+- `-o FILE` receives what stdout would, created or replaced at the first
+  page (`-o -` is stdout).
+- `--output-dir DIR` writes `<input name>.txt` per page (`.json` with
+  `--json`), named after the input's file name without its extension, so
+  `a/p.png` and `b/p.jpg` collide.
+- `--records FILE` appends each page's record ([Books and
+  PDFs](#books-and-pdfs)).
+- A page is shown, then recorded. A write error on a file or on stdout stops
+  the run with one `error:` line naming the file (or `stdout`) and exit 1,
+  and the page gets no record, so `--resume` runs it again.
+- A stdout pipe that closes ends the run quietly with exit 1, or, beside
+  `--records`, with one warning and exit 0.
+- Before the model loads, an output is refused when it is a link to an input
+  or to another page's output, or a file the run loads (a model file, the
+  config file).
+
+## Diagnostics and exit status
+
+stderr gets a banner once the model has loaded, a status line on a terminal,
+a line per page and a summary of several. Pages count from 1 here (`page 2/3
+(x.png)`), where `--json` records count from 0. `-q`, `-v` and `--color` set
+how much it says.
+
+| Exit | Meaning |
+|---:|---|
+| 0 | Success |
+| 1 | A failure, with one `error:` line |
+| 2 | A usage error, which includes inputs and outputs that cannot go together: stdin named twice, an image beside other inputs, `-o` with `--resume`, a name collision under `--output-dir` |
+
+On Unix, these signals clear the status line and end the program by the
+signal; a shell reports the status shown:
+
+| Signal | Shell status |
+|---|---:|
+| Ctrl-C (SIGINT) | 130 |
+| SIGTERM | 143 |
+| SIGHUP | 129 |
+| Ctrl-\ (SIGQUIT) | 131 |
+
+## The model folder
+
+The first run downloads the mode's published files from a pinned revision
+(`8a9f909dd6f7…`, which also names the cache folder) of
+[BEE-spoke-data/falcon-ocr-v1.5-cpu](https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu)
+into the per-user cache, checking each against a pinned SHA-256. Later runs
+read the cache. Filenames identify the body weight encoding: FP32, INT16
+group-64 or GPTQ INT8 group-64; the
+[model catalog](MODES.md#packed-model-files) maps files to modes.
+
+| Mode | Files | Size |
+|---|---:|---:|
+| `near-exact` (default) | 4 | 906 MB: the 806 MB model, the 94 MB draft head and two tokenizer files |
+| `fast` | 4 | 737 MB |
+| `exact` | 4 | 1,233 MB |
+| `w4` (experimental) | 4 | 342 MB |
+
+### Lookup
+
+- `--model auto`, the default, tries `./artifacts/model` first, then the
+  per-user cache, and uses the first that can serve the command.
+- Recognition needs the mode's weights and both tokenizer files. With
+  `--drafter head` or `both` and no `--draft-head`, it also needs the mode's
+  draft head beside the weights. A W4 run with `--escalate` then needs both
+  the W4 head and the shared head for rereads.
+- The cache folder is `falcon-ocr/8a9f909dd6f7` under:
+
+  | Platform | Cache root |
+  |---|---|
+  | Linux | `$XDG_CACHE_HOME` or `~/.cache` |
+  | macOS | `~/Library/Caches` |
+  | Windows | `%LOCALAPPDATA%` |
+
+- A folder that cannot serve is named once with the reason, in a warning, in
+  the final error and in `doctor`.
+- `--model DIR` uses DIR as it is.
+- `--model-file F` takes its tokenizer from F's folder when that holds both
+  files, else from the first of `./artifacts/model` and the cache folder
+  that holds them. The published draft head still comes from F's folder.
+
+### Download
+
+- When no folder serves, recognition downloads the mode's files into the
+  cache and announces it in a warning that `-q` still shows. It does not
+  download with `--offline`, `--model DIR`, `--model-file`, `--w8-artifact`
+  or `--w4-artifact`.
+- `inspect`, `pack` and `trace` never download.
+- A missing model is an error that names the command to fetch it.
+- Downloads use HTTPS only, with built-in root certificates, so a proxy that
+  intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,
+  `HTTPS_PROXY` or `HTTP_PROXY` (also in lower case), less `NO_PROXY`; a
+  SOCKS proxy stops the run before it connects
+  ([details](ARCHITECTURE.md#model-lookup-and-download)).
+
+### Fetching the files yourself
+
+To fetch the files yourself (this takes every mode's) and point `focr` at
+them:
+
+```sh
+pip install huggingface_hub
+hf download BEE-spoke-data/falcon-ocr-v1.5-cpu --local-dir models/falcon-ocr-cpu
+focr --model models/falcon-ocr-cpu doctor --load
+focr --model models/falcon-ocr-cpu page.png
+focr --model models/falcon-ocr-cpu --mode fast page.png
+focr --model models/falcon-ocr-cpu --mode exact page.png
+```
+
+`doctor` shows the host, the model files, what a run would download and the
+plan. `--load` also loads the model, timed, and the tokenizer and draft head
+a run reads.
+
+## The config file
+
+`falcon-ocr/config.toml` in the user's config folder sets the defaults of
+five flags:
+
+| Key | Flag | Applies to |
+|---|---|---|
+| `output` | `--text` / `--json` | every command |
+| `color` | `--color` | every command |
+| `quiet` | `-q` | every command |
+| `model` | `--model` | recognition and `doctor` only |
+| `offline` | `--offline` | recognition and `doctor` only |
+
+A flag overrides a key for one run, and no key can change the recognized
+text. `--config FILE` reads another file, `--no-config` none, and `doctor`
+names the file and each setting's source.
+[config/config_reference.toml](../config/config_reference.toml) lists the
+keys and the folder on each platform, and
+[config/example.toml](../config/example.toml) is a minimal file.
+
+## What a run decides by itself
+
+The `auto` settings choose these.
+
+**Weights.** The runner uses the mode's packed file in the model folder.
+Without it, exact reads the FP32 checkpoint; near-exact and fast quantize at
+load, and fast needs the GPTQ overlay. The recorded quantized-file load is
+about 10 ms.
+
+**Threads.** Prefill processes the input page and decode generates its
+output tokens. The runner picks kernels for the host, uses all logical CPUs
+for prefill, and tunes the decode team to the smallest within 2% of the
+fastest.
+
+**Drafting.** By default the runner drafts up to four tokens per step and
+verifies each against the model's greedy choice.
+
+- The downloaded `falcon-ocr-v1.5-draft-head.safetensors` is used
+  automatically when it sits next to the model files. `--mode w4` prefers
+  `falcon-ocr-v1.5-draft-head-w4.safetensors` when present.
+- Without a head the runner uses n-gram drafts.
+- Threads, drafting and the screened head do not change tokens.
+
+**Stopping.**
+
+- The repetition stop ends a cycle of at most 128 tokens after at least
+  `max(256, 4 × cycle)` repeated tokens
+  ([loops](MODES.md#loops-and-the-repetition-stop)).
+- It also ends a counting loop, whose cycles differ only in numbers that each
+  move by a fixed step, after 128 cycles spanning at least 256 tokens.
+- Without `--max-new-tokens`, the 8,192-token cap is lowered, with a
+  warning, when the input leaves less of the 16,384-token context
+  (`budget_clamped` in the result).
+- Both can end a page early without changing preceding tokens. A page the
+  repetition stop ends gets a warning on stderr naming the input and
+  `--stop-repetition=false`, which lets loops run.
+
+**Inspecting the plan.** `doctor` prints the plan without reading tensors;
+`--load` times model loading and `--probe` measures memory bandwidth and the
+decode floor
+([example](DEVELOPMENT.md#measuring-performance-and-input-changes)). `-v`
+prints the plan with a run. Model and thread selection:
+[automatic configuration](ARCHITECTURE.md#automatic-configuration).
+
+## Books and PDFs
+
+`focr` reads PNG and JPEG. `tools/pdf_to_pages.py` turns a PDF into one PNG
+per page plus a `pages.txt` list: a page that is just a scan is extracted at
+its native resolution, and any other page is rendered at 1536 pixels on its
+long side (`--help` has the rules). The whole book then runs as one job:
+
+```sh
+pip install -r requirements/tools.txt
+python tools/pdf_to_pages.py book.pdf --output-dir book-pages
+focr --list book-pages/pages.txt --records book.jsonl --keep-going
+# stopped by a crash or Ctrl-C? the same command with --resume runs only the missing pages
+focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
+```
+
+- `--records` appends each page's record to the file as soon as the page is
+  done, while stdout still shows the text; each record names its input
+  `path` and its `page` index. A resumed run shows only the pages it runs,
+  so take the whole book's text from the records.
+- `--resume` skips the pages that already have a successful record, matched
+  by input path as written (`./p.png` is not `p.png`; a warning says when
+  none matches). A run with a record of every input prints its summary and
+  exits 0 without loading a model, and `-o` does not go with `--resume`.
+- `--keep-going` records a page that fails and goes on to the rest. Use a
+  new records file to reread completed pages with changed settings.
+- Inputs and outputs are checked before the model loads, so a wrong path
+  fails before inference starts.
+- Run one `focr` at a time: decode threads busy-wait, so two runs sharing
+  the cores are each far slower (on a 12-core Arm board, two concurrent
+  runs of a 17-token page decoded at 6.5 tokens/s each, against 91 alone).
+- A run stops when its terminal hangs up. Started without one, as in
+  `ssh host focr …`, nothing signals it when the connection drops, and it
+  runs until its inputs are done (observed over Tailscale SSH), so give long
+  remote runs `--records` and continue a killed one with `--resume`.
+- `--pipeline` prefills the next page while the current one decodes; on a
+  scanned book it gave 12-20% more pages per hour
+  ([PERFORMANCE.md](PERFORMANCE.md#book-runs)). `--batch-size N` decodes
+  several pages together. Neither changes the tokens.
+- `--escalate` rereads a page that got stuck in a loop: in `fast` mode with
+  the `near-exact` model, in `w4` mode `fast` first, then `near-exact` if
+  needed. Resuming without it over escalated records warns; those completed
+  pages stay skipped.
+- Records are written in input order, so pages that finish behind one queued
+  for escalation wait for its reread. They are saved in `book.jsonl.held` as
+  they finish, `--resume` takes them over instead of reading them again, and
+  the file is removed once their records are written.
+
+Record format, held pages and resume matching:
+[long runs](ARCHITECTURE.md#long-runs).
+
+## Flags
+
+| Flag | Meaning |
+|---|---|
+| `--model DIR\|auto`, `--offline`, `--no-offline` | The model folder (the default `auto` is [the lookup](#lookup)); never download the model, or `--no-offline` to override `offline = true` in the config file |
+| `--model-file F` | A packed file; it decides the mode. `--verify-model-file` checks every tensor digest of the packed file that loads, this one or the mode's file in the model folder, first |
+| `--mode exact\|near-exact\|fast\|w4` | Default near-exact; `--w8-artifact F` picks the fast-mode overlay, `--allow-rtn` lets fast mode quantize without one; `w4` is experimental QAT-retrained (`--w4-artifact F`, different text, no held-out gate) |
+| `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
+| `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: all logical CPUs); decode team (default auto) |
+| `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2); `--document-drafts=false` stops cross-page drafts |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. |
+| `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
+| `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
+| `--batch-size N\|auto` | Pages decoded jointly (`1..=12`, or `auto` sized from cores, RAM and mode; `1..=8` with `--weight-layout phase-packed`); in `run`, a finished page's row goes straight to the next page |
+| `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192` | Image size bounds, output cap |
+| `--list F`, `-`, `-c`, `--clipboard`, `--json`, `--text`, `-o F`, `--output-dir D` | Inputs and outputs, as described under [Inputs](#inputs) and [Outputs](#outputs); `--text` is the default |
+| `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([MODES.md](MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([MODES.md](MODES.md#adaptive-routing-and-pipeline-experimental)); both change the output |
+| `run --adaptive [--no-crop-margins]` | Experimental throughput pipeline: `--max-dimension adaptive`, `--crop-margins=24`, `--pipeline` and `--batch-size auto` in one flag |
+| `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([MODES.md](MODES.md#margin-cropping)) |
+| `run --prune-patches safe\|scan-safe\|aggressive` | Experimental: drop uniform blank or flat-scan 16×16 patches while keeping 2D coordinates; changes model input and output ([MODES.md](MODES.md#blank-patch-pruning-experimental)) |
+| `--records F`, `--resume`, `--keep-going` | Long runs: records appended to a file, resume from it, go on past a failing page ([Books and PDFs](#books-and-pdfs)) |
+| `--pipeline [--prefill-threads N]` | Prefill the next page while the current one decodes; tokens unchanged |
+| `--escalate` | Fast mode: reread the pages that the repetition stop ended with the near-exact model. `w4` mode rereads in `fast` first, then in `near-exact`. Other modes refuse it |
+| `--color auto\|always\|never`, `-q`, `-v`, `--no-quiet` | stderr: colour the prefixes (default `auto`); only warnings and errors; the plan and automatic choices too; the notes again over `quiet = true` in the config file |
+| `--config F`, `--no-config` | Read the config file F (it must exist) instead of the default one, or none |
+| `pack --output F`, `inspect`, `trace`, `doctor [--json] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the host, model files and plan |
+| `eval` | Research commands: any weights × KV profile, timed benchmarks with telemetry, token agreement against the FP32 anchor, tensor traces of quantized profiles, GPTQ Gram capture |

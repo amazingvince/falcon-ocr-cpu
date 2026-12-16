@@ -3,5 +3,5 @@
 # To make it your default, copy it to the config file `focr doctor` names and write the folder out in full.
 # Every key, with its default, is in config_reference.toml.
 
-# The folder the README's Quickstart downloads the model into, relative to this file's folder.
+# The folder that docs/CLI.md ("Fetching the files yourself") downloads the model into, relative to this file's folder.
 model = "../models/falcon-ocr-cpu"

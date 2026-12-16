@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn the pages of a PDF into PNG images for `falcon-ocr run`, which reads PNG and JPEG only.
+"""Turn the pages of a PDF into PNG images for `focr`, which reads PNG and JPEG only.
 
 Modes (--mode):
 
@@ -39,12 +39,12 @@ component, colour space and filters when extracted, and why a page auto-rendered
 not extracted. Recognize the pages in order in one run, with the records in a file
 that --resume continues:
 
-  falcon-ocr run --list book-pages/pages.txt --records book.jsonl
+  focr --list book-pages/pages.txt --records book.jsonl
 
 or through xargs (the null-separated form works with GNU and BSD xargs; a long list
 may be split over several runs):
 
-  tr '\\n' '\\0' < book-pages/pages.txt | xargs -0 falcon-ocr run
+  tr '\\n' '\\0' < book-pages/pages.txt | xargs -0 focr
 
 Usage:
   python tools/pdf_to_pages.py book.pdf --output-dir book-pages

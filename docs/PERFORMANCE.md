@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-15. Host, unless a section says otherwise:
+Status: current as of 2026-12-16. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -108,8 +108,10 @@ head, continued on 48k pages. The latter cuts held-out page time another
 | Published stage-3 head | 135.7 s | 1.50× | 76% |
 
 The published head gives 1.5-1.9× decode speedup across modes against no
-speculation and cuts page totals by 21-26% against n-gram drafts. The other
-modes use the same 16 pages and preserve tokens in every arm:
+speculation and cuts page totals by 21-26% against n-gram drafts: 21% in
+fast mode, 25% in near-exact and 26% in exact, with identical tokens. It
+helps prose as well as repetitive pages. The other modes use the same 16
+pages and preserve tokens in every arm:
 
 | Mode | No speculation | N-gram drafts | Published head | Decode speedup vs none | Acceptance |
 |---|---:|---:|---:|---:|---:|

@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-12-15.
+Status: current as of 2026-12-16.
 
 ## Toolchain
 
@@ -12,14 +12,17 @@ args>` find installed tools or fetch checksum-verified local copies of NASM
 and CMake into `artifacts/tools/` (no global changes); without NASM on
 `PATH`, set `ASM_NASM` to the executable. Linux also needs a C compiler and
 GNU make. The Linux helper writes binaries to `target/linux/release` by
-default. `cargo build --no-default-features` drops the three default
-features below.
+default, so use that folder in place of `target/release` after
+`bash tools/build_linux.sh build --release --locked`. On macOS,
+`brew install cmake` provides CMake. `cargo build --no-default-features`
+drops the three default features below.
 
-Cargo features:
+### Cargo features
 
 - `turbojpeg` (default): libjpeg-turbo, which decodes JPEG byte for byte as
   the pinned Pillow does and needs CMake and NASM. Without it the `image`
-  crate decodes JPEG, which is not Pillow-exact; PNG is unaffected.
+  crate decodes JPEG, which is not Pillow-exact, and CMake and NASM are not
+  needed; PNG is unaffected.
 - `clipboard` (default): `focr -c`, through `arboard`: X11 on Linux, so a
   Wayland session needs XWayland (the code reads `DISPLAY` and
   `WAYLAND_DISPLAY` to tell a missing session from an empty clipboard),
@@ -30,13 +33,18 @@ Cargo features:
   Without it a model that is missing fails, saying the build has no
   downloader and giving the `hf download` command that fetches it; the
   lookup and `doctor` are unchanged. The stripped `focr` is about 4 MB
-  smaller.
+  smaller, from 14.8 MB.
 - `gemm-avx512` (off): the `gemm` crate's AVX-512 kernels for FP32
   projections: token-checked, under 2% on Zen 4.
 
-A `--no-default-features` build therefore decodes JPEG through the `image`
-crate, cannot read the clipboard and cannot download. CI lints it and runs
-the aarch64 compile check with it.
+Each default feature can be left out on its own. A `--no-default-features`
+build leaves out all three, so it decodes JPEG through the `image` crate,
+cannot read the clipboard and cannot download. Adding
+`--features turbojpeg,clipboard` to it leaves out only `download`. CI lints
+the `--no-default-features` build and runs the aarch64 compile check with
+it.
+
+### The executables
 
 The build writes two executables: `focr`, the command line, which
 `cargo run --release -- doctor` runs, and `falcon-ocr`, the same program
@@ -418,6 +426,17 @@ target/release/focr --mode fast pack \
   --output artifacts/repacked/falcon-ocr-v1.5-int8-gptq-g64.safetensors
 ```
 
+`fetch_reference.py` verifies the checkpoint against its SHA-256
+(`3df91e40…`). Exact mode can load the published FP32 file directly, and the
+published fast file already contains the GPTQ overlay that
+`tools/make_gptq_overlay.sh` builds as `artifacts/model/w8-gptq.safetensors`.
+The original overlay's digest is pinned by
+`tests/fixtures/modes/fast-journal-300.json`, and `python
+scripts/fetch_fixtures.py` downloads that overlay and the GPU smoke record
+that the validation gates use. Experimental overlays with FP32 exception
+columns are described in
+[MODES.md](MODES.md#exception-columns-experimental).
+
 Choose a new output directory for each build. The overlay helper captures
 activation Gram matrices (`XᵀX`) on 12 calibration pages, then quantizes
 88 body matrices with GPTQ act-order; it takes about 20 minutes on a
@@ -609,4 +628,14 @@ host metadata in its reports; it does not configure inference.
 
 ## Repository layout
 
-See the [repository layout](../README.md#repository-layout).
+| Path | Holds |
+|---|---|
+| `src/` | The library, the command line (`src/cli/`) and the executables (`src/bin/`) |
+| `tests/` | Rust gates and fixtures |
+| `examples/ocr_bench.rs` | Warm end-to-end recognition from canonical RGB buffers |
+| `config/` | The config file's reference and a minimal example |
+| `tools/` | Build, model and PDF helpers |
+| `docs/` | The command line, architecture, modes, performance, portability, development; `docs/assets/` holds the README's images |
+| `scripts/` | The frozen GPU-reference closure that the receipts hash (do not edit) |
+| `reference/`, `requirements/` | Receipts and pins |
+| `research/` | The indexed history of every experiment ([research/README.md](../research/README.md)) |

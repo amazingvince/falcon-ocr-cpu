@@ -49,7 +49,8 @@ const TRACE_SHA256: Option<[&str; 3]> = if cfg!(all(target_arch = "x86_64", targ
 };
 
 /// `tests/fixtures/modes/*.json`: the first tokens of a mode on a page under
-/// the automatic configuration (regenerate with the CLI; see the README).
+/// the automatic configuration (regenerate with the CLI; see
+/// `tests/fixtures/modes/README.md`).
 #[derive(serde::Deserialize)]
 struct Fixture {
     page: String,

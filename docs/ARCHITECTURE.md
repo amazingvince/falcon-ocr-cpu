@@ -547,6 +547,10 @@ explain the repetition-only policy and its measured effect.
 
 ### The command line
 
+[CLI.md](CLI.md) is the user-facing reference for the inputs, outputs,
+diagnostics, model folder, config file and flags that these files
+implement.
+
 | File | Holds |
 |---|---|
 | `cli/mod.rs` | `cli::main`: the config file, the diagnostics writer, the exit status and the one `error:` line; `print_doctor` |
@@ -588,7 +592,7 @@ the choice between platform and polynomial exp can change rounding; their
 fidelity is token-checked. The INT16 panels' integer sums are exact, so
 their VNNI, AVX2 and scalar kernels agree bitwise. See
 [PORTABILITY.md](PORTABILITY.md) for ISA-specific paths and
-[MODES.md](MODES.md#the-three-modes) for the numerical choices, including
+[MODES.md](MODES.md#the-three-gated-modes) for the numerical choices, including
 [fast mode's prefill kernels](MODES.md#int16-projections-and-static-softmax)
 and [the FP32 tiles' static
 softmax](MODES.md#static-softmax-in-the-fp32-tiles).

@@ -1,6 +1,6 @@
 # Modes
 
-Status: current as of 2026-12-15. Measurements: Ryzen 9 7950X (16 cores,
+Status: current as of 2026-12-16. Measurements: Ryzen 9 7950X (16 cores,
 32 threads, DDR5), Windows 11, the journal benchmark page (6,544 input tokens),
 unless a section names the Ryzen 7 7700X (8 cores, 16 threads), Linux.
 
@@ -79,6 +79,10 @@ the 7700X flips the same single step of that anchor as the online softmax
 and takes the journal page's transformer prefill from 7.9 to 7.2 s
 ([PERFORMANCE.md](PERFORMANCE.md#near-exact-prefill-attention)).
 
+The journal-page times above are measured on the Ryzen 9 7950X (Windows 11)
+without the draft head. Their near-exact and fast measurements use FP32
+projection panels and the online softmax.
+
 Every mode maps its packed file when present. Without one, exact reads the
 FP32 checkpoint; near-exact and fast quantize it at load, and fast needs its
 GPTQ overlay. See [Packed model files](#packed-model-files).
@@ -112,6 +116,11 @@ the largest difference 1.1e-4, with no flip.
 Tokens held on everything measured: the GPU smoke page under both
 configurations (`tests/gpu_parity.rs`, `tests/modes.rs`), all 67 calibration
 pages and the four full benchmark pages.
+
+Fast-mode tokens can differ with the CPU's BF16 support, and x86 and aarch64
+can differ in any mode. On 11 pages a Radxa Orion O6 (aarch64 Linux) matched
+a Ryzen 7 7700X token for token in every mode measured
+([PORTABILITY.md](PORTABILITY.md#what-has-run-on-aarch64)).
 
 Storage types were chosen against FP32 on the anchor set (GPU harness):
 INT16 with a scale per 64 inputs (1 flip, KL 1.7e-7) beat FP16 (11 flips)
