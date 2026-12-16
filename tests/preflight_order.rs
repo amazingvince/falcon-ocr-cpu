@@ -173,3 +173,25 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
     assert!(!stderr.contains(cache), "{stderr}");
     assert!(stderr.contains("none.safetensors"), "{stderr}");
 }
+
+/// A SOCKS proxy stops a run that would download, before the download is
+/// announced and before the cache folder is touched, and the refusal ends
+/// with the `hf download` command for the files the run needs, as every
+/// other message that says the files cannot be downloaded does.
+#[cfg(feature = "download")]
+#[test]
+fn a_socks_proxy_is_refused_with_the_command_to_fetch_the_files() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.focr_with(&[("ALL_PROXY", "socks5h://127.0.0.1:9")], &["page.png"]);
+    let stderr = failure(&output);
+    assert!(stderr.contains("ALL_PROXY names a socks5h proxy"), "{stderr}");
+    assert!(
+        stderr.contains("; to fetch the files yourself, run: hf download "),
+        "{stderr}"
+    );
+    assert!(stderr.contains("falcon-ocr-v1.5-int16-g64.safetensors"), "{stderr}");
+    assert!(stderr.contains("--local-dir"), "{stderr}");
+    assert!(!stderr.contains("focr doctor"), "{stderr}");
+    assert!(!stderr.contains("downloading"), "{stderr}");
+    assert_eq!(fs::read_dir(sandbox.path("xdg-cache")).unwrap().count(), 0, "{stderr}");
+}

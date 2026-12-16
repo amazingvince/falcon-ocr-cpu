@@ -99,8 +99,7 @@ pub(super) fn refuse_socks(proxy: Option<&Proxy>, variable: impl Fn(&str) -> Opt
         .unwrap_or("the proxy variable");
     bail!(
         "{name} names a {} proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): set {name} to \
-         an HTTP proxy, unset it for this command, or fetch the files yourself with `hf download` (`focr doctor` \
-         prints the command) and name their folder with --model",
+         an HTTP proxy or unset it for this command",
         proxy.uri().scheme_str().unwrap_or("SOCKS")
     )
 }

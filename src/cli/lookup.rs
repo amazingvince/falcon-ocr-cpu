@@ -420,7 +420,7 @@ impl Lookup {
         let Some(cache) = self.cache.clone().filter(|_| self.downloads()) else {
             return Ok(());
         };
-        fetch::check_source()?;
+        fetch::check_source(&cache, &self.missing)?;
         let mut notes = Notes::new(NOTE_EVERY, status.drawn());
         let mut show = |event: &Event| {
             if let Some((level, line)) = notes.line(event, Instant::now()) {

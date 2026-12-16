@@ -241,9 +241,10 @@ pub(crate) enum Event {
 
 /// Fail at once, before a download is announced, when the network source
 /// cannot be set up: the proxy it would use is a SOCKS one, or this build
-/// has no downloader.
-pub(crate) fn check_source() -> Result<()> {
-    hub::Hub::new().map(drop)
+/// has no downloader. An error ends with the [`manual_command`] for what
+/// `dir` lacks of `files`.
+pub(crate) fn check_source(dir: &Path, files: &[&Published]) -> Result<()> {
+    hub::Hub::new().map(drop).map_err(|error| by_hand(error, dir, files))
 }
 
 /// Create `dir` and take its download [`Lock`], which one process holds at

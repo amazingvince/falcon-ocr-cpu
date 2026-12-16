@@ -81,6 +81,15 @@ impl Sandbox {
         self.command(arguments).output().unwrap()
     }
 
+    /// [`Sandbox::focr`] with each `(name, value)` of `environment` set
+    /// after the sandbox's own variables.
+    pub(crate) fn focr_with(&self, environment: &[(&str, &str)], arguments: &[&str]) -> Output {
+        self.command(arguments)
+            .envs(environment.iter().copied())
+            .output()
+            .unwrap()
+    }
+
     /// [`Sandbox::focr`] with `stdin` written to its stdin pipe.
     pub(crate) fn piped(&self, arguments: &[&str], stdin: &[u8]) -> Output {
         let mut child = self

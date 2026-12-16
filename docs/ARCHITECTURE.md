@@ -1000,8 +1000,9 @@ connect directly, so `Hub::new` (`fetch::check_source` runs it before the
 download is announced) fails when that proxy is SOCKS4, SOCKS4A, SOCKS5 or
 SOCKS5h, whatever `NO_PROXY` says: the Hub redirects to a storage host that
 the list need not exempt, and a request to it would go out directly. The
-error names the variable, not the URL, which can hold a password, and says
-to set it to an HTTP proxy, unset it for the command, or fetch the files
-with `hf download`. A build without the
-`download` feature runs the same lookup, and a download it would need fails
-saying it has no downloader and giving the manual `hf download` command.
+error names the variable, not the URL, which can hold a password, says to
+set it to an HTTP proxy or unset it for the command, and ends with the
+`hf download` command for the files the run needs, as every message that
+says a download cannot happen does. A build without the `download` feature
+runs the same lookup, and a download it would need fails saying it has no
+downloader and giving the manual `hf download` command.

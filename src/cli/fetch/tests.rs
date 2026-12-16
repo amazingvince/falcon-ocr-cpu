@@ -763,8 +763,7 @@ fn a_socks_proxy_is_refused_naming_its_variable() {
     use ureq::{Proxy, ProxyProtocol};
     let socks = "socks5://user:secret@127.0.0.1:1080";
     let expected = "all_proxy names a socks5 proxy, which focr cannot use (it speaks only to HTTP and HTTPS proxies): \
-                    set all_proxy to an HTTP proxy, unset it for this command, or fetch the files yourself with \
-                    `hf download` (`focr doctor` prints the command) and name their folder with --model";
+                    set all_proxy to an HTTP proxy or unset it for this command";
     let named = |name: &str| match name {
         "ALL_PROXY" => Some("not a url".to_owned()),
         "all_proxy" => Some(socks.to_owned()),
