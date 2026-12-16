@@ -27,7 +27,7 @@ use crate::{
         HostInfo, ModelRequest, WeightsPlan, draft_head_path, load_model, model_files_dir, recommend_batch_size,
         request_uses_w4, resolve_weights, with_default_draft_head,
     },
-    config::Drafter,
+    config::{Drafter, ModelConfig},
     model::WeightsSource,
     quant::Profile,
     tokenizer::OcrTokenizer,
@@ -91,6 +91,20 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
     })
 }
 
+/// The profile that the flags of `cli` name for the model of a command in
+/// `mode` (`--mode`, else the mode of `--w4-artifact`, else near-exact),
+/// with `--kv-cache` in place of the mode's own cache, or `None` for a
+/// `--model-file`, whose recorded profile is known once it is read.
+/// `split_exact` is [`compute_split_exact`].
+fn flag_profile(cli: &Cli, mode: Option<Mode>, split_exact: bool) -> Option<Profile> {
+    if cli.model.model_file.is_some() {
+        return None;
+    }
+    let mode = mode.or(cli.product.w4_artifact.as_ref().map(|_| Mode::W4));
+    let own = mode.unwrap_or(Mode::NearExact).profile(split_exact);
+    Some(cli.product.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv)))
+}
+
 /// Run the product command `command` with the flags of `cli`, as
 /// [`parse`](super::args::parse) checked them, and the output format,
 /// model folder and offline setting of `settings` (the flags over the
@@ -110,20 +124,26 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
         _ => None,
     };
+    // The mode of a --model-file is known once the file is read, and the
+    // runner and `escalation_plans` check it then. Without one the flags
+    // name the profile.
+    let named_profile = flag_profile(cli, mode, split_exact);
     // `trace` loads the head it is given as `run` does (`run` checked its
-    // head with its options).
+    // head with its options). A command that runs the model also refuses,
+    // by the runner's own rule, a cache or weight layout (or `--tune
+    // kv-layers`) that the profile cannot take.
     if matches!(command, ProductCommand::Trace(_)) {
         check_draft_head(&base_config)?;
     }
+    if matches!(command, ProductCommand::Run(_) | ProductCommand::Trace(_))
+        && let Some(profile) = named_profile
+    {
+        base_config.check_layouts(profile, ModelConfig::LAYERS)?;
+    }
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
-    // The mode of a --model-file is known once the file is read, and
-    // `escalation_plans` checks it then. Without one the flags name the
-    // profile: the mode's weights, and its cache unless --kv-cache replaces it.
-    if escalate && cli.model.model_file.is_none() {
+    if escalate && let Some(profile) = named_profile {
         let named = mode.or(product.w4_artifact.as_ref().map(|_| Mode::W4));
         let base = named.unwrap_or(Mode::NearExact);
-        let own = base.profile(false);
-        let profile = product.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv));
         let resolved = Mode::of_profile(profile);
         if !matches!(resolved, Some(Mode::Fast | Mode::W4)) {
             let cache = match (product.kv_cache, resolved) {

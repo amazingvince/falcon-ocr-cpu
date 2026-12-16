@@ -147,12 +147,15 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// The transformer block count of the supported checkpoint.
+    pub const LAYERS: usize = 22;
+
     /// Reject dimensions, patch geometry, constants or token IDs that differ
     /// from the supported checkpoint.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.dim == 768
-                && self.n_layers == 22
+                && self.n_layers == Self::LAYERS
                 && self.n_heads == 16
                 && self.head_dim == 64
                 && self.n_kv_heads == 8
@@ -645,6 +648,27 @@ impl RunnerConfig {
             ..Self::default()
         }
     }
+    /// Reject the cache layout, the weight layout and the `kv-layers` knob
+    /// that a model of `profile` cannot take: every profile but the
+    /// reference needs the compact source cache and unpacked weights, and
+    /// `kv-layers` a Q16 or Q4Rot cache and layers below `layers`. The flags
+    /// alone decide this when they name the mode, so the command line asks
+    /// it before it looks for the model (with [`ModelConfig::LAYERS`]), and
+    /// the runner asks it again of the model it got.
+    pub fn check_layouts(&self, profile: crate::quant::Profile, layers: usize) -> Result<()> {
+        self.tuning.check_kv_layers(profile.kv, layers)?;
+        if profile != crate::quant::Profile::REFERENCE {
+            ensure!(
+                self.cache_layout == CacheLayout::Compact,
+                "quantized profiles require compact source caches"
+            );
+            ensure!(
+                self.weight_layout == WeightLayout::Unpacked,
+                "quantized profiles do not combine with phase-packed FP32 copies"
+            );
+        }
+        Ok(())
+    }
     /// Reject unsupported backend or layout choices and invalid batch,
     /// drafting, cache-chunk or decode-team settings.
     pub fn validate(&self) -> Result<()> {
@@ -868,6 +892,44 @@ mod tests {
         assert!(DecodeThreads::counts(4).contains(&4));
         assert!(!DecodeThreads::counts(1).contains(&2));
         assert!(!DecodeThreads::counts(4).contains(&0));
+    }
+    #[test]
+    fn quantized_profiles_take_the_compact_layouts_and_kv_layers_a_sealing_cache() {
+        use crate::quant::Profile;
+        let default = RunnerConfig::default();
+        let expanded = RunnerConfig {
+            cache_layout: CacheLayout::Expanded,
+            ..default.clone()
+        };
+        let packed = RunnerConfig {
+            weight_layout: WeightLayout::PhasePacked,
+            ..default.clone()
+        };
+        let layered = RunnerConfig {
+            tuning: Tuning::from_pairs(["kv-layers=0"]).unwrap(),
+            ..default.clone()
+        };
+        let check = |config: &RunnerConfig, profile| config.check_layouts(profile, ModelConfig::LAYERS);
+        for profile in [
+            Profile::REFERENCE,
+            Profile::SPLIT_F32,
+            Profile::W16_BODY_KV_Q16,
+            Profile::W8_BODY_KV_Q8,
+        ] {
+            assert!(check(&default, profile).is_ok(), "{profile}");
+        }
+        // The reference profile alone takes the expanded cache and packed copies.
+        assert!(check(&expanded, Profile::REFERENCE).is_ok());
+        assert!(check(&packed, Profile::REFERENCE).is_ok());
+        for profile in [Profile::SPLIT_F32, Profile::W16_BODY_KV_Q16, Profile::W8_BODY_KV_Q8] {
+            assert!(check(&expanded, profile).is_err(), "{profile}");
+            assert!(check(&packed, profile).is_err(), "{profile}");
+        }
+        // `kv-layers` needs a Q16 or Q4Rot cache, whatever the layouts.
+        assert!(check(&layered, Profile::W16_BODY_KV_Q16).is_ok());
+        for profile in [Profile::REFERENCE, Profile::SPLIT_F32, Profile::W8_BODY_KV_Q8] {
+            assert!(check(&layered, profile).is_err(), "{profile}");
+        }
     }
     #[test]
     fn phase_packing_is_opt_in_and_rejects_incompatible_dispatch() {

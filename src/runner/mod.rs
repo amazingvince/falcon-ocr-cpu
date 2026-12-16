@@ -1,6 +1,6 @@
 //! Page recognition, decoding, and result reporting for a loaded model.
 use crate::{
-    config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
+    config::{GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
     preprocess::{Crop, PreparedImage, prepare_file_timed, prepare_resized_rgb_pruned},
     tokenizer::OcrTokenizer,
@@ -200,22 +200,12 @@ impl Runner {
     ) -> Result<Self> {
         config.tuning.apply_qat_overlay(model.qat_overlay, model.profile().kv)?;
         config.validate()?;
-        config
-            .tuning
-            .check_kv_layers(model.profile().kv, model.config.n_layers)?;
+        config.check_layouts(model.profile(), model.config.n_layers)?;
         if model.profile() != crate::quant::Profile::REFERENCE {
-            ensure!(
-                config.cache_layout == CacheLayout::Compact,
-                "quantized profiles require compact source caches"
-            );
             ensure!(
                 config.batch_size <= crate::head_screen::MAX_ROWS,
                 "quantized profiles support 1..={} active rows",
                 crate::head_screen::MAX_ROWS
-            );
-            ensure!(
-                config.weight_layout == WeightLayout::Unpacked,
-                "quantized profiles do not combine with phase-packed FP32 copies"
             );
         }
         let pool = rayon::ThreadPoolBuilder::new().num_threads(config.threads).build()?;

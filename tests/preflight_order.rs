@@ -124,3 +124,52 @@ fn trace_refuses_a_draft_head_that_is_not_a_file_before_the_lookup() {
     ]);
     refused(&sandbox, &output, 1, &["--draft-head", "missing-head.safetensors"]);
 }
+
+/// A cache or weight layout that quantized weights cannot take, and
+/// `--tune kv-layers` on a cache with no layers to seal, are refused before
+/// the lookup when the flags name the mode, with the runner's messages.
+#[test]
+fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
+    let sandbox = Sandbox::new();
+    let cache = "quantized profiles require compact source caches";
+    let packed = "quantized profiles do not combine with phase-packed FP32 copies";
+    let kv_layers = "kv-layers needs a Q16 or Q4Rot cache";
+    for (flags, message) in [
+        (&["--cache-layout", "expanded"][..], cache),
+        (&["--mode", "near-exact", "--cache-layout", "expanded"], cache),
+        (&["--mode", "fast", "--cache-layout", "expanded"], cache),
+        (&["--mode", "w4", "--cache-layout", "expanded"], cache),
+        (&["--weight-layout", "phase-packed"], packed),
+        (&["--mode", "fast", "--weight-layout", "phase-packed"], packed),
+        (&["--mode", "fast", "--tune", "kv-layers=0"], kv_layers),
+        (&["--mode", "exact", "--tune", "kv-layers=0"], kv_layers),
+        (
+            &["--mode", "near-exact", "--kv-cache", "q8", "--tune", "kv-layers=0"],
+            kv_layers,
+        ),
+    ] {
+        let output = recognize(&sandbox, flags);
+        refused(&sandbox, &output, 1, &[message]);
+    }
+    // The exact mode's reference profile takes both layouts, and the
+    // near-exact and w4 caches take `kv-layers`.
+    for flags in [
+        &["--mode", "exact", "--cache-layout", "expanded"][..],
+        &["--mode", "exact", "--weight-layout", "phase-packed"],
+        &["--mode", "near-exact", "--tune", "kv-layers=0"],
+        &["--mode", "w4", "--tune", "kv-layers=0"],
+        &["--mode", "fast", "--kv-cache", "q16", "--tune", "kv-layers=0"],
+    ] {
+        let stderr = failure(&recognize(&sandbox, flags));
+        assert!(stderr.contains("model in"), "{flags:?}: {stderr}");
+    }
+    // With a --model-file the file's recorded profile decides the mode, so
+    // only the runner can say; the lookup finds the file missing first.
+    let file = sandbox.path("work/none.safetensors");
+    let stderr = failure(&recognize(
+        &sandbox,
+        &["--model-file", file.to_str().unwrap(), "--cache-layout", "expanded"],
+    ));
+    assert!(!stderr.contains(cache), "{stderr}");
+    assert!(stderr.contains("none.safetensors"), "{stderr}");
+}

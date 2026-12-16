@@ -814,7 +814,12 @@ profile never seals. `focr` loads it for traces, which always run in
 exact mode, so their tensors stay comparable with the recorded references.
 An exact-mode `run` takes `split-f32` at every batch size, unless the
 hidden `--cache-layout expanded` or `--weight-layout phase-packed` keeps
-the reference profile; near-exact and fast seal in every path.
+the reference profile; near-exact and fast seal in every path. Every other
+profile refuses those two flags, and `--tune kv-layers` on a cache that is
+not Q16 or Q4Rot (`RunnerConfig::check_layouts`). `run` and `trace` ask
+this before the model is looked up when the flags name the profile, and
+the runner asks it again of the model it loaded, which decides alone for a
+`--model-file`.
 
 ## Decode machinery
 
