@@ -36,8 +36,6 @@ What to know before installing:
 - By default a page's longer side is capped at 1,536 pixels and its text at
   8,192 tokens (`--max-dimension`, `--max-new-tokens`), and a page that gets
   stuck repeating itself is stopped with a warning.
-- The model has not been run on macOS yet
-  ([Platform support](#platform-support)).
 
 ## Install
 
@@ -194,7 +192,7 @@ sees (resolution, margin cropping).
 | | Windows x86-64 | Linux x86-64 | macOS / Linux aarch64 |
 |---|---|---|---|
 | Builds and tests in CI | yes | yes (plus an aarch64 cross check) | macOS arm64: library tests |
-| Runs the model | measured | measured (under WSL, and natively on a Ryzen 7 7700X) | Linux: measured on a Radxa Orion O6; macOS: not yet run |
+| Runs the model | measured | measured (under WSL, and natively on a Ryzen 7 7700X) | measured on Linux (a Radxa Orion O6) |
 | Kernels | AVX2, AVX-512 tiles, AVX512-BF16 and INT16 projections (fast) | same | NEON (fast mode's BF16 and INT16 kernels are x86-only) |
 
 [Portability](docs/PORTABILITY.md) has what was verified on each.
