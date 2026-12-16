@@ -339,11 +339,19 @@ impl RunJob {
         // that wait behind an unfinished earlier one (a batch, the page
         // pipeline, a page queued for escalation): a book's first run is
         // killed as easily as a resumed one. A run that holds nothing never
-        // creates the file ([`book::Held::hold`] does).
+        // creates the file ([`book::Held::hold`] does). Only a resumed run
+        // takes held first attempts over, and only of its inputs that lack
+        // a successful record; of every other page the file keeps the path.
+        let wanted: HashSet<&str> = inputs
+            .iter()
+            .filter(|_| *resume)
+            .filter_map(|input| input.to_str())
+            .filter(|input| !existing.done.contains(input))
+            .collect();
         let held = records
             .as_deref()
             .filter(|path| book::is_file_or_missing(path))
-            .map(book::Held::open);
+            .map(|path| book::Held::open_keeping(path, |page| wanted.contains(page)));
         // The held file this run would save its pages in, the one
         // `Held::open` chose, is no display file.
         if let Some(held) = &held {
@@ -489,7 +497,7 @@ impl RunJob {
     /// on a terminal, the pages' text streams through it when the run
     /// allows ([`RunJob::streams`]). Fails at the end when a page failed.
     pub(crate) fn run(
-        self,
+        mut self,
         mut runner: Runner,
         escalation: Option<DeferredEscalation>,
         auto_batch: bool,
@@ -517,9 +525,11 @@ impl RunJob {
                 .as_ref()
                 .is_some_and(|esc| needs_escalation_with_tuning(result, esc.strict_digits))
         };
+        // Out of the job, so that taking its first attempts can move them.
+        let mut held_file = self.held.take();
         let file = self.open_records(|existing| {
             if self.resume
-                && let Some(held) = &self.held
+                && let Some(held) = held_file.as_mut()
             {
                 let needed: std::collections::HashSet<&str> = self
                     .inputs
@@ -567,8 +577,8 @@ impl RunJob {
         // that finishes behind it are saved beside the output as they finish
         // (`book::Held`). A resumed run takes them over instead of reading
         // their pages again, so a run that is killed loses none of them.
-        let save_waiting = self.held.is_some();
-        let held = std::cell::RefCell::new(self.held);
+        let save_waiting = held_file.is_some();
+        let held = std::cell::RefCell::new(held_file);
         if self.resume && save_waiting {
             let (resumed, queued) = take_over_held(
                 &mut taken.results,

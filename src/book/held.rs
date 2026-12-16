@@ -13,7 +13,7 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
 };
 
@@ -68,10 +68,39 @@ pub struct Held {
     unterminated: bool,
     /// The file could not be read or written: nothing more is saved.
     failed: bool,
-    /// The last complete record for each input path.
-    found: HashMap<String, Map<String, Value>>,
+    /// Each input path an earlier run left a complete record of, with what
+    /// its last record leaves for this run to take over: a first attempt,
+    /// kept only for the pages the run asked for ([`Held::open_keeping`])
+    /// and until it is taken ([`Held::take`]). Nothing parsed is kept
+    /// otherwise, so the memory follows the pages this run can still take
+    /// over, not the size of the file. The path of every page stays: the
+    /// file goes only once each of them is settled ([`Held::finish`]), and
+    /// a resumed run asks which inputs are held ([`Held::contains`]). An
+    /// attempt is boxed: inline, its result and run would size every entry
+    /// of the map, kept or not.
+    found: HashMap<String, Option<Box<Attempt>>>,
     /// Pages appended during this run, by input index.
     saved: HashMap<usize, String>,
+}
+
+/// A held first attempt that a resumed run can take over: how it ran,
+/// which the run compares with its own, and its result.
+struct Attempt {
+    run: Run,
+    result: OcrResult,
+}
+
+impl Attempt {
+    /// The first attempt `record` holds: a successful record that is no
+    /// escalated page's final one and reads as a result; `None` otherwise.
+    fn of(record: Map<String, Value>) -> Option<Self> {
+        if !is_success(&record) || record.contains_key("escalated_from") {
+            return None;
+        }
+        let run = record_run(&record)?;
+        let result = serde_json::from_value(Value::Object(record)).ok()?;
+        Some(Self { run, result })
+    }
 }
 
 /// The held results a resumed run takes over ([`Held::take`]).
@@ -86,9 +115,17 @@ pub struct Taken {
 }
 
 impl Held {
-    /// The held file beside `output`, read without creating or changing it.
+    /// The held file beside `output`, read without creating or changing it,
+    /// keeping the first attempt of every page in it for [`Held::take`].
     /// A file that cannot be read is a warning: the run goes on without it.
     pub fn open(output: &Path) -> Self {
+        Self::open_keeping(output, |_| true)
+    }
+
+    /// [`Held::open`], keeping the first attempts of the pages (input
+    /// paths) that `keep` accepts only, the ones a resumed run may take
+    /// over: of every other page only its path is kept.
+    pub fn open_keeping(output: &Path, keep: impl Fn(&str) -> bool) -> Self {
         let [primary, alternate] = held_candidates(output);
         let header = serde_json::json!({
             "falcon_ocr_held_v1": output.file_name().map(|s| s.as_encoded_bytes())
@@ -105,7 +142,7 @@ impl Held {
             found: HashMap::new(),
             saved: HashMap::new(),
         };
-        match held.read_file() {
+        match held.read_file(&keep) {
             Ok(true) if held.owned => return held,
             Ok(false) if std::fs::symlink_metadata(&alternate).is_err() => return held,
             Ok(_) => {}
@@ -114,7 +151,7 @@ impl Held {
         // Save separately when another file occupies the usual name.
         // Check the alternate on later runs too.
         held.path = alternate;
-        match held.read_file() {
+        match held.read_file(&keep) {
             Ok(true) if !held.owned => {
                 held.failed = true;
                 crate::warning!("{} is occupied; new held pages cannot be saved", held.path.display());
@@ -128,30 +165,48 @@ impl Held {
         held
     }
 
-    /// Load complete lines and return whether the file exists. Only the header establishes ownership.
-    fn read_file(&mut self) -> Result<bool> {
+    /// Load complete lines, a line at a time, and return whether the file
+    /// exists. Only the header establishes ownership. Of each page's last
+    /// record only its path is kept, and its first attempt where `keep`
+    /// accepts the page ([`Held::found`]).
+    fn read_file(&mut self, keep: &impl Fn(&str) -> bool) -> Result<bool> {
         let metadata = match std::fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             other => other?,
         };
         ensure!(metadata.is_file(), "not a regular held file");
-        let bytes = std::fs::read(&self.path)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let mut lines = text.lines();
-        self.owned = lines.clone().next() == Some(self.header.as_str());
+        let mut reader = BufReader::new(File::open(&self.path)?);
+        let (mut bytes, mut piece, mut first) = (Fingerprint::default(), Vec::new(), true);
+        let mut terminated = true;
+        loop {
+            piece.clear();
+            if reader.read_until(b'\n', &mut piece)? == 0 {
+                break;
+            }
+            bytes.add(&piece);
+            terminated = piece.ends_with(b"\n");
+            let text = String::from_utf8_lossy(&piece);
+            let line = text.strip_suffix('\n').unwrap_or(&text);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if std::mem::take(&mut first) {
+                self.owned = line == self.header;
+                if !self.owned {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if let Ok(Value::Object(record)) = serde_json::from_str::<Value>(line)
+                && let Some(path) = record.get("path").and_then(Value::as_str).map(str::to_owned)
+            {
+                let attempt = keep(&path).then(|| Attempt::of(record).map(Box::new)).flatten();
+                self.found.insert(path, attempt);
+            }
+        }
         if !self.owned {
             return Ok(true);
         }
-        lines.next();
-        self.bytes = Fingerprint::of(&bytes);
-        self.unterminated = !bytes.ends_with(b"\n");
-        for line in lines {
-            if let Ok(Value::Object(rec)) = serde_json::from_str(line)
-                && let Some(path) = rec.get("path").and_then(Value::as_str)
-            {
-                self.found.insert(path.to_owned(), rec);
-            }
-        }
+        self.unterminated = !terminated;
+        self.bytes = bytes;
         Ok(true)
     }
 
@@ -178,21 +233,18 @@ impl Held {
     /// The results an earlier run left for the pages this run `needs` (by
     /// input path) and could have produced itself: first attempts that ran
     /// as `this` run does ([`Run`], as `--resume` compares the output's
-    /// records). The last record of a page counts.
-    pub fn take(&self, this: &Run, needs: impl Fn(&str) -> bool) -> Taken {
+    /// records). The last record of a page counts. Each first attempt
+    /// looked at is moved out, taken or dropped, so nothing of it stays in
+    /// memory beyond the results the run takes over.
+    pub fn take(&mut self, this: &Run, needs: impl Fn(&str) -> bool) -> Taken {
         let mut taken = Taken::default();
-        for (path, record) in &self.found {
+        for (path, attempt) in &mut self.found {
             if !needs(path) {
                 continue;
             }
-            let result = (is_success(record)
-                && !record.contains_key("escalated_from")
-                && record_run(record).is_some_and(|run| run.matches(this)))
-            .then(|| serde_json::from_value::<OcrResult>(Value::Object(record.clone())).ok())
-            .flatten();
-            match result {
-                Some(result) => {
-                    taken.results.insert(path.clone(), result);
+            match attempt.take().filter(|attempt| attempt.run.matches(this)) {
+                Some(attempt) => {
+                    taken.results.insert(path.clone(), attempt.result);
                 }
                 None => {
                     taken.unused += 1;
@@ -304,7 +356,7 @@ mod tests {
         let this = run_of(&options);
 
         // Nothing held: no file is created, and finishing leaves none.
-        let held = Held::open(&output);
+        let mut held = Held::open(&output);
         assert!(held.saving() && held.take(&this, |_| true).results.is_empty());
         held.finish(|_| true);
         assert!(!held_path(&output).exists());
@@ -320,21 +372,31 @@ mod tests {
         assert!(text.ends_with('\n') && text.contains("\"path\":\"p1.png\""));
 
         // A resumed run takes over the pages it still needs, whole.
-        let held = Held::open(&output);
+        let mut held = Held::open(&output);
         let taken = held.take(&this, |path| path != "p1.png");
         assert_eq!(taken.unused, 0);
         assert_eq!(taken.results.keys().collect::<Vec<_>>(), ["p2.png"]);
         let two = &taken.results["p2.png"];
         assert_eq!((two.text.as_str(), two.token_ids.as_slice()), ("two", &[5, 11][..]));
+        // A page taken is moved out: a second take finds nothing of it.
+        assert!(held.take(&this, |path| path == "p2.png").results.is_empty());
 
         // A run with other options cannot use them: their pages run again.
         let other = GenerationOptions {
             max_new_tokens: 64,
             ..GenerationOptions::default()
         };
-        let taken = held.take(&run_of(&other), |_| true);
+        let taken = Held::open(&output).take(&run_of(&other), |_| true);
         assert!(taken.results.is_empty());
         assert_eq!(taken.unused, 2);
+
+        // A page the run does not keep has only its path: it is held, and
+        // nothing of it can be taken.
+        let mut held = Held::open_keeping(&output, |path| path == "p1.png");
+        assert!(held.contains(Path::new("p2.png")));
+        let taken = held.take(&this, |_| true);
+        assert_eq!(taken.results.keys().collect::<Vec<_>>(), ["p1.png"]);
+        assert_eq!(taken.unused, 1);
 
         // The file stays while it holds a page nothing has settled, and goes
         // once every page in it has its record.
@@ -377,7 +439,7 @@ mod tests {
         assert_ne!(alternate, primary);
         held.hold(Path::new("new.png"), 1, &test_result("new"), Some(&options));
         drop(held);
-        let held = Held::open(&output);
+        let mut held = Held::open(&output);
         let taken = held.take(&run_of(&options), |_| true);
         assert!(!held.contains(Path::new("old.png")));
         assert_eq!(taken.results.keys().collect::<Vec<_>>(), ["new.png"]);
