@@ -442,6 +442,10 @@ pub(super) mod interrupt {
     /// The signals whose default action ends the program, sent to stop it.
     const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 
+    /// Return to the start of the line and erase it: what the handler writes
+    /// over a drawn status line.
+    const CLEAR_LINE: &[u8] = b"\r\x1b[2K";
+
     /// Whether a status line is drawn now.
     static DRAWN: AtomicBool = AtomicBool::new(false);
 
@@ -469,7 +473,7 @@ pub(super) mod interrupt {
     /// code never runs again to read it.
     extern "C" fn on_signal(signal: libc::c_int) {
         if DRAWN.load(Ordering::Relaxed) {
-            write_if_ready(libc::STDERR_FILENO, b"\r\x1b[2K");
+            write_if_ready(libc::STDERR_FILENO, CLEAR_LINE);
         }
         if MID_LINE.load(Ordering::Relaxed) {
             write_if_ready(libc::STDOUT_FILENO, b"\n");
@@ -548,6 +552,8 @@ pub(super) mod interrupt {
             time::{Duration, Instant},
         };
 
+        #[cfg(target_os = "linux")]
+        use super::CLEAR_LINE;
         use super::write_if_ready;
 
         /// How long a guarded write may take before the test calls it
@@ -617,8 +623,8 @@ pub(super) mod interrupt {
             assert_eq!(held, Some(false));
             flow(&slave, libc::TCOON);
             assert_eq!(available(&master, Duration::from_millis(200)), b"");
-            assert_eq!(bounded(slave.as_raw_fd(), b"\r\x1b[2K"), Some(true));
-            assert_eq!(available(&master, PATIENCE), b"\r\x1b[2K");
+            assert_eq!(bounded(slave.as_raw_fd(), CLEAR_LINE), Some(true));
+            assert_eq!(available(&master, PATIENCE), CLEAR_LINE);
         }
 
         #[test]
