@@ -1,15 +1,30 @@
-//! Tests that what the lookup advises can be followed by the request that
-//! gets the advice ([`Lookup::unloadable`]). The folders are temporary
-//! ones, never the real cache folder.
+//! Tests that what the lookup says fits the request it says it to: advice
+//! the request can follow ([`Lookup::unloadable`]), and the files `doctor`
+//! counts for a `--model-file`. The folders are temporary ones, never the
+//! real cache folder.
 use std::path::Path;
 
 use anyhow::anyhow;
 
-use super::{Folders, Found, Lookup, Reads, find};
+use super::{Folders, Found, Lookup, Reads, find, mode_of_weights};
 use crate::{
     auto::{FolderFile, Mode},
     cli::fetch::{REVISION, quoted},
+    quant::{Kv, Profile, Weights},
 };
+
+/// `doctor` counts the files of the mode whose packed file holds a
+/// `--model-file`'s weights, whatever cache `--kv-cache` gives the profile
+/// that runs.
+#[test]
+fn a_packed_file_s_weights_name_the_files_doctor_counts() {
+    for mode in [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4] {
+        assert_eq!(mode_of_weights(mode.profile(false).weights), Some(mode));
+    }
+    let research = Profile::new(Weights::Int8, Kv::Q8Rot);
+    assert_eq!(Mode::of_profile(research), None);
+    assert_eq!(mode_of_weights(research.weights), Some(Mode::Fast));
+}
 
 /// A `--model-file` whose tokenizer comes from the cache folder never
 /// downloads, so a cached tokenizer file that does not load gets the

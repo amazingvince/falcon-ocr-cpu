@@ -31,6 +31,7 @@ use crate::{
         request_mode, resolve_weights,
     },
     diag,
+    quant::Weights,
     tokenizer::OcrTokenizer,
 };
 
@@ -309,13 +310,14 @@ impl Lookup {
         escalate: bool,
         check_heads: impl Fn(&Path) -> Result<()>,
     ) -> Self {
-        // The file names the weights whatever the folder, and its profile
-        // the mode.
+        // The file names the weights whatever the folder, and its weights
+        // the mode whose files the lookup counts: --kv-cache changes the
+        // profile that runs, not the files.
         let file_plan = request.model_file.map(|_| resolve_weights(request));
         let file_mode = file_plan
             .as_ref()
             .and_then(|plan| plan.as_ref().ok())
-            .and_then(|plan| Mode::of_profile(plan.profile));
+            .and_then(|plan| mode_of_weights(plan.profile.weights));
         let mode = file_mode.or(request.mode).unwrap_or(Mode::NearExact);
         let reads = if request.model_file.is_some() {
             Reads::ModelFile
@@ -823,6 +825,13 @@ impl fmt::Display for Report {
         }
         Ok(())
     }
+}
+
+/// The mode whose published packed file holds `weights`.
+fn mode_of_weights(weights: Weights) -> Option<Mode> {
+    [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4]
+        .into_iter()
+        .find(|mode| mode.profile(false).weights == weights)
 }
 
 /// The published tokenizer files ([`OcrTokenizer::FILES`]).

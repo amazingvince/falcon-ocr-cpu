@@ -917,7 +917,8 @@ and nothing downloads either. `focr doctor` reports the folders looked in,
 the one used and how it was found, and each of the mode's files in the cache
 folder (rows, or the `model_lookup` field of its JSON report, in which a
 path that is not UTF-8 is written lossily, as `src/lossy.rs` does for every
-path in the report).
+path in the report). For F, those are the files of the mode its weights
+belong to, whatever cache `--kv-cache` gives the profile that runs.
 
 **Downloading.** Only recognition downloads. When no folder serves the
 request, recognition can complete a missing or partial cache if the
