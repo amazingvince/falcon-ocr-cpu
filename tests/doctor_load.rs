@@ -134,6 +134,17 @@ fn eval_bench_plan(flags: &[&str], report: &Path) -> serde_json::Value {
 
 #[test]
 #[ignore = "needs artifacts/model (the FP32 checkpoint)"]
+fn eval_doctor_plans_the_batch_size_that_bench_runs() {
+    let temporary = tempfile::tempdir().unwrap();
+    let flags = ["--batch-size", "auto"];
+    let benched = eval_bench_plan(&flags, &temporary.path().join("auto.json"));
+    let planned = eval_doctor_plan(&flags, false);
+    assert!(benched["batch_size"].as_u64().is_some_and(|size| size > 0), "{benched}");
+    assert_eq!(planned["batch_size"], benched["batch_size"]);
+}
+
+#[test]
+#[ignore = "needs artifacts/model (the FP32 checkpoint)"]
 fn eval_doctor_plans_the_weights_and_kernels_that_bench_runs() {
     let temporary = tempfile::tempdir().unwrap();
     for (name, flags) in [

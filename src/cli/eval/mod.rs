@@ -168,7 +168,14 @@ pub(super) fn execute(
         EvalCommand::Route(route) => return route_pages(route),
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
-            let config = checked_config(model, runner, opts)?;
+            let mut config = checked_config(model, runner, opts)?;
+            // A profile the commands refuse has no mode to recommend for,
+            // and the report says why there is no plan.
+            apply_auto_batch_size(
+                &mut config,
+                runner,
+                run_profile(model.model_file.as_deref(), opts.profile).ok(),
+            );
             // The same report as `focr doctor`, for the weights
             // `Session::load` reads.
             return print_doctor(
@@ -189,16 +196,7 @@ pub(super) fn execute(
     };
     let mut config = checked_config(model, runner, opts)?;
     let profile = run_profile(model.model_file.as_deref(), opts.profile)?;
-    if runner.batch_size == Some(BatchSize::Auto) {
-        config.batch_size = recommend_batch_size(
-            HostInfo::detect(),
-            config.threads,
-            crate::Mode::of_profile(profile),
-            config.speculation.is_some(),
-            crate::cpu::available_memory_bytes(),
-            None,
-        );
-    }
+    apply_auto_batch_size(&mut config, runner, Some(profile));
     // Fail invalid output/options before model allocation and any recognition.
     match job {
         Job::Bench(bench) => bench.check()?,
@@ -258,6 +256,23 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
         "--w8-artifact, --keep-fp32 and --weights-bf16 apply to the checkpoint loader, not to --model-file"
     );
     Ok(config)
+}
+
+/// Set `config`'s batch size to the recommendation for the host and
+/// `profile` (a mode's own, if it is one) when `--batch-size auto` asked for
+/// it. `eval doctor` and the commands that run share it, so the report names
+/// the batch size the run uses.
+fn apply_auto_batch_size(config: &mut RunnerConfig, runner: &RunnerArgs, profile: Option<Profile>) {
+    if runner.batch_size == Some(BatchSize::Auto) {
+        config.batch_size = recommend_batch_size(
+            HostInfo::detect(),
+            config.threads,
+            profile.and_then(crate::Mode::of_profile),
+            config.speculation.is_some(),
+            crate::cpu::available_memory_bytes(),
+            None,
+        );
+    }
 }
 
 /// What the research loader reads, as a model request: this profile (a model
