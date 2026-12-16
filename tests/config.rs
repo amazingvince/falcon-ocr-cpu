@@ -14,6 +14,10 @@ use std::{
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::Value;
 
+#[path = "support/downloader.rs"]
+mod downloader;
+use downloader::{DOWNLOADER, rules_out};
+
 /// A working directory with a page in it, a config file in a folder of its
 /// own, and a home, config and cache folder.
 struct Case {
@@ -157,23 +161,37 @@ fn a_configured_quiet_hides_the_tip_and_v_or_no_quiet_bring_it_back() {
 fn a_configured_offline_stops_a_download_and_no_offline_allows_it() {
     let case = Case::new("offline = true\n");
     let stderr = failure(&case.focr(&["page.png"]));
+    let configured = format!(
+        "offline = true in {} (--no-offline overrides it)",
+        case.config().display()
+    );
     assert!(
         stderr.contains(&format!(
-            ", and offline = true in {} (--no-offline overrides it) rules out downloading 4 files (906 MB); fetch \
-             them with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu ",
-            case.config().display()
+            ", and {}; fetch them with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu ",
+            rules_out(&configured, "4 files (906 MB)")
         )),
         "{stderr}"
     );
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    // A build without the downloader gives no reason for the lack of a
+    // download, so the setting and where it came from are in doctor's record.
+    let output = case.focr(&["doctor", "--json"]);
+    let record: Value = serde_json::from_str(&success(&output)).unwrap();
+    assert_eq!(
+        record["config"]["settings"]["offline"],
+        serde_json::json!({"value": true, "source": "config"})
+    );
     // --offline on the command line is named as itself.
     let stderr = failure(&case.focr(&["--offline", "page.png"]));
-    assert!(stderr.contains(", and --offline rules out downloading"), "{stderr}");
-    // --no-offline lets recognition download; doctor says so without
-    // downloading.
+    assert!(
+        stderr.contains(&format!(", and {}", rules_out("--offline", "4 files"))),
+        "{stderr}"
+    );
+    // --no-offline lets recognition download, in a build that can; doctor
+    // says so without downloading.
     let output = case.focr(&["--no-offline", "doctor", "--json"]);
     let record: Value = serde_json::from_str(&success(&output)).unwrap();
-    assert_eq!(record["model_lookup"]["download"]["automatic"], true, "{record}");
+    assert_eq!(record["model_lookup"]["download"]["automatic"], DOWNLOADER, "{record}");
     assert_eq!(
         record["config"]["settings"]["offline"],
         serde_json::json!({"value": false, "source": "command_line"})

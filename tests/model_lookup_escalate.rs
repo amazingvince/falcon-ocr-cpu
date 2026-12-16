@@ -141,7 +141,9 @@ fn doctor_counts_the_files_of_the_packed_file_s_weights() {
 }
 
 /// A command that never downloads points to the recognition that
-/// downloads the files it lists: that of their mode.
+/// downloads the files it lists: that of their mode. A build without the
+/// downloader has no such recognition to point to.
+#[cfg(feature = "download")]
 #[test]
 fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
     let sandbox = Sandbox::new();

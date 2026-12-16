@@ -23,6 +23,13 @@ use packed_fixture::fabricate_packed;
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
 use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox, failure};
+#[path = "support/downloader.rs"]
+mod downloader;
+use downloader::{DOWNLOADER, downloads, rules_out};
+
+/// The near-exact files a lookup counts, as it says it will not download
+/// them.
+const NEAR_EXACT_COUNT: &str = "4 files (906 MB)";
 
 /// The manual command for `files`, up to its revision.
 fn manual(files: &[&str]) -> String {
@@ -40,9 +47,9 @@ fn offline_with_no_model_anywhere_fails_naming_the_files_and_the_command() {
         let stderr = failure(&sandbox.focr(arguments));
         assert!(
             stderr.contains(&format!(
-                "error: no near-exact model in artifacts/model or {}, and --offline rules out downloading 4 files \
-                 (906 MB); fetch them with: {}",
+                "error: no near-exact model in artifacts/model or {}, and {}; fetch them with: {}",
                 cache.display(),
+                rules_out("--offline", NEAR_EXACT_COUNT),
                 manual(&NEAR_EXACT)
             )),
             "{stderr}"
@@ -149,9 +156,9 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     // up; so is the draft head of --drafter head, which the model's folder
     // holds.
     let stderr = failure(&sandbox.piped(&["--offline"], &png));
-    assert!(stderr.contains("--offline rules out downloading"), "{stderr}");
+    assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     let stderr = failure(&sandbox.focr(&["--offline", "page.png", "--drafter", "head"]));
-    assert!(stderr.contains("--offline rules out downloading"), "{stderr}");
+    assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     assert!(!cache.exists());
 }
 
@@ -245,7 +252,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
         record["error"]
             .as_str()
             .unwrap()
-            .contains("recognition with these options downloads")
+            .contains(&downloads("with these options"))
     );
     assert_eq!(
         record["model_lookup"]["passed_over"][0]["reason"],
@@ -433,19 +440,29 @@ fn doctor_reports_the_lookup_the_cache_and_what_recognition_downloads() {
     assert_eq!(download["into"], serde_json::json!(cache));
     assert_eq!(download["bytes"], 905_946_727);
     assert!(
-        record["error"].as_str().unwrap().contains("--offline rules out"),
+        record["error"]
+            .as_str()
+            .unwrap()
+            .contains(&rules_out("--offline", NEAR_EXACT_COUNT)),
         "{record}"
     );
-    // Without --offline, recognition would download them.
+    // Without --offline, recognition would download them, in a build that
+    // can.
     let record = sandbox.doctor(&[]);
-    assert_eq!(record["model_lookup"]["download"]["automatic"], true);
+    assert_eq!(record["model_lookup"]["download"]["automatic"], DOWNLOADER);
     let error = record["error"].as_str().unwrap();
+    let reason = if DOWNLOADER {
+        format!(
+            ": recognition (focr <image>) downloads 4 files (906 MB) from \
+             https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu into {} on first use; or fetch them",
+            cache.display()
+        )
+    } else {
+        format!(", and {}; fetch them", downloader::NO_DOWNLOADER)
+    };
     assert!(
         error.starts_with(&format!(
-            "no near-exact model in artifacts/model or {}: recognition (focr <image>) downloads 4 files (906 MB) \
-             from https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu into {} on first use; or fetch them \
-             with: {}",
-            cache.display(),
+            "no near-exact model in artifacts/model or {}{reason} with: {}",
             cache.display(),
             manual(&NEAR_EXACT)
         )),
@@ -487,10 +504,7 @@ fn cache_files_of_the_right_names_and_wrong_sizes_count_as_missing() {
         "{lookup}"
     );
     let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
-    assert!(
-        stderr.contains("--offline rules out downloading 4 files (906 MB)"),
-        "{stderr}"
-    );
+    assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     // Nothing in the cache folder was touched.
     for name in NEAR_EXACT {
         assert_eq!(fs::read(cache.join(name)).unwrap(), b"short");
@@ -513,8 +527,9 @@ fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
     let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
     assert!(
         stderr.contains(&format!(
-            "error: no near-exact model in artifacts/model or {}, and --offline rules out downloading 4 files",
-            cache.display()
+            "error: no near-exact model in artifacts/model or {}, and {}",
+            cache.display(),
+            rules_out("--offline", NEAR_EXACT_COUNT)
         )) && stderr.trim_end().ends_with(STRAY),
         "{stderr}"
     );
@@ -524,7 +539,7 @@ fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
     assert_eq!(lookup["found"], "none");
     assert_eq!(lookup["passed_over"][0]["dir"], "artifacts/model");
     assert!(record["error"].as_str().unwrap().ends_with(STRAY), "{record}");
-    assert_eq!(sandbox.doctor(&[])["model_lookup"]["download"]["automatic"], true);
+    assert_eq!(sandbox.doctor(&[])["model_lookup"]["download"]["automatic"], DOWNLOADER);
     // With the cache folder complete, the run reads it and names the folder
     // it passed over; a file there that does not load names the folder,
     // the file and the way out.
@@ -588,10 +603,20 @@ fn cache_files_that_do_not_load_are_named_with_the_way_out() {
     assert_eq!(lookup["passed_over"][0]["dir"], serde_json::json!(cache));
     assert_eq!(lookup["download"], Value::Null);
     let error = record["error"].as_str().unwrap();
-    assert!(
-        error.starts_with(&start) && error.ends_with("); delete that file so that recognition downloads it again"),
-        "{error}"
-    );
+    // Where recognition downloads, deleting the file is the way out; where
+    // it does not, the file is fetched by hand.
+    assert!(error.starts_with(&start), "{error}");
+    if DOWNLOADER {
+        assert!(
+            error.ends_with("); delete that file so that recognition downloads it again"),
+            "{error}"
+        );
+    } else {
+        assert!(
+            error.contains("); delete that file and fetch it again with: hf download "),
+            "{error}"
+        );
+    }
 }
 
 /// A cache folder that holds the published near-exact files, but a
@@ -768,13 +793,15 @@ fn each_command_says_what_it_needs() {
             "{stderr}"
         );
     }
+    // Where recognition downloads, the error says that it does so on first
+    // use; in a build without the downloader it ends with the command.
     let stderr = failure(&sandbox.focr(&["inspect"]));
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with("(recognition, focr <image>, downloads them on first use)"),
-        "{stderr}"
-    );
+    let end = if DOWNLOADER {
+        "(recognition, focr <image>, downloads them on first use)".to_owned()
+    } else {
+        format!("--local-dir {}", cache.display())
+    };
+    assert!(stderr.trim_end().ends_with(&end), "{stderr}");
     let packed = sandbox.path("packed");
     fs::create_dir(&packed).unwrap();
     fabricate_packed(&packed.join(NEAR_EXACT[0]), "w16-body-kv-q16");
