@@ -1,4 +1,6 @@
 //! Output recovery and resume comparisons, including escalated records.
+use std::path::Path;
+
 use super::*;
 use crate::book::{append, record_line, test_result as result};
 
