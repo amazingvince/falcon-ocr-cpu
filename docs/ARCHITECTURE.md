@@ -884,7 +884,10 @@ For a runner or `doctor`, `--drafter head` and `--drafter both` without
 `--draft-head` also require the mode's published head beside the weights.
 W4 escalation then needs the W4 head for the first pass and the shared head
 for rereads. The default drafter can use n-grams when the local head is
-absent.
+absent. A `--draft-head` that is not a file is refused before the lookup
+when the run drafts from it (`--drafter head` or `both`, which
+`--draft-head` alone selects), for `run` and `trace`; `--drafter ngram`
+does not read it.
 
 **The cache folder.** The lookup tries `./artifacts/model` first, then the
 per-user cache folder. The cache serves the published model once it holds

@@ -75,3 +75,52 @@ fn a_decode_team_larger_than_the_pool_is_refused_before_the_lookup() {
         reached_lookup(&recognize(&sandbox, flags));
     }
 }
+
+/// A draft head that the run drafts from must be a file, and a message
+/// names it; `--drafter ngram` leaves it unread, and the published head
+/// that no flag names is looked for with the model.
+#[test]
+fn a_named_draft_head_that_is_not_a_file_is_refused_before_the_lookup() {
+    let sandbox = Sandbox::new();
+    let missing = "missing-head.safetensors";
+    let folder = sandbox.path("work");
+    let folder = folder.to_str().unwrap();
+    for flags in [
+        &["--drafter", "head", "--draft-head", missing][..],
+        &["--drafter", "both", "--draft-head", missing],
+        &["--draft-head", missing],
+        &["--drafter", "head", "--draft-head", folder],
+        &["--draft-head", folder],
+    ] {
+        let named = flags.last().unwrap();
+        let output = recognize(&sandbox, flags);
+        refused(&sandbox, &output, 1, &["--draft-head", named]);
+    }
+    reached_lookup(&recognize(&sandbox, &["--drafter", "ngram", "--draft-head", missing]));
+    reached_lookup(&recognize(&sandbox, &["--drafter", "ngram", "--draft-head", folder]));
+    reached_lookup(&recognize(&sandbox, &[]));
+    // A head that is there is not refused here.
+    let head = sandbox.path("work/head.safetensors");
+    fs::write(&head, b"{}").unwrap();
+    reached_lookup(&recognize(&sandbox, &["--draft-head", head.to_str().unwrap()]));
+}
+
+/// `trace` loads the head it is given on the same path, so it is refused
+/// in the same way.
+#[test]
+fn trace_refuses_a_draft_head_that_is_not_a_file_before_the_lookup() {
+    let sandbox = Sandbox::new();
+    let output = sandbox.focr(&[
+        "--offline",
+        "--drafter",
+        "head",
+        "--draft-head",
+        "missing-head.safetensors",
+        "trace",
+        "--fixture",
+        "fixture.json",
+        "--output",
+        "trace.safetensors",
+    ]);
+    refused(&sandbox, &output, 1, &["--draft-head", "missing-head.safetensors"]);
+}

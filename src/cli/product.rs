@@ -17,7 +17,7 @@ use super::{
     escalate::{deferred_escalation, escalation_plans},
     lookup::{LOCAL, Lookup},
     print_doctor,
-    run::RunJob,
+    run::{RunJob, check_draft_head},
     run_args::RunArgs,
     sink, ui,
 };
@@ -110,6 +110,11 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
         _ => None,
     };
+    // `trace` loads the head it is given as `run` does (`run` checked its
+    // head with its options).
+    if matches!(command, ProductCommand::Trace(_)) {
+        check_draft_head(&base_config)?;
+    }
     let escalate = job.as_ref().is_some_and(|job| job.escalate);
     // The mode of a --model-file is known once the file is read, and
     // `escalation_plans` checks it then. Without one the flags name the

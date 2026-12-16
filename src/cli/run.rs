@@ -91,6 +91,21 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
     Ok((options, pipeline, None))
 }
 
+/// Refuse, before the model is looked up, a `--draft-head` that is not a
+/// file when the run drafts from it (`--drafter head` or `both`, which
+/// `--draft-head` alone selects). The head of the published default, which
+/// no flag names, is looked for with the model files, and the head of
+/// `--drafter ngram` is not read.
+pub(crate) fn check_draft_head(config: &RunnerConfig) -> Result<()> {
+    if let Some(path) = config.draft_head.as_deref()
+        && matches!(config.drafter, Drafter::Head | Drafter::Both)
+    {
+        ensure!(path.exists(), "--draft-head {} does not exist", path.display());
+        ensure!(path.is_file(), "--draft-head {} is not a file", path.display());
+    }
+    Ok(())
+}
+
 /// Refuse, as a [`Usage`] error in the flags' words, a --min-dimension or
 /// a --crop-margins padding that does not fit the smallest maximum
 /// dimension a page of `options` runs at
@@ -208,6 +223,7 @@ impl RunJob {
             ..config.clone()
         }
         .validate()?;
+        check_draft_head(config)?;
         // The runner's pool: --threads, or every logical CPU.
         let pool = match config.threads {
             0 => crate::cpu::logical_cpus(),
