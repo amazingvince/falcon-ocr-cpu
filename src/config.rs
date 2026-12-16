@@ -48,7 +48,7 @@ pub enum CacheLayout {
 }
 /// The most rows that phase-packed weights decode jointly: the largest
 /// configured batch size with [`WeightLayout::PhasePacked`].
-pub const PHASE_PACKED_MAX_ROWS: usize = 8;
+pub const PHASE_PACKED_MAX_ROWS: usize = crate::packed_kernels::MAX_ROWS;
 /// Optional additional weight layout for joint decode projections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]

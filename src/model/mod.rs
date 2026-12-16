@@ -405,7 +405,7 @@ impl Model {
         {
             return Ok(());
         }
-        let packed_rows = packed.is_some() && (2..=8).contains(&rows);
+        let packed_rows = packed.is_some() && (2..=crate::packed_kernels::MAX_ROWS).contains(&rows);
         if w13.quantized.is_none()
             && !packed_rows
             && kernels::linear_glu_with_simd(input, rows, c.dim, self.w(w13), c.ffn_dim, gated, simd)
@@ -1577,7 +1577,7 @@ fn decode_linear(
     output: &mut [f32],
     simd: kernels::Simd,
 ) {
-    if let Some(packed) = packed.filter(|_| (2..=8).contains(&rows)) {
+    if let Some(packed) = packed.filter(|_| (2..=crate::packed_kernels::MAX_ROWS).contains(&rows)) {
         debug_assert_eq!(simd.resolved(), kernels::Simd::Avx2);
         packed.linear_avx2(input, rows, output);
     } else {
