@@ -298,11 +298,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     loaded.extend(rereads.flat_map(|plan| plan.files(&lookup.dir)));
     loaded.extend(config.draft_head.clone());
     loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
-    // The files of the model are known now: the last of the files that
-    // stderr must not be, which no line printed so far could have broken
-    // (the folders that the lookup may find them in were named before the
-    // first line: `files::named`).
-    sink::guard_stderr(|| loaded.clone())?;
     match &work {
         Work::Pack(output) => check_written("pack", output, &read)?,
         Work::Runner(RunnerWork::Trace(trace)) => {

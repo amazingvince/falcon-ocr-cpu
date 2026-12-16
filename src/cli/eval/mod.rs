@@ -383,7 +383,6 @@ impl<'a> Session<'a> {
     fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig) -> Result<Self> {
         let request = loader_request(model_args, opts);
         let plan = resolve_runner_weights(&request)?;
-        sink::guard_stderr(|| plan.files(model_args.eval_dir()))?;
         let started = Instant::now();
         let model = Arc::new(load_requested(&request, &plan)?);
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;

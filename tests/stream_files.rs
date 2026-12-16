@@ -1,0 +1,376 @@
+//! A command whose stderr is a regular file holds its lines until it knows
+//! the file is none of its own, and then writes them all, in order; one
+//! whose stderr is one of its files writes nothing there and exits 1,
+//! whatever it would have said: a usage error of the flags, a failure
+//! before the inputs are read, an error about the model. Each refusal has a
+//! control: the same command with stderr on a pipe, which says what it
+//! would have written. No weights: every command here ends before a model
+//! loads.
+use std::{
+    fs::{self, File, OpenOptions},
+    path::PathBuf,
+    process::{Command, Output, Stdio},
+};
+
+// The fixture's helper reads these through `super`.
+use falcon_ocr::{
+    model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
+    quant::Profile,
+};
+use image::{ImageFormat, Rgb, RgbImage};
+
+#[path = "support/packed_fixture.rs"]
+mod packed_fixture;
+use packed_fixture::fabricate_packed;
+
+/// A temporary working directory with a page in it, `p.png`, and a home,
+/// cache and config folder of its own.
+struct Case {
+    root: tempfile::TempDir,
+}
+
+impl Case {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for dir in ["work", "home", "cache", "config"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        let case = Self { root };
+        case.page("p.png");
+        case
+    }
+
+    /// `name` in the working directory.
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.path().join("work").join(name)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.path(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// A small white PNG page at `name`.
+    fn page(&self, name: &str) -> PathBuf {
+        let path = self.path(name);
+        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
+            .save_with_format(&path, ImageFormat::Png)
+            .unwrap();
+        path
+    }
+
+    /// A folder `w` with a near-exact kernel-ready header as
+    /// `w/near.safetensors` and the files a model file has beside it.
+    fn model_file(&self) -> &'static str {
+        fs::create_dir_all(self.path("w")).unwrap();
+        fabricate_packed(&self.path("w/near.safetensors"), "w16-body-kv-q16");
+        self.write("w/tokenizer.json", b"{\"tokenizer\":1}\n");
+        self.write("w/config.json", b"{\"config\":1}\n");
+        self.write("w/falcon-ocr-v1.5-draft-head.safetensors", b"head");
+        "w/near.safetensors"
+    }
+
+    /// `focr ARGS` from the working directory, with the case's home, cache
+    /// and config folders, a proxy that refuses every connection and stdin
+    /// `/dev/null`.
+    fn focr(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+        command
+            .current_dir(self.path(""))
+            .env("HOME", self.root.path().join("home"))
+            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
+            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("RAYON_NUM_THREADS")
+            .env_remove("RAYON_RS_NUM_CPUS")
+            .stdin(Stdio::null())
+            .args(args);
+        for proxy in [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
+            command.env(proxy, "http://127.0.0.1:9");
+        }
+        command
+    }
+
+    /// The file `name` opened for appending, for a redirected stream.
+    fn append(&self, name: &str) -> Stdio {
+        Stdio::from(OpenOptions::new().append(true).open(self.path(name)).unwrap())
+    }
+
+    /// The file `name` opened for reading, for a redirected stdin.
+    fn read(&self, name: &str) -> Stdio {
+        Stdio::from(File::open(self.path(name)).unwrap())
+    }
+
+    /// Run the command `make` gives with its stderr appended to `file`, one
+    /// of its own: exit 1, nothing on stdout (a pipe here), and `file` as it
+    /// was. Then the same command with stderr on a pipe: exit `code`, and
+    /// `said` on stderr, which is what the file was spared.
+    fn spared(&self, file: &str, code: i32, said: &str, make: impl Fn() -> Command) {
+        let before = fs::read(self.path(file)).unwrap();
+        let mut command = make();
+        let refused = command.stderr(self.append(file)).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{file}: {said}");
+        assert!(refused.stdout.is_empty(), "{file}: {:?}", refused.stdout);
+        let after = fs::read(self.path(file)).unwrap();
+        assert!(
+            after == before,
+            "{file} was written to: {}",
+            String::from_utf8_lossy(&after)
+        );
+        let control = make().output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert_eq!(control.status.code(), Some(code), "{file}: {stderr}");
+        assert!(stderr.contains(said), "{file}: expected {said:?}, got {stderr:?}");
+    }
+}
+
+/// The flags that make recognition a usage error after the arguments
+/// parse.
+const TOO_SMALL: [&str; 4] = ["--min-dimension", "200", "--max-dimension", "128"];
+
+#[test]
+fn a_page_that_a_list_names_gets_no_line_before_the_list_is_read() {
+    let case = Case::new();
+    case.write("list.txt", b"# pages\np.png\n");
+    let recognize = |flags: &[&str]| {
+        let mut command = case.focr(&["--no-config", "--offline"]);
+        command.args(flags);
+        command
+    };
+    let usage = "--min-dimension 200 must be at most";
+    // A usage error of the flags, with the page named in a --list file and
+    // in a list on stdin.
+    case.spared("p.png", 2, usage, || {
+        recognize(&[&["--list", "list.txt"][..], &TOO_SMALL].concat())
+    });
+    case.spared("p.png", 2, usage, || {
+        let mut command = recognize(&[&["-"][..], &TOO_SMALL].concat());
+        command.stdin(case.read("list.txt"));
+        command
+    });
+    // A --records folder that does not exist, and a decode team larger
+    // than the pool, which the runner checks first.
+    case.spared("p.png", 1, "the folder nodir does not exist", || {
+        recognize(&["--list", "list.txt", "--records", "nodir/book.jsonl"])
+    });
+    case.spared("p.png", 2, "--decode-threads must be", || {
+        recognize(&["--list", "list.txt", "--threads", "2", "--decode-threads", "8"])
+    });
+    // The page file of a listed page, and of a page on the command line,
+    // spared an error about the draft head.
+    case.write("out/p.txt", b"earlier text\n");
+    for inputs in [&["--list", "list.txt"][..], &["p.png"]] {
+        case.spared("out/p.txt", 1, "absent.safetensors", || {
+            recognize(&[inputs, &["--output-dir", "out", "--draft-head", "absent.safetensors"]].concat())
+        });
+    }
+}
+
+#[test]
+fn the_file_stdin_reads_gets_no_line() {
+    let case = Case::new();
+    let stdin = |flags: &[&str], file: &str| {
+        let mut command = case.focr(&["--no-config", "--offline"]);
+        command.args(flags).stdin(case.read(file));
+        command
+    };
+    // An image under `--list -`, stdin named twice, and an image that
+    // stops short.
+    case.spared("p.png", 2, "stdin holds an image", || stdin(&["--list", "-"], "p.png"));
+    case.spared("p.png", 2, "stdin can be read only once", || {
+        stdin(&["-", "-"], "p.png")
+    });
+    let page = fs::read(case.path("p.png")).unwrap();
+    case.write("cut.png", &page[..page.len() / 2]);
+    case.spared("cut.png", 1, "decoding the image on stdin", || stdin(&["-"], "cut.png"));
+    // A list of comments only, and bytes that are neither image nor text.
+    case.write("comments.txt", b"# nothing yet\n");
+    case.spared("comments.txt", 1, "stdin lists none", || stdin(&["-"], "comments.txt"));
+    case.write("bytes.bin", b"\xff\xfe\x00data");
+    case.spared("bytes.bin", 1, "neither a PNG or JPEG image", || {
+        stdin(&["-"], "bytes.bin")
+    });
+}
+
+#[test]
+fn the_files_beside_a_model_file_get_no_line() {
+    let case = Case::new();
+    let model_file = case.model_file();
+    let focr = |flags: &[&str]| {
+        let mut command = case.focr(&["--no-config", "--offline", "--model-file", model_file]);
+        command.args(flags);
+        command
+    };
+    for file in [
+        "w/tokenizer.json",
+        "w/config.json",
+        "w/falcon-ocr-v1.5-draft-head.safetensors",
+    ] {
+        case.spared(file, 1, "--mode fast was requested", || {
+            focr(&["--mode", "fast", "p.png"])
+        });
+    }
+    // `doctor` notes the batch size it plans before its report.
+    case.spared(
+        "w/tokenizer.json",
+        0,
+        "is the automatic size for a run of at least",
+        || focr(&["--batch-size", "auto", "doctor"]),
+    );
+    case.write("exists.json", b"{}\n");
+    case.spared("w/tokenizer.json", 1, "report already exists", || {
+        focr(&["eval", "bench", "--report", "exists.json", "p.png"])
+    });
+    case.spared("w/tokenizer.json", 1, "nope.json", || {
+        focr(&[
+            "eval",
+            "agree",
+            "--reference",
+            "nope.json",
+            "--report",
+            "r.json",
+            "p.png",
+        ])
+    });
+}
+
+/// The stderr of `command`, once on a pipe and once appended to a file
+/// that is none of the command's: the same lines, whole and in order, and
+/// the same exit code and stdout.
+fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
+    let piped = make().output().unwrap();
+    case.write("log.txt", b"");
+    let logged = make().stderr(case.append("log.txt")).output().unwrap();
+    let log = fs::read_to_string(case.path("log.txt")).unwrap();
+    assert_eq!(log, String::from_utf8_lossy(&piped.stderr));
+    assert_eq!(logged.status.code(), piped.status.code(), "{log}");
+    assert_eq!(logged.stdout, piped.stdout);
+    (piped, log)
+}
+
+#[test]
+fn held_lines_reach_a_file_that_is_none_of_the_commands_whole_and_in_order() {
+    let case = Case::new();
+    // A usage error of the parser, and a usage error of the flags.
+    let (output, log) = same_lines(&case, || case.focr(&["--no-config", "--no-such-flag"]));
+    assert_eq!(output.status.code(), Some(2));
+    assert!(log.starts_with("error: unexpected argument '--no-such-flag'"), "{log}");
+    assert!(log.ends_with("For more information, try '--help'.\n"), "{log}");
+    let (output, log) = same_lines(&case, || {
+        case.focr(&[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat())
+    });
+    assert_eq!(output.status.code(), Some(2));
+    assert!(log.starts_with("error: --min-dimension 200"), "{log}");
+    // A run that succeeds: every page has its record, so it reads none.
+    case.write("book.jsonl", b"{\"path\":\"p.png\",\"page\":0,\"text\":\"t\"}\n");
+    let (output, log) = same_lines(&case, || {
+        case.focr(&[
+            "--no-config",
+            "--offline",
+            "--records",
+            "book.jsonl",
+            "--resume",
+            "p.png",
+        ])
+    });
+    assert!(output.status.success(), "{log}");
+    assert!(log.starts_with("pages: 0 done, 0 failed, 1 skipped"), "{log}");
+    // A warning written once the inputs are known, then the error of the
+    // lookup: in that order.
+    let (output, log) = same_lines(&case, || {
+        case.focr(&[
+            "--no-config",
+            "--offline",
+            "--model",
+            "absent",
+            "--records",
+            "book.jsonl",
+            "p.png",
+        ])
+    });
+    assert_eq!(output.status.code(), Some(1));
+    let warning = log.find("warning: book.jsonl already holds records of 1").expect(&log);
+    let error = log.find("error: no near-exact model in").expect(&log);
+    assert!(warning < error, "{log}");
+}
+
+/// The per-user cache folder `focr` downloads to in `case`.
+#[cfg(unix)]
+fn cache(case: &Case) -> PathBuf {
+    let output = case
+        .focr(&["--no-config", "--offline", "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let record: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    PathBuf::from(record["model_lookup"]["cache"]["dir"].as_str().unwrap())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_partial_download_and_the_download_lock_get_no_line() {
+    let case = Case::new();
+    let cache = cache(&case);
+    fs::create_dir_all(&cache).unwrap();
+    for name in ["falcon-ocr-v1.5-int16-g64.safetensors.part", ".focr-download.lock"] {
+        let file = cache.join(name);
+        fs::write(&file, b"partial").unwrap();
+        // Through a link in the working directory, which `spared` names.
+        let link = format!("{name}.link");
+        std::os::unix::fs::symlink(&file, case.path(&link)).unwrap();
+        // Without --offline the refused run would download.
+        case.spared(&link, 1, "no near-exact model in", || {
+            let mut command = case.focr(&["--no-config", "p.png"]);
+            command.arg("--offline");
+            command
+        });
+        let mut command = case.focr(&["--no-config", "p.png"]);
+        let refused = command.stderr(case.append(&link)).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1));
+        assert_eq!(fs::read(&file).unwrap(), b"partial");
+    }
+}
+
+/// A run whose stderr is a file that is none of its own writes its lines
+/// there as they happen: the download's announcement lands before the
+/// download gives up.
+#[cfg(unix)]
+#[test]
+fn the_download_is_announced_while_it_runs() {
+    use std::time::{Duration, Instant};
+
+    let case = Case::new();
+    case.write("log.txt", b"");
+    let mut child = case
+        .focr(&["--no-config", "p.png"])
+        .stdout(Stdio::null())
+        .stderr(case.append("log.txt"))
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let announced = loop {
+        let log = fs::read_to_string(case.path("log.txt")).unwrap();
+        if log.contains("downloading") {
+            break child.try_wait().unwrap().is_none();
+        }
+        if child.try_wait().unwrap().is_some() || start.elapsed() > Duration::from_secs(10) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(announced, "{}", fs::read_to_string(case.path("log.txt")).unwrap());
+}

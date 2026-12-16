@@ -1,0 +1,122 @@
+//! The command's files against its streams, on an [`Own`] of the test's
+//! making: the process's own streams and diagnostics are not touched.
+use std::{fs, path::Path};
+
+use super::*;
+
+/// What a command knows of its files, with stderr and stdin the files
+/// given (`None`: a pipe or a terminal).
+fn own(stderr: Option<&Path>, stdin: Option<&Path>) -> Own {
+    let file = |path: &Path| match identity(path) {
+        Identity::File(id) => id,
+        Identity::Path(_) => panic!("{} is no regular file", path.display()),
+    };
+    Own {
+        stdin: stdin.map(file),
+        stderr: stderr.map(|path| Identity::File(file(path))),
+        known: Vec::new(),
+        later: Later::default(),
+    }
+}
+
+/// A temporary folder with `name` written in it, `bytes` its content.
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, config, log) = (
+        write(dir.path(), "book.jsonl", b""),
+        write(dir.path(), "config.toml", b""),
+        write(dir.path(), "log.txt", b""),
+    );
+    let hard = dir.path().join("hard.toml");
+    fs::hard_link(&config, &hard).unwrap();
+    let mut refusing = own(Some(&book), None);
+    refusing.add(&config).unwrap();
+    let refusal = refusing.add(&book).unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        format!(
+            "stderr is {}, a file this command reads or writes, where its messages would be written; redirect stderr \
+             elsewhere",
+            book.display()
+        )
+    );
+    // Another name of the file, either way round.
+    assert!(own(Some(&hard), None).add(&config).is_err());
+    assert!(own(Some(&config), None).add(&dir.path().join("./hard.toml")).is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("config.toml", dir.path().join("soft.toml")).unwrap();
+        assert!(own(Some(&config), None).add(&dir.path().join("soft.toml")).is_err());
+    }
+    // Another file, a file that does not exist, and a stderr that is none.
+    let mut other = own(Some(&log), None);
+    other.add(&config).unwrap();
+    other.add(&book).unwrap();
+    other.add(&dir.path().join("absent.json")).unwrap();
+    own(None, None).add(&log).unwrap();
+    assert!(!own(None, None).compares());
+}
+
+#[test]
+fn the_file_stdin_reads_is_one_of_the_commands_files_only_when_it_reads_stdin() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(dir.path(), "page.png", b"");
+    let files = |stdin| Files {
+        stdin,
+        ..Files::default()
+    };
+    let refusal = own(Some(&page), Some(&page)).add_files(files(true)).unwrap_err();
+    assert!(
+        refusal.to_string().starts_with("stderr is the file stdin reads, "),
+        "{refusal}"
+    );
+    own(Some(&page), Some(&page)).add_files(files(false)).unwrap();
+}
+
+#[test]
+fn the_inputs_a_list_names_and_their_page_files_are_found_at_an_early_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = write(dir.path(), "a.png", b"");
+    let list = write(
+        dir.path(),
+        "list.txt",
+        format!("# pages\n{}\n", page.display()).as_bytes(),
+    );
+    let text = write(dir.path(), "out/a.txt", b"earlier text");
+    let json = write(dir.path(), "out/a.json", b"{}");
+    let later = || Later {
+        lists: vec![list.clone()],
+        stdin: false,
+        pages: Some((dir.path().join("out"), Format::Text)),
+    };
+    // Known only once the list is read: the listed page and its text file.
+    for stderr in [&page, &text] {
+        let mut early = own(Some(stderr), None);
+        early
+            .add_files(Files {
+                later: later(),
+                ..Files::default()
+            })
+            .unwrap();
+        assert!(early.settle().is_err(), "{}", stderr.display());
+    }
+    // A page file of another format is no file of this run.
+    let mut other = own(Some(&json), None);
+    other.later = later();
+    other.settle().unwrap();
+    // Once the run has read its inputs (which empties what was to come),
+    // they are what counts.
+    own(Some(&page), None).settle().unwrap();
+    // A list that does not exist, or a folder, adds nothing.
+    assert!(read_list(&dir.path().join("absent.txt")).is_empty());
+    assert!(read_list(dir.path()).is_empty());
+    assert_eq!(read_list(&list), [page]);
+}

@@ -6,8 +6,10 @@
 //! the checks of the runner configuration that need no model, which every
 //! command that runs one asks first (`preflight.rs`), page recognition
 //! (`run.rs`), its inputs (`input.rs`), where it writes
-//! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), and
-//! the research commands under `focr eval` (`eval/`). The `focr` and
+//! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), the
+//! files each command reads or writes (`files.rs`), which its stderr must
+//! not be (`streams.rs`), and the research commands under
+//! `focr eval` (`eval/`). The `focr` and
 //! `falcon-ocr` executables are each one call to [`main`].
 use std::process::ExitCode;
 
@@ -35,11 +37,12 @@ mod run;
 mod run_args;
 mod runner_args;
 mod sink;
+mod streams;
 #[cfg(test)]
 mod tests;
 mod ui;
 
-use args::{Action, Format};
+use args::{Action, Format, ProductCommand};
 use config::Settings;
 use preflight::Standing;
 pub(crate) use runner_args::RunnerArgs;
@@ -55,28 +58,47 @@ pub(crate) use runner_args::RunnerArgs;
 /// exits 1, as does every command but `doctor` and `eval doctor`, which
 /// report it, when the config file is broken. A command whose stdout pipe
 /// was closed ([`sink::StdoutClosed`]) exits 1 quietly, and so does one whose
-/// stderr is a file it reads or writes ([`sink::StderrIsOutput`]), which is
-/// refused before any line is printed and says why on stdout, when that is a
-/// terminal, and nowhere else.
-/// Every other line on stderr goes through the writer that `ui.rs`
+/// stderr is a file it reads or writes ([`streams::StderrIsOutput`]), which
+/// writes no line to it and says why on stdout, when that is a terminal,
+/// and nowhere else. Every line on stderr is held while stderr is a regular
+/// file, until the command knows it is none of its files ([`streams`]).
+/// Every line goes through the writer that `ui.rs`
 /// installs once the config file is read, which honours --color, -q and -v
 /// and the file's `color` and `quiet`.
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let args: Vec<_> = std::env::args_os().collect();
-    // A usage error of the parser is printed on stderr here, before the
-    // command and so the files it reads or writes are known: the stderr
-    // guard below cannot cover it.
-    let (cli, action) = args::parse(&args).unwrap_or_else(|error| args::exit(error, &args));
+    streams::start();
+    let code = command(&args);
+    streams::finish(code)
+}
+
+/// [`main`] once the streams are known: parse `args`, read the config
+/// file, and run the command.
+fn command(args: &[std::ffi::OsString]) -> ExitCode {
+    // A usage error of the parser is printed on stderr by clap, before the
+    // command and so the files it reads or writes are known.
+    let (cli, action) = args::parse(args).unwrap_or_else(|error| args::exit(error, args));
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
-    // Before any line is printed: a command whose stderr is one of the files
-    // it reads or writes would put its messages into that file.
-    if let Err(refusal) = sink::guard_stderr(|| files::named(&cli, &action, &settings)) {
+    // The files the arguments and the config file name: a command whose
+    // stderr is one of them would put its messages into that file.
+    if let Err(refusal) = streams::know(|| files::named(&cli, &action, &settings)) {
         return refusal.exit();
     }
     ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
+    // Every command but recognition knows its files now; recognition knows
+    // them once it has read its inputs (`RunJob::new`).
+    if !matches!(
+        action,
+        Action::Product {
+            command: ProductCommand::Run(_),
+            ..
+        }
+    ) {
+        streams::complete();
+    }
     // `doctor` and `eval doctor` report a broken file instead.
     let reports_config = action.is_doctor()
         || matches!(&action, Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Doctor(_)));
@@ -93,7 +115,7 @@ pub fn main() -> ExitCode {
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
-    if let Some(refusal) = sink::StderrIsOutput::caused(&error) {
+    if let Some(refusal) = streams::StderrIsOutput::caused(&error) {
         return refusal.exit();
     }
     if sink::StdoutClosed::caused(&error) {

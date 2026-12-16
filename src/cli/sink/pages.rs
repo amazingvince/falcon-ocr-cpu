@@ -13,7 +13,7 @@ use crate::cli::args::{Format, Usage};
 /// The file `--output-dir DIR` writes the page of `input` to:
 /// `DIR/<input's file name without its extension>.txt`, or `.json` with
 /// `--json`; none for an input without a file name.
-pub(super) fn page_file(dir: &Path, input: &Path, format: Format) -> Option<PathBuf> {
+pub(crate) fn page_file(dir: &Path, input: &Path, format: Format) -> Option<PathBuf> {
     let mut name = input.file_stem()?.to_owned();
     name.push(match format {
         Format::Text => ".txt",

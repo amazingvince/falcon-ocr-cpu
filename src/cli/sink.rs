@@ -26,14 +26,12 @@ use crate::{
 mod pages;
 /// Where a path lands once the run has made its folders.
 mod resolve;
-/// A run whose stderr is one of its output files.
-mod stderr;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use pages::page_file;
 pub(crate) use resolve::exists;
 use resolve::{metadata, resolved};
-pub(crate) use stderr::{StderrIsOutput, guard as guard_stderr};
 
 /// The error of a command whose stdout is a pipe that its reader closed
 /// (`focr … | head`): a report ([`print`]), or a run's display while no
@@ -176,7 +174,7 @@ pub(crate) fn check_not_stdout(files: &[&Path], command: &str) -> Result<()> {
 
 /// Whether `run` reads stdin: `-` among its images (which the parser adds
 /// when nothing else is given and stdin holds data) or `--list -`.
-fn reads_stdin(run: &RunArgs) -> bool {
+pub(crate) fn reads_stdin(run: &RunArgs) -> bool {
     let dash = |path: &Path| path.as_os_str() == "-";
     !run.clipboard && (run.images.iter().any(|image| dash(image)) || run.list.as_deref().is_some_and(dash))
 }
@@ -190,10 +188,9 @@ impl Target {
     /// one, is not the `--records` file or below it, and gives every input
     /// a file of its own that is none of those either, nor a directory,
     /// and can be written if it exists. Stdout as the display, when
-    /// `streams` says it is a regular file, is none of those files either,
-    /// and stderr as a regular file is none of the inputs, the file stdin
-    /// reads or the `--output-dir` files, which is checked before anything
-    /// else, so that no refusal is written to it ([`StderrIsOutput`]).
+    /// `streams` says it is a regular file, is none of those files either;
+    /// stderr is compared with every file of the run before
+    /// ([`streams`](super::streams)).
     /// Files are compared by [`identity`], so a link is the file it links,
     /// and two names in the directory that are links to one file are one
     /// file.
@@ -213,25 +210,7 @@ impl Target {
                 Usage(format!("{origin} has no file name; use -o FILE"))
             );
         }
-        let Streams { stdin, stdout, stderr } = streams;
-        // Before any refusal that would be written to it, stderr is none of
-        // the inputs, which a `--list` file or stdin names, the file stdin
-        // reads, or the page files, which the inputs name. (The files that
-        // the arguments name, the `--records` and `-o` files among them,
-        // were checked before anything was printed: [`guard_stderr`].)
-        if reads_stdin(run) {
-            stderr::guard_stdin(&stdin, &stderr)?;
-        }
-        stderr::guard_with(stderr, || {
-            let pages = run.output_dir.iter().flat_map(|dir| {
-                inputs
-                    .iter()
-                    .filter(|_| piped.is_none())
-                    .filter_map(|input| pages::page_file(dir, input, format))
-            });
-            let inputs = inputs.iter().filter(|_| piped.is_none()).cloned();
-            inputs.chain(pages).collect()
-        })?;
+        let Streams { stdin, stdout, .. } = streams;
         // The files the display must not replace, by `identity`.
         let mut others: Protected = inputs
             .iter()

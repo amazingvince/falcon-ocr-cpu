@@ -112,7 +112,7 @@ fn shown(quiet: bool, verbose: bool, eval: bool) -> Level {
 
 /// Whether `choice` colours stderr: `auto` asks `anstream`, which honours
 /// NO_COLOR and CLICOLOR and wants a terminal.
-fn stderr_colors(choice: ColorChoice) -> bool {
+pub(crate) fn stderr_colors(choice: ColorChoice) -> bool {
     match choice {
         ColorChoice::Always => true,
         ColorChoice::Never => false,

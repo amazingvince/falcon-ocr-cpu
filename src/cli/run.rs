@@ -17,6 +17,7 @@ use super::{
     input::{self, Inputs, PipedPage},
     run_args::RunArgs,
     sink::{self, Out, Sink, StdoutClosed, Streams, Target},
+    streams,
     ui::{self, Status, Stream, Tokens},
 };
 use crate::{
@@ -236,6 +237,14 @@ impl RunJob {
             );
         }
         let Inputs { paths: inputs, page } = input::collect(run)?;
+        // The inputs complete the run's files: stderr is none of them, nor
+        // their page files, before the held lines are written and anything
+        // is looked up.
+        if page.is_none() {
+            let pages = run.output_dir.as_deref().map(|dir| (dir, format));
+            streams::know_inputs(&inputs, pages)?;
+        }
+        streams::complete();
         if let Some(origin) = page.as_ref().map(|page| page.origin) {
             ensure!(
                 !*escalate,
