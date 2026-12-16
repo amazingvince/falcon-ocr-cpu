@@ -162,13 +162,40 @@ pub struct Doctor {
 /// `config` drafts from as a run does; `probe` measures memory
 /// bandwidth (up to 512 MiB capped to a quarter of available RAM, five
 /// passes). A `config` that does not validate, or that the weights'
-/// profile cannot take (a cache layout, a weight layout or `kv-layers`),
-/// has no plan: the report's `error` says why, and nothing loads.
+/// profile cannot take (a cache layout, a weight layout, `kv-layers` or a
+/// QAT overlay's own cache policy), has no plan: the report's `error` says
+/// why, and nothing loads.
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
-    let invalid = config.validate().err();
-    let host = HostInfo::detect().clone();
+    report(
+        request,
+        config,
+        config.validate().err().map(|e| format!("{e:#}")),
+        load,
+        probe,
+    )
+}
+
+/// The report of a request that is refused for `refusal`, which the caller
+/// found without the weights (a request the runner refuses before it looks
+/// for a model, a folder that serves none, a missing draft head): no plan,
+/// the refusal as the reason, nothing loaded, and nothing that derives from
+/// a plan (the decode floor of `probe`, the files the plan would read). What
+/// does not depend on one stays: the host, the files found in the folder and
+/// the memory bandwidth.
+pub fn doctor_refused(
+    request: &ModelRequest<'_>,
+    config: &RunnerConfig,
+    refusal: &anyhow::Error,
+    probe: bool,
+) -> Result<Doctor> {
+    report(request, config, Some(format!("{refusal:#}")), false, probe)
+}
+
+/// The files `doctor` looks for in the folder of `request`, before any plan
+/// replaces the rows the plan names.
+fn files_of(request: &ModelRequest<'_>) -> Files {
     let dir = request.model_dir;
-    let mut files = Files {
+    Files {
         model_file: request.model_file.map(|p| FileStatus::of(p.to_path_buf())),
         packed_exact: FileStatus::of(packed_path(dir, Mode::Exact)),
         packed_near_exact: FileStatus::of(packed_path(dir, Mode::NearExact)),
@@ -184,17 +211,59 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             .map(FileStatus::of),
         tokenizer: FileStatus::of_set(dir, &OcrTokenizer::FILES),
         draft_head: FileStatus::of(draft_head_path(&model_files_dir(request), request_uses_w4(request))),
-    };
+    }
+}
+
+/// The memory-bandwidth probe: it depends on the host and `threads`, not on
+/// the request, so a refused request has it. `plan` gives the decode floor
+/// (the plan's per-token bytes at the median bandwidth).
+fn probe_memory(host: &HostInfo, threads: usize, plan: Option<&Resolved>) -> Result<ProbeReport> {
+    const MIN_PROBE_BYTES: u64 = 16 << 20;
+    const MAX_PROBE_BYTES: u64 = 512 << 20;
+    let bytes = crate::cpu::available_memory_bytes().map_or(MAX_PROBE_BYTES, |avail| {
+        (avail / 4).clamp(MIN_PROBE_BYTES, MAX_PROBE_BYTES)
+    }) as usize;
+    let threads = host.physical_cores.min(host.pool_threads(threads)).max(1);
+    let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5)?;
+    let median_gb_per_s = crate::median::median(&gb_per_s);
+    Ok(ProbeReport {
+        bytes,
+        threads,
+        decode_floor_ms: plan
+            .map(|p| (p.bytes.weights_per_token + p.bytes.head_per_token) as f64 / (median_gb_per_s * 1e9) * 1e3),
+        gb_per_s,
+        median_gb_per_s,
+    })
+}
+
+/// The report of [`doctor`] and [`doctor_refused`]: a `refusal` comes first
+/// and is the report's reason, before the weights are looked at, so that
+/// nothing else computed from a plan can contradict it.
+fn report(
+    request: &ModelRequest<'_>,
+    config: &RunnerConfig,
+    refusal: Option<String>,
+    load: bool,
+    probe: bool,
+) -> Result<Doctor> {
+    let host = HostInfo::detect().clone();
+    let dir = request.model_dir;
+    let mut files = files_of(request);
     let (mut plan, mut load_report) = (None, None);
-    // A header or config.json that does not read is reported, not fatal.
-    let resolved = resolve_weights(request).and_then(|weights| {
-        ModelFacts::from_plan_with_overlay_error(&weights)
-            .map(|(facts, error)| (weights, (facts.keeping_fp32(request.keep_fp32), error)))
-    });
-    let error = match resolved {
+    let error = match refusal {
         // A run refuses its configuration before it looks for weights.
-        Err(e) => Some(format!("{:#}", invalid.unwrap_or(e))),
-        Ok((weights, (facts, overlay_error))) => 'planned: {
+        Some(refusal) => Some(refusal),
+        None => 'resolve: {
+            // A header or config.json that does not read is reported, not
+            // fatal.
+            let resolved = resolve_weights(request).and_then(|weights| {
+                ModelFacts::from_plan_with_overlay_error(&weights)
+                    .map(|(facts, error)| (weights, (facts.keeping_fp32(request.keep_fp32), error)))
+            });
+            let (weights, (facts, overlay_error)) = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) => break 'resolve Some(format!("{error:#}")),
+            };
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
             files.tokenizer = FileStatus::of_set(&tokenizer_dir, &OcrTokenizer::FILES);
             files.overlay = match &weights.source {
@@ -203,13 +272,17 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
                 } => Some(FileStatus::of(overlay.clone())),
                 _ => None,
             };
+            // The files above are the request's, and a request that the
+            // weights refuse (the overlay's cache policy, a layout its
+            // profile cannot take) has no plan to show beside them.
             let mut config = config.clone();
-            config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
-            // The files above are the request's, and a run that the
-            // configuration refuses has no plan to show beside them.
-            if let Some(refused) = invalid.or_else(|| config.check_layouts(facts.profile, facts.config.n_layers).err())
+            if let Some(refused) = config
+                .tuning
+                .apply_qat_overlay(facts.qat_overlay, facts.profile.kv)
+                .and_then(|()| config.check_layouts(facts.profile, facts.config.n_layers))
+                .err()
             {
-                break 'planned Some(format!("{refused:#}"));
+                break 'resolve Some(format!("{refused:#}"));
             }
             let resolved = Resolved::new(&host, &config, &facts, &tokenizer_dir);
             // The head the plan drafts from, as the overlay row takes the
@@ -246,27 +319,9 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             })
         }
     };
-    let probe = if probe {
-        const MIN_PROBE_BYTES: u64 = 16 << 20;
-        const MAX_PROBE_BYTES: u64 = 512 << 20;
-        let bytes = crate::cpu::available_memory_bytes().map_or(MAX_PROBE_BYTES, |avail| {
-            (avail / 4).clamp(MIN_PROBE_BYTES, MAX_PROBE_BYTES)
-        }) as usize;
-        let threads = host.physical_cores.min(host.pool_threads(config.threads)).max(1);
-        let gb_per_s = crate::cpu::read_bandwidth_gb_s(bytes, threads, 5)?;
-        let median_gb_per_s = crate::median::median(&gb_per_s);
-        Some(ProbeReport {
-            bytes,
-            threads,
-            decode_floor_ms: plan
-                .as_ref()
-                .map(|p| (p.bytes.weights_per_token + p.bytes.head_per_token) as f64 / (median_gb_per_s * 1e9) * 1e3),
-            gb_per_s,
-            median_gb_per_s,
-        })
-    } else {
-        None
-    };
+    let probe = probe
+        .then(|| probe_memory(&host, config.threads, plan.as_ref()))
+        .transpose()?;
     Ok(Doctor {
         host,
         files,

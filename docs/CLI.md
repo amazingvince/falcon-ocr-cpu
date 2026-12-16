@@ -271,7 +271,11 @@ before it looks for a model as `run` does: a usage error (a decode team
 above the pool) exits 2 with the same message, and any other refusal (a
 `--draft-head` that is not a file, a cache layout the mode cannot take)
 exits 0 with `plan: none (reason)`, as it does for a missing draft head.
-Model and thread selection:
+That refusal is the whole report, in the text and in `--json`: nothing is
+computed from a plan, so `--probe` shows the memory bandwidth but no decode
+floor, the model lookup lists no download, and `--batch-size auto` prints no
+batch size. The host, the files found in the folder and the folders looked in
+stay. Model and thread selection:
 [automatic configuration](ARCHITECTURE.md#automatic-configuration).
 
 ## Books and PDFs

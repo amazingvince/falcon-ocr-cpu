@@ -60,8 +60,44 @@ fn doctor_reads_projection_bytes_and_kv_policy_from_a_qat_overlay() {
     assert_eq!(plan.bytes.weights_per_token, 64);
     assert_eq!(plan.bytes.kv_per_position, 8 * (20 * 90 + 2 * 170));
     assert_eq!(plan.tuning.kv_q8_layers, (1 << 2) | (1 << 11));
+    // A cache policy that conflicts with the overlay's is the request's
+    // refusal, reported as the reason there is no plan, like any other.
     config.tuning.kv_q8_layers = 1;
-    assert!(doctor(&request, &config, false, false).is_err());
+    let report = doctor(&request, &config, false, true).unwrap();
+    assert!(report.plan.is_none(), "{report:?}");
+    assert_eq!(
+        report.error.as_deref(),
+        Some("kv-layers conflicts with the QAT overlay")
+    );
+    assert_eq!(report.probe.unwrap().decode_floor_ms, None);
+}
+
+/// A refusal known before the weights are read is the whole report: no
+/// plan, nothing planned from the overlay and no decode floor, though the
+/// request resolves.
+#[test]
+fn doctor_refused_reports_the_refusal_without_planning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    write_checkpoint_stub(dir);
+    let request = ModelRequest {
+        model_dir: dir,
+        ..Default::default()
+    };
+    let config = RunnerConfig::default();
+    let planned = doctor(&request, &config, false, true).unwrap();
+    assert!(planned.plan.is_some() && planned.probe.unwrap().decode_floor_ms.is_some());
+    let refusal = anyhow::anyhow!("no such head");
+    let refused = doctor_refused(&request, &config, &refusal, true).unwrap();
+    assert!(refused.plan.is_none() && refused.load.is_none(), "{refused:?}");
+    assert_eq!(refused.error.as_deref(), Some("no such head"));
+    let probe = refused.probe.unwrap();
+    assert!(
+        probe.median_gb_per_s > 0.0 && probe.decode_floor_ms.is_none(),
+        "{probe:?}"
+    );
+    assert!(refused.files.checkpoint.present, "{:?}", refused.files);
+    assert!(refused.host.logical_cpus > 0);
 }
 
 #[test]

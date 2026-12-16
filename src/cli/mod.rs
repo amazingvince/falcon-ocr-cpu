@@ -41,7 +41,7 @@ mod ui;
 
 use args::{Action, Format};
 use config::Settings;
-use preflight::Refusals;
+use preflight::Standing;
 pub(crate) use runner_args::RunnerArgs;
 
 /// Run the `focr` command line on the process arguments and return
@@ -114,16 +114,15 @@ pub fn main() -> ExitCode {
 /// Print the doctor report for `request` and `config` in `format`; `load`
 /// and `probe` as in [`auto::doctor`]. The product command adds its
 /// `lookup`, where it looked for the model, the folders it passed over and
-/// what the cache folder holds (rows, or the JSON field `model_lookup`):
-/// when no folder serves a run, the error says why, as a run's would, and
-/// the plan is none unless `--model-file` names the weights. The plan is
-/// also none, with the error of `refusals` as the reason, for a request the
-/// runner refuses (which a run refuses before it looks for the model) and
-/// when a folder serves the weights but lacks the head that `--drafter
-/// head` drafts from: a run fails there, and the report says what is
-/// wrong or missing. Both `doctor` and
-/// `eval doctor` add their config file and `settings` (rows, or the field
-/// `config`).
+/// what the cache folder holds (rows, or the JSON field `model_lookup`).
+/// `standing` says where the request stands ([`Standing`]): the plan is none,
+/// with the refusal as the reason, for a request the runner refuses (which a
+/// run refuses before it looks for the model), when no folder serves a run
+/// (unless `--model-file` names the weights) and when a folder serves the
+/// weights but lacks the head that `--drafter head` drafts from. The report
+/// of a refused request is built from the refusal alone: no plan, and
+/// nothing derived from one. Both `doctor` and `eval doctor` add their
+/// config file and `settings` (rows, or the field `config`).
 pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
@@ -132,29 +131,23 @@ pub(crate) fn print_doctor(
     probe: bool,
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
-    refusals: Refusals,
+    standing: Standing,
 ) -> Result<()> {
-    let Refusals { request: refused, head } = refusals;
-    let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
-    // A --model-file's plan stands without the folder that would supply its
-    // tokenizer; the error then reads as a warning beside it.
-    let plan_stands = refused.is_none() && head.is_none() && lookup.is_some_and(lookup::Lookup::names_its_weights);
-    // A request the runner refuses has no plan, whatever the folder holds,
-    // as a run refuses it before it looks for the model. Then the folder's
-    // own error comes first, as in a run: a folder that holds no model has
-    // no head to miss.
-    let unplanned = refused.or(unserved).or(head);
-    // A file of the lookup's folder that does not load says so, as in a run.
-    let mut report =
-        auto::doctor(request, config, load && unplanned.is_none(), probe).map_err(|error| match lookup {
-            Some(lookup) => lookup.unloadable(error),
-            None => error,
-        })?;
-    if let Some(error) = unplanned {
-        if !plan_stands {
-            report.plan = None;
+    let mut report = match &standing {
+        Standing::Refused(refusal) => auto::doctor_refused(request, config, refusal, probe)?,
+        // A file of the lookup's folder that does not load says so, as in a
+        // run.
+        Standing::Planned | Standing::Warned(_) => {
+            auto::doctor(request, config, load && matches!(standing, Standing::Planned), probe).map_err(|error| {
+                match lookup {
+                    Some(lookup) => lookup.unloadable(error),
+                    None => error,
+                }
+            })?
         }
-        report.error = Some(format!("{error:#}"));
+    };
+    if let Standing::Warned(warning) = &standing {
+        report.error = Some(format!("{warning:#}"));
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
     match format {

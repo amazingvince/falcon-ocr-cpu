@@ -320,13 +320,17 @@ impl Lookup {
     /// The lookup of the product command `command`, whose model folder and
     /// offline setting are those of `settings` and whose weights `request`
     /// names (its folder is not used); `escalate` adds what `--escalate`
-    /// reads. `check_heads` checks the draft heads required beside the
-    /// weights. A folder from the config file is used as one from `--model`.
+    /// reads. A `refused` request (one that the runner refuses whatever the
+    /// folder holds) is not `valid`: it passes no folder over and downloads
+    /// nothing, and `doctor` reports no download for it. `check_heads`
+    /// checks the draft heads required beside the weights. A folder from the
+    /// config file is used as one from `--model`.
     pub(crate) fn of(
         settings: &Settings,
         request: &ModelRequest<'_>,
         command: &ProductCommand,
         escalate: bool,
+        refused: bool,
         check_heads: impl Fn(&Path) -> Result<()>,
     ) -> Self {
         // The file names the weights whatever the folder, and its weights
@@ -361,11 +365,12 @@ impl Lookup {
         // another tokenizer folder cannot supply it.
         let heads = (runner && reads != Reads::ModelFile).then_some(&check_heads as FolderCheck<'_>);
         let check = |dir: &Path| serves(dir, request, runner, escalate, heads);
-        let valid = match reads {
-            Reads::Published => request_mode(request).is_ok(),
-            Reads::ModelFile => file_plan.is_some_and(|plan| plan.is_ok()),
-            Reads::Checkpoint => false,
-        };
+        let valid = !refused
+            && match reads {
+                Reads::Published => request_mode(request).is_ok(),
+                Reads::ModelFile => file_plan.is_some_and(|plan| plan.is_ok()),
+                Reads::Checkpoint => false,
+            };
         let cache = fetch::cache_dir();
         let beside = request.model_file.map(|_| model_files_dir(request));
         let explicit = match &settings.model.value {

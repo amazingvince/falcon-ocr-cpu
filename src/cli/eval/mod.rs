@@ -206,7 +206,11 @@ pub(super) fn execute(
                 doctor.probe,
                 None,
                 Some(&settings.report(format)),
-                Refusals { request, head: None },
+                Refusals {
+                    request,
+                    ..Refusals::default()
+                }
+                .standing(false),
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),

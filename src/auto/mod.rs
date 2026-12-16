@@ -16,7 +16,7 @@ mod plan;
 mod tests;
 mod weights;
 
-pub use doctor::{Doctor, FileStatus, Files, LoadReport, ProbeReport, doctor};
+pub use doctor::{Doctor, FileStatus, Files, LoadReport, ProbeReport, doctor, doctor_refused};
 pub use host::{CpuFeatures, HostInfo, auto_batch_size, recommend_batch_size};
 /// Fixed plans for tests outside `auto`.
 #[cfg(test)]

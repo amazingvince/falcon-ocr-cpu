@@ -201,7 +201,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(settings, &local, command, escalate, check_heads);
+    let mut lookup = Lookup::of(settings, &local, command, escalate, refusal.is_some(), check_heads);
     lookup.announce();
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
@@ -231,18 +231,24 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // output created, so a run that cannot start leaves no output.
     let work = match command {
         ProductCommand::Doctor(doctor) => {
-            // A run of many pages: `doctor` has none to cap the size with.
-            let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
-            if let Some(size) = auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None) {
-                config.batch_size = size;
-                note_doctor_batch_size(size);
-            }
             // `doctor` reports a refusal, a missing head too, as the reason
-            // there is no plan (checked before the lookup above).
-            let refusals = Refusals {
+            // there is no plan (the request's was checked before the lookup
+            // above).
+            let standing = Refusals {
                 request: refusal,
+                folder: lookup.resolve(&request).err(),
                 head: check_heads(&files_dir).err(),
-            };
+            }
+            .standing(lookup.names_its_weights());
+            // The batch size is a plan's: a refused request has none, and
+            // `doctor` has no run of pages to cap it with.
+            if !standing.refused() {
+                let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
+                if let Some(size) = auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None) {
+                    config.batch_size = size;
+                    note_doctor_batch_size(size);
+                }
+            }
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -253,7 +259,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 doctor.probe,
                 Some(&lookup),
                 Some(&report),
-                refusals,
+                standing,
             );
         }
         ProductCommand::Inspect => Work::Inspect,

@@ -113,13 +113,52 @@ pub(crate) fn doctor_refusal(result: Result<()>) -> Result<Option<anyhow::Error>
     }
 }
 
-/// Why `doctor` has no plan, besides a folder that serves no model.
+/// What `doctor` found that stands against a plan, before any plan is made.
 #[derive(Default)]
 pub(crate) struct Refusals {
     /// What [`check_runner_request`] refuses. A run refuses it before it
     /// looks for the model, so it is the reason whatever the folder holds.
     pub(crate) request: Option<anyhow::Error>,
+    /// Why the lookup's folder cannot serve the request: no folder holds
+    /// the model, or `--model DIR` does not.
+    pub(crate) folder: Option<anyhow::Error>,
     /// A folder that serves the weights but lacks the draft head that
     /// `--drafter head` drafts from.
     pub(crate) head: Option<anyhow::Error>,
+}
+
+/// Where `doctor`'s request stands: the one value that the plan rows, the
+/// JSON record, the values derived from a plan and the notes about one all
+/// follow, so that a refused request has no plan in any of them.
+pub(crate) enum Standing {
+    /// Nothing stands against a plan.
+    Planned,
+    /// The plan stands with this beside it as a warning: a `--model-file`
+    /// that resolves has its plan whichever folder supplies its tokenizer.
+    Warned(anyhow::Error),
+    /// A run could not start: there is no plan, and this is why.
+    Refused(anyhow::Error),
+}
+
+impl Refusals {
+    /// Where the request stands. The request's own refusal comes first, as
+    /// a run refuses it before it looks for the model; then the folder's
+    /// error, as in a run (a folder that holds no model has no head to
+    /// miss); then the head. A folder error beside a `weights_named` request
+    /// is only a warning.
+    pub(crate) fn standing(self, weights_named: bool) -> Standing {
+        let Self { request, folder, head } = self;
+        if weights_named && request.is_none() && head.is_none() {
+            return folder.map_or(Standing::Planned, Standing::Warned);
+        }
+        request.or(folder).or(head).map_or(Standing::Planned, Standing::Refused)
+    }
+}
+
+impl Standing {
+    /// Whether the request is refused, so that nothing derived from a plan
+    /// is computed or shown.
+    pub(crate) fn refused(&self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
 }
