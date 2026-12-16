@@ -708,15 +708,20 @@ impl<W: Write> Sink<W> {
 
     /// A page that failed (`--keep-going`): in JSON its error record goes
     /// to a stream display, and in text a stream with form feeds keeps the
-    /// page's place as an empty page (an `--output-dir` gets no file for
-    /// it); then the error record goes to the records file, as a page's
-    /// record does ([`Sink::page`]).
+    /// page's place as an empty page (an `--output-dir` has no file for it,
+    /// and an earlier run's file of the page is removed:
+    /// [`pages::remove_page_file`]); then the error record goes to the
+    /// records file, as a page's record does ([`Sink::page`]).
     pub(crate) fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
         let line = record_line(path, page, Err(error), None)?;
-        match (matches!(self.out, Out::Dir(_)), self.format) {
-            (true, _) => {}
-            (false, Format::Json) => self.show(page, Some(line.as_str()))?,
-            (false, Format::Text) => self.show(page, None)?,
+        match (&self.out, self.format) {
+            (Out::Dir(files), _) => {
+                if let Some(file) = files.get(page) {
+                    pages::remove_page_file(file)?;
+                }
+            }
+            (_, Format::Json) => self.show(page, Some(line.as_str()))?,
+            (_, Format::Text) => self.show(page, None)?,
         }
         self.record(&line)
     }

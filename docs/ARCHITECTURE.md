@@ -319,9 +319,10 @@ stdout. FILE is created, or replaced, when the first page is written to it,
 a failed first page under `--keep-going` included (its empty page keeps its
 place); a run that writes no page leaves an existing FILE as it was and
 creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
-or `.json` with `--json`, and no file for a page that failed; DIR is created
-when missing, and the input name is the file name without its extension, so
-`a/p.png` and `b/p.jpg` both want `p.txt`.
+or `.json` with `--json`, and no file for a page that failed (an earlier
+run's file of that page is removed, as `-o` holds none of its text); DIR is
+created when missing, and the input name is the file name without its
+extension, so `a/p.png` and `b/p.jpg` both want `p.txt`.
 
 Checked before the model loads:
 

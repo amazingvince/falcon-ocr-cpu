@@ -189,6 +189,8 @@ fn an_output_dir_gets_one_file_per_input_and_none_for_a_failed_page() {
     };
     assert_eq!(files, &[out.join("a.txt"), out.join("b.scan.txt")]);
     let mut sink = Sink::new(out_files, Format::Text, None, None);
+    // An earlier run's file of the page that now fails is removed.
+    fs::write(out.join("b.scan.txt"), "an earlier run's text\n").unwrap();
     pages(&mut sink, &[Some("A"), None]).unwrap();
     assert_eq!(fs::read_to_string(out.join("a.txt")).unwrap(), "A\n");
     assert!(!out.join("b.scan.txt").exists());

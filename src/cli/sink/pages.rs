@@ -22,6 +22,20 @@ pub(super) fn page_file(dir: &Path, input: &Path, format: Format) -> Option<Path
     Some(dir.join(name))
 }
 
+/// Remove `file`, the `--output-dir` file of a page that failed, which an
+/// earlier run of the page left: a failed page has no file, as `-o` holds
+/// none of its text. The file is the page's own, since
+/// [`Target::check_recorded`] refused the run where another recorded input
+/// owns it.
+pub(super) fn remove_page_file(file: &Path) -> Result<()> {
+    match std::fs::remove_file(file) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(anyhow::Error::new(error).context(format!("removing {}, the file of a failed page", file.display())))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl Target {
     /// Refuse, as a usage error, an `--output-dir` page that `runs` (the
     /// pages this run reads) whose existing file is also the file of an
