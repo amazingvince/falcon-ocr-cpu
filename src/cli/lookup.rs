@@ -35,6 +35,8 @@ use crate::{
 };
 
 #[cfg(test)]
+mod advice_tests;
+#[cfg(test)]
 mod escalation_tests;
 mod notes;
 #[cfg(test)]
@@ -494,9 +496,15 @@ impl Lookup {
 
     /// What to do about a file in the cache folder that has its published
     /// size but does not load: delete it so that recognition downloads it
-    /// again, or, when it would not, fetch it again by hand.
+    /// again, or, when it would not, fetch it again by hand. A
+    /// `--model-file` run never downloads and reads only the tokenizer
+    /// files from the cache folder, so its command fetches those.
     fn refetch(&self) -> String {
         match &self.cache {
+            Some(cache) if self.reads == Reads::ModelFile => format!(
+                "delete that file and fetch it again with: {}",
+                fetch::manual_command(cache, &tokenizer_files())
+            ),
             Some(cache) if !self.downloader || self.offline.is_some() => format!(
                 "delete that file and fetch it again with: {}",
                 fetch::manual_command(cache, &self.files)
@@ -626,10 +634,6 @@ impl Lookup {
     /// tokenizer files for that file.
     fn no_tokenizer(&self) -> anyhow::Error {
         let places: Vec<_> = self.looked_in.iter().map(|dir| dir.display().to_string()).collect();
-        let tokenizer: Vec<_> = OcrTokenizer::FILES
-            .iter()
-            .filter_map(|name| fetch::published(name))
-            .collect();
         let beside = self
             .looked_in
             .first()
@@ -639,7 +643,7 @@ impl Lookup {
              folder that holds them, or fetch them beside the file with: {}",
             OcrTokenizer::FILES.join(" and "),
             places.join(", "),
-            fetch::manual_command(&beside, &tokenizer)
+            fetch::manual_command(&beside, &tokenizer_files())
         )
     }
 
@@ -819,6 +823,14 @@ impl fmt::Display for Report {
         }
         Ok(())
     }
+}
+
+/// The published tokenizer files ([`OcrTokenizer::FILES`]).
+fn tokenizer_files() -> Vec<&'static Published> {
+    OcrTokenizer::FILES
+        .iter()
+        .filter_map(|name| fetch::published(name))
+        .collect()
 }
 
 /// `bytes` in decimal units: whole kB below 1 MB, else whole MB.

@@ -950,7 +950,9 @@ and `--model DIR`: the loaders mark their errors with the file's folder
 file that has its published size but does not load, the error says to
 delete it so that recognition downloads it again, or, when it would not
 (`--offline`, or a build without the `download` feature), to fetch it again
-by hand with the `hf download` command.
+by hand with the `hf download` command. A `--model-file` run, which never
+downloads and reads only the tokenizer from the cache folder, gets the
+command for the two tokenizer files.
 
 **The transfer.** A file streams into `<name>.part` while it is hashed, and
 takes its own name only once its size and SHA-256 match the table of the
