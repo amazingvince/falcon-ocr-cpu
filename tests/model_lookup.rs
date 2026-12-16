@@ -98,7 +98,7 @@ fn an_explicit_model_folder_fails_with_the_manual_command_and_never_downloads() 
     let stderr = failure(&sandbox.focr(&["--model", empty.to_str().unwrap(), "page.png"]));
     assert!(
         stderr.contains(&format!(
-            "error: no near-exact model in {}: download the packed files: {}",
+            "error: no near-exact model in {}: pass --model-file, or download the packed files: {}",
             empty.display(),
             manual(&NEAR_EXACT)
         )),
@@ -106,8 +106,7 @@ fn an_explicit_model_folder_fails_with_the_manual_command_and_never_downloads() 
     );
     assert!(
         stderr.contains(&format!(
-            "--local-dir {} (or pass --model-file); or download the FP32 checkpoint: python \
-             scripts/fetch_reference.py --output {}",
+            "--local-dir {}; or download the FP32 checkpoint: python scripts/fetch_reference.py --output {}",
             empty.display(),
             empty.display()
         )),
@@ -148,7 +147,7 @@ fn the_checkpoint_is_advised_only_where_it_would_serve_the_run() {
     }
     // A head named by file is not required beside the weights.
     let head = sandbox.path("work/head.safetensors");
-    fs::write(&head, b"{}").unwrap();
+    packed_fixture::fabricate_draft_head(&head);
     assert!(advised(&["--drafter", "head", "--draft-head", head.to_str().unwrap()]));
 }
 
@@ -195,11 +194,18 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     assert!(!cache.exists());
 }
 
-/// The error of `--drafter DRAFTER` without a head at `missing`.
+/// The error of `--drafter DRAFTER` without a head at `missing`: it names
+/// the flag and the command that fetches the published head into the folder.
 fn no_head(drafter: &str, missing: &Path) -> String {
+    let dir = missing.parent().unwrap();
     format!(
-        "--drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head FILE",
-        missing.display()
+        "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
+         download the published head with: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu {} --revision {} \
+         --local-dir {}",
+        missing.display(),
+        missing.file_name().unwrap().to_str().unwrap(),
+        "8a9f909dd6f7ebe3082183fd46aef147c3853c62",
+        dir.display()
     )
 }
 
@@ -213,6 +219,7 @@ fn an_explicit_head_drafter_drafts_from_the_published_head() {
     let model = sandbox.path("model");
     fs::create_dir(&model).unwrap();
     fabricate_packed(&model.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    packed_fixture::fabricate_tokenizer(&model);
     let head = model.join(NEAR_EXACT[1]);
     let w4_head = model.join("falcon-ocr-v1.5-draft-head-w4.safetensors");
     let with = |drafter: &str, mode: &str, command: &str| {
@@ -325,7 +332,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
     }
     // A head that a flag names is looked for where the flag says, and a
     // run refuses one that is not a file before it looks for a model.
-    fs::write(sandbox.path("work/mine"), b"stub").unwrap();
+    packed_fixture::fabricate_draft_head(&sandbox.path("work/mine"));
     for args in [
         &[][..],
         &["--drafter", "ngram"],
@@ -382,6 +389,7 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     let model = sandbox.path("model");
     fs::create_dir(&model).unwrap();
     fabricate_packed(&model.join(NEAR_EXACT[0]), "w16-body-kv-q16");
+    packed_fixture::fabricate_tokenizer(&model);
     let message = no_head("head", &model.join(NEAR_EXACT[1]));
     let folder = model.to_str().unwrap();
     let text = sandbox.focr(&["--model", folder, "--drafter", "head", "doctor", "--load"]);
@@ -403,7 +411,7 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     assert_eq!(record["model_lookup"]["found"], "explicit", "{record}");
     // The head named by --draft-head is not looked for beside the weights.
     let stub = sandbox.path("stub-head.safetensors");
-    fs::write(&stub, b"stub").unwrap();
+    packed_fixture::fabricate_draft_head(&stub);
     let record = sandbox.doctor(&[
         "--model",
         folder,
@@ -548,8 +556,8 @@ fn cache_files_of_the_right_names_and_wrong_sizes_count_as_missing() {
 }
 
 /// The reason ./artifacts/model holding a stray `model.safetensors` gets.
-const STRAY: &str = "passed over artifacts/model: artifacts/model holds model.safetensors but not its config.json; \
-                     python scripts/fetch_reference.py --output artifacts/model fetches both";
+const STRAY: &str = "passed over artifacts/model: artifacts/model holds model.safetensors but not its config.json; to \
+                     fetch both checkpoint files: python scripts/fetch_reference.py --output artifacts/model";
 
 /// A ./artifacts/model that holds only a stray `model.safetensors` cannot
 /// serve a run: it is passed over, with why, for the cache folder or the
@@ -817,27 +825,42 @@ fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
 fn each_command_says_what_it_needs() {
     let sandbox = Sandbox::new();
     let cache = sandbox.cache();
-    for command in ["inspect", "trace"] {
+    // `inspect` reads only the weights and `trace` adds the tokenizer: each
+    // names (and fetches) just what it reads, not the draft head.
+    for (command, fetches, reads) in [
+        ("inspect", "it", &NEAR_EXACT[..1]),
+        // `trace` runs in exact mode.
+        (
+            "trace",
+            "them",
+            &["falcon-ocr-v1.5-fp32.safetensors", NEAR_EXACT[2], NEAR_EXACT[3]][..],
+        ),
+    ] {
         let mut arguments = vec!["--offline", command];
         if command == "trace" {
             arguments.extend(["--fixture", "f", "--output", "o"]);
         }
         let stderr = failure(&sandbox.focr(&arguments));
         assert!(
-            stderr.contains(&format!(", and {command} does not download; fetch them with: "))
-                && !stderr.contains("rules out"),
+            stderr.contains(&format!(", and {command} does not download"))
+                && stderr.contains(&format!("; fetch {fetches} with: {}", manual(reads)))
+                && !stderr.contains("rules out")
+                && !stderr.contains(NEAR_EXACT[1]),
             "{stderr}"
         );
     }
     // Where recognition downloads, the error says that it does so on first
     // use; in a build without the downloader it ends with the command.
     let stderr = failure(&sandbox.focr(&["inspect"]));
-    let end = if DOWNLOADER {
-        "(recognition, focr <image>, downloads them on first use)".to_owned()
-    } else {
-        format!("--local-dir {}", cache.display())
-    };
-    assert!(stderr.trim_end().ends_with(&end), "{stderr}");
+    assert!(
+        stderr.trim_end().ends_with(&format!("--local-dir {}", cache.display())),
+        "{stderr}"
+    );
+    assert_eq!(
+        stderr.contains("(recognition, focr <image>, downloads the model files on first use); fetch "),
+        DOWNLOADER,
+        "{stderr}"
+    );
     let packed = sandbox.path("packed");
     fs::create_dir(&packed).unwrap();
     fabricate_packed(&packed.join(NEAR_EXACT[0]), "w16-body-kv-q16");
@@ -928,6 +951,7 @@ fn an_overlay_alone_selects_the_w4_files_as_the_mode_does() {
     let work = sandbox.path("work");
     fs::write(work.join("model.safetensors"), b"stub").unwrap();
     fs::write(work.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    packed_fixture::fabricate_tokenizer(&work);
     let data = [0u8; 384];
     let view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &data).unwrap();
     let metadata = std::collections::HashMap::from([

@@ -29,6 +29,7 @@ use crate::{
     },
     config::Drafter,
     model::WeightsSource,
+    published,
     quant::Profile,
     trace::TensorTrace,
 };
@@ -413,12 +414,15 @@ fn require_published_heads(cli: &Cli, files_dir: &Path, draft_mode: Option<Mode>
         return Ok(());
     }
     let w4 = draft_mode == Some(Mode::W4);
-    let rereads = (escalate && w4).then(|| draft_head_path(files_dir, false));
-    for path in std::iter::once(draft_head_path(files_dir, w4)).chain(rereads) {
+    let rereads = (escalate && w4).then_some(false);
+    for w4 in std::iter::once(w4).chain(rereads) {
+        let path = draft_head_path(files_dir, w4);
         ensure!(
             path.is_file(),
-            "--drafter {drafter} drafts from a draft head, and there is none at {}; pass --draft-head FILE",
-            path.display()
+            "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
+             download the published head with: {}",
+            path.display(),
+            published::draft_head_command(files_dir, w4)
         );
     }
     Ok(())

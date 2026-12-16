@@ -156,9 +156,9 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
         arguments.push("inspect");
         let stderr = failure(&sandbox.focr(&arguments));
         assert!(
-            stderr
-                .trim_end()
-                .ends_with(&format!("(recognition, {recognition}, downloads them on first use)")),
+            stderr.contains(&format!(
+                "(recognition, {recognition}, downloads the model files on first use); fetch "
+            )),
             "{stderr}"
         );
     }

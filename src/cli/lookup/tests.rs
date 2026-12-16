@@ -367,8 +367,8 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
     lookup.offline = None;
     assert!(
         unserved(&lookup).ends_with(&format!(
-            ", and inspect does not download; fetch them with: {by_hand} (recognition, focr <image>, downloads them \
-             on first use)"
+            ", and inspect does not download (recognition, focr <image>, downloads the model files on first use); \
+             fetch them with: {by_hand}"
         )),
         "{}",
         unserved(&lookup)
@@ -419,7 +419,7 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
     assert_eq!(
         explain(Mode::NearExact, Reads::Published, Command::Recognize).unwrap(),
         format!(
-            "no near-exact model in {}: download the packed files: {} (or pass --model-file); or download the FP32 \
+            "no near-exact model in {}: pass --model-file, or download the packed files: {}; or download the FP32 \
              checkpoint: python scripts/fetch_reference.py --output {}",
             explicit.display(),
             command(&explicit),
@@ -429,7 +429,7 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
     // w4 cannot use the checkpoint alone.
     let w4 = explain(Mode::W4, Reads::Published, Command::Recognize).unwrap();
     assert!(
-        w4.ends_with(" (or pass --model-file)") && !w4.contains("fetch_reference"),
+        w4.contains("pass --model-file, or download") && !w4.contains("fetch_reference"),
         "{w4}"
     );
     // pack reads the checkpoint, never a packed file.

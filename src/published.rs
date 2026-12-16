@@ -107,6 +107,22 @@ pub(crate) fn files_for(mode: Mode, escalate: bool) -> Vec<&'static Published> {
     files
 }
 
+/// The published files a command that never downloads reads in `mode`: the
+/// mode's packed file and, with `tokenizer`, the two tokenizer files, but
+/// no draft head (`inspect` loads the weights alone; `trace` builds a runner
+/// that never drafts). The cache folder serves such a command once it holds
+/// these, and its advice names no more.
+pub(crate) fn files_read(mode: Mode, tokenizer: bool) -> Vec<&'static Published> {
+    let mut files = vec![packed_file(mode)];
+    if tokenizer {
+        files.extend(
+            ["tokenizer.json", "tokenizer_config.json"]
+                .map(|name| published(name).expect("the tokenizer files are in the published table")),
+        );
+    }
+    files
+}
+
 /// The draft head `mode` drafts with when it sits beside the model files, as
 /// `auto::with_default_draft_head` looks it up.
 fn draft_head_name(mode: Mode) -> &'static str {
@@ -115,6 +131,16 @@ fn draft_head_name(mode: Mode) -> &'static str {
     } else {
         DRAFT_HEAD_FILE
     }
+}
+
+/// The command that downloads the published draft head into `dir`: the w4
+/// one when `w4`, else the shared one ([`manual_command`]).
+pub(crate) fn draft_head_command(dir: &Path, w4: bool) -> String {
+    let name = draft_head_name(if w4 { Mode::W4 } else { Mode::NearExact });
+    manual_command(
+        dir,
+        &[published(name).expect("both draft heads are in the published table")],
+    )
 }
 
 /// The published kernel-ready file of `mode` as a table entry.

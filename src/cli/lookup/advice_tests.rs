@@ -49,7 +49,9 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
         lookup.command = Command::Other("inspect");
         let message = format!("{:#}", lookup.resolve(&ModelRequest::default()).unwrap_err());
         assert!(
-            message.ends_with(&format!("(recognition, {recognition}, downloads them on first use)")),
+            message.contains(&format!(
+                "(recognition, {recognition}, downloads the model files on first use); fetch "
+            )),
             "{message}"
         );
     }

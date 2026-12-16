@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use super::{
@@ -27,8 +27,8 @@ use super::{
 };
 use crate::{
     auto::{
-        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_tokenizer,
-        checkpoint_serves, model_files_dir, request_mode, resolve_weights,
+        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_model_folder,
+        check_tokenizer, checkpoint_serves, model_files_dir, request_mode, resolve_runner_weights, resolve_weights,
     },
     diag,
     model::Model,
@@ -91,6 +91,15 @@ pub(crate) enum Command {
     Doctor,
     /// A command that never downloads, by name: `inspect`, `pack`, `trace`.
     Other(&'static str),
+}
+
+impl Command {
+    /// Whether the command builds a runner, which reads the tokenizer
+    /// files and draft heads beside the weights (`inspect` and `pack` read
+    /// the weights alone).
+    pub(crate) fn builds_runner(self) -> bool {
+        !matches!(self, Self::Other("inspect" | "pack"))
+    }
 }
 
 /// A folder the lookup passed over, and why.
@@ -360,7 +369,7 @@ impl Lookup {
         };
         // Only commands that build a runner need a tokenizer and draft
         // heads. Doctor reports what a run would need.
-        let runner = !matches!(command, Command::Other("inspect" | "pack"));
+        let runner = command.builds_runner();
         // With --model-file the head stays beside the named weights. Trying
         // another tokenizer folder cannot supply it.
         let heads = (runner && reads != Reads::ModelFile).then_some(&check_heads as FolderCheck<'_>);
@@ -393,6 +402,15 @@ impl Lookup {
         } else {
             Vec::new()
         };
+        // What the cache folder must hold to serve the command, and what the
+        // advice names: recognition and `doctor` read every file of the mode
+        // (a download completes them); `inspect` and `trace` only what they
+        // read, which `--model DIR` serves the same way.
+        let files = match command {
+            Command::Other("inspect") => fetch::files_read(mode, false),
+            Command::Other("trace") => fetch::files_read(mode, true),
+            _ => fetch::files_for(mode, escalate),
+        };
         let offline = &settings.offline;
         Self {
             checkpoint,
@@ -405,7 +423,7 @@ impl Lookup {
                 Source::Default | Source::CommandLine => "--offline".to_owned(),
             }),
             command,
-            ..find(folders, mode, fetch::files_for(mode, escalate), reads, valid, check)
+            ..find(folders, mode, files, reads, valid, check)
         }
     }
 
@@ -493,14 +511,18 @@ impl Lookup {
         if self.found == Found::None {
             return Err(self.unserved());
         }
-        if self.found == Found::Explicit && self.dir.exists() && !self.dir.is_dir() {
-            bail!(
-                "{} ({}) is not a folder: name the folder that holds the model files",
-                self.dir.display(),
-                self.named_by
-            );
+        if self.found == Found::Explicit {
+            check_model_folder(&self.dir, Some(&self.named_by))?;
         }
-        resolve_weights(request).map_err(|error| self.explain(&error).unwrap_or(error))
+        // A command that builds a runner also needs the tokenizer files in
+        // the folder before any weights load, however the folder was chosen
+        // (`serves` asks it of the folders the lookup picks between).
+        let weights = if self.command.builds_runner() {
+            resolve_runner_weights(request)
+        } else {
+            resolve_weights(request)
+        };
+        weights.map_err(|error| self.explain(&error).unwrap_or(error))
     }
 
     /// Whether the weights are a `--model-file` that resolves, so that a
@@ -629,12 +651,15 @@ impl Lookup {
         let mut message = match (self.command, &self.offline) {
             (Command::Other(name), _) => {
                 let first_use = if self.may_download() && self.passed.is_empty() {
-                    format!(" (recognition, {}, downloads {them} on first use)", self.recognition())
+                    format!(
+                        " (recognition, {}, downloads the model files on first use)",
+                        self.recognition()
+                    )
                 } else {
                     String::new()
                 };
                 format!(
-                    "{}, and {name} does not download; fetch {them} with: {by_hand}{first_use}",
+                    "{}, and {name} does not download{first_use}; fetch {them} with: {by_hand}",
                     self.lacking()
                 )
             }
