@@ -622,6 +622,21 @@ pub(crate) enum Out<W> {
 /// Where `focr run` puts each page: on the display ([`Out`]) in its
 /// format, and its record in the `--records` file, appended and flushed per
 /// page.
+///
+/// A page changes up to three files: its record in the records file, its
+/// `--output-dir` file and the held file. Their order is chosen so that a
+/// run stopped between any two steps (killed, or a write failed) leaves
+/// what a later `--resume` repairs, which trusts the page's last record:
+/// - a finished page's file is written (whole: [`pages::write_page_file`])
+///   before its record, so a page whose record is missing runs again and
+///   writes its file anew, and one whose record is there has its file;
+/// - a failed page's record is written before its earlier file is
+///   removed, so a page whose old file is gone has a failure as its last
+///   record and runs again, never one the records still call done;
+/// - a held page is saved in the held file before its record
+///   (`RunJob::run`), and the held file is removed only after every page
+///   in it has a successful last record (`book::Held::finish`), so a held
+///   result goes only once the records make it unneeded.
 pub(crate) struct Sink<W: Write> {
     /// The display.
     out: Out<W>,
@@ -671,22 +686,25 @@ impl<W: Write> Sink<W> {
 
     /// A page that failed (`--keep-going`): in JSON its error record goes
     /// to a stream display, and in text a stream with form feeds keeps the
-    /// page's place as an empty page (an `--output-dir` has no file for it,
-    /// and an earlier run's file of the page is removed:
-    /// [`pages::remove_page_file`]); then the error record goes to the
-    /// records file, as a page's record does ([`Sink::page`]).
+    /// page's place as an empty page; then the error record goes to the
+    /// records file, as a page's record does ([`Sink::page`]), and only
+    /// then is an earlier run's `--output-dir` file of the page removed
+    /// ([`pages::remove_page_file`]), as a failed page has none.
     pub(crate) fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
         let line = record_line(path, page, Err(error), None)?;
         match (&self.out, self.format) {
-            (Out::Dir(files), _) => {
-                if let Some(file) = files.get(page) {
-                    pages::remove_page_file(file)?;
-                }
-            }
+            (Out::Dir(_), _) => {}
             (_, Format::Json) => self.show(page, Some(line.as_str()))?,
             (_, Format::Text) => self.show(page, None)?,
         }
-        self.record(&line)
+        // The record before the removal: the order is the struct's.
+        self.record(&line)?;
+        if let Out::Dir(files) = &self.out
+            && let Some(file) = files.get(page)
+        {
+            pages::remove_page_file(file)?;
+        }
+        Ok(())
     }
 
     /// Append `line` to the records file, if there is one.

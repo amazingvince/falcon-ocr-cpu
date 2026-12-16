@@ -1,7 +1,13 @@
 //! An `--output-dir` page file is replaced whole or not at all.
 use std::fs;
 
-use crate::cli::sink::pages::{PARTIAL_SUFFIX, write_page_file};
+use crate::cli::{
+    args::Format,
+    sink::{
+        Out, Sink,
+        pages::{PARTIAL_SUFFIX, write_page_file},
+    },
+};
 
 /// The names in `dir`, sorted.
 fn names(dir: &std::path::Path) -> Vec<String> {
@@ -28,6 +34,32 @@ fn a_page_file_is_written_new_or_replaced_with_no_partial_file_left() {
     assert!(write_page_file(&folder, "text\n").is_err());
     assert!(folder.is_dir());
     assert_eq!(names(dir.path()), ["p.txt", "q.txt"]);
+}
+
+/// A failed page's earlier file is removed only once its failure record is
+/// written: when the record cannot be written, the file stays, and the
+/// records still describe it.
+#[test]
+fn a_failed_pages_file_goes_only_after_its_failure_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    let journal = dir.path().join("book.jsonl");
+    let failed = anyhow::anyhow!("corrupt");
+    for writable in [false, true] {
+        fs::write(&file, "an earlier run's text\n").unwrap();
+        fs::write(&journal, "").unwrap();
+        let records = match writable {
+            true => crate::book::open_output(&journal).unwrap().0,
+            // A handle that cannot append: the record fails.
+            false => fs::File::open(&journal).unwrap(),
+        };
+        let mut sink: Sink<Vec<u8>> = Sink::new(Out::Dir(vec![file.clone()]), Format::Text, Some(records), None);
+        let error = sink.error(std::path::Path::new("a.png"), 0, &failed);
+        assert_eq!(error.is_ok(), writable);
+        assert_eq!(file.exists(), !writable);
+        let recorded = fs::read_to_string(&journal).unwrap();
+        assert_eq!(recorded.contains("\"error\":\"corrupt\""), writable, "{recorded}");
+    }
 }
 
 /// A write that fails leaves the earlier page file as it was and removes
