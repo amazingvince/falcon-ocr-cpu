@@ -115,13 +115,20 @@ pub(crate) fn check_creatable(flag: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Refuse the file `path` that the option `flag` names and a command
-/// creates or replaces once its work is done, through a link at the name,
-/// without making its folder (`pack --output`, `trace --output` and the
-/// trace's result): what [`check_creatable`] refuses, a folder at the name,
-/// and a regular file that does not open for writing (opened without
-/// truncating it, so nothing changes).
-pub(crate) fn check_replaceable(flag: &str, path: &Path) -> Result<()> {
+/// Check `pack --output` and `trace --output`. The safetensors writer
+/// renames a sibling over the entry itself. A link there already has a
+/// parent folder and its target need not exist or be writable.
+pub(crate) fn check_tensor_output(flag: &str, path: &Path) -> Result<()> {
+    if path.is_symlink() {
+        return Ok(());
+    }
+    check_writable(flag, path)
+}
+
+/// Refuse what [`check_creatable`] refuses, a folder at the name, and a
+/// regular file that does not open for writing. The trace's JSON result
+/// is written through any link at its name.
+pub(crate) fn check_writable(flag: &str, path: &Path) -> Result<()> {
     ensure!(!path.is_dir(), "{flag} {} is a directory", path.display());
     check_creatable(flag, path)?;
     if fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {

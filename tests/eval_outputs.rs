@@ -131,6 +131,7 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
     symlink("lb", case.path("la")).unwrap();
     symlink("la", case.path("lb")).unwrap();
     symlink("nowhere/x", case.path("dangling")).unwrap();
+    symlink("nowhere/result", case.path("sidecar.json")).unwrap();
     let long = "n".repeat(name_max(case.directory.path()) + 1);
     let build = |command: &str, name: &str| -> Command {
         match command {
@@ -153,6 +154,17 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
             _ => case.run(&["pack", "--output", name]),
         }
     };
+    // The tensor writer replaces the link. Only the JSON writer needs
+    // the folder at the other end.
+    for command in ["trace", "pack"] {
+        let accepted = output(&mut build(command, "dangling"));
+        let free = output(&mut build(command, "free-out"));
+        assert_eq!(accepted.stderr, free.stderr);
+    }
+    fails(
+        &output(&mut build("trace", "sidecar.st")),
+        "the trace's result sidecar.json",
+    );
     // (command, makes its folders, its output is a folder)
     let commands = [
         ("bench", true, false),

@@ -31,7 +31,7 @@ mod resolve;
 mod tests;
 
 use creatable::Unmakeable;
-pub(crate) use creatable::{check_creatable, check_new_output, check_replaceable};
+pub(crate) use creatable::{check_creatable, check_new_output, check_tensor_output, check_writable};
 pub(crate) use pages::page_file;
 use resolve::{metadata, resolved};
 
