@@ -46,6 +46,9 @@ pub enum CacheLayout {
     #[default]
     Compact,
 }
+/// The most rows that phase-packed weights decode jointly: the largest
+/// configured batch size with [`WeightLayout::PhasePacked`].
+pub const PHASE_PACKED_MAX_ROWS: usize = 8;
 /// Optional additional weight layout for joint decode projections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -714,8 +717,9 @@ impl RunnerConfig {
                 "phase-packed weights require AVX2/FMA: use backend avx2 or auto on a compatible CPU"
             );
             ensure!(
-                self.batch_size <= 8,
-                "phase-packed weights support configured batch sizes 1–8; packing is used only with 2–8 live decode rows"
+                self.batch_size <= PHASE_PACKED_MAX_ROWS,
+                "phase-packed weights support configured batch sizes 1–{PHASE_PACKED_MAX_ROWS}; packing is used only \
+                 with 2–{PHASE_PACKED_MAX_ROWS} live decode rows"
             );
         }
         Ok(())
