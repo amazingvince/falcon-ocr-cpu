@@ -109,8 +109,8 @@ impl FileCases {
         let valid = path.join("valid.png");
         let image = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
         image.save_with_format(&valid, ImageFormat::Png).unwrap();
-        let jpeg = path.join("valid.jpg");
-        image.save_with_format(&jpeg, ImageFormat::Jpeg).unwrap();
+        // The `image` crate is built without its JPEG codec, so the JPEG is a fixture.
+        let jpeg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/gray.jpg");
         let missing = path.join("missing.png");
         let empty = path.join("empty.png");
         fs::write(&empty, []).unwrap();

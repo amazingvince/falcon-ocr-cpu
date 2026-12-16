@@ -34,9 +34,9 @@ The first resize preserves the source mode: palette and 1-bit pages use
 nearest-neighbour sampling, alpha pages use premultiplied resampling,
 16-bit grayscale is resized before clipping to RGB, and CMYK JPEG channels
 are resized before RGB conversion. Other 16-bit PNG channels use Pillow's
-truncation to 8 bits. JPEG goes through libjpeg-turbo,
-matching the pinned Pillow decoder byte for byte; PNG through the `image`
-crate. The prompt starts at the image class token (no BOS) and plain
+truncation to 8 bits. JPEG goes through libjpeg-turbo (`zune-jpeg` in a
+build without the `turbojpeg` feature), matching the pinned Pillow decoder
+byte for byte; PNG through the `image` crate. The prompt starts at the image class token (no BOS) and plain
 extraction ends at `OCR_PLAIN`.
 
 ## Execution order

@@ -167,7 +167,6 @@ enum SourcePixels {
     /// Standard `image`-crate decoded image.
     Dynamic(DynamicImage),
     /// The inverted CMYK samples of a four-component JPEG.
-    #[cfg_attr(not(feature = "turbojpeg"), allow(dead_code))]
     Cmyk(RgbaImage),
 }
 
@@ -296,19 +295,67 @@ impl SourceImage {
     }
 }
 
-/// Without the `turbojpeg` feature: the `image` crate's JPEG decoder, which
-/// converts CMYK itself. Not Pillow-exact (`auto::Resolved::image_decoder`
-/// says so).
+/// Decode a JPEG buffer with libjpeg-turbo, matching Pillow's source mode.
+#[cfg(feature = "turbojpeg")]
+fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
+    decode_jpeg_turbo(bytes)
+}
+
+/// Decode a JPEG buffer with `zune-jpeg`, which gives the same pixels and
+/// source modes as libjpeg-turbo.
 #[cfg(not(feature = "turbojpeg"))]
 fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
-    Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(
-        image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)?.to_rgb8(),
-    )))
+    decode_jpeg_zune(bytes)
+}
+
+/// Decode a JPEG buffer with `zune-jpeg` in strict mode. The pinned 0.5.17
+/// gives libjpeg-turbo's bytes (accurate integer IDCT, fancy chroma
+/// upsampling, colour conversion) on every file the tests hold it to, so
+/// this is a tested property of that version, not a promise of the crate.
+/// Gray files come out as one plane and CMYK and YCCK files as inverted CMYK
+/// samples, as the libjpeg-turbo decoder hands them on. Compiled in tests of
+/// every build, so that the Pillow fixtures check it with the default
+/// features too.
+#[cfg(any(test, not(feature = "turbojpeg")))]
+fn decode_jpeg_zune(bytes: &[u8]) -> Result<SourcePixels> {
+    use zune_jpeg::zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
+    let info = check_jpeg_size(bytes)?;
+    let colorspace = match info.components {
+        1 => ColorSpace::Luma,
+        4 => ColorSpace::CMYK,
+        _ => ColorSpace::RGB,
+    };
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .jpeg_set_out_colorspace(colorspace);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    let mut pixels = decoder
+        .decode()
+        .map_err(|error| anyhow::anyhow!("decoding JPEG: {}", error.to_string().trim_end()))?;
+    let (width, height) = decoder.dimensions().context("JPEG dimensions")?;
+    let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
+    Ok(match colorspace {
+        ColorSpace::CMYK => {
+            // Pillow raw mode CMYK;I inverts libjpeg's CMYK samples before resizing.
+            for value in &mut pixels {
+                *value = 255 - *value;
+            }
+            SourcePixels::Cmyk(RgbaImage::from_raw(width, height, pixels).context("inconsistent CMYK dimensions")?)
+        }
+        _ => {
+            if colorspace == ColorSpace::Luma {
+                pixels = pixels.iter().flat_map(|&gray| [gray; 3]).collect();
+            }
+            SourcePixels::Dynamic(DynamicImage::ImageRgb8(
+                RgbImage::from_raw(width, height, pixels).context("inconsistent JPEG dimensions")?,
+            ))
+        }
+    })
 }
 
 /// Decode a JPEG buffer using libjpeg-turbo directly matching Pillow's source mode.
 #[cfg(feature = "turbojpeg")]
-fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
+fn decode_jpeg_turbo(bytes: &[u8]) -> Result<SourcePixels> {
     let info = check_jpeg_size(bytes)?;
     if info.components == 4 {
         let mut decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::CMYK)?;
@@ -328,15 +375,6 @@ fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
     let rgb = RgbImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
         .context("inconsistent JPEG dimensions")?;
     Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(rgb)))
-}
-
-/// Test helper decoding a JPEG buffer into RGB8 via [`decode_jpeg`].
-#[cfg(all(test, feature = "turbojpeg"))]
-fn decode_jpeg_rgb(bytes: &[u8]) -> Result<RgbImage> {
-    match decode_jpeg(bytes)? {
-        SourcePixels::Dynamic(img) => Ok(img.into_rgb8()),
-        SourcePixels::Cmyk(cmyk) => Ok(cmyk_to_rgb(&cmyk)),
-    }
 }
 
 /// Convert Pillow-inverted CMYK (`CMYK;I`) pixels to RGB8 matching Pillow's integer formula.
@@ -365,17 +403,15 @@ fn pillow_rgba8(decoded: &DynamicImage, depth: u8) -> RgbaImage {
 }
 
 /// Parsed JPEG SOF frame header metadata.
-#[cfg(feature = "turbojpeg")]
 struct JpegInfo {
     /// Number of color components declared in the JPEG frame header.
     components: u8,
 }
 
 /// Refuse a JPEG whose header claims more pixels than the pinned Pillow
-/// opens ([`PILLOW_MAX_PIXELS`]): the `turbojpeg` crate allocates the output
-/// buffer the header claims before decoding, and a failed allocation aborts
-/// the process instead of failing the page.
-#[cfg(feature = "turbojpeg")]
+/// opens ([`PILLOW_MAX_PIXELS`]): a decoder allocates the output buffer the
+/// header claims before decoding, and a failed allocation aborts the process
+/// instead of failing the page.
 fn check_jpeg_size(bytes: &[u8]) -> Result<JpegInfo> {
     let frame = jpeg_frame(bytes)?;
     let dimension = |at: usize| u16::from_be_bytes([bytes[frame + at], bytes[frame + at + 1]]) as u64;
@@ -391,7 +427,6 @@ fn check_jpeg_size(bytes: &[u8]) -> Result<JpegInfo> {
 
 /// The offset of a JPEG frame header's length field, followed by the
 /// precision, the height, the width and the component count.
-#[cfg(feature = "turbojpeg")]
 fn jpeg_frame(bytes: &[u8]) -> Result<usize> {
     let mut offset = 2;
     while offset + 1 < bytes.len() {

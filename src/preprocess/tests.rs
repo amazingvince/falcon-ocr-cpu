@@ -111,37 +111,111 @@ fn tall_pages_resize_vertically_first_like_pillow() {
     assert!(tall_first(17, 1701, 1700) && !tall_first(17, 1700, 1600) && !tall_first(17, 1800, 1800));
 }
 
+type JpegDecoder = fn(&[u8]) -> Result<SourcePixels>;
+
+/// The JPEG decoders this build holds to the Pillow fixtures: `zune-jpeg`
+/// always, and libjpeg-turbo with the `turbojpeg` feature.
 #[cfg(feature = "turbojpeg")]
+fn jpeg_decoders() -> Vec<(&'static str, JpegDecoder)> {
+    vec![("zune-jpeg", decode_jpeg_zune), ("libjpeg-turbo", decode_jpeg_turbo)]
+}
+
+/// The JPEG decoders this build holds to the Pillow fixtures: `zune-jpeg`
+/// always, and libjpeg-turbo with the `turbojpeg` feature.
+#[cfg(not(feature = "turbojpeg"))]
+fn jpeg_decoders() -> Vec<(&'static str, JpegDecoder)> {
+    vec![("zune-jpeg", decode_jpeg_zune)]
+}
+
+/// The JPEG fixtures, by file name.
+fn jpeg_fixtures() -> Vec<std::path::PathBuf> {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut paths: Vec<_> = std::fs::read_dir(images)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jpg"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// A decoded JPEG as RGB8, converting CMYK as the first resize does at full size.
+fn rgb_of(pixels: SourcePixels) -> RgbImage {
+    match pixels {
+        SourcePixels::Dynamic(img) => img.into_rgb8(),
+        SourcePixels::Cmyk(cmyk) => cmyk_to_rgb(&cmyk),
+    }
+}
+
 #[test]
-fn jpeg_decoder_matches_pillow() {
-    let data: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/decode.json")).unwrap();
+fn jpeg_decoders_match_pillow() {
     let mut failures = Vec::new();
-    for case in data["cases"].as_array().unwrap() {
-        let filename = case["file"].as_str().unwrap();
-        if !filename.ends_with(".jpg") || case["minimum"] != 16 || case["maximum"] != 128 {
+    let mut checked = 0;
+    for path in jpeg_fixtures() {
+        let Ok(expected) = std::fs::read(path.with_extension("jpg.rgb")) else {
             continue;
-        }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/images")
-            .join(filename);
-        let rgb = decode_jpeg_rgb(&std::fs::read(&path).unwrap()).unwrap();
-        let expected = std::fs::read(path.with_extension("jpg.rgb")).unwrap();
-        let changed = rgb.as_raw().iter().zip(&expected).filter(|(a, b)| a != b).count();
-        let max_abs = rgb
-            .as_raw()
-            .iter()
-            .zip(&expected)
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap();
-        if changed > 0 {
-            failures.push(format!("{filename}: {changed} changed bytes, max={max_abs}"));
+        };
+        checked += 1;
+        let bytes = std::fs::read(&path).unwrap();
+        for (name, decode) in jpeg_decoders() {
+            let rgb = rgb_of(decode(&bytes).unwrap());
+            let changed = rgb.as_raw().iter().zip(&expected).filter(|(a, b)| a != b).count();
+            let max_abs = rgb
+                .as_raw()
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            if changed > 0 || rgb.as_raw().len() != expected.len() {
+                failures.push(format!(
+                    "{name} on {}: {changed} changed bytes, max={max_abs}",
+                    path.display()
+                ));
+            }
         }
     }
+    assert!(checked >= 16, "JPEG fixtures with a Pillow decode: {checked}");
     assert!(failures.is_empty(), "JPEG parity failures: {failures:?}");
 }
 
+/// The decoders agree with each other on every JPEG fixture, those without a
+/// Pillow decode included, whatever the component layout.
 #[cfg(feature = "turbojpeg")]
+#[test]
+fn the_jpeg_decoders_give_identical_pixels() {
+    let raw = |pixels: SourcePixels| match pixels {
+        SourcePixels::Dynamic(img) => ("rgb", img.width(), img.height(), img.into_rgb8().into_raw()),
+        SourcePixels::Cmyk(cmyk) => ("cmyk", cmyk.width(), cmyk.height(), cmyk.into_raw()),
+    };
+    let fixtures = jpeg_fixtures();
+    assert!(fixtures.len() >= 16, "{} JPEG fixtures", fixtures.len());
+    for path in fixtures {
+        let bytes = std::fs::read(&path).unwrap();
+        let zune = raw(decode_jpeg_zune(&bytes).unwrap());
+        let turbo = raw(decode_jpeg_turbo(&bytes).unwrap());
+        assert!(zune == turbo, "{}: zune-jpeg and libjpeg-turbo differ", path.display());
+    }
+}
+
+#[test]
+fn a_truncated_jpeg_is_an_error_for_every_decoder() {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    for name in [
+        "gray.jpg",
+        "cmyk.jpg",
+        "progressive.jpg",
+        "rgb-q75-s2.jpg",
+        "rgb-restart.jpg",
+    ] {
+        let bytes = std::fs::read(images.join(name)).unwrap();
+        for (decoder, decode) in jpeg_decoders() {
+            let error = decode(&bytes[..bytes.len() / 2]).err();
+            assert!(error.is_some(), "{decoder} decoded half of {name}");
+        }
+    }
+}
+
 #[test]
 fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
     let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
@@ -150,8 +224,10 @@ fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
         let frame = jpeg_frame(&bytes).unwrap();
         // 40000 x 40000: 4.8 GB of RGB, 6.4 GB of CMYK.
         bytes[frame + 3..frame + 7].copy_from_slice(&[0x9c, 0x40, 0x9c, 0x40]);
-        let error = decode_jpeg_rgb(&bytes).unwrap_err().to_string();
-        assert!(error.contains("40000 x 40000 pixels"), "{name}: {error}");
+        for (decoder, decode) in jpeg_decoders() {
+            let error = decode(&bytes).err().expect("a JPEG over the limit").to_string();
+            assert!(error.contains("40000 x 40000 pixels"), "{decoder} on {name}: {error}");
+        }
         // Pillow's limit is in pixels, whatever the components: it
         // opens 13376 x 13376 and refuses 13380 x 13380.
         for (side, opens) in [(13376_u16, true), (13380, false)] {
@@ -165,6 +241,7 @@ fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
 #[test]
 fn jpeg_source_modes_match_pillow() {
     let data: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/decode.json")).unwrap();
+    let hash = |image: &PreparedImage| sha256(&image.patches.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
     for case in data["cases"].as_array().unwrap() {
         let filename = case["file"].as_str().unwrap();
         if !filename.ends_with(".jpg") {
@@ -173,14 +250,31 @@ fn jpeg_source_modes_match_pillow() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/images")
             .join(filename);
-        let result = prepare_file(
-            &path,
+        let (minimum, maximum) = (
             case["minimum"].as_u64().unwrap() as u32,
             case["maximum"].as_u64().unwrap() as u32,
-        )
-        .unwrap();
-        let bytes: Vec<_> = result.patches.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(sha256(&bytes), case["patches_sha256"].as_str().unwrap(), "{case}");
+        );
+        let expected = case["patches_sha256"].as_str().unwrap();
+        // The decoder the build uses, from the file ...
+        assert_eq!(
+            hash(&prepare_file(&path, minimum, maximum).unwrap()),
+            expected,
+            "{case}"
+        );
+        // ... and each decoder the build holds to the fixtures.
+        let bytes = std::fs::read(&path).unwrap();
+        for (decoder, decode) in jpeg_decoders() {
+            let source = SourceImage {
+                pixels: decode(&bytes).unwrap(),
+                png: None,
+            };
+            let first = source.first_resize(minimum, maximum).unwrap();
+            assert_eq!(
+                hash(&prepare_resized_rgb(&first).unwrap()),
+                expected,
+                "{decoder}: {case}"
+            );
+        }
     }
 }
 

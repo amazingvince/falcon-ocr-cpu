@@ -22,9 +22,14 @@ On macOS, `brew install cmake` provides CMake. `cargo build
 ### Cargo features
 
 - `turbojpeg` (default): libjpeg-turbo, which decodes JPEG byte for byte as
-  the pinned Pillow does and needs CMake and NASM. Without it the `image`
-  crate decodes JPEG, which is not Pillow-exact, and CMake and NASM are not
-  needed; PNG is unaffected.
+  the pinned Pillow does and needs CMake and NASM. Without it `zune-jpeg`
+  decodes JPEG, and CMake and NASM are not needed; PNG is unaffected. The
+  crate does not promise libjpeg-turbo's bytes, but its pinned version
+  (`=0.5.17`) gave them on every file compared: the JPEG fixtures, which the
+  unit tests check against Pillow's decode and against libjpeg-turbo in every
+  build, and also 53 corpus and fixture files, 263 synthetic files of every
+  layout and 200 colour-marker variants. A new version of the crate needs the
+  same comparisons.
 - `clipboard` (default): `focr -c`, through `arboard`: X11 on Linux, so a
   Wayland session needs XWayland (the code reads `DISPLAY` and
   `WAYLAND_DISPLAY` to tell a missing session from an empty clipboard),
@@ -40,8 +45,8 @@ On macOS, `brew install cmake` provides CMake. `cargo build
   projections: token-checked, under 2% on Zen 4.
 
 Each default feature can be left out on its own. A `--no-default-features`
-build leaves out all three, so it decodes JPEG through the `image` crate,
-cannot read the clipboard and cannot download. Adding
+build leaves out all three, so it decodes JPEG with `zune-jpeg`, cannot read
+the clipboard and cannot download. Adding
 `--features turbojpeg,clipboard` to it leaves out only `download`. CI lints
 the `--no-default-features` build and runs the aarch64 compile check with
 it.

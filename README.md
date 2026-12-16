@@ -73,10 +73,11 @@ The build needs:
 | Windows | The MSVC C++ build tools; in a clone, `tools/build_windows.ps1 build --release` fetches checksum-verified CMake and NASM when they are not installed |
 
 To build without CMake and NASM, add `--no-default-features --features
-download,clipboard` (checked on Linux). JPEG then decodes through the
-`image` crate, whose pixels can differ from those of Pillow, the decoder the
-model was run with. [Development](docs/DEVELOPMENT.md#toolchain) has the
-build helpers and the Cargo features.
+download,clipboard` (checked on Linux). JPEG then decodes through
+`zune-jpeg`, which gives the pixels of libjpeg-turbo, and so of Pillow, the
+decoder the model was run with, on every file tested.
+[Development](docs/DEVELOPMENT.md#toolchain) has the build helpers and the
+Cargo features.
 
 ## Get started
 

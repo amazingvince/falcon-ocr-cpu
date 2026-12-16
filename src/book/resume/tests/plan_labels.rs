@@ -366,10 +366,21 @@ fn a_resume_with_other_runner_choices_warns() {
         };
         let mut current = saved["plan"].clone();
         assert_eq!(compare(&saved, &current), None);
-        current["image_decoder"] = "image-rs (not Pillow-exact)".into();
+        // The decoders are different programs, so a resume across builds
+        // warns even where they give the same pixels.
+        current["image_decoder"] = "zune-jpeg (matches libjpeg-turbo on tested files)".into();
         let warning = compare(&saved, &current).expect("a changed decoder must warn");
         assert!(
-            warning.contains("image-rs") && warning.contains("libjpeg-turbo"),
+            warning.contains("zune-jpeg") && warning.contains("libjpeg-turbo"),
+            "{warning}"
+        );
+        // Records of older builds name the `image` crate's decoder, whose
+        // pixels did differ: they warn against any current decoder.
+        let mut older = saved.clone();
+        older["plan"]["image_decoder"] = "image-rs (not Pillow-exact)".into();
+        let warning = compare(&older, &current).expect("an older decoder must warn");
+        assert!(
+            warning.contains("image-rs") && warning.contains("zune-jpeg"),
             "{warning}"
         );
         current = saved["plan"].clone();
@@ -403,7 +414,7 @@ fn a_resume_with_other_runner_choices_warns() {
     current["tuning"]["split_chunks"] = 1.into();
     assert!(resume_warning(&existing, &resumed(current.clone())).is_some());
     current["tuning"]["split_chunks"] = 4.into();
-    current["image_decoder"] = "image-rs (not Pillow-exact)".into();
+    current["image_decoder"] = "zune-jpeg (matches libjpeg-turbo on tested files)".into();
     assert!(resume_warning(&existing, &resumed(current)).is_some());
     // A runner's own plan reads the same way.
     let facts = crate::auto::ModelFacts {
