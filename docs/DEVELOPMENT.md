@@ -78,8 +78,16 @@ bash tools/check.sh
 - `python tools/check_links.py`
 
 With `--smoke` it also rebuilds the binary and checks the exact-mode CPU
-smoke trace hash pinned for the platform (`e2dad223…` on x86-64 Windows,
-`659144c9…` on x86-64 Linux), requiring the pinned GPU smoke fixture.
+smoke trace hash pinned for the target (`e2dad223…` on
+`x86_64-pc-windows-msvc`, `659144c9…` on `x86_64-unknown-linux-gnu`),
+requiring the pinned GPU smoke fixture. Both scripts take the target from
+`CARGO_BUILD_TARGET` when it is set and from the host of `rustc -vV`
+otherwise, and say before anything is built when no hash is pinned for it
+(exit 1). The binary is `target/<triple>/release/falcon-ocr` when
+`CARGO_BUILD_TARGET` is set and `target/release/falcon-ocr` otherwise. A
+`build.target` in a Cargo config file is not seen: set `CARGO_BUILD_TARGET`
+instead, or the scripts stop with "no executable at" the path they looked
+in.
 
 Lints: `Cargo.toml` sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn
 (denied in the check), `clippy.toml` allows eight arguments, `rustfmt.toml`
@@ -106,8 +114,9 @@ unsafe functions.
 The smoke hash and the three trace hashes in `tests/modes.rs` are pinned per
 C maths library, because the model takes `powf`, `sin`, `cos`, `exp` and `ln`
 from it ([PORTABILITY.md](PORTABILITY.md#code-structure)). There is one set
-for x86-64 Windows (the UCRT) and one for x86-64 Linux (glibc 2.39), whose
-exact-mode hash, `659144c9…`, is also the one in the
+for `x86_64-pc-windows-msvc` (the UCRT) and one for
+`x86_64-unknown-linux-gnu` (glibc 2.39), whose exact-mode hash,
+`659144c9…`, is also the one in the
 [Linux receipt](../reference/projector-intervention-production.json). A
 change to the numerics re-pins both. No other target has pins: there
 `--smoke` and `tensor_traces_are_bitwise_pinned` fail and say so. The

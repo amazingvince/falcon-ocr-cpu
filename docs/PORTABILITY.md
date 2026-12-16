@@ -1,6 +1,6 @@
 # Portability
 
-Status: current as of 2026-12-15. Runs and is measured on x86-64 (Windows,
+Status: current as of 2026-12-16. Runs and is measured on x86-64 (Windows,
 Linux under WSL, native Linux). On aarch64 one Linux machine, a Radxa Orion
 O6, has run the model with weights ([below](#what-has-run-on-aarch64)); CI
 cross-checks Linux aarch64 and runs the NEON unit tests on macOS runners, and
@@ -79,8 +79,8 @@ the platform's `f32::exp`, with scalar fallback for uncertain lanes. RoPE
 also uses `powf` and `sin_cos`. UCRT, glibc and Apple libm can differ, so
 platform-exact arithmetic is not a cross-platform bitwise guarantee. The
 [trace-hash gates](DEVELOPMENT.md#the-check) are therefore pinned per
-platform, for x86-64 Windows and x86-64 Linux. NEON always uses the
-polynomial exp.
+target, for x86-64 Windows (MSVC) and x86-64 Linux (glibc). NEON always
+uses the polynomial exp.
 
 ## Kernel inventory
 

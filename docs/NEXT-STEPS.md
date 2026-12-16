@@ -1,6 +1,6 @@
 # Next steps
 
-Status: current as of 2026-12-15. Unresolved qualification and hardware
+Status: current as of 2026-12-16. Unresolved qualification and hardware
 work, followed by research proposals.
 
 ## Still open
@@ -12,9 +12,10 @@ work, followed by research proposals.
 - **Reference-dependent gates.** The [fixture download](DEVELOPMENT.md#tests)
   supplies the original GPTQ overlay and GPU smoke record for local checks.
   `tools/check.sh --smoke` and the bitwise trace test have
-  [pins](DEVELOPMENT.md#the-check) for x86-64 Windows and x86-64 Linux only;
-  aarch64 and macOS have none. The tokenizer-decode, RoPE and draft-head
-  parity checks need separate fixtures.
+  [pins](DEVELOPMENT.md#the-check) for x86-64 Windows (MSVC) and x86-64
+  Linux (glibc) only; aarch64, macOS and musl or MinGW builds have none.
+  The tokenizer-decode, RoPE and draft-head parity checks need separate
+  fixtures.
 - **The 55-page anchor.** The Ryzen 7 7700X agreement numbers in
   [MODES.md](MODES.md#the-metric) (exception columns, rotated caches, fast
   mode's prefill kernels, near-exact's static softmax) are on that host's
