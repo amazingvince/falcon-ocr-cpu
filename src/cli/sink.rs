@@ -278,22 +278,37 @@ impl Target {
                 dir.display()
             );
         }
+        // The nearest of DIR's names that is taken decides. A link to
+        // nothing is taken (its name exists) and is no folder: `mkdir` does
+        // not follow a link at the name it makes, so `create_dir_all` fails
+        // on it ("File exists") whether or not the folder of its target
+        // exists, and no folder is made through it.
         let existing = dir.ancestors().find_map(|folder| {
             let folder = if folder.as_os_str().is_empty() {
                 Path::new(".")
             } else {
                 folder
             };
-            metadata(folder).ok().map(|metadata| (folder, metadata.is_dir()))
+            match metadata(folder) {
+                Ok(metadata) => Some((folder, Some(metadata.is_dir()))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && exists(folder) => Some((folder, None)),
+                Err(_) => None,
+            }
         });
         match existing {
-            Some((folder, false)) if folder == dir.as_path() => {
+            Some((folder, Some(false))) if folder == dir.as_path() => {
                 bail!("--output-dir {} is not a directory", dir.display())
             }
-            Some((folder, false)) => bail!(
+            Some((folder, Some(false))) => bail!(
                 "--output-dir {}: {} is not a directory",
                 dir.display(),
                 folder.display()
+            ),
+            Some((folder, None)) => bail!(
+                "--output-dir {}: {} is a link to {}, which does not exist, and no folder is made through a link",
+                dir.display(),
+                folder.display(),
+                resolved(folder).display()
             ),
             _ => {}
         }

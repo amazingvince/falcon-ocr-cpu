@@ -289,3 +289,47 @@ fn an_output_link_into_a_missing_folder_is_refused() {
     assert!(target(&["-o", arg(&later)], &[&page], Format::Text).is_ok());
     assert!(!dir.path().join("created.txt").exists());
 }
+
+/// An `--output-dir` that is, or lies under, a link to nothing is refused
+/// before the run reads a page: `create_dir_all` makes no folder through
+/// such a link, whether the folder of its target exists or not. A link to
+/// an existing folder, and a path through a folder not made yet, are not.
+#[cfg(unix)]
+#[test]
+fn an_output_dir_through_a_link_to_nothing_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let page = path("page.png");
+    fs::write(&page, b"").unwrap();
+    fs::create_dir(path("real")).unwrap();
+    symlink("nowhere/x", path("dangling")).unwrap();
+    symlink("real/missing", path("inside")).unwrap();
+    symlink("real", path("to-real")).unwrap();
+    let out_dir = |dir: &Path| target(&["--output-dir", arg(dir)], &[&page], Format::Text);
+    for (link, under) in [
+        (path("dangling"), path("dangling/sub")),
+        (path("inside"), path("inside")),
+    ] {
+        // What the refusal stands for: the folder cannot be made there,
+        // and nothing is made trying.
+        assert!(fs::create_dir_all(&under).is_err());
+        assert!(fs::create_dir_all(&link).is_err());
+        for dir in [&link, &under] {
+            let message = match out_dir(dir) {
+                Ok(_) => panic!("{} was accepted", dir.display()),
+                Err(error) => format!("{error:#}"),
+            };
+            assert!(
+                message.contains(&format!("{} is a link to", link.display()))
+                    && message.contains("no folder is made through a link"),
+                "{message}"
+            );
+        }
+    }
+    assert!(out_dir(&path("to-real")).is_ok());
+    assert!(out_dir(&path("missing/../pages")).is_ok());
+    assert!(!path("missing").exists() && !path("pages").exists());
+    assert!(!path("real/missing").exists() && !path("nowhere").exists());
+}

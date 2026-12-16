@@ -374,7 +374,9 @@ Checked before the model loads:
   `--resume`: a usage error naming both inputs and the file
   (`Target::check_recorded`). A page's file whose record names the page
   itself, or whose record failed or never landed, is the page's own;
-- the nearest existing folder of DIR is a directory, the records file is
+- the nearest of DIR's names that exists is a directory (a link to nothing
+  is not: `create_dir_all` makes no folder through it, even when the folder
+  of its target exists), the records file is
   not DIR or a folder above it, and a page file that exists is not a
   directory and opens for writing. Every one of these questions about DIR
   and its page files, and the existence checks of the `eval` reports, traces
