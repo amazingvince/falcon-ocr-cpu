@@ -360,7 +360,7 @@ Checked before the model loads:
 Once the model is found, the same targets, stdout as a file and the records
 file are compared with the files the run loads (the weights, the tokenizer
 files, the draft heads and the config file, also when it does not exist
-yet, and with `--escalate` those of the rereads). The weights stay mapped
+yet but not under `--no-config`, which reads none, and with `--escalate` those of the rereads). The weights stay mapped
 while the model runs, and a blank config file or an empty head reads as an
 empty records file. `pack` and `trace` compare what they write with the
 model's files, the config file and, for `trace`, the draft head, and `trace`

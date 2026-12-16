@@ -314,6 +314,35 @@ fn broken_toml_names_its_line() {
     }
 }
 
+/// The config file the output checks protect is the one the run reads: the
+/// candidate path stays for `doctor`'s report, but `--no-config` reads, and
+/// so protects, none, and a default location with no file is protected.
+#[test]
+fn only_the_config_file_the_run_reads_is_protected() {
+    let (cli, action) = command_line(&["doctor"]);
+    let loaded = |state| Loaded {
+        path: Some("conf/c.toml".into()),
+        state,
+        values: Values::default(),
+    };
+    for state in [State::Loaded, State::Absent, State::Broken("why".to_owned())] {
+        let settings = Settings::new(&cli, &action, loaded(state));
+        assert_eq!(settings.read_path(), Some(Path::new("conf/c.toml")));
+    }
+    let disabled = Settings::new(&cli, &action, loaded(State::Disabled));
+    assert_eq!(disabled.read_path(), None);
+    // `doctor` still names the file that was not read.
+    let report = disabled.report(Format::Json);
+    assert_eq!(report.path.as_deref(), Some(Path::new("conf/c.toml")));
+    // No default location and no file: nothing to protect.
+    let none = Loaded {
+        path: None,
+        state: State::Absent,
+        values: Values::default(),
+    };
+    assert_eq!(Settings::new(&cli, &action, none).read_path(), None);
+}
+
 /// A broken file counts nowhere, stops every command but `doctor`, and is
 /// reported there.
 #[test]

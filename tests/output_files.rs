@@ -720,6 +720,50 @@ fn the_records_file_is_not_the_config_file_not_made_yet() {
     fails(&run("xdg/falcon-ocr/book.jsonl"), STUB_LOAD);
 }
 
+/// `--no-config` reads no config file, so the default location is no file
+/// the run loads; without it the location is protected also while the file
+/// does not exist (recognition, `pack` and `trace` share the accessor).
+#[cfg(target_os = "linux")]
+#[test]
+fn no_config_leaves_the_default_config_path_to_the_run() {
+    let case = Case::new();
+    let stub = case.stub();
+    fs::create_dir_all(case.path("xdg/falcon-ocr")).unwrap();
+    case.write("fixture.safetensors", b"fixture");
+    let config = "xdg/falcon-ocr/config.toml";
+    let run = |no_config: bool, args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
+        command
+            .current_dir(case.directory.path())
+            .env("XDG_CONFIG_HOME", case.path("xdg"))
+            .args(["--offline", "--model", stub]);
+        if no_config {
+            command.arg("--no-config");
+        }
+        output(command.args(args))
+    };
+    let commands: [(&[&str], &str); 3] = [
+        (
+            &["--mode", "exact", "-o", config, "valid.png"],
+            "which -o would replace",
+        ),
+        (&["pack", "--output", config], "pack would write"),
+        (
+            &["trace", "--fixture", "fixture.safetensors", "--output", config],
+            "trace would write",
+        ),
+    ];
+    for (args, refusal) in commands {
+        // Enabled, and absent: the path is the file the run reads.
+        let refused = run(false, args);
+        let stderr = fails(&refused, refusal);
+        assert!(stderr.contains(config), "{stderr}");
+        assert!(!case.path(config).exists());
+        // Disabled: it is any other file, and the run reaches the load.
+        fails(&run(true, args), STUB_LOAD);
+    }
+}
+
 #[test]
 fn a_resumed_escalation_warns_once_of_loops_it_will_not_reread() {
     let case = Case::new();

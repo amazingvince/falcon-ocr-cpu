@@ -269,7 +269,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // model's files, the config file and, for `trace`, the draft head the
     // runner loads.
     let mut read = plan.files(&lookup.dir);
-    read.extend(settings.path().map(Path::to_owned));
+    read.extend(settings.read_path().map(Path::to_owned));
     let rereads = escalation_plan.iter().flat_map(|plans| {
         plans
             .iter()

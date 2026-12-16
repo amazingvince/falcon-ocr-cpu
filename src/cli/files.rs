@@ -19,7 +19,7 @@ use crate::{Model, auto::DEFAULT_OVERLAY, book::held_candidates, published::PUBL
 /// model files and folders (by the names a model folder serves from), and
 /// what the command reads and writes.
 pub(super) fn named(cli: &Cli, action: &Action, settings: &Settings) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = settings.path().map(Path::to_owned).into_iter().collect();
+    let mut files: Vec<PathBuf> = settings.read_path().map(Path::to_owned).into_iter().collect();
     files.extend(cli.model.model_file.clone());
     files.extend(cli.model.w8_artifact.clone());
     files.extend(cli.runner.draft_head.clone());

@@ -346,9 +346,16 @@ impl Settings {
         self.output.value.unwrap_or(default)
     }
 
-    /// The config file, read or looked for; none under `--no-config`.
-    pub(crate) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// The config file this run reads or would read: `--config`'s, or the
+    /// default location, which is the file also while it does not exist;
+    /// none under `--no-config`, which names the candidate for `doctor`'s
+    /// report ([`Settings::report`]) but reads nothing. What the output
+    /// checks protect as a file the run loads.
+    pub(crate) fn read_path(&self) -> Option<&Path> {
+        match self.state {
+            State::Disabled => None,
+            _ => self.path.as_deref(),
+        }
     }
 
     /// The error that stops a command other than `doctor` and `eval doctor`
