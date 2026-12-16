@@ -18,11 +18,14 @@ use serde::Deserialize;
 
 /// A command line read without parsing it.
 mod given;
+/// The command line cut into words as clap cuts it.
+mod lex;
 mod model_dir;
 /// A usage error on stderr.
 mod usage;
 
 pub(crate) use given::given;
+use lex::{Read, walk};
 pub(crate) use model_dir::ModelDir;
 use usage::print_usage;
 
@@ -426,41 +429,37 @@ fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
 /// side's arguments from zero, so only the arguments tell which came last.
 /// They are read as clap reads them ([`walk`]).
 pub(crate) fn given_last(command: &clap::Command, args: &[OsString], ids: &[&str]) -> Option<usize> {
-    let flags: Vec<(Vec<String>, Vec<char>)> = ids
-        .iter()
-        .map(|id| find(command, id).map_or_else(Default::default, spellings))
-        .collect();
     let mut last = None;
-    walk(command, args, |name, _| {
-        let index = flags.iter().position(|(longs, shorts)| match name {
-            Name::Long(long) => longs.iter().any(|spelled| spelled == long),
-            Name::Short(short) => shorts.contains(&short),
-        });
-        if index.is_some() {
-            last = index;
+    walk(command, args, |read| {
+        if let Read::Option { arg: Some(arg), .. } = read
+            && let Some(index) = ids.iter().position(|id| arg.get_id() == *id)
+        {
+            last = Some(index);
         }
     });
     last
 }
 
 /// Every value that the command line `args`, program name first, gives the
-/// long option `id` (one without a short) of `command` or of a subcommand,
-/// in order, on both sides of a subcommand: of a global option that
-/// collects values, clap keeps only the side given last. They are read as
-/// clap reads them ([`walk`]), and parsed by the command that owns the
-/// option, with its value parser (its delimiter included), its relations
-/// and `args_override_self`, as on the real command line: a value it
-/// refuses is clap's usage error, and of an option that overrides itself
-/// the last one counts.
+/// long option `id` of `command` or of a subcommand, in order, on both
+/// sides of a subcommand: of a global option that collects values, clap
+/// keeps only the side given last. They are read as clap reads them
+/// ([`walk`]), and parsed by the command that owns the option, with its
+/// value parser (its delimiter included), its relations and
+/// `args_override_self`, as on the real command line: a value it refuses
+/// is clap's usage error, and of an option that overrides itself the last
+/// one counts.
 pub(crate) fn given_values<T>(command: &clap::Command, args: &[OsString], id: &str) -> Result<Vec<T>, clap::Error>
 where
     T: std::any::Any + Clone + Send + Sync + 'static,
 {
-    let arg = find(command, id).unwrap_or_else(|| panic!("no argument {id}"));
-    let (longs, _) = spellings(arg);
     let mut given = Vec::new();
-    walk(command, args, |name, words| {
-        if matches!(name, Name::Long(long) if longs.iter().any(|spelled| spelled == long)) {
+    walk(command, args, |read| {
+        if let Read::Option {
+            arg: Some(arg), words, ..
+        } = read
+            && arg.get_id() == id
+        {
             given.extend_from_slice(words);
         }
     });
@@ -473,14 +472,6 @@ where
     Ok(matches.get_many::<T>(id).into_iter().flatten().cloned().collect())
 }
 
-/// The argument `id` of `command`, or else of a subcommand.
-fn find<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Arg> {
-    command
-        .get_arguments()
-        .find(|arg| arg.get_id() == id)
-        .or_else(|| command.get_subcommands().find_map(|subcommand| find(subcommand, id)))
-}
-
 /// The command, of `command` and its subcommands, that has the argument
 /// `id`.
 fn owner<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Command> {
@@ -488,124 +479,6 @@ fn owner<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Command> 
         return Some(command);
     }
     command.get_subcommands().find_map(|subcommand| owner(subcommand, id))
-}
-
-/// How an option is spelled on the command line.
-#[derive(Clone, Copy)]
-enum Name<'a> {
-    /// A long name, without its dashes and value.
-    Long(&'a str),
-    /// A short, alone or in a cluster.
-    Short(char),
-}
-
-/// Read the command line `args`, program name first, as clap reads it, and
-/// call `visit` with each option it gives and the arguments that give it,
-/// the option's value included. Reading stops at a `--`, after which every
-/// argument is a page image. A short cluster ends at its first short that
-/// takes a value (`-oq` names the file `q`), and an option that takes its
-/// value from the next argument (`-o q`, `--output q`, `--config q`) takes
-/// that argument too, unless the value follows `=`, so a value is never
-/// read as an option. Which options take values is asked of `command` and
-/// its subcommands. Names are matched on an argument's encoded bytes, so a
-/// value that is not UTF-8 (`--config=<path>`) leaves its option readable.
-fn walk<'a>(command: &clap::Command, args: &'a [OsString], mut visit: impl FnMut(Name<'a>, &'a [OsString])) {
-    let mut valued = Valued::default();
-    valued.add(command);
-    let mut next = 1;
-    while let Some(arg) = args.get(next) {
-        let start = next;
-        next += 1;
-        let arg = arg.as_encoded_bytes();
-        if arg == b"--" {
-            break;
-        }
-        if let Some(long) = arg.strip_prefix(b"--") {
-            // `--name=value` carries its value. A name that is not UTF-8
-            // names no option.
-            let (long, inline) = match long.iter().position(|&byte| byte == b'=') {
-                Some(at) => (&long[..at], true),
-                None => (long, false),
-            };
-            let long = std::str::from_utf8(long).unwrap_or_default();
-            if !inline && valued.longs.contains(long) {
-                next = (next + 1).min(args.len());
-            }
-            visit(Name::Long(long), &args[start..next]);
-            continue;
-        }
-        // A value, a page image, or `-` (stdin).
-        let Some(cluster) = arg.strip_prefix(b"-") else {
-            continue;
-        };
-        // The shorts are the cluster's UTF-8 start; a value after one that
-        // takes it may be in any encoding (`-o<path>`).
-        let shorts = match std::str::from_utf8(cluster) {
-            Ok(shorts) => shorts,
-            Err(error) => std::str::from_utf8(&cluster[..error.valid_up_to()]).unwrap_or_default(),
-        };
-        for (at, short) in shorts.char_indices() {
-            let Some(&from_next) = valued.shorts.get(&short) else {
-                visit(Name::Short(short), &args[start..next]);
-                continue;
-            };
-            // The rest of the cluster is its value, or else the next
-            // argument is.
-            if from_next && at + short.len_utf8() == cluster.len() {
-                next = (next + 1).min(args.len());
-            }
-            visit(Name::Short(short), &args[start..next]);
-            break;
-        }
-    }
-}
-
-/// The long names and the shorts of `arg`, aliases included.
-fn spellings(arg: &clap::Arg) -> (Vec<String>, Vec<char>) {
-    let longs = arg
-        .get_long()
-        .into_iter()
-        .chain(arg.get_all_aliases().unwrap_or_default())
-        .map(str::to_owned)
-        .collect();
-    let shorts = arg
-        .get_short()
-        .into_iter()
-        .chain(arg.get_all_short_aliases().unwrap_or_default())
-        .collect();
-    (longs, shorts)
-}
-
-/// The options of a command and its subcommands that take a value, as
-/// [`walk`] skips them.
-#[derive(Default)]
-struct Valued {
-    /// Long names whose value can be the next argument (`--output FILE`).
-    longs: std::collections::HashSet<String>,
-    /// Shorts that take a value, and whether it can be the next argument
-    /// (`-o FILE`) when it is not the rest of the cluster (`-oFILE`).
-    shorts: std::collections::HashMap<char, bool>,
-}
-
-impl Valued {
-    /// Add the options of `command` and of its subcommands, recursively.
-    fn add(&mut self, command: &clap::Command) {
-        let options = command
-            .get_arguments()
-            .filter(|arg| !arg.is_positional() && arg.get_action().takes_values());
-        for arg in options {
-            // `--crop-margins=PAD`: a value only after `=`.
-            let from_next = !arg.is_require_equals_set();
-            let (longs, shorts) = spellings(arg);
-            if from_next {
-                self.longs.extend(longs);
-            }
-            self.shorts.extend(shorts.into_iter().map(|short| (short, from_next)));
-        }
-        for subcommand in command.get_subcommands() {
-            self.add(subcommand);
-        }
-    }
 }
 
 /// A tip for `focr WORD` when `WORD`, the only input, does not exist and is

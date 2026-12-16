@@ -584,6 +584,7 @@ dependencies = [
  "arboard",
  "bytemuck",
  "clap",
+ "clap_lex",
  "dirs",
  "gemm",
  "half",

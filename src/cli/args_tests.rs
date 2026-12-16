@@ -746,34 +746,19 @@ fn a_value_that_is_not_utf8_leaves_its_flag_readable() {
     assert_eq!(run.output, Some(PathBuf::from(word(b"\xffq"))));
 }
 
-/// [`given_last`] treats a short that takes a value in any command as
-/// taking one in every command, which is exact only while no short is a
-/// flag in one command and takes a value in another.
+/// [`given_last`] cuts the words as clap does: a cluster ends at its first
+/// short that takes a value, and a next word spelled as an option is no
+/// value but an option (`-o -v`, a usage error).
 #[test]
-fn a_short_takes_a_value_in_every_command_or_in_none() {
-    fn walk(command: &clap::Command, seen: &mut std::collections::HashMap<char, bool>) {
-        for arg in command.get_arguments() {
-            if let Some(short) = arg.get_short() {
-                let takes = arg.get_action().takes_values();
-                assert_eq!(*seen.entry(short).or_insert(takes), takes, "-{short}");
-            }
-        }
-        for subcommand in command.get_subcommands() {
-            walk(subcommand, seen);
-        }
-    }
+fn the_flag_given_last_is_read_from_the_words_as_clap_cuts_them() {
     let mut command = Cli::command();
     command.build();
-    let mut seen = std::collections::HashMap::new();
-    walk(&command, &mut seen);
-    assert_eq!(seen.get(&'o'), Some(&true));
-    assert_eq!(seen.get(&'q'), Some(&false));
-    // Direct: the scan is the command's, over the raw arguments.
     let args = |words: &[&str]| -> Vec<std::ffi::OsString> { words.iter().map(Into::into).collect() };
     let ids = ["quiet", "verbose"];
     assert_eq!(given_last(&command, &args(&["focr", "p.png"]), &ids), None);
     assert_eq!(given_last(&command, &args(&["focr", "-qv", "-oqv"]), &ids), Some(1));
-    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "-v"]), &ids), Some(0));
+    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "q"]), &ids), Some(0));
+    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "-v"]), &ids), Some(1));
     assert_eq!(given_last(&command, &args(&["focr", "-v", "--", "-q"]), &ids), Some(1));
 }
 
