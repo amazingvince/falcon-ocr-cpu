@@ -45,9 +45,10 @@ impl fmt::Display for Unmakeable<'_> {
     }
 }
 
-/// Why `create_dir_all(dir)` would fail, decided by the nearest of `dir`'s
-/// names that is taken (asked where it lands once the folders before it are
-/// made, [`metadata`]); `None` when it is a directory, or nothing is taken.
+/// Why `create_dir_all(dir)` would fail. Check each name where it lands
+/// once the missing folders are made ([`metadata`]), but stop only at a
+/// directory reachable as written. In `file/../out`, `out` can already be
+/// a directory even though the path through `file` cannot reach it.
 pub(crate) fn unmakeable(dir: &Path) -> Option<Unmakeable<'_>> {
     dir.ancestors().find_map(|folder| {
         let folder = if folder.as_os_str().is_empty() {
@@ -56,7 +57,7 @@ pub(crate) fn unmakeable(dir: &Path) -> Option<Unmakeable<'_>> {
             folder
         };
         match metadata(folder) {
-            Ok(metadata) if metadata.is_dir() => Some(None),
+            Ok(metadata) if metadata.is_dir() => folder.is_dir().then_some(None),
             Ok(_) => Some(Some(Unmakeable::NotDirectory(folder))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && exists(folder) => {
                 Some(Some(Unmakeable::LinkToNothing(folder)))

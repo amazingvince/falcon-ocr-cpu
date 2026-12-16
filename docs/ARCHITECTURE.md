@@ -428,16 +428,14 @@ Checked before the model loads:
   `--resume`: a usage error naming both inputs and the file
   (`Target::check_recorded`). A page's file whose record names the page
   itself, or whose record failed or never landed, is the page's own;
-- the nearest of DIR's names that exists is a directory (a link to nothing
-  is not: `create_dir_all` makes no folder through it, even when the folder
-  of its target exists), the records file is
-  not DIR or a folder above it, and a page file that exists is not a
-  directory and opens for writing. Every one of these questions about DIR
-  and its page files, and the existence checks of the `eval` reports, traces
-  and Gram folders (whose folders the run also makes, so they are walked as
-  DIR is: `sink::creatable::unmakeable`), is asked of the
-  resolved path (`sink::resolve::metadata` and `exists`, which read
-  `resolved`), the path the write will hit, never of the path as written:
+- each folder on the way to DIR can be traversed or made, including
+  those before a `..`. A file or a dangling link there stops
+  `create_dir_all`, even when DIR already exists under another spelling.
+  The same check applies to the folders of `eval` reports, traces and
+  Grams (`sink::creatable::unmakeable`). The records file cannot be DIR or
+  a folder above it. An existing page file must open for writing and
+  cannot be a directory. Existence checks use the path the write will
+  reach (`sink::resolve::metadata` and `exists`, which read `resolved`).
   `missing/../pages`, with `missing` absent, is `pages` once the run makes
   `missing`, and a file that exists there is found. `-o` and `--records` do
   not make their folder, so their checks ask the path as written (and also

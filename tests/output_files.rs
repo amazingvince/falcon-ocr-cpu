@@ -373,6 +373,17 @@ fn an_output_dir_that_cannot_be_made_or_written_is_refused_before_the_model() {
     let blocked = Path::new("blocker").join("out");
     let refused = output(&mut case.run(&["--output-dir", arg(&blocked), "valid.png"]));
     fails(&refused, "blocker is not a directory");
+    // On Unix a file before `..` still has to be traversed, even when
+    // the directory on the other side already exists.
+    #[cfg(unix)]
+    {
+        fs::create_dir(case.path("out")).unwrap();
+        for dir in ["blocker/../out", "missing/../blocker/../out"] {
+            let refused = output(&mut case.run(&["--output-dir", dir, "valid.png"]));
+            fails(&refused, "blocker is not a directory");
+        }
+        assert!(!case.path("missing").exists());
+    }
     assert_eq!(fs::read(case.path("blocker")).unwrap(), b"notes\n");
     // A directory where a page's file goes.
     fs::create_dir_all(case.path("out/valid.txt")).unwrap();

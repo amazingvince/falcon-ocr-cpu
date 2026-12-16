@@ -256,8 +256,8 @@ impl Target {
                 dir.display()
             );
         }
-        // The nearest of DIR's names that is taken decides whether
-        // `create_dir_all` can make it ([`creatable::unmakeable`]).
+        // Check the folders `create_dir_all` must traverse, including
+        // those before a `..`.
         match creatable::unmakeable(dir) {
             Some(Unmakeable::NotDirectory(folder)) if folder == dir.as_path() => {
                 bail!("--output-dir {} is not a directory", dir.display())
