@@ -21,7 +21,7 @@ use clap::{Args, ColorChoice};
 use serde::{Deserialize, Serialize, Serializer};
 use toml::Spanned;
 
-use super::args::{Action, Cli, Format, ModelDir, given_last};
+use super::args::{Action, Cli, Format, ModelDir, given_last, given_values};
 
 #[cfg(test)]
 mod tests;
@@ -59,15 +59,35 @@ pub(crate) struct ConfigArgs {
 impl ConfigArgs {
     /// Settle `--config` and `--no-config` given on both sides of a
     /// subcommand of `command`, `args` being the parsed command line: the
-    /// later one wins ([`given_last`]), as clap's override settles them on
-    /// one side.
+    /// later one wins ([`ConfigArgs::of_arguments`]), as clap's override
+    /// settles them on one side.
     pub(crate) fn settle(&mut self, command: &clap::Command, args: &[OsString]) {
         if self.config.is_some() && self.no_config {
-            if given_last(command, args, &["config", "no_config"]) == Some(0) {
-                self.no_config = false;
-            } else {
+            if Self::of_arguments(command, args).no_config {
                 self.config = None;
+            } else {
+                self.no_config = false;
             }
+        }
+    }
+
+    /// The flags as the raw command line `args` of `command` gives them,
+    /// before it is parsed: the one given last wins, `--no-config` when it
+    /// is the last of the two ([`given_last`]), else the last `--config`
+    /// FILE, if any. A usage error that must be coloured by the config
+    /// file reads them this way, as does [`ConfigArgs::settle`].
+    pub(crate) fn of_arguments(command: &clap::Command, args: &[OsString]) -> Self {
+        match given_last(command, args, &["config", "no_config"]) {
+            Some(1) => Self {
+                config: None,
+                no_config: true,
+            },
+            _ => Self {
+                config: given_values::<PathBuf>(command, args, "config")
+                    .ok()
+                    .and_then(|files| files.last().cloned()),
+                no_config: false,
+            },
         }
     }
 }

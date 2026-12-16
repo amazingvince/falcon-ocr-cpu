@@ -504,3 +504,39 @@ fn the_example_loads() {
         }
     );
 }
+
+/// Of `--config` and `--no-config`, on either side of a subcommand, the one
+/// given last wins, both as the parsed arguments settle them and as the raw
+/// arguments give them to a usage error's colour ([`ConfigArgs::of_arguments`]).
+#[test]
+fn the_last_of_config_and_no_config_is_the_one_given() {
+    let mut command = <Cli as clap::CommandFactory>::command();
+    command.build();
+    for (arguments, file) in [
+        (&["--config", "a.toml", "--no-config", "doctor"][..], None),
+        (&["--no-config", "--config", "a.toml", "doctor"], Some("a.toml")),
+        (&["--no-config", "doctor", "--config", "a.toml"], Some("a.toml")),
+        (&["--config", "a.toml", "doctor", "--no-config"], None),
+        (&["--config", "a.toml", "--config", "b.toml", "doctor"], Some("b.toml")),
+        (&["doctor"], None),
+    ] {
+        let args: Vec<std::ffi::OsString> = std::iter::once("focr")
+            .chain(arguments.iter().copied())
+            .map(Into::into)
+            .collect();
+        let raw = ConfigArgs::of_arguments(&command, &args);
+        let expected = file.map(PathBuf::from);
+        assert_eq!(raw.config, expected, "{arguments:?}");
+        assert_eq!(
+            raw.no_config,
+            file.is_none() && arguments != ["doctor"],
+            "{arguments:?}"
+        );
+        let (cli, _) = command_line(arguments);
+        assert_eq!(
+            (cli.config.config, cli.config.no_config),
+            (raw.config, raw.no_config),
+            "{arguments:?}"
+        );
+    }
+}

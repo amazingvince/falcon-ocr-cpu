@@ -242,19 +242,10 @@ fn error_color(args: &[OsString]) -> clap::ColorChoice {
     if let Some(color) = given_values(&command, args, "color").ok().and_then(last) {
         return color;
     }
-    let config = match given_last(&command, args, &["config", "no_config"]) {
-        Some(1) => ConfigArgs {
-            config: None,
-            no_config: true,
-        },
-        _ => ConfigArgs {
-            config: given_values::<PathBuf>(&command, args, "config")
-                .ok()
-                .and_then(|files| files.last().cloned()),
-            no_config: false,
-        },
-    };
-    super::config::load(&config).values.color.unwrap_or_default()
+    super::config::load(&ConfigArgs::of_arguments(&command, args))
+        .values
+        .color
+        .unwrap_or_default()
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked
