@@ -855,28 +855,29 @@ impl RunJob {
         }
         // The run's last lines follow the status line, not above it.
         drop(status);
-        // What the held file holds of each unwritten page, not whether it
-        // can still be written: a page that was next to be written was never
-        // held.
+        // Cleanup and the warning see the same journal that --resume
+        // will see, including earlier successes this run did not replace.
         let held = held.into_inner();
+        let pages = held
+            .as_ref()
+            .map(|_| slots::pages_after(&self.existing.done, &todo[..next_emit], &error_records))
+            .unwrap_or_default();
         let keeps = |slot: usize| held.as_ref().is_some_and(|held| held.keeps(todo[slot].0, todo[slot].1));
-        let unwritten = slots::settle(&mut summary, &slots, next_emit, &waited, keeps);
-        match held {
-            // Every held page has its record: the held file has done its job,
-            // but for the pages whose last record, this run's included, is a
-            // failure, which a later --resume takes over from it.
-            Some(held) if summary.unwritten == 0 && !write_failed => {
-                let none = book::Pages::default();
-                let before = existing.map_or(&none, |existing| &existing.done);
-                let pages = slots::pages_after(before, &todo[..next_emit], &error_records);
-                held.finish(|path| pages.contains(path));
-            }
-            held => {
-                let held = held.as_ref().map(book::Held::path);
-                if let Some(warning) = slots::unwritten_warning(unwritten.kept, unwritten.lost, held) {
-                    warning!("{warning}");
-                }
-            }
+        let recorded = |slot: usize| pages.contains(&todo[slot].1.to_string_lossy());
+        if let Some(warning) = slots::settle(
+            &mut summary,
+            &slots,
+            next_emit,
+            &waited,
+            held.as_ref().map(book::Held::path),
+            keeps,
+            recorded,
+        ) {
+            warning!("{warning}");
+        } else if let Some(held) = held
+            && !write_failed
+        {
+            held.finish(|path| pages.contains(path));
         }
         summary.seconds = started.elapsed().as_secs_f64();
         // A run of one page ends with that page's line (none when it

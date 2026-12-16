@@ -464,9 +464,9 @@ Stdout and stderr are compared with all of the command's own files, as
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops
 the run with one `error:` line naming the file and exit 1, whatever
-`--records` or `--keep-going` say, and the page gets no record, so
-`--resume` runs it again; a crash between the two writes leaves a page shown
-and unrecorded, which a resumed run shows again. When stdout is a pipe that
+`--records` or `--keep-going` say. A failed display write or a crash before
+the record lands leaves the previous record in force. A resumed run
+skips the page if that record was a success. When stdout is a pipe that
 closes, the run stops and exits 1 without another message, unless a records
 file keeps the records: then it is one warning, the records go on alone and
 the exit is 0.
@@ -508,8 +508,9 @@ whose recognition failed, not written the pages recognized whose record
 was not written (the page whose write failed, and finished pages the run
 stopped before), and not run the pages never recognized. The run's end
 counts the pages it leaves (`run::slots::settle`), and the warning about
-the finished pages not written names the same pages, saying of each
-whether the held file keeps it for `--resume` or `--resume` reads it again.
+the finished pages not written counts the saved first attempts and the
+pages `--resume` skips. These counts can overlap. The skip count uses the
+same last record per path as held-file cleanup (`run::slots::pages_after`).
 
 **The status line.** While a run goes on, a terminal shows a status line
 above which every other line prints: a bytes bar while the model downloads,

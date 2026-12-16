@@ -96,6 +96,30 @@ fn first_failed_write_counts_its_page_as_not_written_and_the_rest_as_not_run() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires the published near-exact model and /dev/full"]
+fn a_failed_repeat_write_leaves_the_earlier_success_for_resume() {
+    let case = Case::new();
+    let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
+    let run = |flags: &[&str]| {
+        let mut args = vec!["--records", "book.jsonl", "--max-new-tokens", "2", arg(&case.valid)];
+        args.extend_from_slice(flags);
+        case.run_with(&packed, &["--threads", "2"], &args)
+    };
+    assert!(run(&[]).status.success());
+    let records = case.path("book.jsonl");
+    let before = fs::read(&records).unwrap();
+    let failed = run(&["-o", "/dev/full"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("--resume skips 1 with successful records"), "{stderr}");
+    let resumed = run(&["--resume"]);
+    assert!(resumed.status.success());
+    assert!(String::from_utf8_lossy(&resumed.stderr).contains("1 skipped"));
+    assert_eq!(fs::read(records).unwrap(), before);
+}
+
 #[test]
 #[ignore = "requires the published near-exact and fast files in artifacts/packed"]
 fn a_resumed_run_repairs_the_output_and_runs_only_the_missing_pages() {

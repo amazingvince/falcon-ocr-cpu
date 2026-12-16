@@ -76,12 +76,12 @@ adds `-q` still accepts a `-q`.
   PDFs](#books-and-pdfs)).
 - A page is shown, then recorded. A write error on a file or on stdout stops
   the run with one `error:` line naming the file (or `stdout`) and exit 1,
-  and the page gets no record, so `--resume` runs it again. Pages that
-  finished but did not reach the output because the run stopped first are
-  counted in one warning, `N finished page(s) are not in the output`, which
-  says which of them `book.jsonl.held` keeps for `--resume` to take over and
-  which `--resume` reads again; the summary line counts them as `N not
-  written`.
+  and the page gets no new record. If its last complete record was a
+  success, `--resume` still skips it. The warning `N finished page(s) are
+  not in the output` counts pages the run finished but did not write.
+  With a regular records file it reports how many first attempts the
+  held file keeps and how many of these pages already have successful
+  records. The summary counts the unwritten pages as `N not written`.
 - A stdout pipe that closes ends the run quietly with exit 1, or, beside
   `--records`, with one warning and exit 0.
 - Before the model loads, an output is refused when it is, under any name,

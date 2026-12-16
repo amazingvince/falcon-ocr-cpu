@@ -153,15 +153,6 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
     Ok(())
 }
 
-/// The finished pages a run ends without writing ([`settle`]).
-#[derive(Debug, Default, PartialEq)]
-pub(crate) struct Unwritten {
-    /// Those the held file keeps, which a later `--resume` takes over.
-    pub(crate) kept: usize,
-    /// Those nothing keeps, which a later `--resume` reads again.
-    pub(crate) lost: usize,
-}
-
 /// Count, once the run has written all it will, the pages from `next_emit`
 /// on, the first page the output has not received, into `summary`, so
 /// that it says what the next run finds: a page that finished (its slot
@@ -170,17 +161,20 @@ pub(crate) struct Unwritten {
 /// written, a page whose failure has no record yet failed, and only a page
 /// that never finished was not run. `summary.not_run` counts on arrival
 /// the pages that did not reach the output's callback, so a page that only
-/// waited moves from it to not written. Returns the finished pages, split
-/// by whether the held file keeps them (`keeps`, by slot): the state a
-/// later `--resume` takes over.
+/// waited moves from it to not written. Report the first attempts saved
+/// by this run and, independently, the pages a successful last record
+/// will cause a resumed run to skip.
 pub(crate) fn settle(
     summary: &mut Summary,
     slots: &[Option<PageSlot>],
     next_emit: usize,
     waited: &[bool],
+    held: Option<&Path>,
     keeps: impl Fn(usize) -> bool,
-) -> Unwritten {
-    let mut unwritten = Unwritten::default();
+    has_record: impl Fn(usize) -> bool,
+) -> Option<String> {
+    let mut kept = 0;
+    let mut recorded = 0;
     for (index, slot) in slots.iter().enumerate().skip(next_emit) {
         match slot {
             Some(PageSlot::Error(_)) => {
@@ -191,36 +185,35 @@ pub(crate) fn settle(
             None if waited.get(index) == Some(&true) => summary.not_run -= 1,
             None => continue,
         }
-        match keeps(index) {
-            true => unwritten.kept += 1,
-            false => unwritten.lost += 1,
+        summary.unwritten += 1;
+        if keeps(index) {
+            kept += 1;
+        }
+        if has_record(index) {
+            recorded += 1;
         }
     }
-    summary.unwritten = unwritten.kept + unwritten.lost;
-    unwritten
+    unwritten_warning(summary.unwritten, kept, recorded, held)
 }
 
-/// The warning about the finished pages a run ends without writing: `kept`
-/// of them saved in the held file `held` for `--resume` to take over
-/// ([`book::Held::keeps`]), `lost` of them not, which `--resume` reads
-/// again. It says only what is true of those pages: without a held file
-/// (no regular `--records` file) nothing is saved, and nothing is said of
-/// `--resume`.
-pub(crate) fn unwritten_warning(kept: usize, lost: usize, held: Option<&Path>) -> Option<String> {
-    let total = kept + lost;
+/// A failed write adds no record. A previous success still counts, and
+/// a held first attempt can be reused only for a page that needs a record.
+fn unwritten_warning(total: usize, kept: usize, recorded: usize, held: Option<&Path>) -> Option<String> {
     if total == 0 {
         return None;
     }
-    let pages = format!("{total} finished page(s) are not in the output");
-    Some(match held {
-        None => pages,
-        Some(held) if lost == 0 => format!("{pages}; {} keeps them for --resume to take over", held.display()),
-        Some(_) if kept == 0 => format!("{pages}; none of them is saved, so --resume reads them again"),
-        Some(held) => format!(
-            "{pages}; {} keeps {kept} of them for --resume to take over, and --resume reads the other {lost} again",
-            held.display()
-        ),
-    })
+    let mut message = format!("{total} finished page(s) are not in the output");
+    if let Some(held) = held {
+        if kept > 0 {
+            message.push_str(&format!("; {} keeps {kept} first attempt(s)", held.display()));
+        } else {
+            message.push_str("; this run saved no first attempts for them");
+        }
+    }
+    if recorded > 0 {
+        message.push_str(&format!("; --resume skips {recorded} with successful records"));
+    }
+    Some(message)
 }
 
 /// The pages of the records file after this run's records: those `before`

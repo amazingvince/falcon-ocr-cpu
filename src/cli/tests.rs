@@ -510,7 +510,9 @@ fn split_exact_stays_enabled_for_adaptive_and_automatic_batches() {
 
 /// The finished pages a run leaves unwritten from `next_emit` on.
 fn unwritten(slots: &[Option<PageSlot>], next_emit: usize) -> usize {
-    settle(&mut Summary::default(), slots, next_emit, &[], |_| false).lost
+    let mut summary = Summary::default();
+    settle(&mut summary, slots, next_emit, &[], None, |_| false, |_| false);
+    summary.unwritten
 }
 
 #[test]

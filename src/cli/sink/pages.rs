@@ -84,8 +84,8 @@ fn page_target(file: &Path) -> io::Result<PathBuf> {
 /// writing its files but not creating or renaming them, a sticky folder
 /// with another user's file). Only those writes are not all-or-nothing, and
 /// a write that then fails leaves a cut page file; that is still better
-/// than losing a page that has been read, which the page's record, never
-/// written after such a failure, then has run again.
+/// than losing a page that has been read. No new record is written after
+/// such a failure.
 ///
 /// The destination is the one [`page_target`] finds: a page file that is
 /// a link keeps the link and gets its target replaced, the file the output

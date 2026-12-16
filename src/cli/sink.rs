@@ -630,8 +630,8 @@ pub(crate) enum Out<W> {
 /// run stopped between any two steps (killed, or a write failed) leaves
 /// what a later `--resume` repairs, which trusts the page's last record:
 /// - a finished page's file is written (whole: [`pages::write_page_file`])
-///   before its record, so a page whose record is missing runs again and
-///   writes its file anew, and one whose record is there has its file;
+///   before its record. If the record never lands, a previous success
+///   still counts and only a page without one runs again;
 /// - a failed page's record is written before its earlier file is
 ///   removed, so a page whose old file is gone has a failure as its last
 ///   record and runs again, never one the records still call done;

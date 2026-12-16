@@ -144,8 +144,7 @@ pub(crate) struct RunArgs {
     /// records; a last record cut short by a crash is removed first.
     #[arg(long, value_name = "FILE", help_heading = "Long runs", hide_short_help = true)]
     pub(crate) records: Option<PathBuf>,
-    /// Skip inputs that already have a successful record in the --records
-    /// file (a page whose record was cut short by a crash runs again),
+    /// Skip inputs whose last complete record in --records is a success,
     /// and take over the finished pages that an interrupted --escalate
     /// run saved in FILE.held instead of reading them again. Inputs match
     /// records by their paths as written: `./p.png` is not `p.png`. A run

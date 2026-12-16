@@ -79,24 +79,16 @@ fn the_pages_after_a_run_are_those_the_file_then_holds() {
 #[test]
 fn the_unwritten_pages_warning_says_what_is_saved() {
     let held = Path::new("book.jsonl.held");
-    assert_eq!(unwritten_warning(0, 0, Some(held)), None);
+    assert_eq!(unwritten_warning(0, 0, 0, Some(held)), None);
     assert_eq!(
-        unwritten_warning(2, 0, Some(held)).as_deref(),
-        Some("2 finished page(s) are not in the output; book.jsonl.held keeps them for --resume to take over")
-    );
-    assert_eq!(
-        unwritten_warning(0, 1, Some(held)).as_deref(),
-        Some("1 finished page(s) are not in the output; none of them is saved, so --resume reads them again")
-    );
-    assert_eq!(
-        unwritten_warning(2, 1, Some(held)).as_deref(),
+        unwritten_warning(3, 2, 1, Some(held)).as_deref(),
         Some(
-            "3 finished page(s) are not in the output; book.jsonl.held keeps 2 of them for --resume to take over, \
-             and --resume reads the other 1 again"
+            "3 finished page(s) are not in the output; book.jsonl.held keeps 2 first attempt(s); \
+             --resume skips 1 with successful records"
         )
     );
     assert_eq!(
-        unwritten_warning(0, 1, None).as_deref(),
+        unwritten_warning(1, 0, 0, None).as_deref(),
         Some("1 finished page(s) are not in the output")
     );
 }
@@ -138,8 +130,15 @@ fn end(
         file.as_ref()
             .is_some_and(|file| file.keeps(slot, Path::new(inputs[slot])))
     };
-    let unwritten = settle(&mut summary, slots, next_emit, waited, keeps);
-    let warning = unwritten_warning(unwritten.kept, unwritten.lost, file.as_ref().map(Held::path));
+    let warning = settle(
+        &mut summary,
+        slots,
+        next_emit,
+        waited,
+        file.as_ref().map(Held::path),
+        keeps,
+        |_| false,
+    );
     let warning = warning.map(|warning| warning.replace(&held_path(&output).display().to_string(), "HELD"));
     drop(file);
     let this = book::this_run(
@@ -183,7 +182,7 @@ fn a_stopped_run_accounts_for_every_finished_page_it_did_not_write() {
     assert_eq!(counted, summary(1, 0, 2, 0));
     assert_eq!(
         warning.as_deref(),
-        Some("2 finished page(s) are not in the output; HELD keeps them for --resume to take over")
+        Some("2 finished page(s) are not in the output; HELD keeps 2 first attempt(s)")
     );
     assert_eq!(taken, ["smoke.png", "smoke2.png"]);
     // The first page's write failed (it was next, so never held), the second
@@ -199,10 +198,7 @@ fn a_stopped_run_accounts_for_every_finished_page_it_did_not_write() {
     assert_eq!(counted, summary(0, 0, 2, 0));
     assert_eq!(
         warning.as_deref(),
-        Some(
-            "2 finished page(s) are not in the output; HELD keeps 1 of them for --resume to take over, and \
-             --resume reads the other 1 again"
-        )
+        Some("2 finished page(s) are not in the output; HELD keeps 1 first attempt(s)")
     );
     assert_eq!(taken, ["smoke.png"]);
     // One page whose write failed: nothing held.
@@ -210,7 +206,7 @@ fn a_stopped_run_accounts_for_every_finished_page_it_did_not_write() {
     assert_eq!(counted, summary(0, 0, 1, 0));
     assert_eq!(
         warning.as_deref(),
-        Some("1 finished page(s) are not in the output; none of them is saved, so --resume reads them again")
+        Some("1 finished page(s) are not in the output; this run saved no first attempts for them")
     );
     assert!(taken.is_empty());
     // No held file: a page whose write failed, a failure (`--keep-going`)
