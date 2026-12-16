@@ -334,9 +334,14 @@ impl RunJob {
                 );
             }
         }
+        // Every run with a regular records file saves the finished pages
+        // that wait behind an unfinished earlier one (a batch, the page
+        // pipeline, a page queued for escalation): a book's first run is
+        // killed as easily as a resumed one. A run that holds nothing never
+        // creates the file ([`book::Held::hold`] does).
         let held = records
             .as_deref()
-            .filter(|path| (*escalate || *resume) && book::is_file_or_missing(path))
+            .filter(|path| book::is_file_or_missing(path))
             .map(book::Held::open);
         // The held file this run would save its pages in, the one
         // `Held::open` chose, is no display file.

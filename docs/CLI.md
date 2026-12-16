@@ -341,11 +341,12 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   the `near-exact` model, in `w4` mode `fast` first, then `near-exact` if
   needed. Resuming without it over escalated records warns; those completed
   pages stay skipped.
-- Records are written in input order, so pages that finish behind one queued
-  for escalation wait for its reread. They are saved in `book.jsonl.held` as
-  they finish, `--resume` takes them over instead of reading them again, and
-  the file is removed once the last record of each of its pages is a
-  successful one.
+- Records are written in input order, so pages that finish behind an
+  earlier one (in a batch, the page pipeline, or behind a page queued for
+  escalation) wait for it. With `--records book.jsonl` they are saved in
+  `book.jsonl.held` as they finish, `--resume` takes them over instead of
+  reading them again, and the file is removed once the last record of each
+  of its pages is a successful one.
 
 Record format, held pages and resume matching:
 [long runs](ARCHITECTURE.md#long-runs).

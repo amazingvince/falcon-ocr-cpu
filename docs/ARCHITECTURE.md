@@ -368,7 +368,7 @@ Checked before the model loads:
   DIR, or the folder of a new `-o` file, can be written is not probed, which
   would create something before the run has a page: the run then fails at
   its first page; and
-- with `--escalate` or `--resume`, the display is not the held file the run
+- with a regular `--records` file, the display is not the held file the run
   would save pages in (`<records>.held`, or `.held.v1` when another file
   holds that name).
 
@@ -639,12 +639,15 @@ Escalated records include the primary confidence floor and strict-digit
 threshold. Resume compares Fast availability for W4 rereads and checks a
 W4-to-NearExact record against that rung's KV layer mask.
 
-**Held pages.** Records are written in input order, and a page queued for
-escalation has no final record until the escalation pass, which runs after
-the last page. Every page that finishes behind it waits in memory until
-then. The runner appends these results to `FILE.held` beside a regular
-`--records FILE` as they finish. During continuous batching, results can
-finish out of order, so the runner saves them before the ordered callback.
+**Held pages.** Records are written in input order, so a page that finishes
+before an earlier one waits in memory until that one is written: behind an
+earlier page still decoding in a batch (`--batch-size` above 1) or the page
+pipeline, and behind a page queued for escalation, which has no final record
+until the escalation pass after the last page. The runner appends these
+results to `FILE.held` beside a regular `--records FILE` as they finish, in
+every run with such a file, the first run of a book included, and saves a
+result that finishes out of order during continuous batching before the
+ordered callback. A run whose pages never wait creates no held file.
 The recovery file starts with a header identifying its sibling records file
 and stores pages in the record format above. When the usual name is
 occupied by another file, recovery records go to `FILE.held.v1`. A run

@@ -1,11 +1,12 @@
-//! The pages a `run --escalate` holds back, saved beside its output.
+//! The pages a run holds back, saved beside its output.
 //!
-//! Records reach the output in input order, and a page queued for escalation
-//! has no final record until the escalation pass ends. Every page that
-//! finishes behind it waits in memory until then, so a run killed in between
-//! would lose them all. Each such page (the queued one included, as its first
-//! attempt) is therefore appended to `<output>.held` as it finishes, in the
-//! output's own record format. A resumed run takes those results over instead
+//! Records reach the output in input order, so a page that finishes before
+//! an earlier one (in a batch, the page pipeline, or behind a page queued
+//! for escalation, which has no final record until the escalation pass
+//! ends) waits in memory until that one is written, and a run killed in
+//! between would lose them all. Each such page (a queued one included, as
+//! its first attempt) is therefore appended to `<output>.held` as it
+//! finishes, in the output's own record format. A resumed run takes those results over instead
 //! of reading their pages again; a run after which the last record of every
 //! held page is a successful one removes the file.
 
@@ -206,7 +207,7 @@ impl Held {
         if let Err(error) = self.try_hold(path, page, result, options) {
             self.failed = true;
             crate::warning!(
-                "{}: {error:#}; pages held for escalation are no longer saved for --resume",
+                "{}: {error:#}; held pages are no longer saved for --resume",
                 self.path.display()
             );
         }

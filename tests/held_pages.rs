@@ -1,0 +1,87 @@
+//! The file that keeps held pages beside a `--records` file, as far as a
+//! run shows it before the model loads. No weights: every run here names
+//! an absent model folder and stops at the lookup, after the checks and
+//! warnings this file is about.
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+};
+
+use image::{ImageFormat, Rgb, RgbImage};
+
+/// The error of a run that got past every check to the absent model.
+const NO_MODEL: &str = "no near-exact model in";
+
+/// A temporary working directory with a page in it, `note.png`.
+struct Case {
+    directory: tempfile::TempDir,
+}
+
+impl Case {
+    fn new() -> Self {
+        let case = Self {
+            directory: tempfile::tempdir().unwrap(),
+        };
+        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
+            .save_with_format(case.path("note.png"), ImageFormat::Png)
+            .unwrap();
+        case
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.directory.path().join(name)
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.path(name), text).unwrap();
+    }
+
+    /// `focr --no-config --offline --model absent ARGS` in the case's
+    /// directory.
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_focr"))
+            .current_dir(self.directory.path())
+            .args(["--no-config", "--offline", "--model", "absent"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+}
+
+/// The first line of the held file of the records file `name`.
+fn held_header(name: &str) -> String {
+    let bytes: Vec<String> = name.bytes().map(|byte| byte.to_string()).collect();
+    format!("{{\"falcon_ocr_held_v1\":[{}]}}\n", bytes.join(","))
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A run with a records file, without `--resume` or `--escalate`, saves
+/// the pages that wait behind an earlier one in the held file, so the
+/// display may not be that file either.
+#[test]
+fn a_first_run_with_records_keeps_held_pages_too() {
+    let case = Case::new();
+    let refused = case.run(&["--records", "book.jsonl", "-o", "book.jsonl.held", "note.png"]);
+    let error = stderr(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{error}");
+    assert!(error.contains("the file that keeps held pages"), "{error}");
+    assert!(!case.path("book.jsonl.held").exists() && !case.path("book.jsonl").exists());
+    // Another display gets past the check to the model lookup, and nothing
+    // is held yet, so no held file is made.
+    let control = case.run(&["--records", "book.jsonl", "-o", "out.txt", "note.png"]);
+    assert!(stderr(&control).contains(NO_MODEL), "{}", stderr(&control));
+    assert!(!case.path("book.jsonl.held").exists());
+    // A held file found by such a run is read, not changed.
+    let held = format!(
+        "{}{{\"path\":\"note.png\",\"page\":0,\"text\":\"t\"}}\n",
+        held_header("book.jsonl")
+    );
+    case.write("book.jsonl.held", &held);
+    let control = case.run(&["--records", "book.jsonl", "-o", "out.txt", "note.png"]);
+    assert!(stderr(&control).contains(NO_MODEL), "{}", stderr(&control));
+    assert_eq!(fs::read_to_string(case.path("book.jsonl.held")).unwrap(), held);
+}
