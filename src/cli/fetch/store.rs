@@ -156,7 +156,7 @@ fn fetch_file(
     sleep: &mut dyn FnMut(Duration),
     progress: &mut dyn FnMut(&Event),
 ) -> Result<()> {
-    let path = dir.join(format!("{}.part", file.name));
+    let path = super::part_path(dir, file);
     let mut part = Part::open(path.clone())?;
     if let Err(error) = transfer(&mut part, file, source, sleep, progress) {
         if part.len == 0 {

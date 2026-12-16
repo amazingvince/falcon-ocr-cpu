@@ -5,7 +5,7 @@ use std::{
     collections::VecDeque,
     fs,
     io::{self, Cursor, Read},
-    path::{Path, PathBuf},
+    path::Path,
     sync::mpsc,
     thread,
     time::Duration,
@@ -154,10 +154,6 @@ fn fetch_memory(dir: &Path, file: &Published, data: &[u8], replies: &[Reply]) ->
         sleeps,
         offsets: source.offsets,
     }
-}
-
-fn part_path(dir: &Path, file: &Published) -> PathBuf {
-    dir.join(format!("{}.part", file.name))
 }
 
 /// The file is in place with the right bytes and no part is left.
@@ -842,14 +838,14 @@ fn live_download_resumes_and_verifies() {
     let bytes = fs::read(dir.join(head.name)).unwrap();
     let half = head.size / 2;
     fs::remove_file(dir.join(head.name)).unwrap();
-    fs::write(dir.join(format!("{}.part", head.name)), &bytes[..half as usize]).unwrap();
+    fs::write(part_path(&dir, head), &bytes[..half as usize]).unwrap();
     events.clear();
     fetch(&held, &files, &mut |event| events.push(event.clone())).unwrap();
     report("resumed fetch", &events);
     assert_eq!(events.first(), Some(&start(head, half)));
     assert_eq!(events.last(), Some(&Event::Done { name: head.name }));
     assert_eq!(digest(head), head.sha256);
-    assert!(!dir.join(format!("{}.part", head.name)).exists());
+    assert!(!part_path(&dir, head).exists());
 
     // Where the draft head's bytes come from: the Hub redirects large files.
     let mut hub = super::hub::Hub::new().unwrap();

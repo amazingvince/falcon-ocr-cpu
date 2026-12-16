@@ -205,6 +205,23 @@ fn the_file_stdin_reads_gets_no_line() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn a_searchable_model_folder_need_not_allow_listing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let case = Case::new();
+    let file = case.write("m/tokenizer.json", b"{}\n");
+    fs::hard_link(file, case.path("log")).unwrap();
+    let dir = case.path("m");
+    let permissions = fs::metadata(&dir).unwrap().permissions();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
+    case.spared("log", 2, "unexpected argument '--bad-flag'", || {
+        case.focr(&["--no-config", "--offline", "--model", "m", "--bad-flag"])
+    });
+    fs::set_permissions(dir, permissions).unwrap();
+}
+
 #[test]
 fn the_files_beside_a_model_file_get_no_line() {
     let case = Case::new();

@@ -27,6 +27,20 @@ pub(crate) use store::Lock;
 /// up. An attempt that adds bytes starts a new count.
 pub(crate) const ATTEMPTS: usize = 5;
 
+/// Where a download keeps the bytes received so far.
+fn part_path(dir: &Path, file: &Published) -> PathBuf {
+    dir.join(format!("{}.part", file.name))
+}
+
+/// Every name the downloader can use, including an unfinished download
+/// and the lock, for stream checks in a folder that cannot be listed.
+pub(crate) fn download_paths(dir: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    crate::published::PUBLISHED
+        .iter()
+        .flat_map(|file| [dir.join(file.name), part_path(dir, file)])
+        .chain([dir.join(store::LOCK_FILE)])
+}
+
 /// The per-user folder downloads go to,
 /// `<user cache folder>/falcon-ocr/<first 12 hex digits of REVISION>`: for
 /// example `~/.cache/falcon-ocr/8a9f909dd6f7` on Linux. `None` when the

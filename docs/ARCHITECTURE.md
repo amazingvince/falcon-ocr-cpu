@@ -837,7 +837,9 @@ in `Named::add`:
   `./artifacts/model` and the cache folder; `eval`'s folder; the config
   file's `model`; the folder of `--model-file`), whatever its name, so that
   the files the lookup can choose, a partial download and the download lock
-  are known before the lookup runs.
+  are known before the lookup runs. If the folder allows opening files
+  by name but denies a listing, the check uses the names the loader and
+  downloader can open.
 
 `files::named` names the parsed arguments: the images, `--list`,
 `--records`, `-o`, `--output-dir`, the files of `pack` and `trace`, the

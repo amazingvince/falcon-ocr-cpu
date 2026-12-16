@@ -22,7 +22,7 @@ use super::{
     sink::{folder, page_file, reads_stdin},
     streams::{Files, Why},
 };
-use crate::book::held_candidates;
+use crate::{Model, auto::DEFAULT_OVERLAY, book::held_candidates};
 
 /// A path an argument names, by what the command does with it. The path
 /// itself is the command's own whatever is there: a file where a folder
@@ -172,15 +172,19 @@ fn in_folder(dir: &Path) -> Vec<(PathBuf, Why)> {
 }
 
 /// Every regular file directly in the folder `dir` (through links), by
-/// path; none when `dir` cannot be read. The files a model folder serves
-/// from, by any name: those the lookup picks, a partial download and the
-/// download lock among them.
+/// path. A folder can allow opening files by name while denying a listing.
+/// In that case ask for each name the loader or downloader can use.
 pub(super) fn folder_files(dir: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_file())
-        .collect()
+    match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_file())
+            .collect(),
+        Err(_) if dir.is_dir() => fetch::download_paths(dir)
+            .chain(Model::CHECKPOINT_FILES.map(|name| dir.join(name)))
+            .chain([dir.join(DEFAULT_OVERLAY)])
+            .filter(|path| path.is_file())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
 }
