@@ -11,7 +11,7 @@
 //! held page is a successful one removes the file.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -79,6 +79,9 @@ pub struct Held {
     /// attempt is boxed: inline, its result and run would size every entry
     /// of the map, kept or not.
     found: HashMap<String, Option<Box<Attempt>>>,
+    /// The pages this run took over from the file ([`Held::take`]), which
+    /// the file still holds for a later run: by input path.
+    taken: HashSet<String>,
     /// Pages appended during this run, by input index.
     saved: HashMap<usize, String>,
 }
@@ -140,6 +143,7 @@ impl Held {
             unterminated: false,
             failed: false,
             found: HashMap::new(),
+            taken: HashSet::new(),
             saved: HashMap::new(),
         };
         match held.read_file(&keep) {
@@ -244,6 +248,7 @@ impl Held {
             }
             match attempt.take().filter(|attempt| attempt.run.matches(this)) {
                 Some(attempt) => {
+                    self.taken.insert(path.clone());
                     taken.results.insert(path.clone(), attempt.result);
                 }
                 None => {
@@ -252,6 +257,14 @@ impl Held {
             }
         }
         taken
+    }
+
+    /// Whether the file holds a first attempt of the page `page` (its input
+    /// index) at `path` that a later `--resume` takes over: one this run
+    /// appended, or one an earlier run left that this run took over and so
+    /// could use. A page this run held after the file failed is not in it.
+    pub fn keeps(&self, page: usize, path: &Path) -> bool {
+        self.saved.contains_key(&page) || path.to_str().is_some_and(|path| self.taken.contains(path))
     }
 
     /// Save the first attempt of a page that cannot be written yet. A

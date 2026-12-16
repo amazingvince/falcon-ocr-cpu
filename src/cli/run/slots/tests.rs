@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::pages_after;
+use super::{pages_after, unwritten_warning};
 use crate::{
     GenerationOptions,
     book::{self, Held, held_path, record_line, scan_output, test_result},
@@ -72,4 +72,68 @@ fn the_pages_after_a_run_are_those_the_file_then_holds() {
             );
         }
     }
+}
+
+/// The warning about unwritten pages says what the held file holds of
+/// them: all, none or some saved, and nothing of `--resume` without one.
+#[test]
+fn the_unwritten_pages_warning_says_what_is_saved() {
+    let held = Path::new("book.jsonl.held");
+    assert_eq!(unwritten_warning(0, 0, Some(held)), None);
+    assert_eq!(
+        unwritten_warning(2, 0, Some(held)).as_deref(),
+        Some("2 finished page(s) are not in the output; book.jsonl.held keeps them for --resume to take over")
+    );
+    assert_eq!(
+        unwritten_warning(0, 1, Some(held)).as_deref(),
+        Some("1 finished page(s) are not in the output; none of them is saved, so --resume reads them again")
+    );
+    assert_eq!(
+        unwritten_warning(2, 1, Some(held)).as_deref(),
+        Some(
+            "3 finished page(s) are not in the output; book.jsonl.held keeps 2 of them for --resume to take over, \
+             and --resume reads the other 1 again"
+        )
+    );
+    assert_eq!(
+        unwritten_warning(0, 1, None).as_deref(),
+        Some("1 finished page(s) are not in the output")
+    );
+}
+
+/// The held file keeps a page this run appended, and one an earlier run
+/// left that this run took over; not a page it never held, nor one held
+/// after the file stopped being written.
+#[test]
+fn the_held_file_keeps_what_it_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = dir.path().join("book.jsonl");
+    let options = GenerationOptions::default();
+    let mut earlier = Held::open(&output);
+    earlier.hold(Path::new("old.png"), 0, &test_result("old"), Some(&options));
+    drop(earlier);
+
+    let mut held = Held::open(&output);
+    let this = book::this_run(
+        Some(crate::Mode::NearExact),
+        "w16-body-kv-q16",
+        None,
+        &options,
+        None,
+        true,
+    );
+    assert_eq!(held.take(&this, |path| path == "old.png").results.len(), 1);
+    held.hold(Path::new("new.png"), 2, &test_result("new"), Some(&options));
+    assert!(held.keeps(0, Path::new("old.png")));
+    assert!(held.keeps(2, Path::new("new.png")));
+    assert!(!held.keeps(1, Path::new("next.png")));
+    drop(held);
+    // Changed between another run's read and its first page: nothing is
+    // saved by it.
+    let mut held = Held::open(&output);
+    let mut text = std::fs::read_to_string(held_path(&output)).unwrap();
+    text.push_str("{}\n");
+    std::fs::write(held_path(&output), text).unwrap();
+    held.hold(Path::new("late.png"), 3, &test_result("late"), Some(&options));
+    assert!(!held.saving() && !held.keeps(3, Path::new("late.png")));
 }

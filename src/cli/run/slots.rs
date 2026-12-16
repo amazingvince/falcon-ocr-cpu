@@ -161,10 +161,40 @@ pub(crate) fn flush_leading_slots<W: std::io::Write>(
 /// in `slots[next_emit..]` behind an unescalated earlier page when an error
 /// stops the run before Pass 2.
 pub(crate) fn count_buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize) -> usize {
-    slots.get(next_emit..).map_or(0, |tail| {
-        tail.iter()
-            .filter(|s| matches!(s, Some(PageSlot::Ready(_) | PageSlot::NeedsEscalation(_))))
-            .count()
+    buffered_pass1(slots, next_emit).count()
+}
+
+/// The indices of the slots from `next_emit` on that hold a finished page
+/// the output has not received.
+pub(crate) fn buffered_pass1(slots: &[Option<PageSlot>], next_emit: usize) -> impl Iterator<Item = usize> + '_ {
+    slots
+        .iter()
+        .enumerate()
+        .skip(next_emit)
+        .filter(|(_, slot)| matches!(slot, Some(PageSlot::Ready(_) | PageSlot::NeedsEscalation(_))))
+        .map(|(index, _)| index)
+}
+
+/// The warning about the finished pages a run ends without writing: `kept`
+/// of them saved in the held file `held` for `--resume` to take over
+/// ([`book::Held::keeps`]), `lost` of them not, which `--resume` reads
+/// again. It says only what is true of those pages: without a held file
+/// (no regular `--records` file) nothing is saved, and nothing is said of
+/// `--resume`.
+pub(crate) fn unwritten_warning(kept: usize, lost: usize, held: Option<&Path>) -> Option<String> {
+    let total = kept + lost;
+    if total == 0 {
+        return None;
+    }
+    let pages = format!("{total} finished page(s) are not in the output");
+    Some(match held {
+        None => pages,
+        Some(held) if lost == 0 => format!("{pages}; {} keeps them for --resume to take over", held.display()),
+        Some(_) if kept == 0 => format!("{pages}; none of them is saved, so --resume reads them again"),
+        Some(held) => format!(
+            "{pages}; {} keeps {kept} of them for --resume to take over, and --resume reads the other {lost} again",
+            held.display()
+        ),
     })
 }
 

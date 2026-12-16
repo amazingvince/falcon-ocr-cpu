@@ -857,15 +857,18 @@ impl RunJob {
                 let pages = slots::pages_after(before, &todo[..next_emit], &error_records);
                 held.finish(|path| pages.contains(path));
             }
-            Some(held) if buffered > 0 && write_failed && held.saving() => warning!(
-                "{buffered} finished page(s) were not written; --resume reuses saved attempts and retries remaining pages"
-            ),
-            Some(held) if buffered > 0 && held.saving() => warning!(
-                "{buffered} finished page(s) are not in the output; {} keeps them for --resume",
-                held.path().display()
-            ),
-            _ if buffered > 0 => warning!("{buffered} finished page(s) were not written to the output"),
-            _ => {}
+            // What the held file holds of each unwritten page, not whether
+            // it can still be written: a page that was next to be written
+            // was never held.
+            held => {
+                let kept = slots::buffered_pass1(&slots, next_emit)
+                    .filter(|&slot| held.as_ref().is_some_and(|held| held.keeps(todo[slot].0, todo[slot].1)))
+                    .count();
+                let held = held.as_ref().map(book::Held::path);
+                if let Some(warning) = slots::unwritten_warning(kept, buffered - kept, held) {
+                    warning!("{warning}");
+                }
+            }
         }
         summary.seconds = started.elapsed().as_secs_f64();
         // A run of one page ends with that page's line (none when it
