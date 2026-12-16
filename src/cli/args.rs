@@ -823,7 +823,9 @@ pub(crate) struct TraceArgs {
     // Bounded above by the context, as a page's count is, so that a count no
     // page can fit fails here and not after the model loads. The lower bound
     // stays 0: a trace builds its own options (`Runner::trace_reference`) and
-    // does not go through `GenerationOptions::validate`.
+    // does not go through `GenerationOptions::validate`. A trace of 0 steps
+    // is written like any other, with no output token and the finish reason
+    // `length`.
     /// Number of output decode steps to trace.
     #[arg(
         long,
