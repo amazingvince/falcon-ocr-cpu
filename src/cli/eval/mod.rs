@@ -132,6 +132,19 @@ enum Job<'a> {
     Agree(&'a agree::AgreeArgs),
 }
 
+/// A [`Job`] whose request was checked before the model loaded, with what
+/// the check read that the job runs on.
+enum Checked<'a> {
+    /// `bench`.
+    Bench(&'a bench::BenchArgs),
+    /// `trace`.
+    Trace(&'a TraceArgs),
+    /// `capture-gram`.
+    CaptureGram(&'a gram::CaptureGramArgs),
+    /// `agree`, with its pages and their reference tokens.
+    Agree(&'a agree::AgreeArgs, Vec<agree::Page>),
+}
+
 /// A loaded research model and its runner, with what the reports record
 /// about them.
 struct Session<'a> {
@@ -201,10 +214,16 @@ pub(super) fn execute(
     check_runner_request(&config, Some(profile), None)?;
     apply_auto_batch_size(&mut config, runner, Some(profile));
     // Fail invalid output/options before model allocation and any recognition.
-    match job {
-        Job::Bench(bench) => bench.check()?,
-        Job::CaptureGram(gram) => gram.check(profile)?,
-        Job::Agree(agree) => agree.check()?,
+    let job = match job {
+        Job::Bench(bench) => {
+            bench.check()?;
+            Checked::Bench(bench)
+        }
+        Job::CaptureGram(gram) => {
+            gram.check(profile)?;
+            Checked::CaptureGram(gram)
+        }
+        Job::Agree(agree) => Checked::Agree(agree, agree.check()?),
         Job::Trace(trace) => {
             ensure!(trace.fixture.is_file(), "missing fixture");
             ensure!(
@@ -212,14 +231,15 @@ pub(super) fn execute(
                 "trace or sidecar already exists"
             );
             super::product::check_trace(&trace.fixture, &trace.output)?;
+            Checked::Trace(trace)
         }
-    }
+    };
     let session = Session::load(model, opts, config)?;
     match job {
-        Job::Bench(bench) => bench::run(&session, bench),
-        Job::Trace(trace) => trace_profile(&session, trace),
-        Job::CaptureGram(gram) => gram::run(&session, gram),
-        Job::Agree(agree) => agree::run(&session, agree),
+        Checked::Bench(bench) => bench::run(&session, bench),
+        Checked::Trace(trace) => trace_profile(&session, trace),
+        Checked::CaptureGram(gram) => gram::run(&session, gram),
+        Checked::Agree(agree, pages) => agree::run(&session, agree, pages),
     }
 }
 

@@ -8,7 +8,10 @@ use std::{
 use anyhow::{Result, ensure};
 use clap::Args;
 
-use super::{super::sink, Session, check_images, page_id};
+use super::{
+    super::{run::check_options, sink},
+    Session, check_images, page_id,
+};
 use crate::{GenerationOptions, quant::Profile};
 
 /// The flags of `eval capture-gram`.
@@ -34,14 +37,26 @@ impl CaptureGramArgs {
         self.images.iter().chain([&self.output]).cloned().collect()
     }
 
+    /// The options of every page.
+    fn options(&self) -> GenerationOptions {
+        GenerationOptions {
+            max_new_tokens: self.max_new_tokens,
+            max_dimension: self.max_dimension,
+            min_dimension: 64,
+            ..GenerationOptions::default()
+        }
+    }
+
     /// Refuse an existing output directory, a profile other than the FP32
-    /// reference and a missing image before the model loads.
+    /// reference, options a page cannot run with (a usage error for sizes
+    /// that do not fit) and a missing image before the model loads.
     pub(super) fn check(&self, profile: Profile) -> Result<()> {
         ensure!(!self.output.exists(), "output directory already exists");
         ensure!(
             profile == Profile::REFERENCE,
             "capture the Gram with the FP32 reference profile"
         );
+        check_options(&self.options())?;
         check_images(&self.images)
     }
 }
@@ -51,12 +66,7 @@ impl CaptureGramArgs {
 pub(super) fn run(session: &Session<'_>, gram: &CaptureGramArgs) -> Result<()> {
     let c = session.model.config();
     let mut capture = GramCapture::new(c.n_layers, c.dim, c.query_dim(), c.ffn_dim);
-    let options = GenerationOptions {
-        max_new_tokens: gram.max_new_tokens,
-        max_dimension: gram.max_dimension,
-        min_dimension: 64,
-        ..GenerationOptions::default()
-    };
+    let options = gram.options();
     for image in &gram.images {
         let t = Instant::now();
         let result = session

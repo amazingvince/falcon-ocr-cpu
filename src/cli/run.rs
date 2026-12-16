@@ -91,6 +91,15 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
     Ok((options, pipeline, None))
 }
 
+/// Refuse, before the model loads, options that no page can run with: a
+/// size that does not fit ([`check_sizes`]) or what
+/// [`GenerationOptions::validate`] refuses. Recognition and the `eval`
+/// commands that run pages all ask it of theirs.
+pub(crate) fn check_options(options: &GenerationOptions) -> Result<()> {
+    check_sizes(options)?;
+    options.validate()
+}
+
 /// Refuse, as a [`Usage`] error in the flags' words, a --min-dimension or
 /// a --crop-margins padding that does not fit the smallest maximum
 /// dimension a page of `options` runs at
@@ -199,8 +208,7 @@ impl RunJob {
             escalate,
             ..
         } = run;
-        check_sizes(&options)?;
-        options.validate()?;
+        check_options(&options)?;
         ensure!(
             !*escalate || config.repetition_stop,
             Usage(

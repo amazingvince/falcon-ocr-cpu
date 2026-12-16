@@ -388,6 +388,14 @@ with up to 512 tokens per page. For the metric and the two anchor sets, see
 [mode comparisons](MODES.md#the-metric). The fixture download does not
 include the upstream reference.
 
+`agree` names a page by the folder of its image, as the reference report
+does, and reads the report and any `--reference-topk` file once, before the
+model loads. It refuses there, naming the file, a page that either lacks (or
+whose top-K lists have fewer steps than the run scores), two images whose
+folders share a name, a report that names a folder twice, and options that
+no page can run with, so that a long run does not fail on its last page.
+`capture-gram` and `bench` check their options in the same place.
+
 From the repository root (bash; `focr` from `cargo build --release
 --locked`), writing to the git-ignored `artifacts/agree/`; to use
 upstream's reference, skip the two commands that make one and set `REF` to

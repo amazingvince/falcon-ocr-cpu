@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Args;
 
 use super::{
-    super::{args::number_in, run::check_sizes, sink},
+    super::{args::number_in, run::check_options, sink},
     Session, check_images, digest, telemetry, write_new,
 };
 use crate::{GenerationOptions, MaxDimension};
@@ -70,9 +70,7 @@ impl BenchArgs {
     /// missing image.
     pub(super) fn check(&self) -> Result<()> {
         ensure!(!self.report.exists(), "report already exists");
-        let options = self.options();
-        check_sizes(&options)?;
-        options.validate()?;
+        check_options(&self.options())?;
         check_images(&self.images)
     }
 }
