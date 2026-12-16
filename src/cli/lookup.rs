@@ -407,8 +407,7 @@ impl Lookup {
         // (a download completes them); `inspect` and `trace` only what they
         // read, which `--model DIR` serves the same way.
         let files = match command {
-            Command::Other("inspect") => fetch::files_read(mode, false),
-            Command::Other("trace") => fetch::files_read(mode, true),
+            Command::Other("inspect" | "trace") => fetch::files_read(mode, command.builds_runner()),
             _ => fetch::files_for(mode, escalate),
         };
         let offline = &settings.offline;

@@ -399,6 +399,10 @@ pub fn check_model_folder(dir: &Path, named_by: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// What `--allow-rtn` with a w4 model is refused for, in the wording both
+/// refusals of it start with (a w4 model file, and a w4 request).
+const RTN_ONLY_FAST: &str = "--allow-rtn applies to --mode fast; w4 mode requires QAT weights";
+
 /// A named overlay (`label`: W4 or W8) must be a file, before the folder it
 /// is read with is looked at.
 fn named_overlay(label: &str, path: &Path) -> Result<()> {
@@ -481,10 +485,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 mode.map_or("research", Mode::label),
             );
         }
-        ensure!(
-            !(mode == Some(Mode::W4) && request.allow_rtn),
-            "--allow-rtn applies to --mode fast; w4 mode requires QAT weights"
-        );
+        ensure!(!(mode == Some(Mode::W4) && request.allow_rtn), "{RTN_ONLY_FAST}");
         ensure!(
             request.w8_artifact.is_none(),
             "--w8-artifact applies to the checkpoint loader, not to a kernel-ready model file"
@@ -608,7 +609,7 @@ pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
     );
     ensure!(
         !(mode == Mode::W4 && request.allow_rtn),
-        "--allow-rtn applies to --mode fast; w4 mode requires QAT weights (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
+        "{RTN_ONLY_FAST} (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
     );
     Ok(mode)
 }
