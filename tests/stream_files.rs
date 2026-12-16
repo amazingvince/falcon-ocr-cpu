@@ -282,6 +282,36 @@ fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
 }
 
 #[test]
+fn a_file_named_where_a_folder_is_expected_gets_no_line() {
+    let case = Case::new();
+    case.write("m/tokenizer.json", b"{}\n");
+    let not_a_folder = "is not a folder";
+    case.spared("m/tokenizer.json", 1, not_a_folder, || {
+        case.focr(&["--no-config", "--model", "m/tokenizer.json", "p.png"])
+    });
+    case.spared("m/tokenizer.json", 1, not_a_folder, || {
+        case.focr(&[
+            "--no-config",
+            "eval",
+            "--model",
+            "m/tokenizer.json",
+            "bench",
+            "--report",
+            "r.json",
+            "p.png",
+        ])
+    });
+    case.write("c.toml", b"model = \"m/tokenizer.json\"\n");
+    case.spared("m/tokenizer.json", 1, not_a_folder, || {
+        case.focr(&["--config", "c.toml", "p.png"])
+    });
+    case.write("pages.txt", b"earlier\n");
+    case.spared("pages.txt", 1, "is not a directory", || {
+        case.focr(&["--no-config", "--offline", "--output-dir", "pages.txt", "p.png"])
+    });
+}
+
+#[test]
 fn a_usage_error_of_the_parser_gets_no_file_a_flag_makes_the_commands() {
     let case = Case::new();
     let unknown = "unexpected argument '--bogus'";

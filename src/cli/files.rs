@@ -23,7 +23,10 @@ use super::{
 };
 use crate::book::held_candidates;
 
-/// A path an argument names, by what the command does with it.
+/// A path an argument names, by what the command does with it. The path
+/// itself is the command's own whatever is there: a file where a folder
+/// is expected (`--model FILE`, `--output-dir FILE`) is still a file the
+/// command was pointed at, and its refusal would be written into it.
 pub(crate) enum Named {
     /// A file read or written as it is: an image, `-o`, an overlay, a
     /// report, the config file.
@@ -62,13 +65,17 @@ impl Named {
                 paths.extend(folder_files(folder(&path)));
                 paths.push(path);
             }
-            Self::ModelFolder(dir) => paths.extend(folder_files(&dir)),
+            Self::ModelFolder(dir) => {
+                paths.extend(folder_files(&dir));
+                paths.push(dir);
+            }
             Self::TraceOutput(path) => {
                 paths.push(path.with_extension("json"));
                 paths.push(path);
             }
             Self::PageFolder(dir) => {
                 paths.extend(inputs.iter().filter_map(|input| page_file(&dir, input, format)));
+                paths.push(dir.clone());
                 files.later.pages = Some((dir, format));
             }
         }
