@@ -1,15 +1,16 @@
 //! Reading the output file that `--resume` continues, and opening it for
 //! appending after repairing what a crash left in it.
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{ErrorKind, Seek, SeekFrom, Write},
+    io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write},
     path::Path,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
-use super::{Existing, Pages, is_success};
+use super::{Existing, Kept, Pages};
 use crate::book::fingerprint::Fingerprint;
 
 /// Read an output file's text: the last record of each input path, counted
@@ -25,58 +26,114 @@ use crate::book::fingerprint::Fingerprint;
 /// without its newline is kept and gets one, or is not a record. A byte
 /// order mark (an editor's) is kept and skipped.
 pub fn scan_output(text: &str) -> Existing {
-    let mut existing = Existing::default();
-    // The last record of each input decides its state ([`Pages`]): a page
-    // that failed after it succeeded runs again, and one reread in another
-    // mode counts in that mode only.
-    let mut pages = Pages::default();
-    let bom = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
-    let mut start = bom;
-    let (mut records, mut damaged) = (0, None);
-    for (number, piece) in (1..).zip(text[bom..].split_inclusive('\n')) {
+    let mut scan = Scan::default();
+    for piece in text.split_inclusive('\n') {
+        if !scan.line(piece) {
+            break;
+        }
+    }
+    scan.finish()
+}
+
+/// [`scan_output`] as it reads an output's lines, one at a time, so that
+/// what it holds follows the number of pages, not the size of the file:
+/// of each page only the state its last record leaves ([`Pages`]), and of
+/// a successful one only how it ran ([`Kept`]), each way kept once.
+#[derive(Default)]
+struct Scan {
+    existing: Existing,
+    /// The last record of each input decides its state: a page that failed
+    /// after it succeeded runs again, and one reread in another mode counts
+    /// in that mode only. A done page keeps the number of its [`Kept`].
+    pages: Pages<u32>,
+    /// Each way a successful record ran, with its number.
+    kinds: BTreeMap<Kept, u32>,
+    /// Lines read.
+    lines: usize,
+    /// Bytes of the byte order mark (0 or 3), then of the lines kept.
+    start: usize,
+    /// Bytes of the byte order mark.
+    bom: usize,
+    /// Records read.
+    records: usize,
+    /// The number of the first damaged line (one holding a raw NUL).
+    damaged: Option<usize>,
+    /// The last line kept ends with its newline.
+    terminated: bool,
+}
+
+impl Scan {
+    /// Read the output's next line, `piece`, with its newline (only the last
+    /// line can lack one). Returns false for a last record cut short, which
+    /// ends the scan.
+    fn line(&mut self, mut piece: &str) -> bool {
+        if self.lines == 0
+            && self.start == 0
+            && let Some(rest) = piece.strip_prefix('\u{feff}')
+        {
+            self.bom = '\u{feff}'.len_utf8();
+            self.start = self.bom;
+            piece = rest;
+        }
+        if piece.is_empty() {
+            return true;
+        }
+        self.lines += 1;
+        let number = self.lines;
         let line = piece.trim_end_matches(['\n', '\r']);
         let nul = line.contains('\0');
         let record = match serde_json::from_str::<Value>(line.trim_start_matches('\0')) {
             Ok(Value::Object(record)) if record.get("path").is_some_and(Value::is_string) => {
-                let path = record
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                pages.settle(&path, is_success(&record).then_some(record));
-                records += 1;
+                let path = record.get("path").and_then(Value::as_str).unwrap_or_default();
+                let kinds = &mut self.kinds;
+                let kept = Kept::of(&record).map(|ran| {
+                    let next = kinds.len() as u32;
+                    *kinds.entry(ran).or_insert(next)
+                });
+                self.pages.settle(path, kept);
+                self.records += 1;
                 true
             }
             Err(_) if !piece.ends_with('\n') && starts_like_a_record(line.trim_matches('\0')) => {
-                existing.cut = piece.len();
-                break;
+                self.existing.cut = piece.len();
+                return false;
             }
             _ if nul => {
-                damaged = damaged.or(Some(number));
+                self.damaged = self.damaged.or(Some(number));
                 true
             }
             _ => line.trim().is_empty(),
         };
         if !record {
-            existing.foreign = existing.foreign.or(Some(number));
+            self.existing.foreign = self.existing.foreign.or(Some(number));
         }
-        start += piece.len();
+        self.start += piece.len();
+        self.terminated = piece.ends_with('\n');
+        true
     }
-    if records == 0
-        && let Some(line) = damaged
-    {
-        existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
+
+    /// What the lines read hold.
+    fn finish(self) -> Existing {
+        let mut existing = self.existing;
+        if self.records == 0
+            && let Some(line) = self.damaged
+        {
+            existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
+        }
+        let mut pages = vec![0; self.kinds.len()];
+        for (path, kind) in self.pages.into_done() {
+            existing.done.insert(path);
+            pages[kind as usize] += 1;
+        }
+        for (kept, kind) in &self.kinds {
+            if pages[*kind as usize] > 0 {
+                existing.count(kept, pages[*kind as usize]);
+            }
+        }
+        existing.keep = self.start;
+        existing.unterminated = self.start > self.bom && !self.terminated;
+        existing
     }
-    for (_, record) in pages.into_done() {
-        existing.add(&record);
-    }
-    existing.keep = start;
-    existing.unterminated = start > bom && !text[..start].ends_with('\n');
-    existing
 }
 
 /// Whether `text` could be the start of a line that [`super::record_line`]
@@ -205,24 +262,42 @@ pub fn read_output(path: &Path) -> Result<Existing> {
 /// the fingerprint of its bytes. A crash can cut a record inside a
 /// multi-byte character; any other invalid UTF-8 is an error, and so is a
 /// line that is not a record: such a file (an input list, notes, an image)
-/// is not an output.
+/// is not an output. The file is read a line at a time ([`Scan`]), so a
+/// long book's records are never all in memory.
 fn read_existing(path: &Path) -> Result<Existing> {
-    let (bytes, source) = match std::fs::read(path) {
-        Ok(bytes) => {
-            let source = Source::File(Fingerprint::of(&bytes));
-            (bytes, source)
+    let reading = || format!("reading the records file {}", path.display());
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(Existing {
+                source: Source::Missing,
+                ..Existing::default()
+            });
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => (Vec::new(), Source::Missing),
-        Err(error) => return Err(error).with_context(|| format!("reading the records file {}", path.display())),
+        Err(error) => return Err(error).with_context(reading),
     };
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        // A cut character at the very end: the valid part ends inside the last line.
-        Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
-        Err(_) => bail!("{} is not a UTF-8 JSON-lines file", path.display()),
-    };
-    let mut existing = scan_output(text);
-    existing.source = source;
+    let (mut reader, mut scan, mut read) = (BufReader::new(file), Scan::default(), Fingerprint::default());
+    let (mut piece, mut scanning) = (Vec::new(), true);
+    loop {
+        piece.clear();
+        if reader.read_until(b'\n', &mut piece).with_context(reading)? == 0 {
+            break;
+        }
+        read.add(&piece);
+        if !scanning {
+            continue;
+        }
+        let text = match std::str::from_utf8(&piece) {
+            Ok(text) => text,
+            // A cut character at the very end (only the last line has no
+            // newline): the valid part ends inside the last line.
+            Err(error) if error.error_len().is_none() => std::str::from_utf8(&piece[..error.valid_up_to()])?,
+            Err(_) => bail!("{} is not a UTF-8 JSON-lines file", path.display()),
+        };
+        scanning = scan.line(text);
+    }
+    let mut existing = scan.finish();
+    existing.source = Source::File(read);
     if let Some(line) = existing.foreign {
         bail!(
             "{}: its line {line} is not a record (a JSON object with a \"path\"), so records are not appended to it",

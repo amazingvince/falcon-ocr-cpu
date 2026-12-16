@@ -571,17 +571,53 @@ pub(super) fn is_success(record: &Map<String, Value>) -> bool {
     record.contains_key("text") && !record.contains_key("error")
 }
 
+/// What [`Existing`] counts of a successful record: how its page ran, and
+/// whether `--escalate` would have reread it. It is all that
+/// [`scan_output`] keeps of a page's record, and the few ways a file's
+/// pages ran are each kept once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Kept {
+    /// How the page ran.
+    run: Run,
+    /// Why `--escalate` would reread it, when it would.
+    unescalated: Option<Unescalated>,
+}
+
+/// Why a successful fast-mode or w4-mode record that was not reread would
+/// be reread under `--escalate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Unescalated {
+    /// The repetition stop ended it, in w4 mode or not.
+    Repetition { w4: bool },
+    /// A w4-mode page that ended at EOS with low-margin digits or too
+    /// little text for its image.
+    W4Eos,
+}
+
 impl Existing {
-    /// Count `record`, the last record of its input ([`scan_output`]), when
-    /// it is a successful one.
-    fn add(&mut self, record: &Map<String, Value>) {
-        let Some(path) = record.get("path").and_then(Value::as_str) else {
-            return;
+    /// Count `pages` pages whose last record is kept as `kept`
+    /// ([`scan_output`]).
+    fn count(&mut self, kept: &Kept, pages: usize) {
+        *self.runs.entry(kept.run.clone()).or_default() += pages;
+        let (w4, eos) = match kept.unescalated {
+            None => return,
+            Some(Unescalated::Repetition { w4 }) => (w4, false),
+            Some(Unescalated::W4Eos) => (true, true),
         };
+        self.unescalated += pages;
+        self.unescalated_w4 += if w4 { pages } else { 0 };
+        self.unescalated_eos += if eos { pages } else { 0 };
+    }
+}
+
+impl Kept {
+    /// What [`Existing`] counts of `record` when it is a successful record
+    /// of an input (with a `path`); `None` for anything else.
+    pub(super) fn of(record: &Map<String, Value>) -> Option<Self> {
+        record.get("path").and_then(Value::as_str)?;
         if !is_success(record) {
-            return;
+            return None;
         }
-        self.done.insert(path.to_owned());
         let plan = record.get("plan");
         let attempt = record.get("escalated_from");
         // An escalated record belongs to its fast attempt. Missing weights
@@ -590,17 +626,13 @@ impl Existing {
         let mode = original("mode").and_then(Value::as_str);
         let precision = original("precision").and_then(Value::as_str);
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        let mut unescalated = None;
         if attempt.is_none() && matches!(mode, Some("fast" | "w4")) {
             let reason = record.get("finish_reason").and_then(Value::as_str);
             if reason == Some("repetition") {
-                self.unescalated += 1;
-                if mode == Some("w4") {
-                    self.unescalated_w4 += 1;
-                }
+                unescalated = Some(Unescalated::Repetition { w4: mode == Some("w4") });
             } else if mode == Some("w4") && reason == Some("eos") && w4_eos_record_would_escalate(record) {
-                self.unescalated += 1;
-                self.unescalated_w4 += 1;
-                self.unescalated_eos += 1;
+                unescalated = Some(Unescalated::W4Eos);
             }
         }
         let settings = record
@@ -659,16 +691,14 @@ impl Existing {
             attempt_fast_available,
             w4_rereads: None,
         };
-        *self.runs.entry(run).or_default() += 1;
+        Some(Self { run, unescalated })
     }
 }
 
 /// How the page of `record` ran, as [`scan_output`] reads a successful
 /// record; `None` for anything else.
 pub(super) fn record_run(record: &Map<String, Value>) -> Option<Run> {
-    let mut existing = Existing::default();
-    existing.add(record);
-    existing.runs.into_keys().next()
+    Kept::of(record).map(|kept| kept.run)
 }
 
 /// This run as [`Run`] compares it with records: `mode`, `precision`, the

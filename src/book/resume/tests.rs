@@ -6,6 +6,7 @@ use crate::book::{append, record_line, test_result as result};
 
 mod plan_labels;
 mod reopen;
+mod stream;
 
 #[test]
 fn resume_finds_successful_records_and_drops_a_record_cut_by_a_crash() {
