@@ -24,6 +24,10 @@ use crate::{GenerationOptions, OcrResult};
 
 /// The held file of the output at `output`: `<output>.held`, beside it.
 pub fn held_path(output: &Path) -> PathBuf {
+    // By the name given, not the file it names: a run resumed through a
+    // link and then through its target misses the held file, and its pages
+    // run again, which costs time but no result. Resolving the link would
+    // move every held file and miss the ones that exist beside links now.
     let mut name = output.as_os_str().to_owned();
     name.push(".held");
     PathBuf::from(name)
