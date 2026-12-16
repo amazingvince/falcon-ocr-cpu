@@ -91,9 +91,9 @@ impl AgreeArgs {
     /// The reference files are read here, once, and the pages with what
     /// they hold are returned for [`run`].
     pub(super) fn check(&self) -> Result<Vec<Page>> {
-        ensure!(!self.report.exists(), "report already exists");
+        ensure!(!sink::exists(&self.report), "report already exists");
         if let Some(dump) = &self.dump_topk {
-            ensure!(!dump.exists(), "top-K dump already exists");
+            ensure!(!sink::exists(dump), "top-K dump already exists");
             ensure!(
                 !sink::same_file(dump, &self.report),
                 "the top-K dump and the report are one file"

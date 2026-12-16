@@ -69,7 +69,7 @@ impl BenchArgs {
     /// invalid options (--min-dimension above the cap, a usage error) or a
     /// missing image.
     pub(super) fn check(&self) -> Result<()> {
-        ensure!(!self.report.exists(), "report already exists");
+        ensure!(!sink::exists(&self.report), "report already exists");
         check_options(&self.options())?;
         check_images(&self.images)
     }

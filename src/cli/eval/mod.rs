@@ -233,7 +233,7 @@ pub(super) fn execute(
         Job::Trace(trace) => {
             ensure!(trace.fixture.is_file(), "missing fixture");
             ensure!(
-                !trace.output.exists() && !trace.output.with_extension("json").exists(),
+                !sink::exists(&trace.output) && !sink::exists(&trace.output.with_extension("json")),
                 "trace or sidecar already exists"
             );
             super::product::check_trace(&trace.fixture, &trace.output)?;

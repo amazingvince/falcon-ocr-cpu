@@ -1,12 +1,12 @@
 //! Where an output will be once the run has made its folders: a path
 //! through a folder not created yet, the `--output-dir` folder and the
 //! files in it, and files that cannot be read.
-use std::fs;
+use std::{collections::HashSet, fs, path::Path};
 
 use super::{arg, refusal, target};
 use crate::cli::{
     args::Format,
-    sink::{place, same_file},
+    sink::{Sink, place, same_file},
 };
 
 #[test]
@@ -168,4 +168,83 @@ fn two_names_of_a_file_that_cannot_be_read_are_one_file() {
     let message = refusal(&["--output-dir", arg(&out)], &[&a, &b], Format::Text);
     assert!(message.contains("are one file"), "{message}");
     assert!(same_file(&out.join("a.txt"), &out.join("b.txt")));
+}
+
+/// Every question the display's checks ask of an `--output-dir` through a
+/// folder not made yet (`missing/../pages`, which is `pages` once `missing`
+/// is made) is asked of `pages`: whether a page file exists, is a directory
+/// or cannot be written, whose file it is, and whether DIR can be made.
+#[test]
+fn an_output_dir_through_a_folder_not_created_yet_is_checked_where_it_lands() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let path = |name: &str| root.join(name);
+    let through = root.join("missing/../pages");
+    let (a, b) = (path("a/page.png"), path("b/page.png"));
+    fs::create_dir_all(path("a")).unwrap();
+    fs::create_dir_all(path("b")).unwrap();
+    for page in [&a, &b] {
+        fs::write(page, b"").unwrap();
+    }
+    fs::create_dir(path("pages")).unwrap();
+    let shown = path("pages/page.json");
+    fs::write(&shown, b"the page of a\n").unwrap();
+    // The file of `a/page.png`, which has a record, is the file `b/page.png`
+    // would replace.
+    let recorded = HashSet::from([a.to_string_lossy().into_owned()]);
+    let book = path("book.jsonl");
+    let check = |dir: &Path| {
+        let display = target(&["--output-dir", arg(dir)], &[&b], Format::Json).unwrap();
+        display.check_recorded(&[b.clone()], |_| true, &book, &recorded, Format::Json)
+    };
+    for dir in [path("pages"), through.clone()] {
+        let error = check(&dir).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("the file of {}, which has a record", a.display())),
+            "{} was accepted: {error:#}",
+            dir.display()
+        );
+    }
+    assert_eq!(fs::read(&shown).unwrap(), b"the page of a\n");
+    // Nothing to replace: the same inputs pass.
+    fs::remove_file(&shown).unwrap();
+    check(&through).unwrap();
+    assert!(!path("missing").exists());
+    // A directory where the page's file goes, and a file where DIR goes.
+    fs::create_dir(&shown).unwrap();
+    let message = refusal(&["--output-dir", arg(&through)], &[&b], Format::Json);
+    assert_eq!(
+        message,
+        format!(
+            "--output-dir would write {}, which is a directory",
+            through.join("page.json").display()
+        )
+    );
+    fs::remove_dir(&shown).unwrap();
+    fs::remove_dir(path("pages")).unwrap();
+    fs::write(path("pages"), b"notes\n").unwrap();
+    let message = refusal(&["--output-dir", arg(&through)], &[&b], Format::Json);
+    assert_eq!(
+        message,
+        format!("--output-dir {} is not a directory", through.display())
+    );
+    assert!(!path("missing").exists());
+}
+
+/// The page file of a failed page is removed where the pages go: the
+/// display's file written through the same path.
+#[test]
+fn the_file_of_a_failed_page_is_removed_through_a_folder_made_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("b.png");
+    fs::write(&page, b"").unwrap();
+    fs::create_dir(dir.path().join("pages")).unwrap();
+    let shown = dir.path().join("pages/b.json");
+    fs::write(&shown, b"{}\n").unwrap();
+    let through = dir.path().join("missing/../pages");
+    let display = target(&["--output-dir", arg(&through)], &[&page], Format::Json).unwrap();
+    let mut sink = Sink::new(display.open().unwrap(), Format::Json, None, None);
+    sink.error(&page, 0, &anyhow::anyhow!("boom")).unwrap();
+    assert!(!shown.exists());
+    assert!(dir.path().join("missing").is_dir());
 }

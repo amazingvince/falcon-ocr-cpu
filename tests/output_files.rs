@@ -876,3 +876,80 @@ fn a_page_file_of_a_recorded_input_is_not_replaced_by_another_input() {
         fails(&run(&done, true, &["b/page.png", "other.png"]), NO_MODEL);
     }
 }
+
+/// The research commands make the folder of their reports, traces and Grams
+/// and never replace one that exists: the check asks the path as it will be
+/// once the folders are made, so `missing/..` does not hide the file.
+#[test]
+fn the_eval_outputs_through_a_folder_not_made_yet_are_never_replaced() {
+    let case = Case::new();
+    let report = case.write("report.json", b"earlier\n");
+    let trace = case.write("trace.safetensors", b"earlier\n");
+    let sidecar = case.write("trace.json", b"earlier\n");
+    let fixture = case.write("fixture.safetensors", b"fixture\n");
+    fs::create_dir(case.path("grams")).unwrap();
+    let refused = output(&mut case.run(&["eval", "bench", "--report", "missing/../report.json", "valid.png"]));
+    fails(&refused, "report already exists");
+    let refused = output(&mut case.run(&[
+        "eval",
+        "trace",
+        "--fixture",
+        arg(&fixture),
+        "--output",
+        "missing/../trace.safetensors",
+    ]));
+    fails(&refused, "trace or sidecar already exists");
+    let refused = output(&mut case.run(&["eval", "capture-gram", "--output", "missing/../grams", "valid.png"]));
+    fails(&refused, "output directory already exists");
+    for (file, kept) in [(&report, "earlier\n"), (&trace, "earlier\n"), (&sidecar, "earlier\n")] {
+        assert_eq!(fs::read_to_string(file).unwrap(), kept);
+    }
+    assert!(!case.path("missing").exists());
+}
+
+/// A folder that is not made yet before a `..` (`missing/../pages`) is
+/// `pages` once the run makes it, and the ownership of the page file in it
+/// is checked there, not where it does not exist as written. Nothing is
+/// made, written or removed by the refusal.
+#[test]
+fn a_page_file_of_a_recorded_input_is_not_replaced_through_a_folder_not_made_yet() {
+    let case = Case::new();
+    for page in ["a/page.png", "b/page.png"] {
+        fs::create_dir_all(case.path(page).parent().unwrap()).unwrap();
+        case.page(page);
+    }
+    let journal = record("a/page.png");
+    case.write("journal.jsonl", journal.as_bytes());
+    let shown = case.write("pages/page.json", b"the page of a/page.png\n");
+    for dir in ["missing/../pages", "pages/gone/../../pages"] {
+        for resume in [true, false] {
+            let mut command = case.run(&["--json", "--records", "journal.jsonl", "--output-dir", dir]);
+            command.args(resume.then_some("--resume")).arg("b/page.png");
+            let refused = output(&mut command);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert_eq!(refused.status.code(), Some(2), "{dir}: {stderr}");
+            let expected = format!(
+                "--output-dir: {} would replace {}, the file of a/page.png, which has a record in journal.jsonl",
+                Path::new("b/page.png").display(),
+                Path::new(dir).join("page.json").display()
+            );
+            assert!(stderr.contains(&expected), "{dir}: {stderr}");
+            assert_eq!(fs::read(&shown).unwrap(), b"the page of a/page.png\n");
+            assert_eq!(fs::read_to_string(case.path("journal.jsonl")).unwrap(), journal);
+            assert!(!case.path("missing").exists());
+            assert!(!case.path("pages/gone").exists());
+        }
+    }
+    // A page file that is not there to replace: the run reaches the model.
+    fs::remove_file(&shown).unwrap();
+    let mut command = case.run(&[
+        "--json",
+        "--records",
+        "journal.jsonl",
+        "--output-dir",
+        "missing/../pages",
+    ]);
+    command.arg("b/page.png");
+    fails(&output(&mut command), NO_MODEL);
+    assert!(!case.path("missing").exists());
+}

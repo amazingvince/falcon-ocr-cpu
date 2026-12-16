@@ -6,7 +6,7 @@
 //! [`same_file`]: super::same_file
 use std::{
     ffi::OsString,
-    fs,
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 
@@ -35,6 +35,23 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
     };
     walk.feed(path);
     walk.missing.iter().fold(walk.real, |path, name| path.join(name))
+}
+
+/// The metadata of `path` as the file system will answer it once the run
+/// has made the folders `path` lacks: of the file at [`resolved`]`(path)`,
+/// which is the one that a write to `path` then hits. Every question about
+/// an output the run creates the folders of (does it exist, is it a file or
+/// a folder, can it be opened to be replaced) is asked through this and
+/// [`exists`], never of `path` as written, which a missing folder before a
+/// `..` makes answer "no such file" for a file that exists.
+pub(super) fn metadata(path: &Path) -> io::Result<fs::Metadata> {
+    fs::metadata(resolved(path))
+}
+
+/// Whether anything exists at `path` once the run has made the folders it
+/// lacks ([`metadata`]).
+pub(crate) fn exists(path: &Path) -> bool {
+    metadata(path).is_ok()
 }
 
 /// A path walked one name at a time.

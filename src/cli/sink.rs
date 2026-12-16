@@ -31,7 +31,8 @@ mod stderr;
 #[cfg(test)]
 mod tests;
 
-use resolve::resolved;
+pub(crate) use resolve::exists;
+use resolve::{metadata, resolved};
 pub(crate) use stderr::{StderrIsOutput, guard as guard_stderr};
 
 /// The error of a command whose stdout is a pipe that its reader closed
@@ -248,6 +249,8 @@ impl Target {
                 .entry(Identity::File(stdin))
                 .or_insert_with(|| "the file stdin reads".to_owned());
         }
+        // `-o` never makes its folder, so its checks ask the path as written,
+        // which is where its write goes.
         if let Some(path) = &run.output {
             ensure!(
                 !path.is_dir(),
@@ -285,7 +288,10 @@ impl Target {
         // --records file, created before it, must not be DIR or a folder
         // above it. Whether that folder can be written is not probed: that
         // would create something before the run has a page, and a folder
-        // that cannot be written fails the run at its first page.
+        // that cannot be written fails the run at its first page. Every
+        // question about DIR and its files is asked of where the path lands
+        // once DIR is made ([`metadata`]), which is where the pages go: DIR
+        // as written may name a folder not made yet before a `..`.
         if let Some(records) = &run.records {
             ensure!(
                 !place(dir).starts_with(place(records)),
@@ -300,9 +306,7 @@ impl Target {
             } else {
                 folder
             };
-            std::fs::metadata(folder)
-                .ok()
-                .map(|metadata| (folder, metadata.is_dir()))
+            metadata(folder).ok().map(|metadata| (folder, metadata.is_dir()))
         });
         match existing {
             Some((folder, false)) if folder == dir.as_path() => {
@@ -353,14 +357,14 @@ impl Target {
             Self::check_dir_file(&file, &others)?;
             // A page's file that exists is a file that can be written, as
             // -o's is, so that the run does not fail after reading the page.
-            match std::fs::metadata(&file) {
+            match metadata(&file) {
                 Ok(metadata) if metadata.is_dir() => {
                     bail!("--output-dir would write {}, which is a directory", file.display())
                 }
                 Ok(metadata) if metadata.is_file() => {
                     OpenOptions::new()
                         .write(true)
-                        .open(&file)
+                        .open(resolved(&file))
                         .with_context(|| format!("--output-dir would write {}", file.display()))?;
                 }
                 _ => {}

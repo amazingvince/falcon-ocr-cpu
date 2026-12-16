@@ -51,7 +51,7 @@ impl CaptureGramArgs {
     /// reference, options a page cannot run with (a usage error for sizes
     /// that do not fit) and a missing image before the model loads.
     pub(super) fn check(&self, profile: Profile) -> Result<()> {
-        ensure!(!self.output.exists(), "output directory already exists");
+        ensure!(!sink::exists(&self.output), "output directory already exists");
         ensure!(
             profile == Profile::REFERENCE,
             "capture the Gram with the FP32 reference profile"

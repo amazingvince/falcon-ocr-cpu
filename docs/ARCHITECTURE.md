@@ -357,9 +357,17 @@ Checked before the model loads:
   itself, or whose record failed or never landed, is the page's own;
 - the nearest existing folder of DIR is a directory, the records file is
   not DIR or a folder above it, and a page file that exists is not a
-  directory and opens for writing. Whether DIR, or the folder of a new `-o`
-  file, can be written is not probed, which would create something before
-  the run has a page: the run then fails at its first page;
+  directory and opens for writing. Every one of these questions about DIR
+  and its page files, and the existence checks of the `eval` reports, traces
+  and Gram folders (whose folders the run also makes), is asked of the
+  resolved path (`sink::metadata` and `sink::exists`, which read
+  `resolved`), the path the write will hit, never of the path as written:
+  `missing/../pages`, with `missing` absent, is `pages` once the run makes
+  `missing`, and a file that exists there is found. `-o` and `--records` do
+  not make their folder, so their checks ask the path as written. Whether
+  DIR, or the folder of a new `-o` file, can be written is not probed, which
+  would create something before the run has a page: the run then fails at
+  its first page;
 - stdout, when it is the display and a regular file, is none of those
   files. A pipe, a terminal or a device is not compared (stdout and stderr
   may share a file); and

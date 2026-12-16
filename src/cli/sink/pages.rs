@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, bail};
 
-use super::{Identity, Target, identity};
+use super::{Identity, Target, identity, metadata};
 use crate::cli::args::{Format, Usage};
 
 /// The file `--output-dir DIR` writes the page of `input` to:
@@ -26,7 +26,9 @@ pub(super) fn page_file(dir: &Path, input: &Path, format: Format) -> Option<Path
 /// earlier run of the page left: a failed page has no file, as `-o` holds
 /// none of its text. The file is the page's own, since
 /// [`Target::check_recorded`] refused the run where another recorded input
-/// owns it.
+/// owns it. The folder of `file` exists by now (opening the display made it),
+/// so `file` as written is the file that [`Target::check_recorded`] asked
+/// about, resolved.
 pub(super) fn remove_page_file(file: &Path) -> Result<()> {
     match std::fs::remove_file(file) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
@@ -67,7 +69,7 @@ impl Target {
             }
         }
         for (input, file) in inputs.iter().zip(files) {
-            if !runs(input) || !file.is_file() {
+            if !runs(input) || !metadata(file).is_ok_and(|metadata| metadata.is_file()) {
                 continue;
             }
             let own = input.to_string_lossy();
