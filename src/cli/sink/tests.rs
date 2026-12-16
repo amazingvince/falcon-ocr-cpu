@@ -380,6 +380,66 @@ fn a_hard_link_is_the_file_it_links() {
         Format::Text,
     )
     .unwrap();
+    // Two --output-dir names of one file would hold the later page only:
+    // refused for two inputs, as a failure and not a usage error, and
+    // nothing to refuse for the two names of one input.
+    let shared = dir.path().join("shared");
+    link(&file("shared/a.txt", b""), "shared/c.txt");
+    let error = target(&["--output-dir", arg(&shared)], &[&page, &other], Format::Text)
+        .err()
+        .unwrap();
+    assert!(error.downcast_ref::<Usage>().is_none());
+    let message = format!("{error:#}");
+    assert!(message.contains("are one file"), "{message}");
+    for name in ["a.txt", "c.txt", "a.png", "c.png"] {
+        assert!(message.contains(name), "{message}");
+    }
+    target(&["--output-dir", arg(&shared)], &[&page, &twin], Format::Text).unwrap();
+}
+
+/// A symbolic link is created without a privilege on Unix only.
+#[cfg(unix)]
+#[test]
+fn a_symbolic_link_is_the_file_it_names_created_or_not() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, b"").unwrap();
+        path
+    };
+    let (a, b) = (file("a.png"), file("b.png"));
+    // One --output-dir name linking another: to a file that exists, and to
+    // one that the first page written through either name would create.
+    for exists in [true, false] {
+        let out = dir.path().join(format!("out-{exists}"));
+        fs::create_dir(&out).unwrap();
+        if exists {
+            fs::write(out.join("a.txt"), b"").unwrap();
+        }
+        symlink("a.txt", out.join("b.txt")).unwrap();
+        for inputs in [[&a, &b], [&b, &a]] {
+            let message = refusal(&["--output-dir", arg(&out)], &[inputs[0], inputs[1]], Format::Text);
+            assert!(message.contains("are one file"), "{exists}: {message}");
+        }
+        target(&["--output-dir", arg(&out)], &[&a], Format::Text).unwrap();
+    }
+    // -o through two links to a records file that does not exist yet.
+    let records = dir.path().join("records.jsonl");
+    symlink("records.jsonl", dir.path().join("hop")).unwrap();
+    let link = dir.path().join("out.txt");
+    symlink("hop", &link).unwrap();
+    let message = refusal(&["-o", arg(&link), "--records", arg(&records)], &[&a], Format::Json);
+    assert!(message.contains("is the --records file"), "{message}");
+    // And the records file named through them, with -o naming the file.
+    let message = refusal(&["-o", arg(&records), "--records", arg(&link)], &[&a], Format::Json);
+    assert!(message.contains("is the --records file"), "{message}");
+    // Links in a loop name no file, and following them ends.
+    let (x, y) = (dir.path().join("x.txt"), dir.path().join("y.txt"));
+    symlink("y.txt", &x).unwrap();
+    symlink("x.txt", &y).unwrap();
+    let _ = target(&["-o", arg(&x), "--records", arg(&records)], &[&a], Format::Json);
 }
 
 #[test]

@@ -92,7 +92,8 @@ impl Target {
     /// file) and that can be written if it exists; `--output-dir` is a
     /// directory or missing, and gives every input a file of its own that
     /// is none of those either. Files are compared by [`identity`], so a
-    /// hard link is the file it links. `piped` names where the one input
+    /// link is the file it links, and two names in the directory that are
+    /// links to one file are one file. `piped` names where the one input
     /// came from when it is a page held in memory (`stdin`), which has no
     /// file name for `--output-dir`. Nothing is created or changed.
     pub(crate) fn new(run: &RunArgs, inputs: &[PathBuf], piped: Option<&str>, format: Format) -> Result<Self> {
@@ -155,7 +156,9 @@ impl Target {
             Format::Text => "txt",
             Format::Json => "json",
         };
-        let mut named: HashMap<OsString, &Path> = HashMap::new();
+        // Each input's file by `identity`, with the input: one file is two
+        // inputs of one name, or two names DIR already holds as links.
+        let mut written: HashMap<Identity, (&Path, PathBuf)> = HashMap::new();
         let mut files = Vec::with_capacity(inputs.len());
         for input in inputs {
             let Some(stem) = input.file_stem() else {
@@ -168,20 +171,34 @@ impl Target {
             name.push(".");
             name.push(extension);
             let file = dir.join(&name);
+            let id = identity(&file);
             // An input given twice writes its one file twice.
-            if let Some(earlier) = named.insert(fold(&name), input)
+            if let Some((earlier, first)) = written.get(&id)
                 && identity(earlier) != identity(input)
             {
-                bail!(Usage(format!(
-                    "--output-dir: {} and {} would both write {}; rename one, or use -o FILE",
+                // One name is the command's mistake; two names of one file
+                // are what DIR holds.
+                ensure!(
+                    fold(first.as_os_str()) != fold(file.as_os_str()),
+                    Usage(format!(
+                        "--output-dir: {} and {} would both write {}; rename one, or use -o FILE",
+                        earlier.display(),
+                        input.display(),
+                        file.display()
+                    ))
+                );
+                bail!(
+                    "--output-dir: {} and {} are one file, which {} and {} would both write",
+                    first.display(),
+                    file.display(),
                     earlier.display(),
-                    input.display(),
-                    file.display()
-                )));
+                    input.display()
+                );
             }
-            if let Some(other) = others.get(&identity(&file)) {
+            if let Some(other) = others.get(&id) {
                 bail!("--output-dir would write {}, which is {other}", file.display());
             }
+            written.entry(id).or_insert((input, file.clone()));
             files.push(file);
         }
         Ok(Self::Dir(dir.clone(), files))
@@ -362,13 +379,31 @@ fn file_id(path: &Path) -> Option<FileId> {
 /// `path` resolved, so that two spellings of one path compare equal: the
 /// file resolved (links, `.` and `..`), or, when it does not exist, its
 /// resolved folder joined with its name; case-folded where file names
-/// ignore case ([`fold`]).
+/// ignore case ([`fold`]). A link to a file that does not exist is that
+/// file, which writing the link would create.
 fn resolved(path: &Path) -> PathBuf {
-    let resolved =
-        std::fs::canonicalize(path).unwrap_or_else(|_| match (std::fs::canonicalize(folder(path)), path.file_name()) {
-            (Ok(folder), Some(name)) => folder.join(name),
-            _ => path.to_owned(),
-        });
+    /// The links followed to a file that does not exist, which ends a loop
+    /// of them: as many as Linux follows in one path.
+    const LINKS: usize = 40;
+    let mut path = path.to_owned();
+    let mut links = 0;
+    let resolved = loop {
+        if let Ok(resolved) = std::fs::canonicalize(&path) {
+            break resolved;
+        }
+        match std::fs::read_link(&path) {
+            Ok(target) if links < LINKS => {
+                links += 1;
+                path = folder(&path).join(target);
+            }
+            _ => {
+                break match (std::fs::canonicalize(folder(&path)), path.file_name()) {
+                    (Ok(folder), Some(name)) => folder.join(name),
+                    _ => path,
+                };
+            }
+        }
+    };
     PathBuf::from(fold(resolved.as_os_str()))
 }
 

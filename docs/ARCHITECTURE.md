@@ -292,11 +292,12 @@ opens for writing (without truncating it); `-o` and every `--output-dir`
 target are none of the run's inputs, `--list` file or records file, which
 existing regular files compare by file identity (device and inode on Unix,
 through the `same-file` crate), so a hard link to an input is refused, and a
-file that does not exist yet by path; and `--output-dir` gives every input a
-name of its own (case-folded on macOS and Windows), a collision being a
-usage error. `-o` with `--resume` is a usage error as well: a resumed run
-writes only the pages it reads, so `-o` would replace the earlier output
-with them.
+file that does not exist yet by path, a link to it counting as that file; and
+`--output-dir` gives every input a file of its own, compared the same way:
+two inputs of one name (case-folded on macOS and Windows) are a usage error,
+and two names that DIR already holds as links to one file are a failure. `-o`
+with `--resume` is a usage error as well: a resumed run writes only the pages
+it reads, so `-o` would replace the earlier output with them.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops

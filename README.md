@@ -166,8 +166,8 @@ later value wins, so an alias that adds `-q` still accepts a `-q`.
   the run with one `error:` line naming the file and exit 1, and the page
   gets no record, so `--resume` runs it again. A stdout pipe that closes ends
   the run quietly with 1, or beside `--records` with one warning and exit 0.
-  A hard link between an input and an output is refused before the model
-  loads.
+  An output that is a link to an input or to another page's output is
+  refused before the model loads.
 
 **stderr and the exit status.**
 
