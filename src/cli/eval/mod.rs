@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     BatchSize, Model, Runner, RunnerConfig,
-    auto::{HostInfo, ModelRequest, recommend_batch_size},
+    auto::{HostInfo, ModelRequest, load_requested, recommend_batch_size, resolve_weights},
     model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
     trace::TensorTrace,
@@ -211,7 +211,7 @@ pub(super) fn execute(
             super::product::check_trace(&trace.fixture, &trace.output)?;
         }
     }
-    let session = Session::load(model, opts, config, profile)?;
+    let session = Session::load(model, opts, config)?;
     match job {
         Job::Bench(bench) => bench::run(&session, bench),
         Job::Trace(trace) => trace_profile(&session, trace),
@@ -279,9 +279,10 @@ fn apply_auto_batch_size(config: &mut RunnerConfig, runner: &RunnerArgs, profile
 /// file's weights with --profile's KV cache; an 8-bit profile takes only the
 /// overlay --w8-artifact names), whether `--verify-model-file` checks the
 /// file's tensors, and the checkpoint options --keep-fp32 and
-/// --weights-bf16. `eval doctor` reports it and [`Session::load`] loads from
-/// it, so that the report is of the weights the commands load.
-fn loader_request<'a>(model: &'a ModelArgs, opts: &'a EvalOptions) -> ModelRequest<'a> {
+/// --weights-bf16. `eval doctor` reports it and [`Session::load`] resolves
+/// and loads it the same way ([`resolve_weights`], [`load_requested`]), so
+/// that the report is of the weights the commands load.
+pub(super) fn loader_request<'a>(model: &'a ModelArgs, opts: &'a EvalOptions) -> ModelRequest<'a> {
     ModelRequest {
         model_dir: model.eval_dir(),
         model_file: model.model_file.as_deref(),
@@ -299,22 +300,15 @@ fn loader_request<'a>(model: &'a ModelArgs, opts: &'a EvalOptions) -> ModelReque
 }
 
 impl<'a> Session<'a> {
-    /// Load the model for `profile` (a kernel-ready file, or the checkpoint
-    /// with the loader options) and build its runner. An 8-bit profile
+    /// Load the model of [`loader_request`] (a kernel-ready file with the
+    /// profile's KV cache, or the checkpoint with the loader options) as
+    /// `eval doctor --load` does, and build its runner. An 8-bit profile
     /// without --w8-artifact quantizes round-to-nearest, with a warning.
-    fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig, profile: Profile) -> Result<Self> {
+    fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig) -> Result<Self> {
         let request = loader_request(model_args, opts);
+        let plan = resolve_weights(&request)?;
         let started = Instant::now();
-        let model = Arc::new(match request.model_file {
-            Some(path) => Model::load_packed(path, request.verify)?.with_kv_cache(profile.kv),
-            None => Model::load_profile_bf16(
-                request.model_dir,
-                profile,
-                request.w8_artifact,
-                request.keep_fp32,
-                request.weights_bf16,
-            )?,
-        });
+        let model = Arc::new(load_requested(&request, &plan)?);
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;
         // The folder's default overlay is fast mode's: an 8-bit profile uses
         // only the one --w8-artifact names.

@@ -24,7 +24,7 @@ use super::{
 use crate::{
     BatchSize, CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
     auto::{
-        HostInfo, ModelRequest, WeightsPlan, draft_head_path, load_model, model_files_dir, recommend_batch_size,
+        HostInfo, ModelRequest, WeightsPlan, draft_head_path, load_requested, model_files_dir, recommend_batch_size,
         request_uses_w4, resolve_weights, with_default_draft_head,
     },
     config::{Drafter, ModelConfig},
@@ -90,18 +90,48 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
     })
 }
 
-/// The profile that the flags of `cli` name for the model of a command in
-/// `mode` (`--mode`, else the mode of `--w4-artifact`, else near-exact),
-/// with `--kv-cache` in place of the mode's own cache, or `None` for a
-/// `--model-file`, whose recorded profile is known once it is read.
-/// `split_exact` is [`compute_split_exact`].
-fn flag_profile(cli: &Cli, mode: Option<Mode>, split_exact: bool) -> Option<Profile> {
-    if cli.model.model_file.is_some() {
+/// The profile that `request` ([`model_request`]) names before its folder
+/// is read: its mode's (`--mode`, else the mode of `--w4-artifact`, else
+/// near-exact) with `--kv-cache` in place of the mode's own cache, or
+/// `None` for a `--model-file`, whose recorded profile is known once it is
+/// read.
+fn flag_profile(request: &ModelRequest<'_>) -> Option<Profile> {
+    if request.model_file.is_some() {
         return None;
     }
-    let mode = mode.or(cli.product.w4_artifact.as_ref().map(|_| Mode::W4));
-    let own = mode.unwrap_or(Mode::NearExact).profile(split_exact);
-    Some(cli.product.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv)))
+    let mode = request.mode.or(request.w4_artifact.map(|_| Mode::W4));
+    let own = mode.unwrap_or(Mode::NearExact).profile(request.split_exact);
+    Some(request.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv)))
+}
+
+/// The model request of the product command `command` in `mode`
+/// ([`command_mode`]) under the flags of `cli`, from the folder `model_dir`:
+/// the weights the flags name, the split FP32 cache where
+/// [`compute_split_exact`] says so, the checkpoint for `pack`, and the
+/// tensor digests checked on load for `--verify-model-file` and always for
+/// `inspect`. Every load of the command, the doctor's and the rereads'
+/// included, reads its options from this one request.
+pub(super) fn model_request<'a>(
+    cli: &'a Cli,
+    command: &ProductCommand,
+    mode: Option<Mode>,
+    model_dir: &'a Path,
+) -> ModelRequest<'a> {
+    let product = &cli.product;
+    ModelRequest {
+        model_dir,
+        model_file: cli.model.model_file.as_deref(),
+        mode,
+        w8_artifact: cli.model.w8_artifact.as_deref(),
+        w4_artifact: product.w4_artifact.as_deref(),
+        allow_unverified_weights: product.allow_unverified_weights,
+        allow_rtn: product.allow_rtn,
+        split_exact: compute_split_exact(cli, command),
+        from_checkpoint: matches!(command, ProductCommand::Pack(_)),
+        kv_cache: product.kv_cache,
+        verify: cli.model.verify_model_file || matches!(command, ProductCommand::Inspect),
+        ..ModelRequest::default()
+    }
 }
 
 /// Run the product command `command` with the flags of `cli`, as
@@ -110,8 +140,10 @@ fn flag_profile(cli: &Cli, mode: Option<Mode>, split_exact: bool) -> Option<Prof
 /// config file).
 pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) -> Result<()> {
     let start = Instant::now();
-    let split_exact = compute_split_exact(cli, command);
     let mode = command_mode(cli, command)?;
+    // The request of every load the command makes: the lookup's, the
+    // doctor's and the run's; the lookup replaces its folder.
+    let local = model_request(cli, command, mode, Path::new(LOCAL));
     let product = &cli.product;
     let base_config = runner_config(cli, command)?;
     // `run` checks its options, its outputs and its inputs (reading and
@@ -126,7 +158,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // The mode of a --model-file is known once the file is read, and the
     // runner and `escalation_plans` check it then. Without one the flags
     // name the profile.
-    let named_profile = flag_profile(cli, mode, split_exact);
+    let named_profile = flag_profile(&local);
     // `trace` loads the head it is given as `run` does (`run` checked its
     // head with its options). A command that runs the model also refuses,
     // by the runner's own rule, a cache or weight layout (or `--tune
@@ -168,19 +200,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         job.skip();
         return Ok(());
     }
-    let local = ModelRequest {
-        model_dir: Path::new(LOCAL),
-        model_file: cli.model.model_file.as_deref(),
-        mode,
-        w8_artifact: cli.model.w8_artifact.as_deref(),
-        w4_artifact: product.w4_artifact.as_deref(),
-        allow_unverified_weights: product.allow_unverified_weights,
-        allow_rtn: product.allow_rtn,
-        split_exact,
-        from_checkpoint: matches!(command, ProductCommand::Pack(_)),
-        kv_cache: product.kv_cache,
-        ..ModelRequest::default()
-    };
     // The mode determines which head is required, independently of the
     // folder. Use the same check for candidates and the final selection
     // (including explicit paths and newly downloaded files).
@@ -235,10 +254,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
-                &ModelRequest {
-                    verify: cli.model.verify_model_file,
-                    ..request
-                },
+                &request,
                 &config,
                 format,
                 doctor.load,
@@ -336,9 +352,9 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         job.check_loaded(&loaded)?;
     }
     warn_of_looser_weights(&plan);
-    // `inspect` verifies whatever it loads; a checkpoint load always does.
-    let verify = cli.model.verify_model_file || matches!(work, Work::Inspect);
-    let model = Arc::new(load_model(&plan, verify).map_err(|error| lookup.unloadable(error))?);
+    // `inspect` verifies whatever it loads ([`model_request`]); a checkpoint
+    // load always does.
+    let model = Arc::new(load_requested(&request, &plan).map_err(|error| lookup.unloadable(error))?);
     let work = match work {
         Work::Pack(output) => return pack(&model, output),
         Work::Inspect => return inspect(&model, &plan, start.elapsed().as_secs_f64() * 1000.),
@@ -359,7 +375,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             &base_config,
             &lookup.dir,
             &files_dir,
-            cli.model.verify_model_file,
+            request.verify,
             runner.shared_draft_head(),
             explicit_drafter,
             explicit_kv_layers,
@@ -532,6 +548,9 @@ pub(crate) fn apply_mode_defaults(config: &mut RunnerConfig, mode: Option<Mode>,
         config.draft_confidence = 0.45;
     }
 }
+
+#[cfg(test)]
+mod request_tests;
 
 #[cfg(test)]
 mod tests {

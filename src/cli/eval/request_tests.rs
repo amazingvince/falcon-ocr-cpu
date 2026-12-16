@@ -1,7 +1,106 @@
 //! Tests of the model request `eval doctor` reports ([`loader_request`]) and
 //! of the batch size it plans with.
+use clap::ValueEnum;
+
 use super::*;
-use crate::cli::args::{Action, parse};
+use crate::{
+    auto::{doctor, fabricate_packed},
+    cli::args::{Action, parse},
+};
+
+/// `eval doctor` plans the weights that the commands that run load
+/// ([`Session::load`]): for every research profile from the checkpoint,
+/// with and without a named overlay, and for every published file with and
+/// without a profile, the plans agree, and their profile is the one the
+/// commands check their options and size their batch with
+/// ([`run_profile`]). Where the request cannot be served, `doctor` has no
+/// plan.
+#[test]
+fn doctor_plans_the_weights_the_commands_load() {
+    let temporary = tempfile::tempdir().unwrap();
+    let dir = temporary.path();
+    for name in crate::Model::CHECKPOINT_FILES {
+        std::fs::write(
+            dir.join(name),
+            include_str!("../../../tests/fixtures/model-config.json"),
+        )
+        .unwrap();
+    }
+    let overlay = dir.join("named-w8.safetensors");
+    std::fs::write(&overlay, b"stub").unwrap();
+    let files: Vec<_> = [
+        crate::Mode::Exact,
+        crate::Mode::NearExact,
+        crate::Mode::Fast,
+        crate::Mode::W4,
+    ]
+    .into_iter()
+    .map(|mode| {
+        let path = dir.join(mode.packed_file_name().unwrap());
+        fabricate_packed(&path, mode.profile(false).label());
+        path
+    })
+    .collect();
+    let profiles = std::iter::once(None).chain(Profile::value_variants().iter().copied().map(Some));
+    let (mut planned, mut cases) = (0, 0);
+    for profile in profiles {
+        let sources = std::iter::once((None, None))
+            .chain([(None, Some(&overlay))])
+            .chain(files.iter().map(|file| (Some(file), None)));
+        for (model_file, w8) in sources {
+            let mut flags = vec!["--model".to_owned(), dir.display().to_string()];
+            if let Some(file) = model_file {
+                flags.extend(["--model-file".to_owned(), file.display().to_string()]);
+            }
+            if let Some(w8) = w8 {
+                flags.extend(["--w8-artifact".to_owned(), w8.display().to_string()]);
+            }
+            if let Some(profile) = profile {
+                flags.extend(["--profile".to_owned(), profile.label().to_owned()]);
+            }
+            let request_of = |command: &[&str]| {
+                let args = ["focr", "eval"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .chain(flags.iter().cloned())
+                    .chain(command.iter().map(|word| (*word).to_owned()));
+                let (cli, Action::Eval(eval)) = parse(args).unwrap() else {
+                    panic!("not an eval command");
+                };
+                let request = loader_request(&cli.model, &eval.opts);
+                (
+                    resolve_weights(&request).map_err(|error| format!("{error:#}")),
+                    doctor(&request, &RunnerConfig::reference(), false, false).unwrap(),
+                )
+            };
+            let (doctor_plan, report) = request_of(&["doctor"]);
+            let (run_plan, _) = request_of(&["trace", "--fixture", "f", "--output", "o"]);
+            let context = format!("{flags:?}");
+            assert_eq!(doctor_plan, run_plan, "{context}");
+            cases += 1;
+            let Ok(run) = run_plan else {
+                assert!(report.plan.is_none(), "{context}");
+                continue;
+            };
+            assert_eq!(
+                run_profile(model_file.map(PathBuf::as_path), profile).unwrap(),
+                run.profile,
+                "{context}"
+            );
+            let plan = report.plan.unwrap_or_else(|| panic!("{context}: {:?}", report.error));
+            assert_eq!(
+                (plan.mode, plan.profile, plan.weights),
+                (run.mode, run.profile, run.source),
+                "{context}"
+            );
+            planned += 1;
+        }
+    }
+    // Every published file plans with no profile and with each profile of
+    // its weights; the checkpoint with every profile but the 4-bit ones,
+    // and with the named overlay only for 8-bit ones.
+    assert!(planned > 20 && planned < cases, "{planned} of {cases}");
+}
 
 /// Run `check` on the request that `focr eval <flags> doctor` builds.
 fn with_request(flags: &[&str], check: impl FnOnce(&ModelRequest<'_>)) {

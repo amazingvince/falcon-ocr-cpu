@@ -291,9 +291,9 @@ pub struct ModelRequest<'a> {
     /// and every result) then names the profile that runs, a research
     /// profile unless it is a mode's own.
     pub kv_cache: Option<Kv>,
-    /// Check every tensor digest of a kernel-ready file when `doctor --load`
-    /// loads it (`--verify-model-file`); the other commands pass the setting
-    /// to [`load_model`] themselves.
+    /// Check every tensor digest of a kernel-ready file when
+    /// [`load_requested`] loads it (`--verify-model-file`, and always for
+    /// `inspect`).
     pub verify: bool,
     /// Research: body matrices the checkpoint loader keeps in FP32 whatever
     /// an 8-bit overlay holds, by name (`--keep-fp32`; `*` matches any run
@@ -792,12 +792,12 @@ impl Model {
     /// the FP32 checkpoint (fast mode then needs the GPTQ overlay). Exact mode
     /// uses the split FP32 cache, as `falcon-ocr run` does.
     pub fn load_mode(dir: impl AsRef<Path>, mode: Mode) -> Result<Self> {
-        let plan = resolve_weights(&ModelRequest {
+        let request = ModelRequest {
             model_dir: dir.as_ref(),
             mode: Some(mode),
             split_exact: true,
             ..ModelRequest::default()
-        })?;
-        load_model(&plan, false)
+        };
+        load_requested(&request, &resolve_weights(&request)?)
     }
 }

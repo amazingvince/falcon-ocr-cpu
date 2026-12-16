@@ -20,6 +20,9 @@ pub use host::{CpuFeatures, HostInfo, recommend_batch_size};
 #[cfg(test)]
 pub(crate) use plan::tests as plan_fixtures;
 pub use plan::{ByteBudget, DecodePlan, ModelFacts, PlanRow, Resolved, ThreadPlan};
+/// Kernel-ready headers for tests outside `auto` that load no tensors.
+#[cfg(test)]
+pub(crate) use weights::tests::packed_fixture::fabricate_packed;
 pub use weights::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, FolderFile, MissingModel, MissingTokenizer, Mode,
     ModelRequest, WeightsPlan, check_tokenizer, default_draft_head_path, draft_head_path, holds_fast_weights,
