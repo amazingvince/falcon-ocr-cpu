@@ -42,6 +42,18 @@ pub(crate) struct AgreeArgs {
 }
 
 impl AgreeArgs {
+    /// The images and reference files it reads and the files it writes.
+    pub(super) fn files(&self) -> Vec<PathBuf> {
+        let named = [&self.reference, &self.report];
+        let optional = [&self.dump_topk, &self.reference_topk];
+        let images = self.images.iter();
+        images
+            .chain(named)
+            .chain(optional.into_iter().flatten())
+            .cloned()
+            .collect()
+    }
+
     /// Refuse an existing report, an existing `--dump-topk` file or one that
     /// is the report, a missing reference report and a missing image before
     /// the model loads.

@@ -29,6 +29,11 @@ pub(crate) struct CaptureGramArgs {
 }
 
 impl CaptureGramArgs {
+    /// The images it reads and the folder it writes.
+    pub(super) fn files(&self) -> Vec<PathBuf> {
+        self.images.iter().chain([&self.output]).cloned().collect()
+    }
+
     /// Refuse an existing output directory, a profile other than the FP32
     /// reference and a missing image before the model loads.
     pub(super) fn check(&self, profile: Profile) -> Result<()> {

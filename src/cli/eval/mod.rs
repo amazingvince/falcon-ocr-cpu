@@ -220,6 +220,23 @@ pub(super) fn execute(
     }
 }
 
+/// The files `command` reads and writes, as its flags name them: the
+/// images, reports, fixtures and outputs.
+pub(super) fn files(command: &EvalCommand) -> Vec<PathBuf> {
+    match command {
+        EvalCommand::Doctor(_) => Vec::new(),
+        EvalCommand::Route(route) => route.images.clone(),
+        EvalCommand::Bench(bench) => bench.files(),
+        EvalCommand::Trace(trace) => vec![
+            trace.fixture.clone(),
+            trace.output.clone(),
+            trace.output.with_extension("json"),
+        ],
+        EvalCommand::CaptureGram(gram) => gram.files(),
+        EvalCommand::Agree(agree) => agree.files(),
+    }
+}
+
 /// `eval route`: one JSON line per image with the router's choice.
 fn route_pages(route: &RouteArgs) -> Result<()> {
     for path in &route.images {
@@ -302,6 +319,7 @@ impl<'a> Session<'a> {
     fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig) -> Result<Self> {
         let request = loader_request(model_args, opts);
         let plan = resolve_weights(&request)?;
+        sink::guard_stderr(|| plan.files(model_args.eval_dir()))?;
         let started = Instant::now();
         let model = Arc::new(load_requested(&request, &plan)?);
         let load_ms = started.elapsed().as_secs_f64() * 1000.0;

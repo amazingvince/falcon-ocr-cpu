@@ -75,12 +75,22 @@ adds `-q` still accepts a `-q`.
   an input, the `--list` or `--records` file, the file stdin reads, another
   page's output, a file the run loads (a model file, a draft head, the
   config file) or the file that keeps held pages; so is stdout redirected to
-  one of them (`--records book.jsonl > book.jsonl`), and stderr redirected
-  to the `--records` file. An `--output-dir` must be a folder that can be
-  made, and a page file that exists in it a file that can be written.
-  Whether a new folder or file can be written is not checked, since that
-  would create it before the run has a page: such a run fails at its first
-  page.
+  one of them (`--records book.jsonl > book.jsonl`). An `--output-dir` must
+  be a folder that can be made, and a page file that exists in it a file
+  that can be written. Whether a new folder or file can be written is not
+  checked, since that would create it before the run has a page: such a run
+  fails at its first page.
+- A command whose stderr is redirected to a regular file that it reads,
+  loads or writes (`focr --list pages.txt 2>> pages.txt`, `-o out.json
+  2>> out.json`, `--records book.jsonl 2>> book.jsonl`, a page's file, an
+  input, the config file, a model file, or what `pack`, `trace` and `eval`
+  write) is refused before it prints anything, as every command is: a
+  line in that file would break it. It exits 1 and writes nothing to
+  stderr, not the refusal either, which goes to stdout only when stdout is
+  a terminal. The files are compared by identity as above, so a link or
+  another spelling of the file counts. A malformed command line is
+  rejected by the parser before the command is known, and prints its usage
+  error wherever stderr goes.
 
 ## Diagnostics and exit status
 

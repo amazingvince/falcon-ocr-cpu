@@ -7,7 +7,13 @@
 //! drops it instead of panicking. A line is its text alone: the writers
 //! put the label of its level before it ([`Level::label`]), and nothing
 //! reads a level, a filter or an exit code out of a line's text.
-use std::{fmt, sync::OnceLock};
+use std::{
+    fmt,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// How much a diagnostic line matters, most important first. The order is
 /// the one a writer filters by: showing a level shows every level before it.
@@ -60,13 +66,29 @@ pub(crate) fn set_writer(writer: &'static dyn Writer) -> bool {
     WRITER.set(writer).is_ok()
 }
 
+/// Whether stderr is known to be a file the command reads or writes, so
+/// that no line may be written to it ([`seal`]).
+static SEALED: AtomicBool = AtomicBool::new(false);
+
+/// Drop every line from now on: stderr is a file that the command reads or
+/// writes, and a line written to it would corrupt that file.
+pub(crate) fn seal() {
+    SEALED.store(true, Ordering::SeqCst);
+}
+
 /// Write the line `args` at `level`: to the installed writer, or else to
-/// stderr with its label, ignoring a write error.
+/// stderr with its label, ignoring a write error; nothing once [`seal`]ed.
 pub(crate) fn emit(level: Level, args: fmt::Arguments<'_>) {
     #[cfg(test)]
     if CAPTURED.with_borrow(Option::is_some) {
         let line = fmt::format(args);
         CAPTURED.with_borrow_mut(|lines| lines.get_or_insert_default().push((level, line)));
+        return;
+    }
+    // (The unit tests of the refusal that seals it share one process with
+    // every other test; the binary's own tests check that nothing is
+    // written.)
+    if cfg!(not(test)) && SEALED.load(Ordering::SeqCst) {
         return;
     }
     match WRITER.get() {

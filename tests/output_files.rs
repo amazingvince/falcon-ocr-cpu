@@ -195,23 +195,182 @@ fn stdout_redirected_to_a_file_the_run_reads_or_appends_to_is_refused() {
     assert_eq!(fs::read_to_string(&book).unwrap(), journal);
 }
 
-#[test]
-fn stderr_redirected_to_the_records_file_is_refused() {
-    let case = Case::new();
-    let journal = record("earlier.png");
-    let book = case.write("book.jsonl", journal.as_bytes());
-    let mut command = case.run(&["--records", "book.jsonl", "valid.png"]);
-    command.stderr(case.append("book.jsonl"));
+/// Run `command` with its stderr appended to the file `file`, which it
+/// reads or writes: it must be refused without a word, exit 1 with nothing
+/// on stdout (a pipe here) and the file as it was, not even with the
+/// refusal in it. Without the refusal the run would reach the absent model
+/// and append its error.
+fn refused_silently(case: &Case, mut command: Command, file: &str) {
+    let before = fs::read(case.path(file)).unwrap();
+    command.stderr(case.append(file));
     let refused = output(&mut command);
-    assert_eq!(refused.status.code(), Some(1));
-    // The one error line is all that reaches it: it says what happened.
-    let after = fs::read_to_string(&book).unwrap();
-    let added = after.strip_prefix(&journal).unwrap();
-    assert!(
-        added.starts_with("error: stderr is the --records file book.jsonl, where the run's messages would break"),
-        "{added}"
+    assert_eq!(refused.status.code(), Some(1), "{file}");
+    assert!(refused.stdout.is_empty(), "{file}: {:?}", refused.stdout);
+    let after = fs::read(case.path(file)).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&after),
+        String::from_utf8_lossy(&before),
+        "{file} was written to"
     );
-    assert_eq!(added.lines().count(), 1, "{added}");
+}
+
+#[test]
+fn stderr_redirected_to_the_records_file_is_refused_without_a_word() {
+    let case = Case::new();
+    let journal = record("valid.png");
+    case.write("book.jsonl", journal.as_bytes());
+    // `focr --records book.jsonl --resume valid.png 2>> book.jsonl`: every
+    // page is complete, so the run would need no model at all.
+    let resume = ["--records", "book.jsonl", "--resume", "valid.png"];
+    refused_silently(&case, case.run(&resume), "book.jsonl");
+    // A page still to run: the same.
+    case.page("b.png");
+    refused_silently(
+        &case,
+        case.run(&["--records", "book.jsonl", "--resume", "valid.png", "b.png"]),
+        "book.jsonl",
+    );
+    // The next run, with an ordinary stderr, resumes: the journal is intact.
+    let resumed = output(&mut case.run(&resume));
+    assert!(resumed.status.success(), "{}", String::from_utf8_lossy(&resumed.stderr));
+    assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
+    // Not a regular file, or a file that is none of the run's: the run goes
+    // on, and its lines are written there as ever.
+    case.write("log.txt", b"");
+    let mut command = case.run(&["--records", "book.jsonl", "valid.png", "b.png"]);
+    command.stderr(case.append("log.txt"));
+    assert_eq!(output(&mut command).status.code(), Some(1));
+    assert!(fs::read_to_string(case.path("log.txt")).unwrap().contains(NO_MODEL));
+    assert_eq!(fs::read_to_string(case.path("book.jsonl")).unwrap(), journal);
+}
+
+#[test]
+fn stderr_redirected_to_a_display_file_is_refused_without_a_word() {
+    let case = Case::new();
+    // `focr --json -o result.json valid.png 2>> result.json`.
+    case.write("result.json", b"");
+    refused_silently(
+        &case,
+        case.run(&["--json", "-o", "result.json", "valid.png"]),
+        "result.json",
+    );
+    // `focr --json --output-dir pages valid.png 2>> pages/valid.json`, and
+    // the same file under another name.
+    let page = case.write("pages/valid.json", b"{\"earlier\":1}\n");
+    fs::hard_link(&page, case.path("pages/hard.log")).unwrap();
+    for file in ["pages/valid.json", "pages/hard.log"] {
+        refused_silently(&case, case.run(&["--json", "--output-dir", "pages", "valid.png"]), file);
+    }
+    // The page file of another input, or of another format, is no page of
+    // this run: it reaches the model, and the error lands there.
+    let mut command = case.run(&["--output-dir", "pages", "valid.png"]);
+    command.stderr(case.append("pages/valid.json"));
+    assert_eq!(output(&mut command).status.code(), Some(1));
+    assert!(fs::read_to_string(&page).unwrap().contains(NO_MODEL));
+}
+
+#[test]
+fn stderr_redirected_to_any_file_the_run_reads_is_refused_without_a_word() {
+    let case = Case::new();
+    let stub = case.stub();
+    // The `--list` file, also as stdout (`>> list.txt 2>&1`, which is both).
+    case.write("list.txt", b"valid.png\n");
+    refused_silently(&case, case.run(&["--list", "list.txt"]), "list.txt");
+    let mut command = case.run(&["--list", "list.txt"]);
+    command.stdout(case.append("list.txt"));
+    refused_silently(&case, command, "list.txt");
+    // An input, which is also the display file: `focr -o in.png in.png`.
+    case.page("in.png");
+    refused_silently(&case, case.run(&["-o", "in.png", "in.png"]), "in.png");
+    refused_silently(&case, case.run(&["in.png"]), "in.png");
+    // The config file.
+    case.write("config.toml", b"quiet = false\n");
+    let mut command = case.focr(Some("config.toml"));
+    command.args(["--model", stub, "--mode", "exact", "valid.png"]);
+    refused_silently(&case, command, "config.toml");
+    // A model file, found only by its place in the model folder, and the
+    // tokenizer beside it.
+    for file in ["stub/model.safetensors", "stub/config.json"] {
+        let mut command = case.focr(None);
+        command.args(["--model", stub, "--mode", "exact", "valid.png"]);
+        refused_silently(&case, command, file);
+    }
+    case.write("stub/tokenizer.json", b"{}");
+    let mut command = case.focr(None);
+    command.args([
+        "--model",
+        stub,
+        "--mode",
+        "exact",
+        "-o",
+        "stub/tokenizer.json",
+        "valid.png",
+    ]);
+    refused_silently(&case, command, "stub/tokenizer.json");
+    // The draft head named by a flag.
+    case.write("head.safetensors", b"head");
+    let mut command = case.focr(None);
+    command.args(["--model", stub, "--draft-head", "head.safetensors", "valid.png"]);
+    refused_silently(&case, command, "head.safetensors");
+    // The file stdin reads.
+    let mut command = case.run(&["-o", "other.txt"]);
+    command.stdin(case.read("in.png"));
+    refused_silently(&case, command, "in.png");
+}
+
+#[test]
+fn stderr_redirected_to_a_file_the_other_commands_write_is_refused_without_a_word() {
+    let case = Case::new();
+    let stub = case.stub();
+    // `pack --output p.safetensors 2>> p.safetensors`, before the
+    // checkpoint is read.
+    case.write("p.safetensors", b"packed");
+    let mut command = case.focr(None);
+    command.args(["--model", stub, "--mode", "exact", "pack", "--output", "p.safetensors"]);
+    refused_silently(&case, command, "p.safetensors");
+    // `trace`: the trace, its sidecar and the fixture.
+    case.write("fixture.safetensors", b"fixture");
+    case.write("t.safetensors", b"");
+    case.write("t.json", b"");
+    for file in ["t.safetensors", "t.json", "fixture.safetensors"] {
+        let mut command = case.focr(None);
+        command.args([
+            "--model",
+            stub,
+            "trace",
+            "--fixture",
+            "fixture.safetensors",
+            "--output",
+            "t.safetensors",
+        ]);
+        refused_silently(&case, command, file);
+    }
+    // `focr eval`: the report, which the shell has created and which must
+    // not exist, the top-K dump, the reference and the trace.
+    case.write("report.json", b"");
+    let mut command = case.focr(None);
+    command.args(["--model", stub, "eval", "bench", "--report", "report.json", "valid.png"]);
+    refused_silently(&case, command, "report.json");
+    case.write("dump.json", b"{}");
+    for file in ["report-new.json", "dump.json", "reference.json"] {
+        case.write(file, b"{}");
+        let mut command = case.focr(None);
+        command.args(["--model", stub, "eval", "agree", "--reference", "reference.json"]);
+        command.args(["--report", "report-new.json", "--dump-topk", "dump.json", "valid.png"]);
+        refused_silently(&case, command, file);
+    }
+    let mut command = case.focr(None);
+    command.args([
+        "--model",
+        stub,
+        "eval",
+        "trace",
+        "--fixture",
+        "fixture.safetensors",
+        "--output",
+        "t.safetensors",
+    ]);
+    refused_silently(&case, command, "t.json");
 }
 
 #[test]

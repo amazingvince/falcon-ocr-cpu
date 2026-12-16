@@ -25,10 +25,13 @@ use crate::{
 
 /// Where a path lands once the run has made its folders.
 mod resolve;
+/// A run whose stderr is one of its output files.
+mod stderr;
 #[cfg(test)]
 mod tests;
 
 use resolve::resolved;
+pub(crate) use stderr::{StderrIsOutput, guard as guard_stderr};
 
 /// The error of a command whose stdout is a pipe that its reader closed
 /// (`focr … | head`): a report ([`print`]), or a run's display while no
@@ -92,7 +95,8 @@ pub(crate) enum Target {
 /// The process's standard streams as the display's checks see them: the
 /// [`FileId`] of each that is a regular file (`< page.png`, `> out.txt`,
 /// `2>> log`). A pipe, a terminal or a device is `None`, and is never
-/// compared with anything.
+/// compared with anything. Stdout and stderr may share a file (`> log
+/// 2>&1`), and are not compared with one another.
 #[derive(Default)]
 pub(crate) struct Streams {
     /// Standard input.
@@ -168,9 +172,12 @@ impl Target {
     /// a file of its own that is none of those either, nor a directory,
     /// and can be written if it exists. Stdout as the display, when
     /// `streams` says it is a regular file, is none of those files either,
-    /// and stderr as a regular file is not the `--records` file. Files are
-    /// compared by [`identity`], so a link is the file it links, and two
-    /// names in the directory that are links to one file are one file.
+    /// and stderr as a regular file is none of the inputs, the file stdin
+    /// reads or the `--output-dir` files, which is checked before anything
+    /// else, so that no refusal is written to it ([`StderrIsOutput`]).
+    /// Files are compared by [`identity`], so a link is the file it links,
+    /// and two names in the directory that are links to one file are one
+    /// file.
     /// `piped` names where the one input came from when it is a page held
     /// in memory (`stdin`), which has no file name for `--output-dir`.
     /// Nothing is created or changed.
@@ -188,6 +195,24 @@ impl Target {
             );
         }
         let Streams { stdin, stdout, stderr } = streams;
+        // Before any refusal that would be written to it, stderr is none of
+        // the inputs, which a `--list` file or stdin names, the file stdin
+        // reads, or the page files, which the inputs name. (The files that
+        // the arguments name, the `--records` and `-o` files among them,
+        // were checked before anything was printed: [`guard_stderr`].)
+        if reads_stdin(run) {
+            stderr::guard_stdin(&stdin, &stderr)?;
+        }
+        stderr::guard_with(stderr, || {
+            let pages = run.output_dir.iter().flat_map(|dir| {
+                inputs
+                    .iter()
+                    .filter(|_| piped.is_none())
+                    .filter_map(|input| page_file(dir, input, format))
+            });
+            let inputs = inputs.iter().filter(|_| piped.is_none()).cloned();
+            inputs.chain(pages).collect()
+        })?;
         // The files the display must not replace, by `identity`.
         let mut others: Protected = inputs
             .iter()
@@ -198,19 +223,7 @@ impl Target {
             others.insert(identity(list), format!("the --list file {}", list.display()));
         }
         if let Some(records) = &run.records {
-            let id = identity(records);
-            // Messages appended among the records would leave a file that
-            // `--resume` refuses. Stderr and stdout may share a file
-            // (`> log 2>&1`), so they are not compared.
-            if let Some(stderr) = stderr
-                && Identity::File(stderr) == id
-            {
-                bail!(
-                    "stderr is the --records file {}, where the run's messages would break the records",
-                    records.display()
-                );
-            }
-            others.insert(id, format!("the --records file {}", records.display()));
+            others.insert(identity(records), format!("the --records file {}", records.display()));
         }
         if let Some(stdin) = stdin.filter(|_| reads_stdin(run)) {
             others
@@ -282,25 +295,17 @@ impl Target {
             ),
             _ => {}
         }
-        let extension = match format {
-            Format::Text => "txt",
-            Format::Json => "json",
-        };
         // Each input's file by `identity`, with the input: one file is two
         // inputs of one name, or two names DIR already holds as links.
         let mut written: HashMap<Identity, (&Path, PathBuf)> = HashMap::new();
         let mut files = Vec::with_capacity(inputs.len());
         for input in inputs {
-            let Some(stem) = input.file_stem() else {
+            let Some(file) = page_file(dir, input, format) else {
                 bail!(Usage(format!(
                     "--output-dir names each file after its input, and {} has no file name",
                     input.display()
                 )));
             };
-            let mut name = stem.to_owned();
-            name.push(".");
-            name.push(extension);
-            let file = dir.join(&name);
             let id = identity(&file);
             // An input given twice writes its one file twice.
             if let Some((earlier, first)) = written.get(&id)
@@ -511,6 +516,18 @@ impl Write for Replace {
     fn flush(&mut self) -> io::Result<()> {
         self.file()?.flush()
     }
+}
+
+/// The file `--output-dir dir` writes the page of `input` in `format` to:
+/// the input's name without its extension and the format's. `None` for an
+/// input with no file name.
+fn page_file(dir: &Path, input: &Path, format: Format) -> Option<PathBuf> {
+    let mut name = input.file_stem()?.to_owned();
+    name.push(match format {
+        Format::Text => ".txt",
+        Format::Json => ".json",
+    });
+    Some(dir.join(name))
 }
 
 /// The folder `path` is in: its parent, or `.` for a bare file name.

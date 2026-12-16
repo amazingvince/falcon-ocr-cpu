@@ -351,9 +351,8 @@ Checked before the model loads:
   file, can be written is not probed, which would create something before
   the run has a page: the run then fails at its first page;
 - stdout, when it is the display and a regular file, is none of those
-  files, and stderr as a regular file is not the records file (stdout and
-  stderr may share one). A pipe, a terminal or a device is not compared;
-  and
+  files. A pipe, a terminal or a device is not compared (stdout and stderr
+  may share a file); and
 - with `--escalate` or `--resume`, the display is not the held file the run
   would save pages in (`<records>.held`, or `.held.v1` when another file
   holds that name).
@@ -367,6 +366,25 @@ empty records file. `pack` and `trace` compare what they write with the
 model's files, the config file and, for `trace`, the draft head. `-o` with
 `--resume` is a usage error as well: a resumed run writes only the pages it
 reads, so `-o` would replace the earlier output with them.
+
+Stderr is checked first, in three steps, each as soon as its files are
+known and before any line is printed (`sink::guard_stderr`, with
+`cli/files.rs` listing what the arguments name): the files the arguments
+name (images, `--list`, `--records` and its held files, `-o`, `pack`'s and
+`trace`'s outputs and fixture, `eval`'s reports and images, `--model-file`,
+the overlays, `--draft-head`, the config file) and the names a model folder
+serves from (the published files, the checkpoint, the tokenizer, the default
+overlay) in each folder the lookup may use, before the config file is
+applied and anything is printed; then the inputs, the file stdin reads and
+the page files of `--output-dir` (`Target::new`); then the files of the
+model the lookup found, with those of the rereads and the draft heads. A
+stderr that is a regular file and is any of them is the typed error
+`StderrIsOutput`: `diag::seal` makes every later line a no-op, and
+`cli::main` exits 1 without a word, printing the refusal to stdout only when
+that is a terminal. What remains open is a stderr that is a file a model
+folder holds under a name outside that list (it is then caught when the lookup
+has found its files, after the lines the lookup printed), and the parser's
+own usage errors, which come before the command is known.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops

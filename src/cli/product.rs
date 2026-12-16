@@ -255,11 +255,33 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let plan = lookup.resolve(&request)?;
+    // The files a recognition loads: the model of the run and of its
+    // rereads, the draft heads and the config file (also when it does not
+    // exist yet). The rereads' plans are only computed here: a plan that
+    // cannot be made is an error where the run needs it (below).
+    let escalation_plan = match job {
+        Some(job) if job.escalate => Some(escalation_plans(&plan, &request)),
+        _ => None,
+    };
     // A file `pack` or `trace` writes is none of those it reads: the
     // model's files, the config file and, for `trace`, the draft head the
     // runner loads.
     let mut read = plan.files(&lookup.dir);
     read.extend(settings.path().map(Path::to_owned));
+    let rereads = escalation_plan.iter().flat_map(|plans| {
+        plans
+            .iter()
+            .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]))
+    });
+    let mut loaded = read.clone();
+    loaded.extend(rereads.flat_map(|plan| plan.files(&lookup.dir)));
+    loaded.extend(config.draft_head.clone());
+    loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
+    // The files of the model are known now: the last of the files that
+    // stderr must not be, which no line printed so far could have broken
+    // (the folders that the lookup may find them in were named before the
+    // first line: `files::named`).
+    sink::guard_stderr(|| loaded.clone())?;
     match &work {
         Work::Pack(output) => check_written("pack", output, &read)?,
         Work::Runner(RunnerWork::Trace(trace)) => {
@@ -299,28 +321,13 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             pages.unwrap_or(0)
         );
     }
-    let escalation_plan = match job {
-        Some(job) if job.escalate => Some(escalation_plans(&plan, &request)?),
-        _ => None,
-    };
+    let escalation_plan = escalation_plan.transpose()?;
     if let Some(job) = job {
         // A page's file, and the --records file, is none of the files the
-        // run loads: the model of the run and of its rereads, the draft
-        // heads and the config file (also when it does not exist yet).
-        // `RunJob::new` refused a records file that holds anything but
-        // records (`book::read_output`), but a file with no bytes or only
-        // blank lines passes there: an empty config file, or an empty file
-        // at the name of a head the run does not use.
-        let rereads = escalation_plan
-            .iter()
-            .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]));
-        let mut loaded: Vec<PathBuf> = std::iter::once(&plan)
-            .chain(rereads)
-            .flat_map(|plan| plan.files(&lookup.dir))
-            .collect();
-        loaded.extend(config.draft_head.clone());
-        loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
-        loaded.extend(settings.path().map(Path::to_owned));
+        // run loads. `RunJob::new` refused a records file that holds
+        // anything but records (`book::read_output`), but a file with no
+        // bytes or only blank lines passes there: an empty config file, or
+        // an empty file at the name of a head the run does not use.
         job.check_loaded(&loaded)?;
     }
     warn_of_looser_weights(&plan);

@@ -29,6 +29,16 @@ pub fn held_path(output: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The two files the held pages of the output at `output` can be saved in:
+/// [`held_path`], or, when another file occupies that name, the same name
+/// with `.v1` after it ([`Held::open`] chooses).
+pub fn held_candidates(output: &Path) -> [PathBuf; 2] {
+    let primary = held_path(output);
+    let mut alternate = primary.as_os_str().to_owned();
+    alternate.push(".v1");
+    [primary, PathBuf::from(alternate)]
+}
+
 /// The held file of one output: what an earlier run left in it, and where
 /// this run saves the pages it holds back.
 pub struct Held {
@@ -65,10 +75,7 @@ impl Held {
     /// The held file beside `output`, read without creating or changing it.
     /// A file that cannot be read is a warning: the run goes on without it.
     pub fn open(output: &Path) -> Self {
-        let primary = held_path(output);
-        let mut alternate = primary.as_os_str().to_owned();
-        alternate.push(".v1");
-        let alternate = PathBuf::from(alternate);
+        let [primary, alternate] = held_candidates(output);
         let header = serde_json::json!({
             "falcon_ocr_held_v1": output.file_name().map(|s| s.as_encoded_bytes())
         })

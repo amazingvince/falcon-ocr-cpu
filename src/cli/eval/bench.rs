@@ -49,6 +49,11 @@ pub(crate) struct BenchArgs {
 }
 
 impl BenchArgs {
+    /// The images it reads and the report it writes.
+    pub(super) fn files(&self) -> Vec<PathBuf> {
+        self.images.iter().chain([&self.report]).cloned().collect()
+    }
+
     /// The generation options of every page.
     fn options(&self) -> GenerationOptions {
         let mut options = GenerationOptions {

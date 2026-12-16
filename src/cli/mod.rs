@@ -24,6 +24,7 @@ mod config;
 mod escalate;
 mod eval;
 mod fetch;
+mod files;
 mod input;
 mod lookup;
 mod product;
@@ -49,7 +50,10 @@ pub(crate) use runner_args::RunnerArgs;
 /// images alone that look like a mistyped subcommand, a `tip:` line), and
 /// exits 1, as does every command but `doctor` and `eval doctor`, which
 /// report it, when the config file is broken. A command whose stdout pipe
-/// was closed ([`sink::StdoutClosed`]) exits 1 quietly.
+/// was closed ([`sink::StdoutClosed`]) exits 1 quietly, and so does one whose
+/// stderr is a file it reads or writes ([`sink::StderrIsOutput`]), which is
+/// refused before any line is printed and says why on stdout, when that is a
+/// terminal, and nowhere else.
 /// Every other line on stderr goes through the writer that `ui.rs`
 /// installs once the config file is read, which honours --color, -q and -v
 /// and the file's `color` and `quiet`.
@@ -60,6 +64,11 @@ pub fn main() -> ExitCode {
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
+    // Before any line is printed: a command whose stderr is one of the files
+    // it reads or writes would put its messages into that file.
+    if let Err(refusal) = sink::guard_stderr(|| files::named(&cli, &action, &settings)) {
+        return refusal.exit();
+    }
     ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
     // `doctor` and `eval doctor` report a broken file instead.
     let reports_config = action.is_doctor()
@@ -74,19 +83,24 @@ pub fn main() -> ExitCode {
         Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, &settings, eval),
         Action::Product { command, .. } => product::execute(&cli, &settings, command),
     };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) if sink::StdoutClosed::caused(&error) => ExitCode::FAILURE,
-        Err(error) => match error.downcast_ref::<args::Usage>() {
-            Some(usage) => usage.print(settings.color.value),
-            None => {
-                error!("{error:#}");
-                if let Some(tip) = action.tip() {
-                    note!("{tip}");
-                }
-                ExitCode::FAILURE
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if let Some(refusal) = sink::StderrIsOutput::caused(&error) {
+        return refusal.exit();
+    }
+    if sink::StdoutClosed::caused(&error) {
+        return ExitCode::FAILURE;
+    }
+    match error.downcast_ref::<args::Usage>() {
+        Some(usage) => usage.print(settings.color.value),
+        None => {
+            error!("{error:#}");
+            if let Some(tip) = action.tip() {
+                note!("{tip}");
             }
-        },
+            ExitCode::FAILURE
+        }
     }
 }
 
