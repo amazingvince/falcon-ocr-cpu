@@ -1,4 +1,5 @@
-//! An `--output-dir` page file is replaced whole or not at all.
+//! An `--output-dir` page file is written whenever it can be, and replaced
+//! whole or not at all where a rename can replace it.
 use std::fs;
 
 use crate::cli::{
@@ -62,13 +63,82 @@ fn a_failed_pages_file_goes_only_after_its_failure_record() {
     }
 }
 
-/// A write that fails leaves the earlier page file as it was and removes
-/// its temporary file; a read-only page file is not replaced; a page file
-/// that is a link keeps the link and gets its target replaced; the
-/// permissions of the replaced file carry over.
+/// The temporary file's name does not grow with the page's: a page file
+/// whose name is near the longest a file system takes is written as one
+/// with a short name is.
+#[test]
+fn a_page_file_with_a_long_name_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    for length in [1, 250] {
+        let file = dir.path().join(format!("{}.txt", "x".repeat(length)));
+        write_page_file(&file, "text\n").unwrap();
+        write_page_file(&file, "again\n").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "again\n");
+    }
+    assert_eq!(names(dir.path()).len(), 2);
+}
+
+/// A page file that is a link to a file that is not a regular one (here
+/// `/dev/null`) is written through, in place, as a plain write does: the
+/// link stays and nothing is renamed over the device. A link to a regular
+/// file, beside it, has its target replaced.
 #[cfg(unix)]
 #[test]
-fn a_failed_write_leaves_the_old_page_file_and_a_link_stays_a_link() {
+fn a_page_file_that_is_no_regular_file_is_written_in_place() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let null = dir.path().join("null.txt");
+    symlink("/dev/null", &null).unwrap();
+    write_page_file(&null, "discarded\n").unwrap();
+    assert!(fs::symlink_metadata(&null).unwrap().file_type().is_symlink());
+    assert!(!fs::metadata("/dev/null").unwrap().is_file());
+    let regular = dir.path().join("regular.txt");
+    fs::write(&regular, "old\n").unwrap();
+    let link = dir.path().join("link.txt");
+    symlink(&regular, &link).unwrap();
+    write_page_file(&link, "new\n").unwrap();
+    assert_eq!(fs::read_to_string(&regular).unwrap(), "new\n");
+    assert_eq!(names(dir.path()), ["link.txt", "null.txt", "regular.txt"]);
+}
+
+/// In a folder where no file can be created, a page file that exists and
+/// can be written is written in place, as a plain write does; a page file
+/// that does not exist cannot be, and nothing is made. Beside it, in a
+/// folder that can be written, the same page replaces its file.
+#[cfg(unix)]
+#[test]
+fn a_page_file_in_a_folder_that_creates_nothing_is_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    fs::create_dir(&out).unwrap();
+    let file = out.join("p.txt");
+    fs::write(&file, "old\n").unwrap();
+    write_page_file(&file, "replaced\n").unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "replaced\n");
+
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).unwrap();
+    let written = write_page_file(&file, "in place\n");
+    let created = write_page_file(&out.join("new.txt"), "new\n");
+    fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
+    // Root creates files in any folder; the mode tests nothing then.
+    if created.is_ok() {
+        eprintln!("the folder's mode does not stop this user; skipped");
+        return;
+    }
+    written.unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "in place\n");
+    assert_eq!(names(&out), ["p.txt"]);
+}
+
+/// A read-only page file is not replaced; a page file that is a link keeps
+/// the link and gets its target replaced; the permissions of the replaced
+/// file carry over; no temporary file is left.
+#[cfg(unix)]
+#[test]
+fn a_read_only_page_file_stays_and_a_link_stays_a_link() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     let dir = tempfile::tempdir().unwrap();
@@ -80,23 +150,14 @@ fn a_failed_write_leaves_the_old_page_file_and_a_link_stays_a_link() {
     write_page_file(&file, "new\n").unwrap();
     assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o640);
 
-    // No temporary file can be made: the folder cannot be written.
-    fs::set_permissions(&out, fs::Permissions::from_mode(0o555)).unwrap();
-    let failed = write_page_file(&file, "newer\n");
-    fs::set_permissions(&out, fs::Permissions::from_mode(0o755)).unwrap();
-    // Root writes into any folder; the check means nothing then.
-    if failed.is_ok() {
-        eprintln!("the folder's mode does not stop this user; skipped");
-        return;
-    }
-    assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
-    assert_eq!(names(&out), ["p.txt"]);
-
     let locked = out.join("locked.txt");
     fs::write(&locked, "kept\n").unwrap();
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(write_page_file(&locked, "replaced\n").is_err());
-    assert_eq!(fs::read_to_string(&locked).unwrap(), "kept\n");
+    // Root opens any file for writing; the mode tests nothing then.
+    if fs::OpenOptions::new().write(true).open(&locked).is_err() {
+        assert!(write_page_file(&locked, "replaced\n").is_err());
+        assert_eq!(fs::read_to_string(&locked).unwrap(), "kept\n");
+    }
     assert!(!names(&out).iter().any(|name| name.ends_with(PARTIAL_SUFFIX)));
 
     let elsewhere = dir.path().join("elsewhere.txt");

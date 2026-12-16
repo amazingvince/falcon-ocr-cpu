@@ -316,7 +316,12 @@ impl Target {
             }
             Self::check_dir_file(&file, &others)?;
             // A page's file that exists is a file that can be written, as
-            // -o's is, so that the run does not fail after reading the page.
+            // -o's is, so that the run does not fail after reading the page:
+            // a regular file that opens for writing is all that
+            // `pages::write_page_file` needs, which replaces it by a rename
+            // or, where it cannot, writes it in place. Another kind of file
+            // is not opened here (a pipe would wait for a reader): the page
+            // is written to it in place, as to any file.
             match metadata(&file) {
                 Ok(metadata) if metadata.is_dir() => {
                     bail!("--output-dir would write {}, which is a directory", file.display())

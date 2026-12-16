@@ -327,12 +327,18 @@ run's file of that page is removed once the failure is recorded, as `-o`
 holds none of its text); DIR is
 created when missing, and the input name is the file name without its
 extension, so `a/p.png` and `b/p.jpg` both want `p.txt`. A page file is
-replaced whole or not at all (`sink::pages::write_page_file`): the page is
-written to `.<file name>.<process id>.focr-partial` in the folder of the
-resolved page file, then renamed over it, so a failed write (a full disk)
-leaves an earlier run's file, which its record still describes, as it was.
-A page file that is a link keeps the link and gets its target replaced;
-one that exists and cannot be written is not replaced.
+written whenever it can be at all, and replaced whole or not at all where a
+rename can replace it (`sink::pages::write_page_file`): the page is written
+to `.focr-<process id>-<count>.partial` in the folder of the resolved page
+file, a name whose length does not depend on the page's, then renamed over
+it, so a failed write (a full disk) leaves an earlier run's file, which its
+record still describes, as it was. Where no temporary file can be made in
+the folder or the rename is refused, and where the page file exists and is
+no regular file (a link to `/dev/null`), the page is written in place, as a
+plain write does: a page that has been read is not lost to the route. A
+page file that is a link keeps the link and gets its target replaced; a
+regular one that exists and cannot be opened for writing is refused before
+the model loads.
 
 Checked before the model loads:
 
