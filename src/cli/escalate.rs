@@ -15,10 +15,10 @@ use super::{
     ui,
 };
 use crate::{
-    GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
+    BatchSize, GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
     auto::{
-        HostInfo, ModelFacts, ModelRequest, WeightsPlan, check_tokenizer, holds_fast_weights, load_model,
-        recommend_batch_size, with_default_draft_head,
+        ModelFacts, ModelRequest, WeightsPlan, auto_batch_size, check_tokenizer, holds_fast_weights, load_model,
+        with_default_draft_head,
     },
     preprocess::BlankPatchPrune,
     quant::Kv,
@@ -164,18 +164,15 @@ pub(crate) struct DeferredEscalation {
 }
 
 impl DeferredEscalation {
-    /// The requested fixed batch size, or an automatic size for this rung.
+    /// The batch size of a rung in `mode` over `pages` pages: `fixed`, the
+    /// primary run's size when it did not size its batch itself; else, as
+    /// the primary run did, the automatic size ([`auto_batch_size`]).
     pub(crate) fn batch_size(&self, fixed: Option<usize>, mode: Mode, pages: usize) -> usize {
-        fixed.unwrap_or_else(|| {
-            recommend_batch_size(
-                HostInfo::detect(),
-                self.base_config.threads,
-                Some(mode),
-                self.base_config.speculation.is_some(),
-                crate::cpu::available_memory_bytes(),
-                Some(pages),
-            )
-        })
+        match fixed {
+            Some(size) => size,
+            None => auto_batch_size(&self.base_config, Some(BatchSize::Auto), false, Some(mode), Some(pages))
+                .unwrap_or(self.base_config.batch_size),
+        }
     }
 
     /// Build the isolated [`RunnerConfig`] for a specific escalation rung

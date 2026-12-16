@@ -152,7 +152,10 @@ reserve size goes unused. Prefill outputs are independent of the pool's
 thread count, so the pipeline keeps the sequential run's tokens.
 
 The `doctor` and per-page plans report the effective `batch_size`. Automatic
-sizing uses the resolved model and, for a run, the number of pages to read.
+sizing (`auto::auto_batch_size`, which every command and the escalation
+rereads call) uses the resolved model and, for a run, the number of pages
+to read, which caps the size. `doctor` has no pages, so it reports the size
+of a run of at least 12 pages, and a note on stderr says so.
 
 ### Progress and text streaming
 

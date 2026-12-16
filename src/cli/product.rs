@@ -22,9 +22,9 @@ use super::{
     sink, ui,
 };
 use crate::{
-    BatchSize, CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
+    CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
     auto::{
-        HostInfo, ModelRequest, WeightsPlan, draft_head_path, load_requested, model_files_dir, recommend_batch_size,
+        HostInfo, ModelRequest, WeightsPlan, auto_batch_size, draft_head_path, load_requested, model_files_dir,
         request_uses_w4, resolve_weights, with_default_draft_head,
     },
     config::{Drafter, ModelConfig},
@@ -238,16 +238,11 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // output created, so a run that cannot start leaves no output.
     let work = match command {
         ProductCommand::Doctor(doctor) => {
-            if cli.runner.batch_size == Some(BatchSize::Auto) {
-                let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
-                config.batch_size = recommend_batch_size(
-                    HostInfo::detect(),
-                    config.threads,
-                    doc_mode,
-                    config.speculation.is_some(),
-                    crate::cpu::available_memory_bytes(),
-                    None,
-                );
+            // A run of many pages: `doctor` has none to cap the size with.
+            let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
+            if let Some(size) = auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None) {
+                config.batch_size = size;
+                note_doctor_batch_size(size);
             }
             // `doctor` reports a missing head as the reason there is no plan.
             let headless = check_heads(&files_dir).err();
@@ -297,20 +292,14 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     if matches!(work, Work::Runner(_)) {
         check_heads(&files_dir)?;
     }
-    let auto_batch = cli.runner.batch_size == Some(BatchSize::Auto)
-        || (cli.runner.batch_size.is_none() && job.is_some_and(|j| j.adaptive.is_some()));
-    if auto_batch {
+    // `run --adaptive` sizes its batch unless --batch-size says otherwise,
+    // and a run caps it at its pages.
+    let pages = job.map(|j| j.todo_count.max(1));
+    let adaptive = job.is_some_and(|j| j.adaptive.is_some());
+    let auto_batch = auto_batch_size(&config, cli.runner.batch_size, adaptive, plan.mode, pages);
+    if let Some(chosen) = auto_batch {
         let host = HostInfo::detect();
         let raw_ram = crate::cpu::available_memory_bytes();
-        let pages = job.map(|j| j.todo_count.max(1));
-        let chosen = recommend_batch_size(
-            host,
-            config.threads,
-            plan.mode,
-            config.speculation.is_some(),
-            raw_ram,
-            pages,
-        );
         config.batch_size = chosen;
         let ram_note = raw_ram.map_or_else(
             || "unknown RAM".to_owned(),
@@ -391,7 +380,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             for line in ui::plan_lines(runner.resolved()) {
                 detail!("{line}");
             }
-            job.run(runner, escalation, auto_batch, status)
+            job.run(runner, escalation, auto_batch.is_some(), status)
         }
         RunnerWork::Trace(trace) => {
             detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
@@ -424,6 +413,17 @@ fn require_published_heads(cli: &Cli, files_dir: &Path, draft_mode: Option<Mode>
         );
     }
     Ok(())
+}
+
+/// Say, for `doctor --batch-size auto`, that the automatic batch `size` it
+/// plans is a run's of many pages: a run decodes at most as many pages
+/// together as it reads, so a run of fewer pages plans fewer.
+fn note_doctor_batch_size(size: usize) {
+    note!(
+        "batch_size={size} is the automatic size for a run of at least {} pages; a run of fewer pages decodes at \
+         most that many together",
+        crate::head_screen::MAX_ROWS
+    );
 }
 
 /// Warn, before the model loads from `plan`, of each choice that loads

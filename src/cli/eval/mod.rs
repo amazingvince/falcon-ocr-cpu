@@ -20,8 +20,8 @@ use super::{
     print_doctor, sink,
 };
 use crate::{
-    BatchSize, Model, Runner, RunnerConfig,
-    auto::{HostInfo, ModelRequest, load_requested, recommend_batch_size, resolve_weights},
+    Model, Runner, RunnerConfig,
+    auto::{ModelRequest, auto_batch_size, load_requested, resolve_weights},
     model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
     trace::TensorTrace,
@@ -258,20 +258,15 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
     Ok(config)
 }
 
-/// Set `config`'s batch size to the recommendation for the host and
-/// `profile` (a mode's own, if it is one) when `--batch-size auto` asked for
-/// it. `eval doctor` and the commands that run share it, so the report names
-/// the batch size the run uses.
+/// Set `config`'s batch size to the automatic size ([`auto_batch_size`])
+/// for `profile` (a mode's own, if it is one) when `--batch-size auto` asked
+/// for it. `eval doctor` and the `eval` commands that run share it, and
+/// neither caps the size at a page count, so the report names the batch
+/// size the run uses.
 fn apply_auto_batch_size(config: &mut RunnerConfig, runner: &RunnerArgs, profile: Option<Profile>) {
-    if runner.batch_size == Some(BatchSize::Auto) {
-        config.batch_size = recommend_batch_size(
-            HostInfo::detect(),
-            config.threads,
-            profile.and_then(crate::Mode::of_profile),
-            config.speculation.is_some(),
-            crate::cpu::available_memory_bytes(),
-            None,
-        );
+    let mode = profile.and_then(crate::Mode::of_profile);
+    if let Some(size) = auto_batch_size(config, runner.batch_size, false, mode, None) {
+        config.batch_size = size;
     }
 }
 

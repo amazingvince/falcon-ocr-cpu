@@ -3,6 +3,8 @@
 //! included, and the library all resolve through here, so defaults cannot
 //! drift, and `doctor` and every result report the same [`Resolved`] plan.
 
+#[cfg(test)]
+mod batch_tests;
 mod doctor;
 mod host;
 #[cfg(test)]
@@ -15,7 +17,7 @@ mod tests;
 mod weights;
 
 pub use doctor::{Doctor, FileStatus, Files, LoadReport, ProbeReport, doctor};
-pub use host::{CpuFeatures, HostInfo, recommend_batch_size};
+pub use host::{CpuFeatures, HostInfo, auto_batch_size, recommend_batch_size};
 /// Fixed plans for tests outside `auto`.
 #[cfg(test)]
 pub(crate) use plan::tests as plan_fixtures;

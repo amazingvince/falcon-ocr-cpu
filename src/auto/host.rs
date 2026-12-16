@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::Mode;
+use crate::config::{BatchSize, RunnerConfig};
 
 /// CPU instruction sets the kernels dispatch on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +126,40 @@ impl HostInfo {
             }
         })
     }
+}
+
+/// The batch size of a run with `config` when it sizes its batch itself:
+/// `--batch-size auto` (`requested`), or no `--batch-size` with `adaptive`
+/// (`run --adaptive`); `None` keeps `config.batch_size` (a fixed size, or
+/// the default). The size is [`recommend_batch_size`]'s for this host and
+/// its available memory, `config`'s threads and speculation, `mode` (`None`
+/// for a research profile, or before the weights are known) and the
+/// `pages` of the run, when known: without them it is the size of a run of
+/// at least `head_screen::MAX_ROWS` pages, which no page count caps. Every
+/// command that sizes a batch, `doctor` and the escalation rereads
+/// included, sizes it here.
+pub fn auto_batch_size(
+    config: &RunnerConfig,
+    requested: Option<BatchSize>,
+    adaptive: bool,
+    mode: Option<Mode>,
+    pages: Option<usize>,
+) -> Option<usize> {
+    let automatic = match requested {
+        Some(BatchSize::Auto) => true,
+        Some(BatchSize::Fixed(_)) => false,
+        None => adaptive,
+    };
+    automatic.then(|| {
+        recommend_batch_size(
+            HostInfo::detect(),
+            config.threads,
+            mode,
+            config.speculation.is_some(),
+            crate::cpu::available_memory_bytes(),
+            pages,
+        )
+    })
 }
 
 /// Choose a host-aware continuous-batch size (`1..=12`) for `--batch-size auto`

@@ -172,17 +172,9 @@ impl RunnerArgs {
         };
         let batch_size = match self.batch_size {
             Some(BatchSize::Fixed(n)) => n,
-            Some(BatchSize::Auto) => auto::recommend_batch_size(
-                auto::HostInfo::detect(),
-                self.threads.unwrap_or(base.threads),
-                None,
-                speculation.is_some(),
-                crate::cpu::available_memory_bytes(),
-                None,
-            ),
-            None => base.batch_size,
+            Some(BatchSize::Auto) | None => base.batch_size,
         };
-        Ok(RunnerConfig {
+        let config = RunnerConfig {
             threads: self.threads.unwrap_or(base.threads),
             backend: self.backend.unwrap_or(base.backend),
             batch_size,
@@ -201,6 +193,12 @@ impl RunnerArgs {
             exp: self.exp.unwrap_or(base.exp),
             tuning: Tuning::from_pairs(&self.tune)?,
             ..base
+        };
+        // `auto` before the weights are known; the commands size it again
+        // once they are.
+        Ok(RunnerConfig {
+            batch_size: auto::auto_batch_size(&config, self.batch_size, false, None, None).unwrap_or(batch_size),
+            ..config
         })
     }
 }
