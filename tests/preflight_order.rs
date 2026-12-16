@@ -184,7 +184,9 @@ fn trace_refuses_a_draft_head_that_is_not_a_file_before_the_lookup() {
 
 /// A cache or weight layout that quantized weights cannot take, and
 /// `--tune kv-layers` on a cache with no layers to seal, are refused before
-/// the lookup when the flags name the mode, with the runner's messages.
+/// the lookup when the flags name the mode, with the runner's messages. The
+/// layouts are asked before what the host can run, so each message is the
+/// same on every target.
 #[test]
 fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
     let sandbox = Sandbox::new();
@@ -212,11 +214,18 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
     // near-exact and w4 caches take `kv-layers`.
     for flags in [
         &["--mode", "exact", "--cache-layout", "expanded"][..],
-        &["--mode", "exact", "--weight-layout", "phase-packed"],
         &["--mode", "near-exact", "--tune", "kv-layers=0"],
         &["--mode", "w4", "--tune", "kv-layers=0"],
         &["--mode", "fast", "--kv-cache", "q16", "--tune", "kv-layers=0"],
     ] {
+        let stderr = failure(&recognize(&sandbox, flags));
+        assert!(stderr.contains("model in"), "{flags:?}: {stderr}");
+    }
+    // Packed weights need AVX2, which the runner's own check asks of the
+    // host after the layouts, so this holds on x86-64 only.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let flags = &["--mode", "exact", "--weight-layout", "phase-packed"];
         let stderr = failure(&recognize(&sandbox, flags));
         assert!(stderr.contains("model in"), "{flags:?}: {stderr}");
     }
