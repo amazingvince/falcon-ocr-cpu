@@ -161,9 +161,11 @@ pub struct Doctor {
 /// the tensor digests checked when `request.verify`) and the draft head
 /// `config` drafts from as a run does; `probe` measures memory
 /// bandwidth (up to 512 MiB capped to a quarter of available RAM, five
-/// passes).
+/// passes). A `config` that does not validate, or that the weights'
+/// profile cannot take (a cache layout, a weight layout or `kv-layers`),
+/// has no plan: the report's `error` says why, and nothing loads.
 pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, probe: bool) -> Result<Doctor> {
-    config.validate()?;
+    let invalid = config.validate().err();
     let host = HostInfo::detect().clone();
     let dir = request.model_dir;
     let mut files = Files {
@@ -190,8 +192,9 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             .map(|(facts, error)| (weights, (facts.keeping_fp32(request.keep_fp32), error)))
     });
     let error = match resolved {
-        Err(e) => Some(format!("{e:#}")),
-        Ok((weights, (facts, overlay_error))) => {
+        // A run refuses its configuration before it looks for weights.
+        Err(e) => Some(format!("{:#}", invalid.unwrap_or(e))),
+        Ok((weights, (facts, overlay_error))) => 'planned: {
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
             files.tokenizer = FileStatus::of_set(&tokenizer_dir, &OcrTokenizer::FILES);
             files.overlay = match &weights.source {
@@ -202,7 +205,12 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
             };
             let mut config = config.clone();
             config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
-            config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
+            // The files above are the request's, and a run that the
+            // configuration refuses has no plan to show beside them.
+            if let Some(refused) = invalid.or_else(|| config.check_layouts(facts.profile, facts.config.n_layers).err())
+            {
+                break 'planned Some(format!("{refused:#}"));
+            }
             let resolved = Resolved::new(&host, &config, &facts, &tokenizer_dir);
             // The head the plan drafts from, as the overlay row takes the
             // plan's own: --draft-head names a file other than the default.

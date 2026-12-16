@@ -323,6 +323,9 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
             "{stderr}"
         );
     }
+    // A head that a flag names is looked for where the flag says, and a
+    // run refuses one that is not a file before it looks for a model.
+    fs::write(sandbox.path("work/mine"), b"stub").unwrap();
     for args in [
         &[][..],
         &["--drafter", "ngram"],

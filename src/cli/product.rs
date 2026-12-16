@@ -15,8 +15,9 @@ use super::{
     config::Settings,
     escalate::{deferred_escalation, escalation_plans, escalation_refusal},
     lookup::{LOCAL, Lookup},
+    preflight::{Refusals, check_runner_request, doctor_refusal},
     print_doctor,
-    run::{RunJob, check_draft_head},
+    run::RunJob,
     run_args::RunArgs,
     sink, ui,
 };
@@ -26,7 +27,7 @@ use crate::{
         HostInfo, ModelRequest, WeightsPlan, auto_batch_size, draft_head_path, load_requested, model_files_dir,
         request_uses_w4, resolve_weights, with_default_draft_head,
     },
-    config::{Drafter, ModelConfig},
+    config::Drafter,
     model::WeightsSource,
     quant::Profile,
     trace::TensorTrace,
@@ -140,6 +141,29 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // doctor's and the run's; the lookup replaces its folder.
     let local = model_request(cli, command, mode, Path::new(LOCAL));
     let base_config = runner_config(cli, command)?;
+    // The mode of a --model-file is known once the file is read, and the
+    // runner and `escalation_plans` check it then. Without one the flags
+    // name the profile.
+    let named_profile = flag_profile(&local);
+    // A command that builds a runner or plans one refuses, before the
+    // model is looked up, what the runner would refuse once it loaded: a
+    // usage error (a team or prefill count above the pool) ends it, and
+    // `doctor` reports any other as the reason there is no plan, as it does
+    // a missing head.
+    let refusal = match command {
+        ProductCommand::Run(run) => {
+            check_runner_request(&base_config, named_profile, run.prefill_threads)?;
+            None
+        }
+        ProductCommand::Trace(trace) => {
+            check_runner_request(&base_config, named_profile, None)?;
+            // The trace's files and stdout, which its flags alone decide.
+            check_trace(&trace.fixture, &trace.output)?;
+            None
+        }
+        ProductCommand::Doctor(_) => doctor_refusal(check_runner_request(&base_config, named_profile, None))?,
+        ProductCommand::Pack(_) | ProductCommand::Inspect => None,
+    };
     // `run` checks its options, its outputs and its inputs (reading and
     // decoding an image on stdin or the clipboard), and `--escalate` its
     // mode, before the model is looked up, so nothing is downloaded for a
@@ -149,24 +173,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
         _ => None,
     };
-    // The mode of a --model-file is known once the file is read, and the
-    // runner and `escalation_plans` check it then. Without one the flags
-    // name the profile.
-    let named_profile = flag_profile(&local);
-    // `trace` loads the head it is given as `run` does (`run` checked its
-    // head with its options). A command that runs the model also refuses,
-    // by the runner's own rule, a cache or weight layout (or `--tune
-    // kv-layers`) that the profile cannot take.
-    if let ProductCommand::Trace(trace) = command {
-        check_draft_head(&base_config)?;
-        // The trace's files and stdout, which its flags alone decide.
-        check_trace(&trace.fixture, &trace.output)?;
-    }
-    if matches!(command, ProductCommand::Run(_) | ProductCommand::Trace(_))
-        && let Some(profile) = named_profile
-    {
-        base_config.check_layouts(profile, ModelConfig::LAYERS)?;
-    }
     // Before the lookup, with the profile the flags name, so that nothing
     // downloads for a refused run (a usage error); `escalation_plans`
     // checks a --model-file's once it is read.
@@ -231,8 +237,12 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 config.batch_size = size;
                 note_doctor_batch_size(size);
             }
-            // `doctor` reports a missing head as the reason there is no plan.
-            let headless = check_heads(&files_dir).err();
+            // `doctor` reports a refusal, a missing head too, as the reason
+            // there is no plan (checked before the lookup above).
+            let refusals = Refusals {
+                request: refusal,
+                head: check_heads(&files_dir).err(),
+            };
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -243,7 +253,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 doctor.probe,
                 Some(&lookup),
                 Some(&report),
-                headless,
+                refusals,
             );
         }
         ProductCommand::Inspect => Work::Inspect,

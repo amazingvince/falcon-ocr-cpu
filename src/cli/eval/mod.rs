@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use super::{
     RunnerArgs,
     args::{DoctorArgs, Format, ModelArgs, Usage},
+    preflight::{Refusals, check_runner_request, doctor_refusal},
     print_doctor, sink,
 };
 use crate::{
@@ -171,11 +172,11 @@ pub(super) fn execute(
             let mut config = checked_config(model, runner, opts)?;
             // A profile the commands refuse has no mode to recommend for,
             // and the report says why there is no plan.
-            apply_auto_batch_size(
-                &mut config,
-                runner,
-                run_profile(model.model_file.as_deref(), opts.profile).ok(),
-            );
+            let profile = run_profile(model.model_file.as_deref(), opts.profile).ok();
+            // As `focr doctor` does, the report says why a configuration
+            // that the commands refuse has no plan.
+            let request = doctor_refusal(check_runner_request(&config, profile, None))?;
+            apply_auto_batch_size(&mut config, runner, profile);
             // The same report as `focr doctor`, for the weights
             // `Session::load` reads.
             return print_doctor(
@@ -186,7 +187,7 @@ pub(super) fn execute(
                 doctor.probe,
                 None,
                 Some(&settings.report(format)),
-                None,
+                Refusals { request, head: None },
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),
@@ -196,6 +197,8 @@ pub(super) fn execute(
     };
     let mut config = checked_config(model, runner, opts)?;
     let profile = run_profile(model.model_file.as_deref(), opts.profile)?;
+    // The checks of the runner configuration are the product commands'.
+    check_runner_request(&config, Some(profile), None)?;
     apply_auto_batch_size(&mut config, runner, Some(profile));
     // Fail invalid output/options before model allocation and any recognition.
     match job {

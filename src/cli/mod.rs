@@ -3,7 +3,9 @@
 //! that sets defaults for five of them (`config.rs`), the commands that
 //! load a model (`product.rs`) from the folder the lookup finds
 //! (`lookup.rs`, which downloads the published files through `fetch.rs`),
-//! page recognition (`run.rs`), its inputs (`input.rs`), where it writes
+//! the checks of the runner configuration that need no model, which every
+//! command that runs one asks first (`preflight.rs`), page recognition
+//! (`run.rs`), its inputs (`input.rs`), where it writes
 //! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), and
 //! the research commands under `focr eval` (`eval/`). The `focr` and
 //! `falcon-ocr` executables are each one call to [`main`].
@@ -14,7 +16,7 @@ use serde::Serialize;
 
 use crate::{
     auto::{self, Doctor, ModelRequest},
-    config::{Drafter, RunnerConfig},
+    config::RunnerConfig,
 };
 
 mod args;
@@ -27,6 +29,7 @@ mod fetch;
 mod files;
 mod input;
 mod lookup;
+mod preflight;
 mod product;
 mod run;
 mod run_args;
@@ -38,6 +41,7 @@ mod ui;
 
 use args::{Action, Format};
 use config::Settings;
+use preflight::Refusals;
 pub(crate) use runner_args::RunnerArgs;
 
 /// Run the `focr` command line on the process arguments and return
@@ -110,9 +114,11 @@ pub fn main() -> ExitCode {
 /// what the cache folder holds (rows, or the JSON field `model_lookup`):
 /// when no folder serves a run, the error says why, as a run's would, and
 /// the plan is none unless `--model-file` names the weights. The plan is
-/// also none, with `headless`'s error as the reason, when a folder serves
-/// the weights but lacks the head that `--drafter head` drafts from: a run
-/// fails there, and the report says what is missing. Both `doctor` and
+/// also none, with the error of `refusals` as the reason, for a request the
+/// runner refuses (which a run refuses before it looks for the model) and
+/// when a folder serves the weights but lacks the head that `--drafter
+/// head` drafts from: a run fails there, and the report says what is
+/// wrong or missing. Both `doctor` and
 /// `eval doctor` add their config file and `settings` (rows, or the field
 /// `config`).
 pub(crate) fn print_doctor(
@@ -123,27 +129,18 @@ pub(crate) fn print_doctor(
     probe: bool,
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
-    headless: Option<anyhow::Error>,
+    refusals: Refusals,
 ) -> Result<()> {
+    let Refusals { request: refused, head } = refusals;
     let unserved = lookup.and_then(|lookup| lookup.resolve(request).err());
     // A --model-file's plan stands without the folder that would supply its
     // tokenizer; the error then reads as a warning beside it.
-    let plan_stands = headless.is_none() && lookup.is_some_and(lookup::Lookup::names_its_weights);
-    // A config that drafts from a head it lacks does not validate, and its
-    // plan is dropped below: the report is made for the n-gram drafter.
-    let ngram;
-    let config = if headless.is_some() {
-        ngram = RunnerConfig {
-            drafter: Drafter::Ngram,
-            ..config.clone()
-        };
-        &ngram
-    } else {
-        config
-    };
-    // The folder's own error comes first, as in a run: a folder that holds
-    // no model has no head to miss.
-    let unplanned = unserved.or(headless);
+    let plan_stands = refused.is_none() && head.is_none() && lookup.is_some_and(lookup::Lookup::names_its_weights);
+    // A request the runner refuses has no plan, whatever the folder holds,
+    // as a run refuses it before it looks for the model. Then the folder's
+    // own error comes first, as in a run: a folder that holds no model has
+    // no head to miss.
+    let unplanned = refused.or(unserved).or(head);
     // A file of the lookup's folder that does not load says so, as in a run.
     let mut report =
         auto::doctor(request, config, load && unplanned.is_none(), probe).map_err(|error| match lookup {

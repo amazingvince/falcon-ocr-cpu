@@ -875,10 +875,16 @@ An exact-mode `run` takes `split-f32` at every batch size, unless the
 hidden `--cache-layout expanded` or `--weight-layout phase-packed` keeps
 the reference profile; near-exact and fast seal in every path. Every other
 profile refuses those two flags, and `--tune kv-layers` on a cache that is
-not Q16 or Q4Rot (`RunnerConfig::check_layouts`). `run` and `trace` ask
-this before the model is looked up when the flags name the profile, and
-the runner asks it again of the model it loaded, which decides alone for a
-`--model-file`.
+not Q16 or Q4Rot (`RunnerConfig::check_layouts`). `run`, `trace`, `doctor`
+and the `eval` commands that run a model ask this before the model is
+looked up when the flags name the profile, and the runner asks it again of
+the model it loaded, which decides alone for a `--model-file`. They ask it
+with every other check of the runner configuration that needs no model in
+one function, `cli::preflight::check_runner_request`: the layouts,
+`RunnerConfig::validate`, the named draft head and the decode team and
+prefill count against the pool. The layouts come first, so that a request
+gets one message on every host. `Runner::new` keeps its own checks as the
+library's guard.
 
 ## Decode machinery
 
@@ -950,8 +956,9 @@ W4 escalation then needs the W4 head for the first pass and the shared head
 for rereads. The default drafter can use n-grams when the local head is
 absent. A `--draft-head` that is not a file is refused before the lookup
 when the run drafts from it (`--drafter head` or `both`, which
-`--draft-head` alone selects), for `run` and `trace`; `--drafter ngram`
-does not read it.
+`--draft-head` alone selects), for `run`, `trace` and `doctor` (which
+reports it as the reason there is no plan); `--drafter ngram` does not read
+it.
 
 **The cache folder.** The lookup tries `./artifacts/model` first, then the
 per-user cache folder. The cache serves the published model once it holds

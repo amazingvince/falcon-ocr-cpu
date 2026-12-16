@@ -271,7 +271,11 @@ verifies each against the model's greedy choice.
 `--load` times model loading and `--probe` measures memory bandwidth and the
 decode floor
 ([example](DEVELOPMENT.md#measuring-performance-and-input-changes)). `-v`
-prints the plan with a run. Model and thread selection:
+prints the plan with a run. `doctor` answers a request that `run` refuses
+before it looks for a model as `run` does: a usage error (a decode team
+above the pool) exits 2 with the same message, and any other refusal (a
+`--draft-head` that is not a file, a cache layout the mode cannot take)
+exits 0 with `plan: none (reason)`, as it does for a missing draft head. Model and thread selection:
 [automatic configuration](ARCHITECTURE.md#automatic-configuration).
 
 ## Books and PDFs

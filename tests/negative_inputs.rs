@@ -443,10 +443,19 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
                 "--tune",
                 &format!("kv-layers={layers}"),
                 "doctor",
+                "--json",
             ])
             .output()
             .unwrap();
-        assert_cli_error(output, "kv-layers needs a Q16 or Q4Rot cache and layers below 22");
+        // A request the run refuses is the reason `doctor` has no plan.
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["plan"].is_null(), "{mode}: {report}");
+        let error = report["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("kv-layers needs a Q16 or Q4Rot cache and layers below 22"),
+            "{mode}: {error}"
+        );
     }
 }
 

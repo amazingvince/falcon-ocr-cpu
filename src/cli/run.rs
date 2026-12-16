@@ -22,7 +22,6 @@ use super::{
 use crate::{
     AdaptivePipeline, GenerationOptions, MaxDimension, Mode, OcrResult, Pipeline, Runner, RunnerConfig,
     book::{self, Existing, Summary},
-    config::{DecodeThreads, Drafter},
     runner::{ControlFlow, Progress, escalate::needs_escalation_with_tuning},
 };
 
@@ -90,21 +89,6 @@ pub(crate) fn run_settings(run: &RunArgs) -> Result<RunSettings> {
         prefill_threads: *prefill_threads,
     });
     Ok((options, pipeline, None))
-}
-
-/// Refuse, before the model is looked up, a `--draft-head` that is not a
-/// file when the run drafts from it (`--drafter head` or `both`, which
-/// `--draft-head` alone selects). The head of the published default, which
-/// no flag names, is looked for with the model files, and the head of
-/// `--drafter ngram` is not read.
-pub(crate) fn check_draft_head(config: &RunnerConfig) -> Result<()> {
-    if let Some(path) = config.draft_head.as_deref()
-        && matches!(config.drafter, Drafter::Head | Drafter::Both)
-    {
-        ensure!(path.exists(), "--draft-head {} does not exist", path.display());
-        ensure!(path.is_file(), "--draft-head {} is not a file", path.display());
-    }
-    Ok(())
 }
 
 /// Refuse, as a [`Usage`] error in the flags' words, a --min-dimension or
@@ -203,48 +187,20 @@ impl RunJob {
     /// which is not the held file either) and that every input file it
     /// will read (under `--resume`, those without a successful record) is
     /// a readable PNG or JPEG file. Inputs and flags that cannot go
-    /// together are [`Usage`] errors. Nothing is written.
+    /// together are [`Usage`] errors. Nothing is written. The runner's
+    /// configuration is checked before, with the other commands'
+    /// ([`check_runner_request`](super::preflight::check_runner_request)).
     pub(crate) fn new(run: &RunArgs, config: &RunnerConfig, format: Format) -> Result<Self> {
         let (options, pipeline, adaptive) = run_settings(run)?;
         let RunArgs {
             records,
             resume,
             keep_going,
-            prefill_threads,
             escalate,
             ..
         } = run;
         check_sizes(&options)?;
         options.validate()?;
-        // A head drafter without --draft-head drafts from the published head
-        // beside the model files, which is looked for with them.
-        RunnerConfig {
-            drafter: if config.draft_head.is_some() {
-                config.drafter
-            } else {
-                Drafter::Ngram
-            },
-            ..config.clone()
-        }
-        .validate()?;
-        check_draft_head(config)?;
-        // The runner's pool, sized as the runner sizes it.
-        let pool = crate::auto::HostInfo::detect().pool_threads(config.threads);
-        let counts = Pipeline::prefill_thread_counts(pool);
-        ensure!(
-            prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
-            Usage(format!("--prefill-threads must be {counts:?}, the runner's threads"))
-        );
-        if let DecodeThreads::Fixed(team) = config.decode_threads {
-            let counts = DecodeThreads::counts(pool);
-            ensure!(
-                counts.contains(&team),
-                Usage(format!(
-                    "--decode-threads must be {counts:?}, the size of the pool that --threads sets (RAYON_NUM_THREADS, \
-                     else every logical CPU, by default)"
-                ))
-            );
-        }
         ensure!(
             !*escalate || config.repetition_stop,
             Usage(
