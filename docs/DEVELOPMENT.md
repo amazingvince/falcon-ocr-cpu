@@ -86,17 +86,12 @@ bash tools/check.sh
 - `cargo test --release --tests --locked`
 - `python tools/check_links.py`
 
-With `--smoke` it also rebuilds the binary and checks the exact-mode CPU
-smoke trace hash pinned for the target (`e2dad223…` on
-`x86_64-pc-windows-msvc`, `659144c9…` on `x86_64-unknown-linux-gnu`),
-requiring the pinned GPU smoke fixture. Both scripts take the target from
-`CARGO_BUILD_TARGET` when it is set and from the host of `rustc -vV`
-otherwise, and say before anything is built when no hash is pinned for it
-(exit 1). The binary is `target/<triple>/release/falcon-ocr` when
-`CARGO_BUILD_TARGET` is set and `target/release/falcon-ocr` otherwise. A
-`build.target` in a Cargo config file is not seen: set `CARGO_BUILD_TARGET`
-instead, or the scripts stop with "no executable at" the path they looked
-in.
+With `--smoke` it also runs one ignored test of `tests/modes.rs`,
+`the_binary_writes_the_pinned_smoke_trace`, which runs the built `focr
+trace` on the pinned GPU smoke fixture and compares the SHA-256 of the
+exact-mode CPU trace it writes with the hash pinned for the target. The
+hash lives only in `TRACE_SHA256` there; both scripts just run the test,
+which fails and says so on a target with no hash pinned (exit 1).
 
 Lints: `Cargo.toml` sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn
 (denied in the check), `clippy.toml` allows eight arguments, `rustfmt.toml`
@@ -136,15 +131,16 @@ rustdoc-checker src --strict --mode docs
 describe behavior, constraints and failures in prose, with `# Safety` for
 unsafe functions.
 
-The smoke hash and the three trace hashes in `tests/modes.rs` are pinned per
-C maths library, because the model takes `powf`, `sin`, `cos`, `exp` and `ln`
-from it ([PORTABILITY.md](PORTABILITY.md#code-structure)). There is one set
-for `x86_64-pc-windows-msvc` (the UCRT) and one for
-`x86_64-unknown-linux-gnu` (glibc 2.39), whose exact-mode hash,
-`659144c9…`, is also the one in the
+The three trace hashes in `tests/modes.rs` (the first is the smoke trace)
+are pinned per C maths library, because the model takes `powf`, `sin`, `cos`,
+`exp` and `ln` from it ([PORTABILITY.md](PORTABILITY.md#code-structure)).
+There is one
+set for `x86_64-pc-windows-msvc` (the UCRT) and one for
+`x86_64-unknown-linux-gnu` (glibc 2.39), whose exact-mode hash, `659144c9…`,
+is also the one in the
 [Linux receipt](../reference/projector-intervention-production.json). A
-change to the numerics re-pins both. No other target has pins: there
-`--smoke` and `tensor_traces_are_bitwise_pinned` fail and say so. The
+change to the numerics re-pins both. No other target has pins: there the
+smoke test and `tensor_traces_are_bitwise_pinned` fail and say so. The
 token-parity gates are separate checks.
 
 ## Tests

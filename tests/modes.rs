@@ -720,13 +720,54 @@ fn repetition_stop_yields_a_prefix_of_the_unstopped_output() {
     assert_eq!(&free.0[..stopped.0.len()], &stopped.0[..]);
 }
 
+/// The pinned trace hashes of this target, which must be one of the two that
+/// have them.
+fn pinned_trace_hashes() -> [&'static str; 3] {
+    TRACE_SHA256.expect(
+        "no tensor-trace hashes are pinned for this target: x86-64 Windows (MSVC) and x86-64 Linux (glibc) have them",
+    )
+}
+
+/// The built `focr` writes the pinned exact-mode smoke trace: the check that
+/// `tools/check.sh --smoke` and `tools/check.ps1 -Smoke` run, so the hash
+/// lives only in [`TRACE_SHA256`].
+#[test]
+#[ignore = "needs artifacts/model and the smoke fixture"]
+fn the_binary_writes_the_pinned_smoke_trace() {
+    let [smoke_sha256, ..] = pinned_trace_hashes();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("trace.safetensors");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_focr"))
+        .args([
+            "--no-config",
+            "--model",
+            MODEL_DIR,
+            "--threads",
+            "4",
+            "--backend",
+            "avx2",
+            "trace",
+        ])
+        .arg("--fixture")
+        .arg(Path::new(SMOKE_DIR).join("trace.safetensors"))
+        .arg("--output")
+        .arg(&out)
+        .args(["--max-new-tokens", "17"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "focr trace: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(file_sha256(&out), smoke_sha256);
+}
+
 /// The tensor traces the receipts pin, under the reference configuration.
 #[test]
 #[ignore = "needs artifacts/model, the GPTQ overlay and the smoke fixture"]
 fn tensor_traces_are_bitwise_pinned() {
-    let [smoke_sha256, w16_sha256, w8_sha256] = TRACE_SHA256.expect(
-        "no tensor-trace hashes are pinned for this target: x86-64 Windows (MSVC) and x86-64 Linux (glibc) have them",
-    );
+    let [smoke_sha256, w16_sha256, w8_sha256] = pinned_trace_hashes();
     let fixture = Path::new(SMOKE_DIR).join("trace.safetensors");
     let dir = tempfile::tempdir().unwrap();
     let trace_hash = |model: Arc<Model>, config: RunnerConfig, name: &str| {
