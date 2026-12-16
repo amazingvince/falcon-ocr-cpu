@@ -31,6 +31,17 @@ SPEC = re.compile(r"speculation: (\d+) tokens; (\d+) single steps \(([\d.]+) ms\
                   r"drafted (\d+), accepted (\d+)")
 
 
+def speculation_off(flags: list[str]) -> bool:
+    """Whether the arm's last `--speculate` flag is 0 (speculation is on otherwise)."""
+    off = False
+    for i, flag in enumerate(flags):
+        if flag == "--speculate" and i + 1 < len(flags):
+            off = flags[i + 1] == "0"
+        elif flag.startswith("--speculate="):
+            off = flag.split("=", 1)[1] == "0"
+    return off
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the requested arms and compare each output with speculation disabled."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -44,8 +55,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--mode", choices=["exact", "near-exact", "fast"], default="fast")
     ap.add_argument("--arm", action="append", default=[],
                     help="name=extra flags (replaces the default arms; `nospec` is always added); "
-                         "a first flag `@<exe>` runs that binary instead of target/release "
-                         "(add --json to its flags if it prints text by default)")
+                         "a first flag `@<exe>` runs that binary instead of target/release, "
+                         "with --no-config --json like the default binary; "
+                         "a first flag `@@<exe>` runs an older binary whose flags differ with the arm's "
+                         "flags verbatim, adding neither --no-config nor --json (so the arm reads the "
+                         "user's config file, and a `quiet = true` there removes the speculation "
+                         "telemetry; pass the flag that makes the binary print one JSON record per "
+                         "page on stdout yourself)")
     a = ap.parse_args(argv)
     pages = [p.strip() for p in a.pages.read_text(encoding="utf-8").splitlines() if p.strip()]
     arms = {
@@ -70,9 +86,12 @@ def main(argv: list[str] | None = None) -> int:
             flags = arms[name]
             # The records are read from stdout: this tree's binary prints text unless --json,
             # and --no-config keeps a user's config file (e.g. quiet = true) out of the run.
+            # `@@<exe>` is an older binary whose flags differ: it gets neither.
             binary, records = BINARY, ["--no-config", "--json"]
-            if flags and flags[0].startswith("@"):
-                binary, flags, records = str(Path(flags[0][1:]).resolve()), flags[1:], []
+            if flags and flags[0].startswith("@@"):
+                binary, flags, records = str(Path(flags[0][2:]).resolve()), flags[1:], []
+            elif flags and flags[0].startswith("@"):
+                binary, flags = str(Path(flags[0][1:]).resolve()), flags[1:]
             base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads, *records,
                     "--document-drafts=false", "--tune", "phases=1"]
             cmd = base + flags + ["run", *pages, "--max-new-tokens", a.max_new_tokens]
@@ -85,6 +104,15 @@ def main(argv: list[str] | None = None) -> int:
             spec = [tuple(map(float, m.groups())) for m in SPEC.finditer(err.read_text(encoding="utf-8"))]
             runs[name].append({"code": code, "wall": wall, "results": results, "spec": spec})
             print(f"round {r} {name}: exit {code}, {wall:.1f} s, {len(results)} pages", flush=True)
+    # An arm that does not switch speculation off must have printed a `speculation:` line.
+    # A missing line (a quiet config, a binary without the telemetry) is not zero drafts.
+    silent = [f"{name} (round {r})" for name, rs in runs.items() if not speculation_off(arms[name])
+              for r, x in enumerate(rs) if x["code"] == 0 and len(x["results"]) == len(pages) and not x["spec"]]
+    if silent:
+        print("error: no `speculation:` line on stderr for " + ", ".join(silent)
+              + "; a quiet config or a binary without the telemetry hides it (see --arm, `@` and `@@`)",
+              file=sys.stderr)
+        return 1
     reference = runs["nospec"][0]["results"]
     summary = {}
     for name, rs in runs.items():
