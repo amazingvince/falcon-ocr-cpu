@@ -26,6 +26,7 @@ use crate::{
     runner::{ControlFlow, Progress, escalate::needs_escalation_with_tuning},
 };
 
+mod respelled;
 /// The slots that keep a run's pages in input order until they are written.
 pub(super) mod slots;
 
@@ -317,9 +318,12 @@ impl RunJob {
             Some(path) => book::read_output(path)?,
             None => Default::default(),
         };
+        // Inputs recorded under another name are named; otherwise a run
+        // whose inputs match no record says so.
         if *resume
             && let Some(path) = records.as_deref()
-            && let Some(warning) = unmatched_resume(path, &existing.done, &inputs)
+            && let Some(warning) = respelled::respelled_inputs(path, &existing.done, &inputs)
+                .or_else(|| unmatched_resume(path, &existing.done, &inputs))
         {
             warning!("{warning}");
         }

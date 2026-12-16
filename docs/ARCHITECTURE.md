@@ -535,7 +535,9 @@ record says: done or not, and in which mode for the warnings below. Paths
 are compared as written: `./p.png` is not `p.png`, so a run that has
 successful records and no input among them warns, naming one recorded path
 (one with the first input's file name when there is one) and the first
-input, and then runs every page. Skipped inputs are not read, so they need not exist any
+input, and then runs every page; inputs that are, by file identity, a
+recorded file under another spelling are named instead, each with the
+path its record gives, and run again. Skipped inputs are not read, so they need not exist any
 more, and no input may be listed twice. A run that has a successful record
 of every input prints its summary, every page skipped, and exits 0 right
 after the input and flag checks: no lookup, download or load, so it neither

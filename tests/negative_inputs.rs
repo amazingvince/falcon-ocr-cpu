@@ -252,15 +252,15 @@ fn resume_refuses_dash_o_and_needs_no_model_when_every_page_has_a_record() {
         assert!(!stderr.contains("model"), "{stderr}");
     }
     assert_eq!(fs::read_to_string(&records).unwrap(), record);
-    // Another spelling of the input matches no record: a warning, and the
-    // page runs (here into the absent model).
+    // Another spelling of the input matches no record: a warning naming the
+    // record of its file, and the page runs (here into the absent model).
     let output = run(&["./valid.png"]);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_cli_error(output, "no near-exact model in");
     assert!(
         stderr.contains(
-            "warning: none of the inputs has a record in book.jsonl, whose one successful record names valid.png \
-             (this run reads ./valid.png)"
+            "warning: 1 input has no record in book.jsonl as written but is a recorded file under another name: \
+             ./valid.png (recorded as valid.png); --resume compares paths as written, so it runs again"
         ),
         "{stderr}"
     );
