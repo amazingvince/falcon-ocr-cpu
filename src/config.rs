@@ -152,6 +152,9 @@ pub struct ModelConfig {
 impl ModelConfig {
     /// The transformer block count of the supported checkpoint.
     pub const LAYERS: usize = 22;
+    /// The context length of the supported checkpoint, in tokens, which
+    /// [`Self::validate`] requires `max_seq_len` to be.
+    pub const CONTEXT: usize = 16384;
 
     /// Reject dimensions, patch geometry, constants or token IDs that differ
     /// from the supported checkpoint.
@@ -171,7 +174,7 @@ impl ModelConfig {
             "unsupported patch configuration"
         );
         ensure!(
-            self.max_seq_len == 16384 && self.rope_theta == 10000.0 && self.norm_eps == 1e-5,
+            self.max_seq_len == Self::CONTEXT && self.rope_theta == 10000.0 && self.norm_eps == 1e-5,
             "unsupported positional/normalization configuration"
         );
         ensure!(
@@ -265,8 +268,11 @@ impl GenerationOptions {
     /// The values of `min_dimension` in pixels, which must also be at most
     /// `max_dimension`.
     pub const MIN_DIMENSIONS: RangeFrom<u32> = 1..;
-    /// The values of `max_new_tokens`.
-    pub const NEW_TOKENS: RangeFrom<usize> = 1..;
+    /// The values of `max_new_tokens`: at least one, and at most what the
+    /// model's context leaves after the one input token that a page has at
+    /// the least, so a larger count fits no page. A count that fits some
+    /// pages and not others is refused per page ([`Self::budget`]).
+    pub const NEW_TOKENS: RangeInclusive<usize> = 1..=ModelConfig::CONTEXT - 1;
 
     /// Reject invalid resize bounds, an empty output budget or crop padding
     /// that cannot fit the requested resolution.
@@ -284,8 +290,8 @@ impl GenerationOptions {
         );
         ensure!(
             Self::NEW_TOKENS.contains(&self.max_new_tokens),
-            "max_new_tokens must be at least {}",
-            Self::NEW_TOKENS.start
+            "max_new_tokens must be in {:?}",
+            Self::NEW_TOKENS
         );
         if let Some(pad) = self.crop_margins {
             let smallest = self.smallest_cap();
@@ -795,6 +801,30 @@ mod tests {
         let old: GenerationOptions =
             serde_json::from_str(r#"{"min_dimension":64,"max_dimension":1536,"max_new_tokens":8}"#).unwrap();
         assert_eq!(old.crop_margins, None);
+    }
+    /// The output count has the bound that no page can pass, the one the
+    /// context states: a page has an input token at the least, and the
+    /// checkpoint's own length is the constant (`ModelConfig::validate`).
+    #[test]
+    fn new_tokens_stop_one_below_the_context() {
+        let config: ModelConfig = serde_json::from_str(include_str!("../tests/fixtures/model-config.json")).unwrap();
+        assert_eq!(config.max_seq_len, ModelConfig::CONTEXT);
+        config.validate().unwrap();
+        let with = |max_new_tokens| GenerationOptions {
+            max_new_tokens,
+            ..GenerationOptions::default()
+        };
+        assert_eq!(GenerationOptions::NEW_TOKENS, 1..=ModelConfig::CONTEXT - 1);
+        with(1).validate().unwrap();
+        with(ModelConfig::CONTEXT - 1).validate().unwrap();
+        for count in [0, ModelConfig::CONTEXT, 20000] {
+            let error = with(count).validate().unwrap_err();
+            assert!(error.to_string().contains("must be in 1..=16383"), "{count}: {error}");
+        }
+        // One input token leaves the most a page can have; the page's own
+        // input decides the rest.
+        assert_eq!(with(16383).budget(1, ModelConfig::CONTEXT).unwrap(), 16383);
+        assert!(with(16383).budget(2, ModelConfig::CONTEXT).is_err());
     }
     #[test]
     fn token_budget_is_exact_and_checked() {

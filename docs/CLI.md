@@ -259,6 +259,10 @@ verifies each against the model's greedy choice.
 - Without `--max-new-tokens`, the 8,192-token cap is lowered, with a
   warning, when the input leaves less of the 16,384-token context
   (`budget_clamped` in the result).
+- `--max-new-tokens` takes 1 to 16,383, the context less the one input
+  token that a page has at the least, as a usage error before anything
+  loads. A count within that range that one page's input leaves no room for
+  fails that page, naming the count and the input.
 - Both can end a page early without changing preceding tokens. A page the
   repetition stop ends gets a warning on stderr naming the input and
   `--stop-repetition=false`, which lets loops run.

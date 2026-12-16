@@ -176,7 +176,7 @@ fn bad_inputs_fail_before_the_model_loads() {
         (
             &[][..],
             &[valid, "--max-new-tokens", "0"][..],
-            "'--max-new-tokens <N>': must be at least 1",
+            "'--max-new-tokens <N>': must be in 1..=16383",
         ),
         (
             &["--batch-size", "0"],

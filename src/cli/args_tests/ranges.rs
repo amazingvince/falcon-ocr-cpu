@@ -45,9 +45,9 @@ const RANGES: [Range; 9] = [
     },
     Range {
         flag: "--max-new-tokens <N>",
-        good: &["1"],
-        bad: &["0"],
-        refusal: "must be at least 1",
+        good: &["1", "16383"],
+        bad: &["0", "16384", "20000"],
+        refusal: "must be in 1..=16383",
     },
     Range {
         flag: "--min-dimension <PX>",
