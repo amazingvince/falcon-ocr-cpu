@@ -144,14 +144,20 @@ impl ModelFacts {
     /// These facts for a load that keeps the body matrices `keep_fp32`
     /// names in FP32 (`--keep-fp32`): the body is then not uniformly
     /// quantized, so the prefill takes the FP32 panels, as it does on the
-    /// loaded model ([`Model::facts`]). Names and patterns alone decide it
-    /// ([`crate::model::keeps_body_fp32`]), the rule the loader applies.
-    pub(super) fn keeping_fp32(self, keep_fp32: &[String]) -> Self {
-        let kept = self.body_bits.is_some() && crate::model::keeps_body_fp32(keep_fp32, self.config.n_layers);
-        Self {
-            body_bits: if kept { None } else { self.body_bits },
-            ..self
+    /// loaded model ([`Model::facts`]), and a checkpoint that keeps every
+    /// body matrix rounds none to nearest (`rtn`). Names and patterns alone
+    /// decide both ([`crate::model::keeps_body_fp32`],
+    /// [`crate::model::rounds_body_to_nearest`]), the rules the loader
+    /// applies.
+    pub(super) fn keeping_fp32(mut self, keep_fp32: &[String]) -> Self {
+        let layers = self.config.n_layers;
+        if self.body_bits.is_some() && crate::model::keeps_body_fp32(keep_fp32, layers) {
+            self.body_bits = None;
         }
+        if let WeightsSource::Checkpoint { overlay, rtn, .. } = &mut self.source {
+            *rtn = crate::model::rounds_body_to_nearest(self.profile, overlay.is_some(), keep_fp32, layers);
+        }
+        self
     }
 }
 

@@ -65,6 +65,38 @@ fn a_plan_without_a_load_follows_the_matrices_kept_in_fp32() {
     }
 }
 
+/// Whether the plan `doctor` makes without a load says the checkpoint is
+/// quantized round-to-nearest.
+fn planned_rtn(root: &Path, keep_fp32: &[String]) -> bool {
+    let request = ModelRequest {
+        model_dir: root,
+        profile: Some(Profile::W8_BODY_KV_Q8),
+        allow_research: true,
+        keep_fp32,
+        ..ModelRequest::default()
+    };
+    let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
+    match report.plan.unwrap().weights {
+        WeightsSource::Checkpoint { rtn, .. } => rtn,
+        WeightsSource::Packed { .. } => panic!("a checkpoint request planned a packed file"),
+    }
+}
+
+/// An 8-bit profile without an overlay is round-to-nearest, unless every
+/// body matrix stays in FP32; keeping only some leaves the rest rounded.
+#[test]
+fn a_plan_says_round_to_nearest_only_when_a_body_matrix_is_quantized() {
+    let dir = tempfile::tempdir().unwrap();
+    write_checkpoint_stub(dir.path());
+    assert!(planned_rtn(dir.path(), &[]));
+    for list in [&["layers.3.*"][..], &["*.wo.weight"], &["output.weight"]] {
+        assert!(planned_rtn(dir.path(), &patterns(list)), "{list:?}");
+    }
+    for list in [&["*"][..], &["layers.*"], &["*.weight"]] {
+        assert!(!planned_rtn(dir.path(), &patterns(list)), "{list:?}");
+    }
+}
+
 /// The options belong to the checkpoint loader of 8- and 16-bit profiles
 /// (and the reference): a kernel-ready file, 4-bit weights and unverified
 /// weights refuse them, naming the flags.

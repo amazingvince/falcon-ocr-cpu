@@ -15,6 +15,25 @@ pub(crate) fn keeps_body_fp32(keep_fp32: &[String], layers: usize) -> bool {
     body_matrix_names(layers).iter().any(|name| kept_fp32(keep_fp32, name))
 }
 
+/// Whether a checkpoint load of `profile` rounds any of the `layers` layers'
+/// body matrices to nearest (`WeightsSource::Checkpoint`'s `rtn`): the
+/// profile quantizes the body to at most 8 bits, no overlay supplies the
+/// codes, and `keep_fp32` leaves at least one matrix to quantize. A load that
+/// keeps every matrix in FP32 quantizes nothing; one that keeps only some
+/// still rounds the rest. The loader and the plan `doctor` makes without
+/// loading both ask here.
+pub(crate) fn rounds_body_to_nearest(
+    profile: crate::quant::Profile,
+    overlay: bool,
+    keep_fp32: &[String],
+    layers: usize,
+) -> bool {
+    !overlay
+        && profile.quantizes_body()
+        && profile.weight_bits() <= 8
+        && !body_matrix_names(layers).iter().all(|name| kept_fp32(keep_fp32, name))
+}
+
 /// `*` in `pattern` matches any run of characters; everything else literally.
 fn glob_match(pattern: &str, name: &str) -> bool {
     let parts: Vec<&str> = pattern.split('*').collect();
@@ -37,7 +56,35 @@ fn glob_match(pattern: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::glob_match;
+    use super::{glob_match, rounds_body_to_nearest};
+    use crate::quant::Profile;
+
+    #[test]
+    fn rounding_to_nearest_needs_a_body_matrix_that_is_not_kept() {
+        let keep = |list: &[&str]| list.iter().map(|&pattern| pattern.to_owned()).collect::<Vec<_>>();
+        let rounds = |profile, overlay, list: &[&str]| rounds_body_to_nearest(profile, overlay, &keep(list), 4);
+        let w8 = Profile::W8_BODY_KV_Q8;
+        assert!(rounds(w8, false, &[]));
+        // Some matrices kept, in a layer or by kind: the rest are rounded.
+        assert!(rounds(w8, false, &["layers.3.*"]));
+        assert!(rounds(w8, false, &["*.wo.weight"]));
+        assert!(rounds(w8, false, &["layers.0.*", "layers.1.*", "layers.2.*"]));
+        // Every matrix kept, however the patterns say it.
+        assert!(!rounds(w8, false, &["*"]));
+        assert!(!rounds(w8, false, &["layers.*"]));
+        assert!(!rounds(w8, false, &["*.weight"]));
+        assert!(!rounds(
+            w8,
+            false,
+            &["layers.0.*", "layers.1.*", "layers.2.*", "layers.3.*"]
+        ));
+        // Patterns that name no body matrix keep none.
+        assert!(rounds(w8, false, &["output.weight", "layers.9.*"]));
+        // An overlay supplies the codes, and only 8-bit-or-narrower profiles round.
+        assert!(!rounds(w8, true, &[]));
+        assert!(!rounds(Profile::W16_BODY_KV_Q16, false, &[]));
+        assert!(!rounds(Profile::REFERENCE, false, &[]));
+    }
 
     #[test]
     fn glob_matches_names() {

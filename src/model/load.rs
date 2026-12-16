@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_SHA256, ModelConfig, WEIGHTS_SHA256};
 
-use super::{Layer, Model, Store, Weight, keep::kept_fp32, rope::temporal_factors};
+use super::{
+    Layer, Model, Store, Weight,
+    keep::{kept_fp32, rounds_body_to_nearest},
+    rope::temporal_factors,
+};
 
 /// Format of W8 overlays (`tools/convert_w8.py`, `tools/w8_variants.py`):
 /// per body matrix `{name}.__w8_codes` (I8 `[out, in]`) and
@@ -484,7 +488,7 @@ impl Model {
         model.source = super::WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
             overlay: artifact.map(Path::to_path_buf),
-            rtn: artifact.is_none() && profile.quantizes_body() && profile.weight_bits() <= 8,
+            rtn: rounds_body_to_nearest(profile, artifact.is_some(), keep_fp32, model.config.n_layers),
         };
         if !profile.quantizes_body() {
             return Ok(model);
