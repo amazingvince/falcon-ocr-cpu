@@ -378,6 +378,12 @@ impl Lookup {
         }
     }
 
+    /// Whether a run could download a missing file: this build downloads
+    /// and the run is not offline.
+    fn may_download(&self) -> bool {
+        self.downloader && self.offline.is_none()
+    }
+
     /// Whether recognition downloads the model: no folder serves it, the
     /// published files would (a valid request that names no weights), this
     /// build downloads, the platform names a cache folder that lacks some
@@ -387,8 +393,7 @@ impl Lookup {
             && self.reads == Reads::Published
             && self.valid
             && !matches!(self.command, Command::Other(_))
-            && self.downloader
-            && self.offline.is_none()
+            && self.may_download()
             && self.cache.is_some()
             && !self.missing.is_empty()
     }
@@ -513,7 +518,7 @@ impl Lookup {
                 "delete that file and fetch it again with: {}",
                 fetch::manual_command(cache, &tokenizer_files())
             ),
-            Some(cache) if !self.downloader || self.offline.is_some() => format!(
+            Some(cache) if !self.may_download() => format!(
                 "delete that file and fetch it again with: {}",
                 fetch::manual_command(cache, &self.files)
             ),
@@ -597,7 +602,7 @@ impl Lookup {
         // `focr <image>`, so that example would skip the download.
         let mut message = match (self.command, &self.offline) {
             (Command::Other(name), _) => {
-                let first_use = if self.downloader && self.offline.is_none() && self.passed.is_empty() {
+                let first_use = if self.may_download() && self.passed.is_empty() {
                     format!(" (recognition, {}, downloads {them} on first use)", self.recognition())
                 } else {
                     String::new()
