@@ -23,8 +23,9 @@ pub(crate) struct Given {
 /// spelled so, else of the first command or subcommand of `command` that
 /// is: which command an option belongs to is known only once the line
 /// parses. A value attached to its option (`--records=FILE`, `-oFILE`) is
-/// read only when the argument is UTF-8; one in the next word in any
-/// encoding.
+/// read only when the argument is UTF-8, since cutting an argument in
+/// another encoding would need its raw bytes back as a path, which safe
+/// Rust does not offer; a value in the next word is read in any encoding.
 pub(crate) fn given(command: &clap::Command, args: &[OsString]) -> Given {
     let mut options: Vec<(Name<'_>, &[OsString])> = Vec::new();
     walk(command, args, |name, words| options.push((name, words)));

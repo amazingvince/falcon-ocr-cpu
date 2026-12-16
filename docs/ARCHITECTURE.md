@@ -403,42 +403,8 @@ compare what they write with the model's files, the config file and, for
 resumed run writes only the pages it reads, so `-o` would replace the
 earlier output with them.
 
-Stdout and stderr are compared with every file the command reads, loads or
-writes (`cli/streams.rs`). The set is built as the command learns it
-(`streams::know`): first from the arguments and the config file
-(`cli/files.rs`), which name the files (images, `--list`, `--records` and
-its held files, `-o` and the page file of each image under `--output-dir`,
-`pack`'s and `trace`'s outputs and fixture, `eval`'s reports and images,
-`--model-file`, the overlays, `--draft-head`, the config file, the file
-stdin is when the run reads it) and each folder a model may be read from:
-`--model DIR`, else `./artifacts/model` and the cache folder, `eval`'s
-folder and the folder of `--model-file`, each with every regular file
-directly in it, whatever its name, so that the files the lookup can choose,
-a partial download and the download lock are known before the lookup runs.
-Recognition then adds the inputs a `--list` file, stdin or the clipboard
-names, with their page files (`streams::know_inputs`); every other command
-has its whole set once the arguments are read. When stderr is a regular
-file, `diag` holds every line in memory from the start of `cli::main`, the
-parser's usage errors included (`diag::hold`). A file
-of the set that is stderr drops the held lines and every later one
-(`diag::seal`), and the command ends with the typed error `StderrIsOutput`:
-exit 1 without a word, the refusal printed on stdout only when that is a
-terminal. Once the set is complete (`streams::complete`, before the model
-lookup, so that a download and the load show as they happen) the held lines
-are written in order, and a command that prints on stdout (every one but
-`pack`, and recognition with `-o` or `--output-dir`) refuses a stdout that
-is a regular file of the set, with an `error:` line and exit 1. A command
-that ends before its set is complete settles at its exit
-(`streams::finish`): recognition reads the `--list` files and a list on
-stdin (up to 16 MiB each), and a command line that did not parse counts
-every argument that names a file, the files of a folder an argument names,
-the paths a small text file among them lists, the config file and the model
-folder its `model` names, and the default model folders (`streams/raw.rs`).
-A panic before the release settles the same way. What stays open: the
-files the clipboard holds are known only once a run has read it, a list on
-stdin is read at an exit only on Unix (elsewhere a read would move the
-offset that stdin shares with the shell), and lines held when a signal ends
-the command before the release are lost.
+Stdout and stderr are compared with all of the command's own files, as
+[The command's own files](#the-commands-own-files) describes.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops
@@ -786,6 +752,84 @@ implement.
 | `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The cache folder (the file table is `published.rs`'s); the verified, resumable download; the HTTPS source behind the `download` feature |
 | `cli/ui.rs`, `cli/ui/status.rs`, `cli/ui/stream.rs` | The diagnostics writer, banner and page lines; the live status line; the page text streamed to a terminal |
 | `cli/eval/` | The research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree` |
+| `cli/files.rs`, `cli/streams.rs`, `cli/streams/raw.rs`, `cli/args/given.rs` | The command's own files and what stdout and stderr may not be ([below](#the-commands-own-files)) |
+
+### The command's own files
+
+Stdout and stderr are compared with every file the command reads, loads or
+writes (`cli/streams.rs`), so that no line or report lands in one. Each
+path an argument or the config file names is a `files::Named`, by what the
+command does with it, and what that makes the command's own is stated once,
+in `Named::add`:
+
+- the path itself, whatever is there: a file given as `--model` or
+  `--output-dir` is still a file the command was pointed at;
+- the held files beside `--records`, and the result beside a trace's
+  `--output`;
+- the page file of each input under `--output-dir`;
+- every regular file directly in a model folder (`--model DIR`, else
+  `./artifacts/model` and the cache folder; `eval`'s folder; the config
+  file's `model`; the folder of `--model-file`), whatever its name, so that
+  the files the lookup can choose, a partial download and the download lock
+  are known before the lookup runs.
+
+`files::named` names the parsed arguments: the images, `--list`,
+`--records`, `-o`, `--output-dir`, the files of `pack` and `trace`, the
+reports and images of `eval`, `--model-file`, the overlays, `--draft-head`,
+the config file and, when the run reads stdin, the file stdin is.
+Recognition then adds the inputs a `--list` file, stdin or the clipboard
+names, with their page files (`streams::know_inputs`); every other command
+has its whole set once the arguments are read.
+
+When stderr is a regular file, `diag` holds every line in memory from the
+start of `cli::main`, the parser's usage errors included (`diag::hold`). A
+file of the set that is stderr drops the held lines and every later one
+(`diag::seal`), and the command ends with the typed error `StderrIsOutput`:
+exit 1 without a word, the refusal printed on stdout only when that is a
+terminal. Once the set is complete (`streams::complete`, before the model
+lookup, so that a download and the load show as they happen) the held lines
+are written in order, and a command that prints on stdout (every one but
+`pack`, and recognition with `-o` or `--output-dir`) refuses a stdout that
+is a regular file of the set, with an `error:` line and exit 1. One
+function words both refusals (`streams::refusal`) and says why the file is
+the command's: one it reads or writes, a path it was given, or a file in a
+model folder it may use, which the stream must leave.
+
+A command that ends before its set is complete settles at its exit
+(`streams::finish`): recognition reads its `--list` files and a list on
+stdin, up to 16 MiB each. A command line that did not parse is read as clap
+reads it (`args::given`, built on `walk`), which tells the subcommands it
+names, the argument each option's value is given to and the operands;
+`streams/raw.rs` names each path as the parsed command would, applies
+`Named::add` with the operands as the inputs, and adds the config file the
+arguments select and the model folders. An operand, or the value of an
+option that names no folder, counts as itself, so a log beside a page is
+none of the command's. A panic before the release settles the same way.
+
+What stays open, each with its reason at the code:
+
+- the files the clipboard holds are known only once a run has read it
+  (`files::named`): a run that ends earlier does not read it only to
+  compare, since reading waits on the display server;
+- a list on stdin is read at an exit only on Unix (`streams::stdin_list`):
+  elsewhere the read would move the offset that stdin shares with the
+  shell;
+- a list larger than 16 MiB is compared only once the run reads it
+  (`streams::LIST_CAP`);
+- lines held when a signal ends the command before the release are lost
+  (`streams::start`): settling allocates and reads files, which a signal
+  handler cannot;
+- a panic while files are being added drops the held lines and its message
+  (`streams::hold_panics`): what stderr is cannot be told then;
+- on a line that does not parse, an option belongs to the innermost
+  subcommand named so far that has it, else to the first command that has
+  it (`args::given`): which command owns an option is known only once the
+  line parses;
+- there, a value attached to its option (`--records=FILE`, `-oFILE`) is
+  read only when the argument is UTF-8 (`args::given`): cutting an argument
+  in another encoding would need its raw bytes back as a path, which safe
+  Rust does not offer. A value in the next argument is read in any
+  encoding.
 
 ## Kernels: one source per operation, instantiated per ISA
 

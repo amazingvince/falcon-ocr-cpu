@@ -79,22 +79,24 @@ adds `-q` still accepts a `-q`.
 - Before the model loads, an output is refused when it is, under any name,
   an input, the `--list` or `--records` file, the file stdin reads, another
   page's output, a file the run loads (a model file, a draft head, the
-  config file) or the file that keeps held pages; so is stdout redirected to
-  one of them (`--records book.jsonl > book.jsonl`). An `--output-dir` must
+  config file) or the file that keeps held pages. An `--output-dir` must
   be a folder that can be made, and a page file that exists in it a file
   that can be written. `-o FILE` must be a name a file can have, in a
   folder that exists (for a link, the folder of what it points to). A new
   folder or file that cannot be written fails the run at its first page.
-- A command whose stderr is redirected to a regular file that it reads,
-  loads or writes (`focr --list pages.txt 2>> pages.txt`, a page that list
-  names, `-o out.json 2>> out.json`, `--records book.jsonl 2>> book.jsonl`,
-  the config file, any file in a model folder it may use, or what `pack`,
-  `trace` and `eval` write) is refused, under any name of that file: it
-  exits 1 and writes nothing to stderr, not even a usage error, and the
-  refusal is printed on stdout when that is a terminal. Redirected to any
-  other file, stderr gets the lines a pipe would. `doctor`, `inspect`,
-  `trace` and the `eval` commands refuse a stdout redirected to such a file
-  with an `error:` line and exit 1.
+- Stdout and stderr are not written into the command's own files: what it
+  reads or writes, under any name (an input, a page a list names, the
+  `--list`, `--records`, `-o` or config file, a page file, what `pack`,
+  `trace` and `eval` write), a path a folder flag names, and every file
+  directly in a model folder it may use ([the whole
+  set](ARCHITECTURE.md#the-commands-own-files)). A stderr redirected to one
+  (`focr --list pages.txt 2>> pages.txt`, `focr --model . page.png 2>>
+  run.log`) gets nothing, not even a usage error, and the command exits 1
+  ([exit status](#diagnostics-and-exit-status)). A command that prints on
+  stdout (recognition without `-o` or `--output-dir`, `doctor`, `inspect`,
+  `trace` and the `eval` commands) refuses a stdout redirected to one with
+  an `error:` line and exit 1 (`--records book.jsonl > book.jsonl`). Either
+  stream redirected to any other file gets what a pipe would.
 
 ## Diagnostics and exit status
 
@@ -113,6 +115,13 @@ Exit 1 with nothing on stderr means that stderr is redirected to one of the
 command's own files ([Outputs](#outputs)); the `error:` line that names the
 file, and the folder when the file is in a model folder, is printed on
 stdout when stdout is a terminal. Redirect stderr to another file.
+
+Once the arguments parse, a broken config file comes first (exit 1; `doctor`
+and `eval doctor` report it instead), then a stdout that is one of the
+command's own files (exit 1), then every other check. So `doctor`, whose request the runner refuses as a usage error (exit
+2), exits 1 when its stdout is such a file. Recognition is the exception:
+it checks its own flags (exit 2) and reads its inputs before it compares
+stdout, since a list may name more of its files.
 
 On Unix, these signals clear the status line (unless the terminal's output
 is held, by Ctrl-S for one) and end the program by the signal; a shell
