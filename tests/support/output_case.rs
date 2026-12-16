@@ -42,6 +42,15 @@ impl Case {
         path
     }
 
+    /// A draft head file at `name`: its header is one the loader reads (the
+    /// run checks it before it looks for a model), its tensors are not there.
+    pub fn draft_head(&self, name: &str) -> PathBuf {
+        let header = br#"{"__metadata__":{"format":"falcon-ocr-draft-head-v1","image":"false","layers":"0,1,2"}}"#;
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        self.write(name, &bytes)
+    }
+
     /// A small white PNG page at `name`.
     pub fn page(&self, name: &str) -> PathBuf {
         let path = self.path(name);
@@ -57,6 +66,9 @@ impl Case {
         self.write("stub/model.safetensors", b"stub");
         let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model-config.json");
         fs::copy(config, self.path("stub/config.json")).unwrap();
+        // A run asks for the tokenizer files before it loads any weights.
+        self.write("stub/tokenizer.json", b"{}");
+        self.write("stub/tokenizer_config.json", b"{}");
         "stub"
     }
 

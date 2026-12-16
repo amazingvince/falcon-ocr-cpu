@@ -3,7 +3,7 @@
 //! [`check_runner_request`] before they look for one, so that a request
 //! the runner will refuse is refused first, and a check added here holds
 //! for all of them.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::args::Usage;
 use crate::{
@@ -23,6 +23,12 @@ fn check_draft_head(config: &RunnerConfig) -> Result<()> {
     {
         ensure!(path.exists(), "--draft-head {} does not exist", path.display());
         ensure!(path.is_file(), "--draft-head {} is not a file", path.display());
+        // The loader's own header checks, so that a file that cannot be a
+        // draft head stops the run before a download or a load. (The default
+        // head beside the model is not opened here: the lookup looks for it
+        // among the model files and the load reads it.)
+        crate::draft_head::check_header(path)
+            .with_context(|| format!("--draft-head {} is not a draft head", path.display()))?;
     }
     Ok(())
 }

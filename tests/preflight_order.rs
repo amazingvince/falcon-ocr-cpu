@@ -156,10 +156,63 @@ fn a_named_draft_head_that_is_not_a_file_is_refused_before_the_lookup() {
     reached_lookup(&recognize(&sandbox, &["--drafter", "ngram", "--draft-head", missing]));
     reached_lookup(&recognize(&sandbox, &["--drafter", "ngram", "--draft-head", folder]));
     reached_lookup(&recognize(&sandbox, &[]));
-    // A head that is there is not refused here.
+    // A head that is there, with a header the loader reads, is not refused
+    // here.
     let head = sandbox.path("work/head.safetensors");
-    fs::write(&head, b"{}").unwrap();
+    packed_fixture::fabricate_draft_head(&head);
     reached_lookup(&recognize(&sandbox, &["--draft-head", head.to_str().unwrap()]));
+}
+
+/// A named head that cannot be a draft head (an empty or short file, a
+/// header that is not JSON, another format) is refused from the loader's own
+/// checks before the lookup, so nothing downloads for it; the control is a
+/// head with a header the loader reads, which reaches the lookup.
+#[test]
+fn a_named_draft_head_the_loader_cannot_read_is_refused_before_the_lookup() {
+    let sandbox = Sandbox::new();
+    let head = sandbox.path("work/head.safetensors");
+    let named = head.to_str().unwrap();
+    let wrong_format = r#"{"__metadata__":{"format":"falcon-ocr-kernel-v1"}}"#;
+    for (bytes, reason) in [
+        (&b""[..], "short draft head file"),
+        (&b"head"[..], "short draft head file"),
+        (&[255; 8][..], "draft head header"),
+        (&[2, 0, 0, 0, 0, 0, 0, 0, b'{', b'x'][..], "at line 1 column"),
+    ] {
+        fs::write(&head, bytes).unwrap();
+        let output = recognize(&sandbox, &["--draft-head", named]);
+        refused(
+            &sandbox,
+            &output,
+            1,
+            &["--draft-head", named, "is not a draft head", reason],
+        );
+    }
+    packed_fixture::fabricate_draft_head_with(&head, wrong_format);
+    let output = recognize(&sandbox, &["--draft-head", named]);
+    refused(
+        &sandbox,
+        &output,
+        1,
+        &["is not a draft head", "unsupported draft head format"],
+    );
+    // `doctor` reports it as the reason there is no plan, without a load.
+    let doctor = sandbox.focr(&["--offline", "--draft-head", named, "doctor", "--load"]);
+    assert_eq!(
+        doctor.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let report = String::from_utf8(doctor.stdout).unwrap();
+    assert!(report.contains("plan: none (--draft-head "), "{report}");
+    assert!(
+        report.contains("is not a draft head: unsupported draft head format"),
+        "{report}"
+    );
+    // The control.
+    packed_fixture::fabricate_draft_head(&head);
+    reached_lookup(&recognize(&sandbox, &["--draft-head", named]));
 }
 
 /// `trace` loads the head it is given on the same path, so it is refused

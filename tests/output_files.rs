@@ -214,7 +214,7 @@ fn stderr_redirected_to_any_file_the_run_reads_is_refused_without_a_word() {
     ]);
     refused_silently(&case, command, "stub/tokenizer.json");
     // The draft head named by a flag.
-    case.write("head.safetensors", b"head");
+    case.draft_head("head.safetensors");
     let mut command = case.focr(None);
     command.args(["--model", stub, "--draft-head", "head.safetensors", "valid.png"]);
     refused_silently(&case, command, "head.safetensors");
@@ -426,7 +426,8 @@ fn pack_and_trace_spare_the_config_file_and_the_draft_head() {
     assert_eq!(fs::read(case.path("config.toml")).unwrap(), b"");
     // trace: its output is the --draft-head file, or its result beside it
     // is the config file.
-    let head = case.write("head.safetensors", b"head");
+    let head = case.draft_head("head.safetensors");
+    let head_bytes = fs::read(&head).unwrap();
     case.write("fixture.safetensors", b"");
     let trace = ["trace", "--fixture", "fixture.safetensors", "--output"];
     let refused = output(
@@ -439,7 +440,7 @@ fn pack_and_trace_spare_the_config_file_and_the_draft_head() {
         &refused,
         "trace would write head.safetensors, which is head.safetensors",
     );
-    assert_eq!(fs::read(&head).unwrap(), b"head");
+    assert_eq!(fs::read(&head).unwrap(), head_bytes);
     case.write("x.json", b"");
     let refused = output(
         case.focr(Some("x.json"))

@@ -381,23 +381,37 @@ fn ensure_distinct_layers(layers: &[usize]) -> Result<()> {
     Ok(())
 }
 
-impl DraftHead {
-    /// Load an exported or prepacked draft head. An error names the file and
-    /// is a [`FolderFile`](crate::auto::FolderFile) of its folder.
-    pub(crate) fn load(path: &Path) -> Result<Self> {
-        Self::load_file(path)
-            .with_context(|| format!("loading {}", path.display()))
-            .map_err(|error| crate::auto::FolderFile::mark(path.parent().unwrap_or(Path::new("")), error))
-    }
+/// What a draft head file's safetensors header declares, checked: its
+/// format, its feature layers and its draft window.
+struct Header {
+    /// Whether the weights are prepacked 4-bit.
+    packed: bool,
+    /// Whether the format is the v2 one (per-block weights, any number of
+    /// feature layers).
+    v2: bool,
+    /// The target layers whose features the head reads.
+    layers: Vec<usize>,
+    /// Draft window in tokens, 0 for none.
+    draft_window: usize,
+    /// Sink tokens kept ahead of the window.
+    draft_sink_tokens: usize,
+}
 
-    /// [`DraftHead::load`]'s work, its errors unmarked.
-    fn load_file(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path)?;
-        ensure!(bytes.len() >= 8, "short draft head file");
-        let len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
-        let end = 8usize.checked_add(len).context("draft head header overflow")?;
-        ensure!(end <= bytes.len(), "draft head header out of bounds");
-        let header: serde_json::Value = serde_json::from_slice(&bytes[8..end])?;
+/// The end of the header in a file of `total` bytes that starts with the
+/// 8-byte length `prefix`: the offset of the first tensor byte.
+fn header_end(prefix: &[u8], total: u64) -> Result<usize> {
+    ensure!(prefix.len() >= 8 && total >= 8, "short draft head file");
+    let len = u64::from_le_bytes(prefix[..8].try_into()?);
+    let end = len.checked_add(8).context("draft head header overflow")?;
+    ensure!(end <= total, "draft head header out of bounds");
+    Ok(usize::try_from(end)?)
+}
+
+impl Header {
+    /// Read the header from `bytes`, the file's length prefix and JSON
+    /// header (`path` names the file in an error).
+    fn parse(bytes: &[u8], path: &Path) -> Result<Self> {
+        let header: serde_json::Value = serde_json::from_slice(&bytes[8..])?;
         let meta = |key: &str| header["__metadata__"][key].as_str();
         let (packed, v2) = match meta("format") {
             Some(FORMAT) => (false, false),
@@ -456,6 +470,52 @@ impl DraftHead {
                 "invalid draft_window / draft_sink_tokens"
             );
         }
+        Ok(Self {
+            packed,
+            v2,
+            layers,
+            draft_window,
+            draft_sink_tokens,
+        })
+    }
+}
+
+/// Check that the file at `path` can be a draft head this loader reads,
+/// from its header alone: the length prefix, the format string and the
+/// declared layers and window, the checks [`DraftHead::load`] makes first.
+/// Only the header is read, so a head of any size costs a few kilobytes; its
+/// tensors are checked when it loads.
+pub(crate) fn check_header(path: &Path) -> Result<()> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let total = file.metadata()?.len();
+    let mut bytes = vec![0; usize::try_from(total.min(8))?];
+    file.read_exact(&mut bytes)?;
+    let end = header_end(&bytes, total)?;
+    bytes.resize(end, 0);
+    file.read_exact(&mut bytes[8..])?;
+    Header::parse(&bytes, path).map(drop)
+}
+
+impl DraftHead {
+    /// Load an exported or prepacked draft head. An error names the file and
+    /// is a [`FolderFile`](crate::auto::FolderFile) of its folder.
+    pub(crate) fn load(path: &Path) -> Result<Self> {
+        Self::load_file(path)
+            .with_context(|| format!("loading {}", path.display()))
+            .map_err(|error| crate::auto::FolderFile::mark(path.parent().unwrap_or(Path::new("")), error))
+    }
+
+    /// [`DraftHead::load`]'s work, its errors unmarked.
+    fn load_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let Header {
+            packed,
+            v2,
+            layers,
+            draft_window,
+            draft_sink_tokens,
+        } = Header::parse(&bytes[..header_end(&bytes, bytes.len() as u64)?], path)?;
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {
