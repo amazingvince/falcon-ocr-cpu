@@ -275,9 +275,7 @@ impl Runner {
             trace,
             &[],
         )?;
-        result.timings.image_decode_ms = image_decode_ms;
-        result.timings.total_ms += image_decode_ms;
-        result.timings.time_to_first_token_ms += image_decode_ms;
+        result.timings.count_from_page_start(image_decode_ms, image_decode_ms);
         self.finish_batch_page(result, margin64, page.route, options, trace)
     }
 

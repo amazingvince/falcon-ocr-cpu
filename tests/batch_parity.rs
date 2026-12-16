@@ -140,6 +140,102 @@ fn a_files_bytes_and_its_decoded_source_read_like_the_file() {
     }
 }
 
+/// The time to the first token minus the preprocessing and prefill before
+/// it: the file decoding, which every page counts once.
+fn before_preparation(result: &OcrResult) -> f64 {
+    let timings = &result.timings;
+    timings.time_to_first_token_ms - timings.preprocessing_ms - timings.prefill_ms
+}
+
+/// A page read again by the router's safety net counts its file decoding in
+/// its time to the first token, as a page read once does, and once in its
+/// total: a page decoded beforehand (`recognize_source`, with a decode far
+/// longer than the inference), and pages of continuous batching and of the
+/// pipeline, decoded from their files. One output token makes the routed
+/// note end by length below the cap, which the safety net reruns at the cap.
+#[test]
+#[ignore = "requires pinned model"]
+fn a_reread_page_counts_its_decoding_before_its_first_token() {
+    let model = Arc::new(Model::load("artifacts/model").unwrap());
+    let config = |batch_size| RunnerConfig {
+        threads: 4,
+        batch_size,
+        ..RunnerConfig::reference()
+    };
+    let runner = Runner::new(model.clone(), "artifacts/model", config(1)).unwrap();
+    let note = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/assets/note.png");
+    let bytes = std::fs::read(&note).unwrap();
+    let decode_ms = 30_000.0;
+    let reread = |max_new_tokens| GenerationOptions {
+        route: true,
+        max_new_tokens,
+        ..Default::default()
+    };
+    for (label, options, rerun) in [("control", reread(256), false), ("reread", reread(1), true)] {
+        let (source, _) = decode_bytes(&bytes).unwrap();
+        let began = std::time::Instant::now();
+        let result = runner.recognize_source(source, decode_ms, &options).unwrap();
+        let inference_ms = began.elapsed().as_secs_f64() * 1000.0;
+        let route = result.route.as_ref().unwrap();
+        assert_eq!(route.safety_net.is_some(), rerun, "{label}: {route:?}");
+        let timings = &result.timings;
+        assert_eq!(timings.image_decode_ms, decode_ms, "{label}");
+        assert!(timings.time_to_first_token_ms >= decode_ms, "{label}: {timings:?}");
+        assert!(
+            timings.time_to_first_token_ms <= timings.total_ms,
+            "{label}: {timings:?}"
+        );
+        assert!(
+            timings.total_ms < decode_ms + inference_ms,
+            "{label}: {timings:?}, {inference_ms} ms"
+        );
+        assert!(
+            (before_preparation(&result) - decode_ms).abs() < 1e-3,
+            "{label}: {timings:?}"
+        );
+    }
+    let pages = [note.clone(), note.clone(), note];
+    // The pipeline prefills on a second pool beside a one-thread team.
+    let overlap = Pipeline {
+        prefill_threads: Some(1),
+    };
+    for (label, batch_size) in [("streaming", 2), ("pipelined", 1), ("pipelined", 3)] {
+        let pipelined = label == "pipelined";
+        let config = RunnerConfig {
+            decode_threads: if pipelined {
+                DecodeThreads::Fixed(1)
+            } else {
+                RunnerConfig::reference().decode_threads
+            },
+            ..config(batch_size)
+        };
+        let runner = Runner::new(model.clone(), "artifacts/model", config).unwrap();
+        let results = collect(|on_page| {
+            if pipelined {
+                runner.recognize_files_pipelined(&pages, &reread(1), &overlap, on_page)
+            } else {
+                runner.recognize_files_streaming(&pages, &reread(1), on_page)
+            }
+            .unwrap()
+        });
+        for (i, result) in results.iter().enumerate() {
+            let label = format!("{label}, batch {batch_size}, page {i}");
+            let timings = &result.timings;
+            assert!(result.route.as_ref().unwrap().safety_net.is_some(), "{label}");
+            assert!(timings.image_decode_ms > 0.0, "{label}: {timings:?}");
+            assert!(
+                timings.time_to_first_token_ms <= timings.total_ms,
+                "{label}: {timings:?}"
+            );
+            let decoding = before_preparation(result);
+            assert!(
+                (decoding - timings.image_decode_ms).abs() < 1e-6,
+                "{label}: {timings:?}"
+            );
+        }
+    }
+}
+
 /// The smoke page's first line tiled down a 700 x 950 white page. Unlike the
 /// router's synthetic page and the colour fixture, it gives the model text to
 /// read to the length limit, so the safety net reruns it at the cap whenever

@@ -10,6 +10,41 @@ fn argmax_handles_ties_and_rejects_nan() {
     assert!(argmax(&[f32::NAN]).is_err());
 }
 
+/// Timings on an attempt's own clock: `prep` and `prefill` to its first
+/// token, `decode` after it.
+fn own_clock(prep: f64, prefill: f64, decode: f64) -> Timings {
+    Timings {
+        preprocessing_ms: prep,
+        prefill_ms: prefill,
+        decode_ms: decode,
+        time_to_first_token_ms: prep + prefill,
+        total_ms: prep + prefill + decode,
+        ..Timings::default()
+    }
+}
+
+#[test]
+fn a_rerun_counts_the_file_decoding_once_and_before_its_first_token() {
+    // A first attempt after 30 s of file decoding: 2 s to its first token,
+    // 5 s in all.
+    let mut first = own_clock(500., 1500., 3000.);
+    first.count_from_page_start(30_000., 30_000.);
+    assert_eq!(first.image_decode_ms, 30_000.);
+    assert_eq!(first.time_to_first_token_ms, 32_000.);
+    assert_eq!(first.total_ms, 35_000.);
+    // The safety net's rerun, on a clock of its own: its first token comes
+    // 3 s after the decoding, and the page took both attempts' time.
+    let mut rerun = own_clock(1000., 2000., 5000.);
+    rerun.count_from_page_start(first.image_decode_ms, first.total_ms);
+    assert_eq!(rerun.image_decode_ms, 30_000.);
+    assert_eq!(rerun.time_to_first_token_ms, 33_000.);
+    assert_eq!(rerun.total_ms, 43_000.);
+    assert_eq!(
+        (rerun.preprocessing_ms, rerun.prefill_ms, rerun.decode_ms),
+        (1000., 2000., 5000.)
+    );
+}
+
 #[test]
 #[ignore = "requires packed W4 weights and smoke input PNG"]
 fn results_report_the_decode_team_reclaimed_after_prefill() {

@@ -404,17 +404,18 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     /// Turn a finished [`Row`] into its [`OcrResult`], attaching any recorded
     /// route and adding any prior safety-net attempt's time.
     fn finalize_row(&self, row: Row) -> Result<OcrResult> {
-        let has_safety_net = row.route.as_ref().is_some_and(|(route, _)| route.safety_net.is_some());
         let mut timings = row.timings;
         timings.decode_ms = row
             .decoding
             .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
-        timings.time_to_first_token_ms = if has_safety_net {
-            timings.preprocessing_ms + timings.prefill_ms
-        } else {
-            timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms
-        };
+        timings.time_to_first_token_ms = timings.preprocessing_ms + timings.prefill_ms;
         timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        // A safety-net rerun follows an attempt whose total counts the decoding.
+        let earlier = row.route.as_ref().and_then(|(route, _)| route.safety_net.as_ref());
+        timings.count_from_page_start(
+            timings.image_decode_ms,
+            earlier.map_or(timings.image_decode_ms, |a| a.total_ms),
+        );
         let low_margin_digits = row.generation.recorded_low_margin_digits();
         let mut result = self.runner.finish_result(Page {
             tokens: row.generation.tokens,
@@ -430,12 +431,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             timings,
         })?;
         result.decode_threads = row.tail_decode_threads.or(result.decode_threads);
-        if let Some((route, _)) = row.route {
-            if let Some(attempt) = &route.safety_net {
-                result.timings.total_ms += attempt.total_ms;
-            }
-            result.route = Some(route);
-        }
+        result.route = row.route.map(|(route, _)| route);
         Ok(result)
     }
 }

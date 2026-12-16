@@ -246,10 +246,11 @@ token-parity gates are separate checks.
 
   `tests/batch_parity.rs` compares fixed cohorts, continuous batching
   (`run --batch-size N`) and the page pipeline (`run --pipeline`) with
-  sequential pages: tokens, stops,
-  input sizes, crops and routes, the safety net included, in the reference
-  configuration and with the packed near-exact and fast files under the
-  automatic one.
+  sequential pages: tokens, stops, input sizes, crops and routes, the safety
+  net included, in the reference configuration and with the packed
+  near-exact and fast files under the automatic one. It also checks that a
+  page the safety net reads again counts its file decoding before its first
+  token and once in its total, alone, batched and pipelined.
 
   `tests/batch_trace.rs` checks that traced cohorts and
   streamed runs name each page's tensors by its input index (`request.{i}`

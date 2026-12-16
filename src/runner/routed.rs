@@ -369,8 +369,11 @@ impl Runner {
                 Instant::now(),
             )?
             .0;
-        rerun.timings.image_decode_ms = routed.timings.image_decode_ms;
-        rerun.timings.total_ms += routed.timings.total_ms;
+        // The rerun's clock started after the file decoding, which the first
+        // attempt's total counts.
+        rerun
+            .timings
+            .count_from_page_start(routed.timings.image_decode_ms, routed.timings.total_ms);
         match gutter_capped {
             Some(capped) => self.try_multicol_gutter_rescue(&capped, rerun, route, options, trace),
             None => Ok(rerun),
@@ -488,9 +491,12 @@ impl Runner {
         if !needs_gutter_rescue(primary_route, &rung_res) {
             return Ok(rung_res);
         }
+        let started = Instant::now();
         let (source, _) = decode_file(path)?;
         let capped = source.first_resize(options.min_dimension, router::CAP)?;
         drop(source);
+        // The page's total counts this second decoding, as it counts the tiles.
+        let again_ms = started.elapsed().as_secs_f64() * 1000.;
         let mut rescue_route = Route {
             gutter_rescued: false,
             ..primary_route.clone()
@@ -502,6 +508,7 @@ impl Runner {
         let mut rescued = self.pool.install(|| {
             self.try_multicol_gutter_rescue(&capped, rung_res, &mut rescue_route, &rescue_opts, &mut NoTrace)
         })?;
+        rescued.timings.total_ms += again_ms;
         if rescue_route.gutter_rescued {
             rescued.route = Some(rescue_route);
         }

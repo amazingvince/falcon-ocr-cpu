@@ -59,8 +59,27 @@ pub struct Timings {
     pub total_ms: f64,
     /// Time to the first token, counted as `total_ms` is: file decoding,
     /// preprocessing and prefill for a continuously batched or pipelined
-    /// page (time waiting for a row or a pool is not counted).
+    /// page (time waiting for a row or a pool is not counted). A page read
+    /// again (the router's safety net, a gutter pass) counts its file
+    /// decoding and then the preprocessing and prefill of the attempt that
+    /// produced its text, whose first token it is.
     pub time_to_first_token_ms: f64,
+}
+
+impl Timings {
+    /// Count an attempt's timings, measured on its own clock (from the
+    /// start of its preparation, without file decoding), from the start of
+    /// its page: `image_decode_ms` becomes the page's file decoding, which
+    /// the time to the first token then includes, and `total_ms` adds
+    /// `earlier_ms`, what the page took before this attempt began. That is
+    /// the file decoding for a first attempt, and for the router's dense
+    /// rerun the whole `total_ms` of the attempt it replaced, which already
+    /// counts the decoding, so the page's total counts it once.
+    pub(super) fn count_from_page_start(&mut self, image_decode_ms: f64, earlier_ms: f64) {
+        self.image_decode_ms = image_decode_ms;
+        self.time_to_first_token_ms += image_decode_ms;
+        self.total_ms += earlier_ms;
+    }
 }
 /// Recognized text, tokens, execution provenance, and timings for one page.
 #[derive(Clone, Debug, Serialize, Deserialize)]

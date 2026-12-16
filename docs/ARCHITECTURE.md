@@ -351,7 +351,12 @@ With `--batch-size N` or `--pipeline`, an attempt's `total_ms` is the sum of
 its own stages (`time_to_first_token_ms + decode_ms`), which overlap other
 pages'. A router safety-net or escalation rerun adds the earlier attempt's
 `total_ms`; that accumulated total is larger than the final attempt's stage
-sum.
+sum. A page's `time_to_first_token_ms` is that of the attempt whose text it
+keeps: the file decoding (`image_decode_ms`), then that attempt's
+preprocessing and prefill, whether the page ran alone, in a batch or in the
+pipeline. The safety net reruns the page decoded once, so its total counts
+the decoding once; an escalation decodes the file again, and its total
+counts both decodings.
 
 **On stderr.** Once the model has loaded, a banner line gives the mode, the
 widest instruction set the kernels use, the prefill threads, the drafter and
