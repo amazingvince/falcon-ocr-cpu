@@ -295,7 +295,7 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     // `-o -` is stdout.
     assert!(matches!(
         target(&["-o", "-"], &[&page], Format::Text).unwrap(),
-        Target::Stdout(None)
+        Target::Stdout
     ));
     // An existing file that cannot be written is refused, unchanged.
     let locked = dir.path().join("locked.txt");
@@ -336,10 +336,7 @@ fn dash_o_replaces_its_file_and_refuses_the_runs_other_files() {
     let message = refusal(&["-o", arg(&list), "--list", arg(&list)], &[&page], Format::Text);
     assert!(message.contains("is the --list file"), "{message}");
     // Neither flag: stdout.
-    assert!(matches!(
-        target(&[], &[&page], Format::Text).unwrap(),
-        Target::Stdout(None)
-    ));
+    assert!(matches!(target(&[], &[&page], Format::Text).unwrap(), Target::Stdout));
 }
 
 #[test]
@@ -522,7 +519,7 @@ fn a_page_from_stdin_goes_to_stdout_or_to_dash_o_only() {
             Streams::default(),
         )
     };
-    assert!(matches!(piped(&["-"]).unwrap(), Target::Stdout(None)));
+    assert!(matches!(piped(&["-"]).unwrap(), Target::Stdout));
     assert!(matches!(piped(&["-", "-o", arg(&out)]).unwrap(), Target::File(_)));
     let pages = dir.path().join("pages");
     let error = piped(&["-", "--output-dir", arg(&pages)]).err().unwrap();

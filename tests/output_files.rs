@@ -80,7 +80,7 @@ fn stdout_redirected_to_a_file_the_run_reads_or_appends_to_is_refused() {
         command.stdout(case.append("book.jsonl"));
         fails(
             &output(&mut command),
-            "stdout is the --records file book.jsonl, which the display would write into",
+            "stdout is book.jsonl, a file this command reads or writes, where its output would be written",
         );
         assert_eq!(fs::read_to_string(&book).unwrap(), journal);
     }
@@ -88,7 +88,10 @@ fn stdout_redirected_to_a_file_the_run_reads_or_appends_to_is_refused() {
     let b = fs::read(case.path("b.png")).unwrap();
     let mut command = case.run(&["valid.png", "b.png"]);
     command.stdout(case.append("b.png"));
-    fails(&output(&mut command), "stdout is the input b.png");
+    fails(
+        &output(&mut command),
+        "stdout is b.png, a file this command reads or writes",
+    );
     assert_eq!(fs::read(case.path("b.png")).unwrap(), b);
     // Any other file is the display: the run reaches the model.
     case.write("log.txt", b"");
@@ -489,7 +492,10 @@ fn trace_does_not_print_its_result_into_a_file_it_writes() {
         let mut command = trace(&case);
         command.stdout(case.append(name));
         let refused = output(&mut command);
-        fails(&refused, &format!("trace would write {name}, which is stdout"));
+        fails(
+            &refused,
+            &format!("stdout is {name}, a file this command reads or writes, where its output would be written"),
+        );
         assert_eq!(fs::read(&before).unwrap(), b"{\"earlier\":true}\n");
     }
     // Any other stdout reaches the lookup.

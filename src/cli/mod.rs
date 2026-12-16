@@ -7,8 +7,8 @@
 //! command that runs one asks first (`preflight.rs`), page recognition
 //! (`run.rs`), its inputs (`input.rs`), where it writes
 //! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), the
-//! files each command reads or writes (`files.rs`), which its stderr must
-//! not be (`streams.rs`), and the research commands under
+//! files each command reads or writes (`files.rs`), which its stdout and
+//! stderr must not be (`streams.rs`), and the research commands under
 //! `focr eval` (`eval/`). The `focr` and
 //! `falcon-ocr` executables are each one call to [`main`].
 use std::process::ExitCode;
@@ -60,9 +60,10 @@ pub(crate) use runner_args::RunnerArgs;
 /// was closed ([`sink::StdoutClosed`]) exits 1 quietly, and so does one whose
 /// stderr is a file it reads or writes ([`streams::StderrIsOutput`]), which
 /// writes no line to it and says why on stdout, when that is a terminal,
-/// and nowhere else. Every line on stderr is held while stderr is a regular
-/// file, until the command knows it is none of its files ([`streams`]).
-/// Every line goes through the writer that `ui.rs`
+/// and nowhere else; a command whose stdout is such a file, where it would
+/// print, is refused with an `error:` line. Every line on stderr is held
+/// while stderr is a regular file, until the command knows it is none of
+/// its files ([`streams`]). Every line goes through the writer that `ui.rs`
 /// installs once the config file is read, which honours --color, -q and -v
 /// and the file's `color` and `quiet`.
 pub fn main() -> ExitCode {
@@ -94,16 +95,19 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
     }
     ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
     // Every command but recognition knows its files now; recognition knows
-    // them once it has read its inputs (`RunJob::new`).
-    if !matches!(
-        action,
+    // them once it has read its inputs (`RunJob::new`). `pack` prints
+    // nothing on stdout.
+    let known = match &action {
         Action::Product {
             command: ProductCommand::Run(_),
             ..
-        }
-    ) {
-        streams::complete();
-    }
+        } => Ok(()),
+        Action::Product {
+            command: ProductCommand::Pack(_),
+            ..
+        } => streams::complete(false),
+        _ => streams::complete(true),
+    };
     // `doctor` and `eval doctor` report a broken file instead.
     let reports_config = action.is_doctor()
         || matches!(&action, Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Doctor(_)));
@@ -113,10 +117,10 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
     }
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
-    let result = match &action {
+    let result = known.and_then(|()| match &action {
         Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, &settings, eval),
         Action::Product { command, .. } => product::execute(&cli, &settings, command),
-    };
+    });
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };

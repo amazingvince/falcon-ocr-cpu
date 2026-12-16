@@ -1,8 +1,8 @@
-//! The command's own files against its stderr. A line on stderr that lands
-//! in a file the command reads, loads or writes corrupts it (a line in a
-//! page list, a records journal, a JSON page, a tokenizer or a model file).
-//! So, when stderr is a regular file, every diagnostic is held in memory
-//! from the start of
+//! The command's own files against its standard streams. A line on stderr
+//! that lands in a file the command reads, loads or writes corrupts it (a
+//! line in a page list, a records journal, a JSON page, a tokenizer or a
+//! model file), and so does a report on stdout. So, when stderr is a
+//! regular file, every diagnostic is held in memory from the start of
 //! [`super::main`] ([`start`], [`diag::hold`]), and the files the command
 //! reads, loads or writes are compared with stderr as they become known
 //! ([`know`]): from the arguments and the config file, which name the files
@@ -12,10 +12,12 @@
 //! ([`diag::seal`]) and ends the command with [`StderrIsOutput`]. Once the
 //! set is complete ([`complete`], before the model is looked up, so that a
 //! download and the load show as they happen) the held lines are written
-//! in order. A command that ends before the set is complete settles at its
-//! exit ([`finish`]) from what it can find without side effects (`raw.rs`
-//! when the arguments did not parse). When stderr is a terminal, a pipe, a
-//! socket or a device, nothing is held or listed.
+//! in order, and stdout, when it is a regular file and the command prints
+//! on it, must be none of those files either. A command that ends before
+//! the set is complete settles at its exit ([`finish`]) from what it can
+//! find without side effects (`raw.rs` when the arguments did not parse).
+//! When stderr is a terminal, a pipe, a socket or a device, nothing is
+//! held, and with stdout none of those files either, nothing is listed.
 use std::{
     ffi::OsString,
     io::{self, IsTerminal},
@@ -23,6 +25,8 @@ use std::{
     process::ExitCode,
     sync::{Mutex, MutexGuard, PoisonError, TryLockError},
 };
+
+use anyhow::{Result, bail};
 
 use super::{
     args::Format,
@@ -124,6 +128,8 @@ struct Own {
     parsed: bool,
     /// Stdin as a regular file, until it is known as one of the files.
     stdin: Option<FileId>,
+    /// Stdout as a regular file.
+    stdout: Option<Identity>,
     /// Stderr as a regular file.
     stderr: Option<Identity>,
     /// The files known so far that exist.
@@ -139,15 +145,16 @@ impl Own {
             args,
             parsed: false,
             stdin: streams.stdin,
+            stdout: streams.stdout.map(Identity::File),
             stderr: streams.stderr.map(Identity::File),
             known: Vec::new(),
             later: Later::default(),
         }
     }
 
-    /// Whether anything is compared: stderr is a regular file.
+    /// Whether anything is compared: stdout or stderr is a regular file.
     fn compares(&self) -> bool {
-        self.stderr.is_some()
+        self.stdout.is_some() || self.stderr.is_some()
     }
 
     /// Add `known`: a refusal when it is stderr.
@@ -236,6 +243,22 @@ impl Own {
         }
         self.add_inputs(&stdin_list(), None)
     }
+
+    /// The refusal of a command that prints on stdout, when stdout is one
+    /// of the files known.
+    fn check_stdout(&self) -> Result<()> {
+        let Some(stdout) = &self.stdout else {
+            return Ok(());
+        };
+        if let Some(file) = self.known.iter().find(|known| known.identity == *stdout) {
+            bail!(
+                "stdout is {}, a file this command reads or writes, where its output would be written; redirect stdout \
+                 elsewhere",
+                file.name
+            );
+        }
+        Ok(())
+    }
 }
 
 /// The command's files and streams, from [`start`] on.
@@ -271,8 +294,8 @@ pub(crate) fn parsed() {
     }
 }
 
-/// Add `files`, listed only when stderr is a regular file: a file that is
-/// stderr drops every line and is a [`StderrIsOutput`].
+/// Add `files`, listed only when stdout or stderr is a regular file: a
+/// file that is stderr drops every line and is a [`StderrIsOutput`].
 pub(crate) fn know(files: impl FnOnce() -> Files) -> Result<(), StderrIsOutput> {
     let mut guard = own();
     let Some(own) = guard.as_mut().filter(|own| own.compares()) else {
@@ -293,9 +316,14 @@ pub(crate) fn know_inputs(inputs: &[PathBuf], pages: Option<(&Path, Format)>) ->
     own.add_inputs(inputs, pages.as_ref()).inspect_err(|_| diag::seal())
 }
 
-/// Every file of the command is known: write the held lines.
-pub(crate) fn complete() {
+/// Every file of the command is known: write the held lines, and refuse a
+/// command that `prints` on stdout when stdout is one of its files.
+pub(crate) fn complete(prints: bool) -> Result<()> {
     diag::release();
+    match own().as_ref() {
+        Some(own) if prints => own.check_stdout(),
+        _ => Ok(()),
+    }
 }
 
 /// End the command with `code`, settling held lines first ([`Own::settle`]):

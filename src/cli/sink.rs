@@ -84,8 +84,9 @@ fn stdout_error(error: io::Error) -> anyhow::Error {
 /// The display of a run as its flags name it: checked before the model
 /// loads ([`Target::new`]) and opened after it ([`Target::open`]).
 pub(crate) enum Target {
-    /// Standard output, with its [`Identity`] when it is a regular file.
-    Stdout(Option<Identity>),
+    /// Standard output, which is none of the run's files when it is a
+    /// regular file ([`streams::complete`](super::streams::complete)).
+    Stdout,
     /// `-o FILE`.
     File(PathBuf),
     /// `--output-dir DIR`, and the file of each input in it, by input index.
@@ -155,23 +156,6 @@ fn stream_file(handle: io::Result<same_file::Handle>) -> Option<FileId> {
     regular.then_some(handle)
 }
 
-/// Refuse a command that prints its result on stdout and writes `files`
-/// when stdout is a regular file that is one of them (`focr trace … >
-/// t.json`, whose sidecar is `t.json`): the print would follow the file's
-/// content. `command` names it in the refusal.
-pub(crate) fn check_not_stdout(files: &[&Path], command: &str) -> Result<()> {
-    let Some(stdout) = Streams::of_process().stdout.map(Identity::File) else {
-        return Ok(());
-    };
-    if let Some(file) = files.iter().find(|file| identity(file) == stdout) {
-        bail!(
-            "{command} would write {}, which is stdout, where it prints its result",
-            file.display()
-        );
-    }
-    Ok(())
-}
-
 /// Whether `run` reads stdin: `-` among its images (which the parser adds
 /// when nothing else is given and stdin holds data) or `--list -`.
 pub(crate) fn reads_stdin(run: &RunArgs) -> bool {
@@ -187,10 +171,9 @@ impl Target {
     /// written if it exists; `--output-dir` is a directory or can be made
     /// one, is not the `--records` file or below it, and gives every input
     /// a file of its own that is none of those either, nor a directory,
-    /// and can be written if it exists. Stdout as the display, when
-    /// `streams` says it is a regular file, is none of those files either;
-    /// stderr is compared with every file of the run before
-    /// ([`streams`](super::streams)).
+    /// and can be written if it exists. Of `streams`, only stdin counts
+    /// here: stdout as the display and stderr are compared with every file
+    /// of the run before ([`streams`](super::streams)).
     /// Files are compared by [`identity`], so a link is the file it links,
     /// and two names in the directory that are links to one file are one
     /// file.
@@ -210,7 +193,7 @@ impl Target {
                 Usage(format!("{origin} has no file name; use -o FILE"))
             );
         }
-        let Streams { stdin, stdout, .. } = streams;
+        let stdin = streams.stdin;
         // The files the display must not replace, by `identity`.
         let mut others: Protected = inputs
             .iter()
@@ -258,9 +241,7 @@ impl Target {
             return Ok(target);
         }
         let Some(dir) = &run.output_dir else {
-            let target = Self::Stdout(stdout.map(Identity::File));
-            target.check_protected(&others)?;
-            return Ok(target);
+            return Ok(Self::Stdout);
         };
         // DIR is made by `create_dir_all` once the model has loaded: the
         // nearest of its folders that exists must be a directory, and the
@@ -354,7 +335,7 @@ impl Target {
         Ok(Self::Dir(dir.clone(), files))
     }
 
-    /// Refuse a display file, or stdout as a regular file, that is one of
+    /// Refuse a display file that is one of
     /// `files`, which are `what` the message calls them: the files the run
     /// loads its model and settings from, known only once the model is
     /// found (a page written there would replace a file that stays mapped
@@ -363,20 +344,17 @@ impl Target {
         self.check_protected(&protect(files, what))
     }
 
-    /// Refuse a display file, or stdout as a regular file, that is one of
-    /// the `protected` files, which the display would replace or write
-    /// into. The one place that words that refusal, for the files known
-    /// before the model loads ([`Target::new`]) and after
-    /// ([`Target::check_loaded`], [`RunJob::check_loaded`]).
+    /// Refuse a display file that is one of the `protected` files, which
+    /// the display would replace or write into. The one place that words
+    /// that refusal, for the files known before the model loads
+    /// ([`Target::new`]) and after ([`Target::check_loaded`],
+    /// [`RunJob::check_loaded`]). Stdout as the display is compared with
+    /// every file of the run before ([`streams`](super::streams)).
     ///
     /// [`RunJob::check_loaded`]: super::run::RunJob::check_loaded
     pub(crate) fn check_protected(&self, protected: &Protected) -> Result<()> {
         match self {
-            Self::Stdout(stdout) => {
-                if let Some(other) = stdout.as_ref().and_then(|stdout| protected.get(stdout)) {
-                    bail!("stdout is {other}, which the display would write into");
-                }
-            }
+            Self::Stdout => {}
             Self::File(path) => {
                 if let Some(other) = protected.get(&identity(path)) {
                     bail!("-o {} is {other}, which -o would replace", path.display());
@@ -404,7 +382,7 @@ impl Target {
     /// `--output-dir` folder with a separator after it (`out/`).
     pub(crate) fn name(&self) -> String {
         match self {
-            Self::Stdout(_) => "stdout".to_owned(),
+            Self::Stdout => "stdout".to_owned(),
             Self::File(path) => path.display().to_string(),
             Self::Dir(dir, _) => {
                 let dir = dir.display().to_string();
@@ -419,7 +397,7 @@ impl Target {
     /// Whether the display is stdout and stdout is a terminal, where a
     /// page's text can stream as it decodes ([`Out::Streamed`]).
     pub(crate) fn is_terminal(&self) -> bool {
-        matches!(self, Self::Stdout(_)) && io::stdout().is_terminal()
+        matches!(self, Self::Stdout) && io::stdout().is_terminal()
     }
 
     /// Open the display once the model has loaded: stdout as it is (with
@@ -428,7 +406,7 @@ impl Target {
     /// `--output-dir` folder created when missing.
     pub(crate) fn open(self) -> Result<Out<Box<dyn Write>>> {
         Ok(match self {
-            Self::Stdout(_) => {
+            Self::Stdout => {
                 let stdout = io::stdout();
                 let terminal = stdout.is_terminal();
                 Out::Write {

@@ -1,6 +1,6 @@
 //! The files a command reads, loads or writes, known from its arguments and
-//! the config file before any line is written: what its stderr must not be
-//! ([`streams::know`]). A folder
+//! the config file before any line is written: what its stderr, and its
+//! stdout when it prints there, must not be ([`streams::know`]). A folder
 //! the command may read a model from counts with every regular file in it,
 //! whatever its name, so that the files the model lookup can choose, and
 //! the partial downloads and the lock of the cache folder, are all known

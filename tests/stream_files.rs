@@ -3,9 +3,10 @@
 //! whose stderr is one of its files writes nothing there and exits 1,
 //! whatever it would have said: a usage error of the parser, a usage error
 //! of the flags, a failure before the inputs are read, an error about the
-//! model. Each refusal has a control: the same command with stderr on a
-//! pipe, which says what it would have written. No weights: every command
-//! here ends before a model loads.
+//! model. A command whose stdout is one of its files, where it would print,
+//! is refused with an error. Each refusal has a control: the same command
+//! with stderr on a pipe, which says what it would have written. No
+//! weights: every command here ends before a model loads.
 use std::{
     fs::{self, File, OpenOptions},
     path::PathBuf,
@@ -278,6 +279,57 @@ fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
     case.spared("pages/q.txt", 2, unknown, || {
         parse(&["--no-config", "--output-dir", "pages", "--no-such-flag"])
     });
+}
+
+#[test]
+fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
+    let case = Case::new();
+    let model_file = case.model_file();
+    case.write("conf.toml", b"quiet = false\n");
+    case.write("w/head.safetensors", b"head");
+    let printed = |file: &str, args: &[&str]| {
+        let before = fs::read(case.path(file)).unwrap();
+        let refused = case.focr(args).stdout(case.append(file)).output().unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{file}: {stderr}");
+        let expected = format!("error: stdout is {file}, a file this command reads or writes, where its output");
+        assert!(stderr.contains(&expected), "{file}: {stderr}");
+        assert!(fs::read(case.path(file)).unwrap() == before, "{file} was written to");
+    };
+    printed("p.png", &["--no-config", "eval", "route", "p.png"]);
+    printed(
+        "w/tokenizer.json",
+        &["--no-config", "--offline", "--model-file", model_file, "doctor"],
+    );
+    printed("w/config.json", &["--no-config", "--offline", "--model", "w", "doctor"]);
+    printed("conf.toml", &["--offline", "--config", "conf.toml", "eval", "doctor"]);
+    printed(
+        "w/head.safetensors",
+        &[
+            "--no-config",
+            "--offline",
+            "--draft-head",
+            "w/head.safetensors",
+            "doctor",
+        ],
+    );
+    printed(
+        "w/config.json",
+        &["--no-config", "--offline", "--model-file", model_file, "inspect"],
+    );
+    // Any other file gets the report.
+    case.write("route.json", b"");
+    let routed = case
+        .focr(&["--no-config", "eval", "route", "p.png"])
+        .stdout(case.append("route.json"))
+        .output()
+        .unwrap();
+    assert!(routed.status.success(), "{}", String::from_utf8_lossy(&routed.stderr));
+    assert!(
+        fs::read_to_string(case.path("route.json"))
+            .unwrap()
+            .contains("\"route\"")
+    );
 }
 
 /// The stderr of `command`, once on a pipe and once appended to a file

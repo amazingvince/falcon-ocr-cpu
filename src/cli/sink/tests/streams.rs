@@ -1,7 +1,6 @@
-//! The standard streams as files: stdin redirected from a file the display
-//! would replace, and stdout redirected to a file the run reads or appends
-//! to. Stderr is compared with every file of a command by `cli::streams`,
-//! whose tests those are.
+//! Stdin redirected from a file the display would replace. Stdout and
+//! stderr as files are compared with every file of the command by
+//! `cli::streams`, whose tests they are.
 use std::{fs, path::Path};
 
 use super::{arg, run_args, target, target_with};
@@ -10,14 +9,12 @@ use crate::cli::{
     sink::{Streams, Target, file_id},
 };
 
-/// The streams of a run whose stdin, stdout and stderr are redirected from
-/// or to the files given (`None`: a pipe or a terminal).
-fn streams(stdin: Option<&Path>, stdout: Option<&Path>, stderr: Option<&Path>) -> Streams {
-    let id = |path: Option<&Path>| path.map(|path| file_id(path).expect("a regular file"));
+/// The streams of a run whose stdin is redirected from the file given
+/// (`None`: a pipe or a terminal).
+fn streams(stdin: Option<&Path>) -> Streams {
     Streams {
-        stdin: id(stdin),
-        stdout: id(stdout),
-        stderr: id(stderr),
+        stdin: stdin.map(|path| file_id(path).expect("a regular file")),
+        ..Streams::default()
     }
 }
 
@@ -47,9 +44,7 @@ fn the_file_stdin_reads_is_not_the_display_file() {
         |arguments: &[&str], streams| Target::new(&run_args(arguments), &stdin, Some("stdin"), Format::Text, streams);
     let message = format!(
         "{:#}",
-        piped(&["-", "-o", arg(&page)], streams(Some(&page), None, None))
-            .err()
-            .unwrap()
+        piped(&["-", "-o", arg(&page)], streams(Some(&page))).err().unwrap()
     );
     assert_eq!(
         message,
@@ -61,7 +56,7 @@ fn the_file_stdin_reads_is_not_the_display_file() {
         &["--list", "-", "-o", arg(&list)],
         &[&a],
         Format::Text,
-        streams(Some(&list), None, None),
+        streams(Some(&list)),
     );
     assert!(message.contains("is the file stdin reads"), "{message}");
     let named_after = file("a.txt", b"a.png\n");
@@ -69,17 +64,11 @@ fn the_file_stdin_reads_is_not_the_display_file() {
         &["--list", "-", "--output-dir", arg(dir.path())],
         &[&a],
         Format::Text,
-        streams(Some(&named_after), None, None),
+        streams(Some(&named_after)),
     );
     assert!(message.ends_with("which is the file stdin reads"), "{message}");
     // A stdin that the run does not read is never compared.
-    target_with(
-        &["-o", arg(&list)],
-        &[&a],
-        Format::Text,
-        streams(Some(&list), None, None),
-    )
-    .unwrap();
+    target_with(&["-o", arg(&list)], &[&a], Format::Text, streams(Some(&list))).unwrap();
     // Neither is a pipe.
     target(&["--list", "-", "-o", arg(&list)], &[&a], Format::Text).unwrap();
 }
@@ -97,7 +86,7 @@ fn another_name_of_the_file_stdin_reads_is_refused_too() {
         &["--list", "-", "-o", arg(&hard)],
         &[&a],
         Format::Text,
-        streams(Some(&list), None, None),
+        streams(Some(&list)),
     );
     assert!(message.contains("is the file stdin reads"), "{message}");
     #[cfg(unix)]
@@ -108,107 +97,9 @@ fn another_name_of_the_file_stdin_reads_is_refused_too() {
             &["--list", "-", "-o", arg(&soft)],
             &[&a],
             Format::Text,
-            streams(Some(&list), None, None),
+            streams(Some(&list)),
         );
         assert!(message.contains("is the file stdin reads"), "{message}");
     }
     assert_eq!(fs::read(&list).unwrap(), b"a.png\n");
-}
-
-#[test]
-fn stdout_as_a_file_is_none_of_the_runs_files() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = |name: &str, bytes: &[u8]| {
-        let path = dir.path().join(name);
-        fs::write(&path, bytes).unwrap();
-        path
-    };
-    let (a, b) = (file("a.png", b""), file("b.png", b""));
-    let book = file("book.jsonl", b"");
-    let list = file("pages.txt", b"a.png\n");
-    // `--records book.jsonl a.png b.png > book.jsonl`, in text and JSON,
-    // and `-o -`, which is stdout.
-    for (arguments, format) in [
-        (&["--records", arg(&book)][..], Format::Text),
-        (&["--records", arg(&book)], Format::Json),
-        (&["--records", arg(&book), "-o", "-"], Format::Text),
-    ] {
-        let message = refused(arguments, &[&a, &b], format, streams(None, Some(&book), None));
-        assert_eq!(
-            message,
-            format!(
-                "stdout is the --records file {}, which the display would write into",
-                book.display()
-            )
-        );
-    }
-    // `a.png b.png >> b.png`, and the --list file.
-    let message = refused(&[], &[&a, &b], Format::Text, streams(None, Some(&b), None));
-    assert!(message.starts_with("stdout is the input "), "{message}");
-    let message = refused(
-        &["--list", arg(&list)],
-        &[&a],
-        Format::Text,
-        streams(None, Some(&list), None),
-    );
-    assert!(message.starts_with("stdout is the --list file"), "{message}");
-    // The file an image on stdin came from (`focr - < page.png >> page.png`).
-    let stdin = [Path::new("<stdin>").to_path_buf()];
-    let error = Target::new(
-        &run_args(&["-"]),
-        &stdin,
-        Some("stdin"),
-        Format::Text,
-        streams(Some(&a), Some(&a), None),
-    )
-    .err()
-    .unwrap();
-    assert_eq!(
-        error.to_string(),
-        "stdout is the file stdin reads, which the display would write into"
-    );
-    // Any other file is the display, and so is a pipe.
-    let log = file("log.txt", b"");
-    let display = target_with(
-        &["--records", arg(&book)],
-        &[&a],
-        Format::Text,
-        streams(None, Some(&log), Some(&log)),
-    )
-    .unwrap();
-    assert!(matches!(display, Target::Stdout(Some(_))));
-    assert!(matches!(
-        target(&["--records", arg(&book)], &[&a], Format::Text).unwrap(),
-        Target::Stdout(None)
-    ));
-    // With -o or --output-dir stdout shows nothing, and is not compared.
-    let out = dir.path().join("out.txt");
-    target_with(&["-o", arg(&out)], &[&a], Format::Text, streams(None, Some(&a), None)).unwrap();
-}
-
-#[test]
-fn stdout_as_a_file_is_none_of_the_files_the_run_loads() {
-    let dir = tempfile::tempdir().unwrap();
-    let a = dir.path().join("a.png");
-    let config = dir.path().join("config.toml");
-    for path in [&a, &config] {
-        fs::write(path, b"").unwrap();
-    }
-    let loaded = [config.clone(), dir.path().join("absent.safetensors")];
-    let display = target_with(&[], &[&a], Format::Text, streams(None, Some(&config), None)).unwrap();
-    let message = format!(
-        "{:#}",
-        display.check_loaded(&loaded, "a file the run loads").unwrap_err()
-    );
-    assert_eq!(
-        message,
-        format!(
-            "stdout is {}, a file the run loads, which the display would write into",
-            config.display()
-        )
-    );
-    let other = dir.path().join("other.txt");
-    fs::write(&other, b"").unwrap();
-    let display = target_with(&[], &[&a], Format::Text, streams(None, Some(&other), None)).unwrap();
-    display.check_loaded(&loaded, "a file the run loads").unwrap();
 }

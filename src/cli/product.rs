@@ -158,7 +158,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         }
         ProductCommand::Trace(trace) => {
             check_product_request(&base_config, named_profile, None)?;
-            // The trace's files and stdout, which its flags alone decide.
+            // The trace's files, which its flags alone decide.
             check_trace(&trace.fixture, &trace.output)?;
             None
         }
@@ -464,6 +464,8 @@ fn check_written(command: &str, written: &Path, read: &[PathBuf]) -> Result<()> 
 /// Refuse a `trace` whose files would replace one another: an `--output`
 /// with the extension `.json`, which is the name its result takes, and a
 /// trace or result that is the fixture. `focr eval trace` checks the same.
+/// A stdout that is one of them, where the result is printed, was refused
+/// before ([`streams::complete`](super::streams::complete)).
 pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
     let result = output.with_extension("json");
     ensure!(
@@ -477,7 +479,6 @@ pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
     {
         bail!("trace would write {}, which is the --fixture file", written.display());
     }
-    sink::check_not_stdout(&[output, &result], "trace")?;
     Ok(())
 }
 
