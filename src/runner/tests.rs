@@ -46,6 +46,28 @@ fn a_rerun_counts_the_file_decoding_once_and_before_its_first_token() {
 }
 
 #[test]
+fn counting_stages_replaces_the_sums_then_counts_from_the_page_start() {
+    // 1 s of preprocessing and 2 s of prefill, then 5 s of decode, after
+    // 30 s of file decoding: the stage sum is replaced, not added to.
+    let mut stages = own_clock(1000., 2000., 5000.);
+    stages.time_to_first_token_ms = 1.;
+    stages.total_ms = 1.;
+    stages.count_stages(30_000., 30_000.);
+    assert_eq!(stages.image_decode_ms, 30_000.);
+    assert_eq!(stages.time_to_first_token_ms, 33_000.);
+    assert_eq!(stages.total_ms, 38_000.);
+    // It is `count_from_page_start` on the attempt's own stage sum: the
+    // safety net's rerun adds the earlier attempt's total, not the decoding.
+    let mut rerun = own_clock(1000., 2000., 5000.);
+    rerun.count_stages(30_000., stages.total_ms);
+    let mut expected = own_clock(1000., 2000., 5000.);
+    expected.count_from_page_start(30_000., stages.total_ms);
+    assert_eq!(rerun.time_to_first_token_ms, expected.time_to_first_token_ms);
+    assert_eq!(rerun.total_ms, 8_000. + 38_000.);
+    assert_eq!(rerun.total_ms, expected.total_ms);
+}
+
+#[test]
 #[ignore = "requires packed W4 weights and smoke input PNG"]
 fn results_report_the_decode_team_reclaimed_after_prefill() {
     let packed = std::path::Path::new("artifacts/packed");

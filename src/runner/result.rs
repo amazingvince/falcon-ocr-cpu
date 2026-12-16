@@ -80,6 +80,18 @@ impl Timings {
         self.time_to_first_token_ms += image_decode_ms;
         self.total_ms += earlier_ms;
     }
+
+    /// Set an attempt's time to the first token and its total to the sum of
+    /// its own stages (`preprocessing_ms + prefill_ms`, then `decode_ms`
+    /// after it), then count it from the start of its page as
+    /// [`Self::count_from_page_start`] does. A page of continuous batching
+    /// or of the page pipeline has no clock of its own to read, so its
+    /// stages are its time.
+    pub(super) fn count_stages(&mut self, image_decode_ms: f64, earlier_ms: f64) {
+        self.time_to_first_token_ms = self.preprocessing_ms + self.prefill_ms;
+        self.total_ms = self.time_to_first_token_ms + self.decode_ms;
+        self.count_from_page_start(image_decode_ms, earlier_ms);
+    }
 }
 /// Recognized text, tokens, execution provenance, and timings for one page.
 #[derive(Clone, Debug, Serialize, Deserialize)]

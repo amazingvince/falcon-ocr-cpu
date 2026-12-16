@@ -426,10 +426,7 @@ impl Runner {
         let (mut result, margin64) = self
             .pool
             .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[]))?;
-        let timings = &mut result.timings;
-        timings.image_decode_ms = image_decode_ms;
-        timings.time_to_first_token_ms = image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
-        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        result.timings.count_stages(image_decode_ms, image_decode_ms);
         self.finish_batch_page(result, margin64, route, options, &mut NoTrace)
     }
 }

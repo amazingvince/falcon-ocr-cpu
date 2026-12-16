@@ -377,7 +377,10 @@ keeps: the file decoding (`image_decode_ms`), then that attempt's
 preprocessing and prefill, whether the page ran alone, in a batch or in the
 pipeline. The safety net reruns the page decoded once, so its total counts
 the decoding once; an escalation decodes the file again, and its total
-counts both decodings.
+counts both decodings. A fixed cohort counts a page's time to its first
+token and its total from the start of the cohort, and when the safety net
+reads such a page again, the rerun is timed from its own start and added
+to the cohort-clock total of the attempt it replaces.
 
 **On stderr.** Once the model has loaded, a banner line gives the mode, the
 widest instruction set the kernels use, the prefill threads, the drafter and
