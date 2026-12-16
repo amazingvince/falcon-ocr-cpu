@@ -16,6 +16,10 @@ use clap::{
 
 use serde::Deserialize;
 
+mod model_dir;
+
+pub(crate) use model_dir::ModelDir;
+
 use super::{
     RunnerArgs,
     config::ConfigArgs,
@@ -647,7 +651,13 @@ pub(crate) struct ModelArgs {
     /// folder on first use; a folder named auto is ./auto.
     /// For recognition and doctor, the config file's `model` replaces the
     /// default. `eval` reads ./artifacts/model unless given a folder.
-    #[arg(id = "model", long = "model", value_name = "DIR|auto", global = true)]
+    #[arg(
+        id = "model",
+        long = "model",
+        value_name = "DIR|auto",
+        global = true,
+        value_parser = ModelDir::parser()
+    )]
     pub(crate) dir: Option<ModelDir>,
     /// Never download the model.
     ///
@@ -687,30 +697,6 @@ pub(crate) struct ModelArgs {
     /// first.
     #[arg(long, global = true, hide_short_help = true)]
     pub(crate) verify_model_file: bool,
-}
-
-/// The value of `--model`: a directory, or the lookup.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ModelDir {
-    /// `auto`: look in ./artifacts/model, then the per-user cache folder.
-    Auto,
-    /// This directory, used as it is.
-    Dir(PathBuf),
-}
-
-impl std::str::FromStr for ModelDir {
-    type Err = &'static str;
-
-    /// `auto`, or else a directory; an empty value names none, and is
-    /// refused (by clap for `--model`, by the config file's reader for
-    /// `model`).
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "" => Err("an empty path names no folder; give a folder or auto"),
-            "auto" => Ok(Self::Auto),
-            dir => Ok(Self::Dir(dir.into())),
-        }
-    }
 }
 
 impl ModelArgs {
