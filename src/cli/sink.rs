@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,8 +23,12 @@ use crate::{
     book::{append, record_line},
 };
 
+/// Where a path lands once the run has made its folders.
+mod resolve;
 #[cfg(test)]
 mod tests;
+
+use resolve::resolved;
 
 /// The error of a command whose stdout is a pipe that its reader closed
 /// (`focr … | head`): a report ([`print`]), or a run's display while no
@@ -597,56 +601,6 @@ fn file_id(path: &Path) -> Option<FileId> {
         return None;
     }
     same_file::Handle::from_path(path).ok()
-}
-
-/// `path` resolved, so that two spellings of one path compare equal, as
-/// the path will name a file once the run has created its folders: the
-/// file resolved (links, `.` and `..`), or, when it does not exist, the
-/// longest part of the path that exists resolved and the rest followed by
-/// name, a `..` cancelling the folder before it, as it does in the plain
-/// directories `create_dir_all` makes (`generated/../a.txt` is `a.txt`).
-/// A link to a file that does not exist is that file, which writing the
-/// link would create.
-fn resolved(path: &Path) -> PathBuf {
-    /// The links followed to a file that does not exist, which ends a loop
-    /// of them: as many as Linux follows in one path.
-    const LINKS: usize = 40;
-    let mut path = path.to_owned();
-    let mut links = 0;
-    loop {
-        if let Ok(resolved) = std::fs::canonicalize(&path) {
-            return resolved;
-        }
-        match std::fs::read_link(&path) {
-            Ok(target) if links < LINKS => {
-                links += 1;
-                path = folder(&path).join(target);
-            }
-            _ => break,
-        }
-    }
-    let components: Vec<Component> = path.components().collect();
-    for exists in (0..components.len()).rev() {
-        let prefix: PathBuf = components[..exists].iter().collect();
-        let prefix = match prefix.as_os_str().is_empty() {
-            true => PathBuf::from("."),
-            false => prefix,
-        };
-        let Ok(mut resolved) = std::fs::canonicalize(&prefix) else {
-            continue;
-        };
-        for component in &components[exists..] {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    resolved.pop();
-                }
-                other => resolved.push(other),
-            }
-        }
-        return resolved;
-    }
-    path
 }
 
 /// `name` as the file system compares names: lower-cased on macOS and

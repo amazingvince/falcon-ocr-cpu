@@ -334,8 +334,13 @@ Checked before the model loads:
   cannot be read is identified too; a `same-file` handle elsewhere), so a
   hard link to an input is refused, and a file that does not exist yet by
   path, a link to it counting as that file. A path through folders not made
-  yet is taken as it will be once they are, a `..` cancelling the folder
-  before it (`generated/../pages.txt` is `pages.txt`);
+  yet is taken as it will be once they are (`resolved` in
+  `src/cli/sink/resolve.rs`, for every comparison of two output paths,
+  `pack`, `trace` and `eval` included): a `..` cancels the folder before it
+  that the run will make (`generated/../pages.txt` is `pages.txt`), and
+  otherwise goes up from where the path has led so far, which a link may
+  have moved (`scratch/../out/..`, with `scratch` absent and `out` a link
+  to `actual/deep`, is `actual`);
 - `--output-dir` gives every input a file of its own, compared the same way:
   two inputs of one name (case-folded on macOS and Windows) are a usage
   error, and two names that DIR already holds as links to one file are a

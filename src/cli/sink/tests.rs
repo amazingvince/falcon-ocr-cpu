@@ -18,6 +18,8 @@ use crate::{
 
 /// Where an output will be once the run has made its folders.
 mod places;
+/// Paths through links behind folders not made yet.
+mod resolve;
 /// The standard streams as files.
 mod streams;
 

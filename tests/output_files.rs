@@ -236,6 +236,61 @@ fn an_output_dir_through_a_folder_not_made_yet_spares_the_list_and_the_journal()
     assert!(!case.path("generated").exists());
 }
 
+/// A link behind a folder that does not exist yet: `create_dir_all` makes
+/// `scratch`, and `scratch/../out/..` is then the folder that `out` leads
+/// out of, `actual`, where the run writes its pages.
+#[cfg(unix)]
+#[test]
+fn an_output_dir_through_a_link_behind_a_missing_folder_spares_the_list_and_the_journal() {
+    use std::os::unix::fs::symlink;
+
+    let case = Case::new();
+    fs::create_dir_all(case.path("actual/deep")).unwrap();
+    symlink("actual/deep", case.path("out")).unwrap();
+    // The page `valid.png` is shown in `valid.txt` of the folder, and its
+    // record in `valid.json`.
+    let list = case.write("actual/valid.txt", b"valid.png\n");
+    for dir in ["out/..", "scratch/../out/.."] {
+        let refused = output(&mut case.run(&["--list", "actual/valid.txt", "--output-dir", dir]));
+        fails(&refused, "which is the --list file actual/valid.txt");
+        assert_eq!(fs::read(&list).unwrap(), b"valid.png\n");
+        assert!(!case.path("scratch").exists());
+    }
+    // The journal is the page's file.
+    let journal = record("earlier.png");
+    for exists in [false, true] {
+        if exists {
+            case.write("actual/valid.json", journal.as_bytes());
+        }
+        let refused = output(&mut case.run(&[
+            "--json",
+            "--records",
+            "actual/valid.json",
+            "--output-dir",
+            "scratch/../out/..",
+            "valid.png",
+        ]));
+        fails(&refused, "which is the --records file actual/valid.json");
+        match exists {
+            true => assert_eq!(fs::read_to_string(case.path("actual/valid.json")).unwrap(), journal),
+            false => assert!(!case.path("actual/valid.json").exists()),
+        }
+        assert!(!case.path("scratch").exists());
+    }
+    // The final name is a link to the list, or the list.
+    symlink("../valid.txt", case.path("actual/deep/alias.txt")).unwrap();
+    for display in ["out/alias.txt", "out/../valid.txt"] {
+        let refused = output(&mut case.run(&["--list", "actual/valid.txt", "-o", display]));
+        fails(&refused, "is the --list file actual/valid.txt, which -o would replace");
+        assert_eq!(fs::read(&list).unwrap(), b"valid.png\n");
+    }
+    // A folder that leads elsewhere is fine: the run reaches the model.
+    let accepted = output(&mut case.run(&["--list", "actual/valid.txt", "--output-dir", "scratch/../out/../fresh"]));
+    fails(&accepted, NO_MODEL);
+    assert!(!case.path("scratch").exists());
+    assert!(!case.path("actual/fresh").exists());
+}
+
 fn arg(path: &Path) -> &str {
     path.to_str().unwrap()
 }
