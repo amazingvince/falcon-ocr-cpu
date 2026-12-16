@@ -14,8 +14,11 @@ use std::{
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::Value;
 
+// Only the Unix-only test of the download rules reads these.
+#[cfg(unix)]
 #[path = "support/downloader.rs"]
 mod downloader;
+#[cfg(unix)]
 use downloader::{DOWNLOADER, rules_out};
 
 /// A working directory with a page in it, a config file in a folder of its
