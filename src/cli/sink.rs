@@ -219,15 +219,33 @@ impl Target {
                 "-o {} is a directory; --output-dir DIR writes one file per input",
                 path.display()
             );
-            let folder = folder(path);
+            // The file the write creates must be able to exist, or the run
+            // would read a page and lose it: a name that ends in a separator
+            // can only be a folder, and the folder the file lands in must
+            // exist, both the one the path names and, for a link, the one
+            // its target is in (a link to a file that does not exist creates
+            // that file, [`resolved`]).
             ensure!(
-                folder.is_dir(),
-                "-o {}: the folder {} does not exist",
-                path.display(),
-                folder.display()
+                !path
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .last()
+                    .is_some_and(|&byte| std::path::is_separator(byte as char)),
+                "-o {}: a name that ends in a separator can only be a folder; --output-dir DIR writes one file per \
+                 input",
+                path.display()
             );
+            let landing = resolved(path);
+            let missing = [folder(path), folder(&landing)]
+                .into_iter()
+                .find(|folder| !folder.is_dir());
+            if let Some(missing) = missing {
+                bail!("-o {}: the folder {} does not exist", path.display(), missing.display());
+            }
             // Whether the folder can be written is not probed, as for
-            // --output-dir below: the run then fails at its first page.
+            // --output-dir below: a probe would create something before the
+            // run has a page, and such a folder fails the run at its first
+            // page.
             let target = Self::File(path.clone());
             target.check_protected(&others)?;
             // Opened to write without truncating it, so that only the run's

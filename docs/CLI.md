@@ -80,8 +80,9 @@ adds `-q` still accepts a `-q`.
   config file) or the file that keeps held pages; so is stdout redirected to
   one of them (`--records book.jsonl > book.jsonl`). An `--output-dir` must
   be a folder that can be made, and a page file that exists in it a file
-  that can be written. A new folder or file that cannot be written fails
-  the run at its first page.
+  that can be written. `-o FILE` must be a name a file can have, in a
+  folder that exists (for a link, the folder of what it points to). A new
+  folder or file that cannot be written fails the run at its first page.
 - A command whose stderr is redirected to a regular file that it reads,
   loads or writes (`focr --list pages.txt 2>> pages.txt`, a page that list
   names, `-o out.json 2>> out.json`, `--records book.jsonl 2>> book.jsonl`,

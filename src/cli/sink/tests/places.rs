@@ -248,3 +248,44 @@ fn the_file_of_a_failed_page_is_removed_through_a_folder_made_for_it() {
     assert!(!shown.exists());
     assert!(dir.path().join("missing").is_dir());
 }
+
+/// `-o FILE` names a file the write can create: a name that ends in a
+/// separator is refused, and so is a file in a folder that does not exist;
+/// a file named beside an existing one is not.
+#[test]
+fn an_output_file_that_cannot_exist_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.png");
+    fs::write(&page, b"").unwrap();
+    let folder_like = format!("{}{}", dir.path().join("newfile").display(), std::path::MAIN_SEPARATOR);
+    let message = refusal(&["-o", &folder_like], &[&page], Format::Text);
+    assert!(
+        message.contains("a name that ends in a separator can only be a folder"),
+        "{message}"
+    );
+    assert!(target(&["-o", arg(&dir.path().join("newfile"))], &[&page], Format::Text).is_ok());
+}
+
+/// A link that `-o` names writes the file at its end: a link into a folder
+/// that does not exist is refused before the run reads a page, a link to a
+/// missing file in a folder that exists is not (the write creates it).
+#[cfg(unix)]
+#[test]
+fn an_output_link_into_a_missing_folder_is_refused() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let page = dir.path().join("page.png");
+    fs::write(&page, b"").unwrap();
+    let dangling = dir.path().join("dangling.txt");
+    symlink("nowhere/x", &dangling).unwrap();
+    let message = refusal(&["-o", arg(&dangling)], &[&page], Format::Text);
+    assert!(
+        message.contains("nowhere") && message.contains("does not exist"),
+        "{message}"
+    );
+    let later = dir.path().join("later.txt");
+    symlink("created.txt", &later).unwrap();
+    assert!(target(&["-o", arg(&later)], &[&page], Format::Text).is_ok());
+    assert!(!dir.path().join("created.txt").exists());
+}
