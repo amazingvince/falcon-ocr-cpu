@@ -565,14 +565,14 @@ fn w4_eos_record_would_escalate(record: &Map<String, Value>) -> bool {
 }
 
 impl Existing {
-    /// Count `record` when it is a successful record; false when it is not a
-    /// record at all.
-    fn add(&mut self, record: &Map<String, Value>) -> bool {
+    /// Count `record`, the last record of its input ([`scan_output`]), when
+    /// it is a successful one.
+    fn add(&mut self, record: &Map<String, Value>) {
         let Some(path) = record.get("path").and_then(Value::as_str) else {
-            return false;
+            return;
         };
         if !record.contains_key("text") || record.contains_key("error") {
-            return true;
+            return;
         }
         self.done.insert(path.to_owned());
         let plan = record.get("plan");
@@ -653,7 +653,6 @@ impl Existing {
             w4_rereads: None,
         };
         *self.runs.entry(run).or_default() += 1;
-        true
     }
 }
 
@@ -706,17 +705,20 @@ pub fn escalation_warning(existing: &Existing) -> Option<String> {
             (0, _) => "w4-mode",
             _ => "fast/w4-mode",
         };
+        let count = existing.unescalated;
+        let (records, were, pages, them) = match count {
+            1 => ("record", "was", "its page", "it"),
+            _ => ("records", "were", "their pages", "them"),
+        };
         if existing.unescalated_eos == 0 {
             format!(
-                "the records file holds {} {label} records that the repetition stop ended and that were not \
-                 reread in near-exact mode; --resume skips their pages, --escalate does not reach them",
-                existing.unescalated
+                "the records file holds {count} {label} {records} that the repetition stop ended and that {were} \
+                 not reread in near-exact mode; --resume skips {pages}, --escalate does not reach {them}"
             )
         } else {
             format!(
-                "the records file holds {} {label} records eligible for escalation that were not reread; \
-                 --resume skips their pages, --escalate does not reach them",
-                existing.unescalated
+                "the records file holds {count} {label} {records} eligible for escalation that {were} not reread; \
+                 --resume skips {pages}, --escalate does not reach {them}"
             )
         }
     })

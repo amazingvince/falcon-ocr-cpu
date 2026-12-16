@@ -1,6 +1,7 @@
 //! Reading the output file that `--resume` continues, and opening it for
 //! appending after repairing what a crash left in it.
 use std::{
+    collections::HashMap,
     fs::{File, OpenOptions},
     io::{ErrorKind, Seek, SeekFrom, Write},
     path::Path,
@@ -12,8 +13,9 @@ use serde_json::Value;
 use super::Existing;
 use crate::book::fingerprint::Fingerprint;
 
-/// Read an output file's text: every successful record (a line with `path`
-/// and `text` and no `error`), and how to append after it. JSON escapes NUL,
+/// Read an output file's text: the last record of each input path, counted
+/// when it is a successful one (with `text` and no `error`), and how to
+/// append after it. JSON escapes NUL,
 /// so a line holding a raw NUL byte is damage, what a power loss leaves in
 /// place of data that was never written: a record after leading NULs counts,
 /// and any other such line is skipped, so the pages of the records it
@@ -25,6 +27,10 @@ use crate::book::fingerprint::Fingerprint;
 /// order mark (an editor's) is kept and skipped.
 pub fn scan_output(text: &str) -> Existing {
     let mut existing = Existing::default();
+    // The last record of each input decides its state: a page that failed
+    // after it succeeded runs again, and one reread in another mode counts
+    // in that mode only.
+    let mut last = HashMap::new();
     let bom = if text.starts_with('\u{feff}') {
         '\u{feff}'.len_utf8()
     } else {
@@ -36,7 +42,13 @@ pub fn scan_output(text: &str) -> Existing {
         let line = piece.trim_end_matches(['\n', '\r']);
         let nul = line.contains('\0');
         let record = match serde_json::from_str::<Value>(line.trim_start_matches('\0')) {
-            Ok(Value::Object(record)) if existing.add(&record) => {
+            Ok(Value::Object(record)) if record.get("path").is_some_and(Value::is_string) => {
+                let path = record
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                last.insert(path, record);
                 records += 1;
                 true
             }
@@ -59,6 +71,9 @@ pub fn scan_output(text: &str) -> Existing {
         && let Some(line) = damaged
     {
         existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
+    }
+    for record in last.values() {
+        existing.add(record);
     }
     existing.keep = start;
     existing.unterminated = start > bom && !text[..start].ends_with('\n');

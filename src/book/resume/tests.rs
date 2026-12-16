@@ -119,6 +119,47 @@ fn resume_finds_successful_records_and_drops_a_record_cut_by_a_crash() {
     assert_eq!(scan_output(""), Existing::default());
 }
 
+/// A rerun without `--resume` appends a second record of a page; its last
+/// record says what the page is: a failure after a success runs again, a
+/// success after a failure is done, and a page reread in another mode or
+/// escalated since counts only as that.
+#[test]
+fn the_last_record_of_a_page_decides_its_state() {
+    let line = |path: &str, mode: &str, rest: &str| format!(r#"{{"path":"{path}","page":0,"mode":"{mode}"{rest}}}"#);
+    let looped = r#","text":"t","finish_reason":"repetition""#;
+    let escalated =
+        r#","text":"t","finish_reason":"eos","escalated_from":{"mode":"fast","finish_reason":"repetition"}"#;
+    let text = [
+        line("failed-again.png", "fast", r#","text":"t""#),
+        line("failed-again.png", "fast", r#","error":"boom""#),
+        line("done-again.png", "fast", r#","error":"boom""#),
+        line("done-again.png", "fast", r#","text":"t""#),
+        line("escalated.png", "fast", looped),
+        line("escalated.png", "near-exact", escalated),
+        line("reread.png", "fast", looped),
+        line("reread.png", "near-exact", r#","text":"t""#),
+    ]
+    .join("\n");
+    let existing = scan_output(&text);
+    let done: HashSet<String> = ["done-again.png", "escalated.png", "reread.png"]
+        .map(String::from)
+        .into();
+    assert_eq!(existing.done, done);
+    assert_eq!(existing.unescalated, 0);
+    assert_eq!(escalation_warning(&existing), None);
+    let modes: Vec<(Option<&str>, bool, usize)> = (existing.runs.iter())
+        .map(|(run, count)| (run.mode.as_deref(), run.escalated, *count))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            (Some("fast"), false, 1),
+            (Some("fast"), true, 1),
+            (Some("near-exact"), false, 1)
+        ]
+    );
+}
+
 #[test]
 fn a_resume_with_escalate_warns_about_loops_it_will_not_reread() {
     let record = |path: &str, mode: &str, reason: &str, extra: &str| {
@@ -539,7 +580,10 @@ fn a_resume_with_other_options_warns() {
     );
     assert_eq!(resume_warning(&w4_existing, &w4_this), None);
     let w4_esc_warn = escalation_warning(&w4_existing).unwrap();
-    assert!(w4_esc_warn.contains("1 w4-mode records"), "{w4_esc_warn}");
+    assert!(
+        w4_esc_warn.contains("1 w4-mode record that the repetition stop ended and that was not reread"),
+        "{w4_esc_warn}"
+    );
 }
 
 /// Wrap a JSON record value with serialized `options` so `scan_output` parses `Settings`.

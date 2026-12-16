@@ -294,7 +294,7 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   anything is written to it, and the same command then reads it anew.
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
-  none matches). A run with a record of every input prints its summary and
+  none matches). A page recorded twice counts by its last record. A run with a record of every input prints its summary and
   exits 0 without loading a model, so it cannot tell whether those records
   ran with other settings and does not warn of it. `-o` does not go with
   `--resume`.

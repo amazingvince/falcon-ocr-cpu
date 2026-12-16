@@ -596,13 +596,16 @@ fn a_resume_with_other_runner_choices_warns() {
         "path": "other.png", "text": "t", "mode": "near-exact",
         "precision": "w16-body-kv-q16", "plan": other_plan
     });
-    let (pinned_line, other_line) = (
+    let mut second_record = other_record.clone();
+    second_record["path"] = "second.png".into();
+    let (pinned_line, other_line, second_line) = (
         line_with_options(&pinned_record, &fixed),
         line_with_options(&other_record, &fixed),
+        line_with_options(&second_record, &fixed),
     );
     for text in [
-        format!("{pinned_line}{other_line}{other_line}"),
-        format!("{other_line}{other_line}{pinned_line}"),
+        format!("{pinned_line}{other_line}{second_line}"),
+        format!("{other_line}{second_line}{pinned_line}"),
     ] {
         let existing = scan_output(&text);
         assert_eq!(existing.runs.len(), 2, "{:?}", existing.runs);

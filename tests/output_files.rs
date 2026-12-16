@@ -770,7 +770,7 @@ fn a_resumed_escalation_warns_once_of_loops_it_will_not_reread() {
     let journal =
         "{\"path\":\"valid.png\",\"page\":0,\"text\":\"t\",\"mode\":\"fast\",\"finish_reason\":\"repetition\"}\n";
     case.write("book.jsonl", journal.as_bytes());
-    let warning = "the records file holds 1 fast-mode records that the repetition stop ended";
+    let warning = "the records file holds 1 fast-mode record that the repetition stop ended and that was not";
     let resume = [
         "--mode",
         "fast",
