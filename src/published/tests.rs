@@ -92,6 +92,95 @@ fn every_download_command_is_pinned_and_quoted() {
     assert!(commands >= messages.len(), "{messages:#?}");
 }
 
+/// A backslash is quoted for a Unix shell, which would otherwise eat it, and
+/// left bare on Windows, where it separates folders.
+#[test]
+fn a_backslash_alone_is_quoted_on_unix_only() {
+    let path = Path::new(r"a\b");
+    assert_eq!(quoted(path), if cfg!(windows) { r"a\b" } else { r"'a\b'" });
+}
+
+/// A relative folder that starts with `-` is written `./-…`, so that the
+/// tool does not read it as an option; absolute paths and `-` inside a path
+/// are left alone.
+#[test]
+fn a_relative_folder_that_starts_with_a_dash_is_not_an_option() {
+    let dotted = Path::new(".").join("-d");
+    assert_eq!(quoted(Path::new("-d")), quoted(&dotted));
+    assert!(quoted(Path::new("-d")).ends_with("-d"));
+    assert!(!quoted(Path::new("-d")).starts_with('-'));
+    assert_eq!(quoted(Path::new("a/-d")), "a/-d");
+    assert_eq!(quoted(Path::new("a-d")), "a-d");
+}
+
+/// What a shell makes of the commands for a folder: the last argument that
+/// `hf download` and `fetch_reference.py` receive is the folder, byte for
+/// byte, for every awkward spelling of it. The `$'…'` form of a path that is
+/// not printable UTF-8 is read by bash, not by every `sh`.
+#[cfg(unix)]
+#[test]
+fn a_shell_passes_each_folder_to_the_download_commands_as_it_is() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Command};
+
+    /// The last argument of `command` run by `shell` with the two tools
+    /// stubbed to print their arguments, NUL-terminated.
+    fn received(shell: &str, command: &str) -> Option<Vec<u8>> {
+        let script = format!("hf() {{ printf '%s\\0' \"$@\"; }}\npython() {{ printf '%s\\0' \"$@\"; }}\n{command}");
+        let output = Command::new(shell).arg("-c").arg(script).output().ok()?;
+        assert!(output.status.success(), "{shell}: {command}");
+        output
+            .stdout
+            .strip_suffix(&[0])
+            .map(|arguments| arguments.rsplit(|&byte| byte == 0).next().unwrap().to_vec())
+    }
+
+    let printable: [&[u8]; 14] = [
+        b"plain/folder",
+        b"a b",
+        b"a'b",
+        b"a\"b",
+        b"a$HOME",
+        b"a`id`b",
+        b"~x",
+        b"a*b",
+        br"a\b",
+        br"\",
+        b"a#b",
+        b"a;b",
+        b"a!b&c(d)",
+        b"caf\xc3\xa9",
+    ];
+    let awkward: [&[u8]; 4] = [b"a\nb", b"a\xffb", b"a\tb\\\xfe'", b"\xc2\x85\xff"];
+    for (shell, folders) in [("sh", &printable[..]), ("bash", &awkward[..])] {
+        for folder in folders {
+            for path in [
+                folder.to_vec(),
+                [&b"-d/"[..], folder].concat(),
+                [&b"/"[..], folder].concat(),
+            ] {
+                let path = Path::new(OsStr::from_bytes(&path));
+                let expected = if path.is_relative() && path.as_os_str().as_bytes().starts_with(b"-") {
+                    Path::new(".").join(path)
+                } else {
+                    path.to_path_buf()
+                };
+                for command in [manual_command(path, &[]), fetch_reference_command(path)] {
+                    // A shell without the form is not a failure of the quoting.
+                    let Some(got) = received(shell, &command) else { continue };
+                    assert_eq!(
+                        got,
+                        expected.as_os_str().as_bytes(),
+                        "{shell} read {command:?} for {path:?}"
+                    );
+                }
+            }
+        }
+    }
+    // A leading `-` stays an option-free argument, in the plain form too.
+    let got = received("sh", &fetch_reference_command(Path::new("-d"))).unwrap();
+    assert_eq!(got, b"./-d");
+}
+
 /// The checkpoint's command names the folder as a shell word, as the
 /// `hf download` command does.
 #[test]

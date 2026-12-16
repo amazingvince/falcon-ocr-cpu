@@ -142,20 +142,75 @@ pub(crate) fn fetch_reference_command(dir: &Path) -> String {
     format!("python scripts/fetch_reference.py --output {}", quoted(dir))
 }
 
-/// `path` as a shell word: bare when it holds only characters no shell
-/// treats specially; else on Unix in single quotes, inside which nothing
-/// expands (a `'` in it written `'\''`), and on Windows in double quotes.
+/// `path` as one shell word that passes the path itself to the command it is
+/// pasted into. A relative path that starts with `-` gets a `./` in front,
+/// which the tools would otherwise read as an option. Then:
+/// - Unix, a path of printable UTF-8: bare when it holds only characters no
+///   shell treats specially (a `\` is not one); else in single quotes, inside
+///   which nothing expands (a `'` in it written `'\''`);
+/// - Unix, a path with a byte that is not UTF-8 or a control character
+///   (a newline included): in the `$'…'` form with `\xNN` escapes for those
+///   bytes, which bash, zsh and ksh read; a plain `sh` may not;
+/// - Windows: bare, or in double quotes.
 pub(crate) fn quoted(path: &Path) -> String {
+    if path.is_relative() && path.as_os_str().to_string_lossy().starts_with('-') {
+        return shell_word(&Path::new(".").join(path));
+    }
+    shell_word(path)
+}
+
+/// [`quoted`] for the path as it is.
+#[cfg(unix)]
+fn shell_word(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => {
+            let plain = !text.is_empty()
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "/:._-+,@=".contains(c));
+            if plain {
+                text.to_owned()
+            } else {
+                format!("'{}'", text.replace('\'', r"'\''"))
+            }
+        }
+        _ => {
+            let mut word = String::from("$'");
+            for chunk in bytes.utf8_chunks() {
+                for c in chunk.valid().chars() {
+                    match c {
+                        '\\' | '\'' => {
+                            word.push('\\');
+                            word.push(c);
+                        }
+                        c if c.is_control() => {
+                            let mut utf8 = [0; 4];
+                            for byte in c.encode_utf8(&mut utf8).bytes() {
+                                word.push_str(&format!("\\x{byte:02x}"));
+                            }
+                        }
+                        c => word.push(c),
+                    }
+                }
+                for byte in chunk.invalid() {
+                    word.push_str(&format!("\\x{byte:02x}"));
+                }
+            }
+            word.push('\'');
+            word
+        }
+    }
+}
+
+/// [`quoted`] for the path as it is.
+#[cfg(not(unix))]
+fn shell_word(path: &Path) -> String {
     let text = path.display().to_string();
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/\\:._-+,@=".contains(c));
-    if plain {
-        text
-    } else if cfg!(windows) {
-        format!("\"{text}\"")
-    } else {
-        format!("'{}'", text.replace('\'', r"'\''"))
-    }
+    if plain { text } else { format!("\"{text}\"") }
 }

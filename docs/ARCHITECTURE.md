@@ -958,7 +958,10 @@ In every other case a missing model is an error that names the command to
 fetch it: the `hf download … --revision … --local-dir …` command for the
 published files (also at the end of a failed download, for a missing GPTQ
 or QAT file, and in the library's own errors; on Unix the folder is
-single-quoted, so the shell expands nothing in it), or
+single-quoted, so the shell expands nothing in it, or written in the
+`$'…'` form with `\xNN` escapes when it holds a byte that is not UTF-8 or
+a control character, which bash, zsh and ksh read; a relative folder that
+starts with `-` gets a `./`), or
 `scripts/fetch_reference.py --output DIR` for the checkpoint that `pack`
 and `eval` read. One module, `published.rs`, holds the repository, its
 pinned revision, the file table and both commands. `inspect`, `pack` and
