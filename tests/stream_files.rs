@@ -281,6 +281,45 @@ fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
     });
 }
 
+/// The words of a command line that does not parse are cut as clap cuts
+/// them: a word spelled like a subcommand after `--` or after a page is a
+/// page, and `-o=FILE` names FILE.
+#[test]
+fn a_usage_error_gets_no_file_named_as_clap_reads_the_words() {
+    let case = Case::new();
+    let unknown = "unexpected argument '--no-such-flag'";
+    for name in ["doctor", "eval", "run", "pack", "inspect", "trace"] {
+        case.write(name, b"earlier\n");
+        case.spared(name, 2, unknown, || {
+            case.focr(&["--no-config", "--no-such-flag", "--", name])
+        });
+    }
+    case.spared("doctor", 2, unknown, || {
+        case.focr(&["--no-config", "--no-such-flag", "p.png", "doctor"])
+    });
+    case.write("out.txt", b"earlier\n");
+    for output in ["-o=out.txt", "-qo=out.txt"] {
+        case.spared("out.txt", 2, unknown, || {
+            case.focr(&["--no-config", output, "--no-such-flag", "p.png"])
+        });
+    }
+    // A word clap reads as the subcommand names no file, nor does the `=`
+    // before a short's value: the usage error lands in them.
+    for (file, args) in [
+        ("doctor", &["--no-config", "--no-such-flag", "doctor"][..]),
+        ("=out.txt", &["--no-config", "-o=out.txt", "--no-such-flag", "p.png"]),
+    ] {
+        case.write(file, b"earlier\n");
+        let output = case.focr(args).stderr(case.append(file)).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{file}");
+        let text = fs::read_to_string(case.path(file)).unwrap();
+        assert!(
+            text.starts_with("earlier\n") && text.contains(unknown),
+            "{file}: {text}"
+        );
+    }
+}
+
 #[test]
 fn a_file_named_where_a_folder_is_expected_gets_no_line() {
     let case = Case::new();
