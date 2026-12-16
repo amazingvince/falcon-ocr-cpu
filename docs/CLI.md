@@ -256,7 +256,8 @@ verifies each against the model's greedy choice.
 - `--max-new-tokens` takes 1 to 16,383, the context less the one input
   token that a page has at the least, as a usage error before anything
   loads. A count within that range that one page's input leaves no room for
-  fails that page, naming the count and the input.
+  fails that page, naming the count and the input. `trace` and `eval trace`
+  take 0 to 16,383 the same way.
 - Both can end a page early without changing preceding tokens. A page the
   repetition stop ends gets a warning on stderr naming the input and
   `--stop-repetition=false`, which lets loops run.
@@ -293,10 +294,10 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
   `path` and its `page` index. The index counts that run's inputs, so a
   resumed run with another list can repeat one; `path` names the page. A
   resumed run shows only the pages it runs, so take the whole book's text
-  from the records. The file is read before
-  the model loads and opened after; one that changed in between (moved,
-  replaced, appended to, or created) stops the run with exit 1 before
-  anything is written to it, and the same command then reads it anew.
+  from the records. The file is read before the model loads and opened
+  after; one that changed in between (moved, replaced, appended to, or
+  created with content) stops the run with exit 1 before anything is
+  written to it, and the same command then reads it anew.
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
   none matches). A page recorded twice counts by its last record. A run

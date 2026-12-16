@@ -245,6 +245,14 @@ token-parity gates are separate checks.
   preserve the gate's fixture tokens. The repetition stop yields a prefix,
   and the three trace hashes are pinned.
 
+  `decode_allocations` counts heap allocations in the decode window of
+  single pages, cohort batches and continuous batching on its persistent
+  decode team. It does not measure the step-by-step fallback of continuous
+  batching (`Rows::step_inner` without a persistent team), which a cache
+  that is not split selects and no mode's default cache is: that path
+  builds its decode team inside the decode window, so a pool thread's first
+  step there can allocate once.
+
   The speculative-drafter regression uses only the three packed modes,
   tokenizer/configuration and published draft head in `artifacts/packed`,
   plus `artifacts/corpus/v3/3f294b5e60a0c2d4/canonical-rgb.png` and

@@ -5,8 +5,12 @@
 //! The file is TOML with five top-level keys and no tables: `output`
 //! (--text, --json), `color` (--color), `quiet` (-q, --no-quiet, -v),
 //! `model` (--model) and `offline` (--offline, --no-offline). None of them
-//! can change the text the model recognizes. Each setting is the command
-//! line's, else the file's, else the built-in default; `model` and
+//! can change the text the model recognizes: the file applies to every run
+//! without appearing on its command line, so it holds only settings of the
+//! display and of where the model is read, and the recognized text depends
+//! on the command line alone. A command copied from a script or a report
+//! gives the same text under any user's config file. Each setting is the
+//! command line's, else the file's, else the built-in default; `model` and
 //! `offline` apply to recognition and `doctor` only. The keys are listed in
 //! `config/config_reference.toml`.
 use std::{

@@ -10,7 +10,9 @@ use crate::cli::sink::{self, Identity};
 /// record in `records` as written but are, by file identity, the file of
 /// one (`done`): `--resume` compares paths as written, so `./a.png` runs
 /// again beside the record of `a.png`. It names each such input with the
-/// path its record gives. The skip decision itself stays by path.
+/// path its record gives. The skip decision itself stays by path: it must
+/// not depend on the files' state when the run resumes, which a recorded
+/// input that no longer exists, or that was replaced, would change.
 pub(super) fn respelled_inputs(records: &Path, done: &HashSet<String>, inputs: &[PathBuf]) -> Option<String> {
     let unrecorded: Vec<&PathBuf> = inputs
         .iter()

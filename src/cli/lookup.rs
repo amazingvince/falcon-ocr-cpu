@@ -105,7 +105,12 @@ pub(crate) struct Passed {
 
 /// The folders the lookup can try.
 pub(crate) struct Folders<'a> {
-    /// `--model DIR` (or the config file's folder), used as it is.
+    /// `--model DIR` (or the config file's folder), used as it is. An
+    /// explicit folder is the user's choice, so it is never replaced by
+    /// another folder or by a download: a folder that cannot serve the
+    /// command fails the run there, with the loader's error
+    /// ([`Lookup::unloadable`] names the folder and the file that did not
+    /// load).
     pub(crate) explicit: Option<&'a Path>,
     /// The folder of `--model-file`'s file.
     pub(crate) beside: Option<&'a Path>,
@@ -302,8 +307,9 @@ pub(crate) fn serves(
     // head the run drafts from by default, there but unreadable, leaves the
     // folder chosen and fails the load, naming the folder, the file and
     // `--model DIR` (`Lookup::unloadable`). Opening it here would need a
-    // header reader the head's loader does not have, and the drafter
-    // decision (`with_default_draft_head`) before the lookup.
+    // header reader that the head's loader does not have, and whether the
+    // default head drafts at all is decided only after the lookup, from the
+    // folder it chose (`with_default_draft_head`).
     if let Some(heads) = heads {
         heads(dir)?;
     }

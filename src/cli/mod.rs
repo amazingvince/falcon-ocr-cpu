@@ -64,6 +64,9 @@ pub(crate) use runner_args::RunnerArgs;
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let args: Vec<_> = std::env::args_os().collect();
+    // A usage error of the parser is printed on stderr here, before the
+    // command and so the files it reads or writes are known: the stderr
+    // guard below cannot cover it.
     let (cli, action) = args::parse(&args).unwrap_or_else(|error| args::exit(error, &args));
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.

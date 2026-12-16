@@ -155,6 +155,10 @@ pub fn open_output_checked(
         Source::Missing => &Fingerprint::default(),
         Source::File(read) => read,
     };
+    // A missing file is created by this open, not with create_new: a file
+    // named through a dangling link must still open (and create its target).
+    // A file that appeared since the read passes when it is empty, since it
+    // matches the fingerprint of no file, and is refused when it holds bytes.
     let mut options = OpenOptions::new();
     options.read(true).create(existing.source == Source::Missing);
     // Unix truncates a file through a handle that appends to it. Windows

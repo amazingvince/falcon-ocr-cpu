@@ -261,6 +261,8 @@ impl Target {
                 path.display(),
                 folder.display()
             );
+            // Whether the folder can be written is not probed, as for
+            // --output-dir below: the run then fails at its first page.
             let target = Self::File(path.clone());
             target.check_protected(&others)?;
             // Opened to write without truncating it, so that only the run's

@@ -522,11 +522,15 @@ model has loaded, from that read (`book::open_output_checked`). The file
 then opened is read back through the handle the records are written with,
 and must hold exactly the bytes read before (its length and SHA-256), or
 still be absent; a file moved away, replaced (also by one of the same
-length), appended to or created in between ends the run with exit 1 and
+length), appended to or, where there was none, created with content in
+between ends the run with exit 1 and
 `FILE changed while the run was starting; run it again`, before anything
-is removed from it or written to it. A device or pipe (`/dev/stdout`) is
-written to as it is, without being read, and refused the same way when a
-regular file has taken its place. A closed
+is removed from it or written to it. A missing file is created by that
+open, not with `create_new`: a file that appeared since the read passes
+when it is empty, which the empty read matches, and a name that is a
+dangling link still opens and creates its target. A device or pipe
+(`/dev/stdout`) is written to as it is, without being read, and refused the
+same way when a regular file has taken its place. A closed
 stdout (one warning) or stderr does not stop a run that has a records file.
 Each page is written to the display before its record is appended, so a
 record means the page was shown.
@@ -998,7 +1002,12 @@ belong to, whatever cache `--kv-cache` gives the profile that runs.
 
 **Downloading.** Only recognition downloads. When no folder serves the
 request, recognition can complete a missing or partial cache if the
-published files suffice. This requires:
+published files suffice. Only the files that are missing or of another size
+than the published one are fetched, so a cache that holds some of them keeps
+those. A download takes its final name only once its size and SHA-256
+match, so the lookup judges a cached file by presence and size alone, and a
+file of the right size that does not load is reported with the way to fetch
+it again (see Files that do not load, below). This requires:
 
 - a valid request without `--model-file`, `--w8-artifact` or
   `--w4-artifact`,
@@ -1063,7 +1072,12 @@ elsewhere a progress line follows at most every 30 s.
 **Requests and proxies.** Requests go through `ureq` with rustls and the
 Mozilla root certificates bundled in the binary (`webpki-roots`; the
 system's certificate store is not read, so a proxy that intercepts TLS fails
-the certificate check). The agent is configured `https_only`, so every
+the certificate check). The download talks to one public host and its CDN
+and checks every file against a pinned SHA-256, so the bundled roots are
+enough; a platform verifier would add a dependency per platform and make one
+command behave differently from host to host. A network that needs its own
+root, or the Windows system proxy, fetches the files with the `hf download`
+command that the error names. The agent is configured `https_only`, so every
 request and each of the up to 10 redirects it follows must be `https://`; a
 redirect to `http://` fails before any connection. It takes a proxy from the
 first of `ALL_PROXY`, `all_proxy`, `HTTPS_PROXY`, `https_proxy`,

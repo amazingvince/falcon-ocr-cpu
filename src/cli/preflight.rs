@@ -85,7 +85,9 @@ pub(crate) fn check_runner_request(
 
 /// What `doctor` makes of the `result` of [`check_runner_request`]: a
 /// [`Usage`] error ends the command, as it ends a run, and any other
-/// refusal is the reason there is no plan.
+/// refusal is the reason there is no plan. A usage error is a mistake in the
+/// command line, not a fact about the host or the model; every other refusal
+/// says why no run could start here, which is what `doctor` reports.
 pub(crate) fn doctor_refusal(result: Result<()>) -> Result<Option<anyhow::Error>> {
     match result {
         Err(error) if error.is::<Usage>() => Err(error),

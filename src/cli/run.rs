@@ -218,7 +218,10 @@ impl RunJob {
         if let Some(path) = records.as_deref() {
             ensure!(!path.is_dir(), "--records {} is a directory", path.display());
             // The file itself is created after the model loads; a missing
-            // folder would only fail then.
+            // folder would only fail then. Whether the folder can be written
+            // is not probed: a probe would create something before the run is
+            // known to start, and a folder that cannot be written fails the
+            // run when the file is created.
             let folder = sink::folder(path);
             ensure!(
                 folder.is_dir(),
@@ -265,7 +268,10 @@ impl RunJob {
             )));
         }
         if *resume {
-            // Resumed runs match records by path.
+            // Records are matched to inputs by the path as written, not by
+            // file: a record holds only that text, a skipped input need
+            // not exist any more, and the identity of a recorded path is
+            // read now, when it may name another file than the one that ran.
             let mut seen = HashSet::new();
             if let Some(twice) = inputs.iter().find(|input| !seen.insert(input.to_string_lossy())) {
                 bail!(Usage(format!(

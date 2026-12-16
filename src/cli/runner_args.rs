@@ -17,6 +17,10 @@ use crate::{
 #[derive(Args, Clone, Debug, Default)]
 #[command(next_help_heading = "Performance")]
 pub(crate) struct RunnerArgs {
+    // Not bounded by the parser: no upper limit is known below what the host
+    // lets Rayon create, so a count it cannot create fails when the runner
+    // builds its pool. The checks that compare other counts with the pool
+    // read its resolved size (`cpu::pool_threads`).
     /// Prefill and pool threads [default: RAYON_NUM_THREADS, else all logical
     /// CPUs; 16 under `eval`].
     #[arg(long, value_name = "N", global = true, hide_short_help = true)]

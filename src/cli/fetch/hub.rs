@@ -1,6 +1,12 @@
 //! The network source: HTTPS GET requests to the Hugging Face Hub through
 //! ureq with rustls and the Mozilla root certificates bundled in the binary
-//! (`webpki-roots`; the system's own roots are not read).
+//! (`webpki-roots`; the system's own roots are not read). The download talks
+//! to one public host and its CDN, and every file is checked against a
+//! pinned SHA-256, so the bundled roots are enough; a platform verifier
+//! would add a dependency per platform and make one command behave
+//! differently from host to host. A network that needs its own root, or the
+//! Windows system proxy, fetches the files with `hf download`, which the
+//! error names.
 //!
 //! The Hub answers a `resolve` URL of a large file with a redirect to its
 //! storage host. ureq follows up to 10 redirects, HTTPS ones only (a

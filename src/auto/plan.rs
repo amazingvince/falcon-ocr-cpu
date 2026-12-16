@@ -396,7 +396,10 @@ fn kv_cache_label(profile: Profile) -> &'static str {
     }
 }
 
-/// Bytes a decode step streams for this model and profile.
+/// Bytes a decode step streams for this model and profile. The body's size
+/// is the profile's: a load that keeps body matrices in FP32
+/// (`--keep-fp32`) still counts them quantized, so for such a research run
+/// the figure is an estimate.
 pub(super) fn byte_budget(c: &ModelConfig, profile: Profile, head: HeadMode, output_bf16: bool) -> ByteBudget {
     let (qdim, kdim) = (c.query_dim(), c.kv_dim());
     let body_params = c.n_layers * (c.dim * (qdim + 2 * kdim) + qdim * c.dim + 3 * c.ffn_dim * c.dim);

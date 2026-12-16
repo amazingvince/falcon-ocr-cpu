@@ -1,4 +1,12 @@
 //! One test per binary keeps the process-wide counter isolated from other tests.
+//!
+//! The gate counts heap allocations in the decode window of single pages,
+//! of cohort batches (`recognize_batch`) and of continuous batching on its
+//! persistent decode team (`recognize_files_streaming`). It does not
+//! measure the step-by-step fallback that `Rows::step_inner` takes when a
+//! cache is not split, which no mode's default cache is: that path builds
+//! its decode team inside the decode window, so a pool thread's first step
+//! there can allocate once.
 use falcon_ocr::{
     CacheLayout, GenerationOptions, HeadMode, Model, Progress, Runner, RunnerConfig, WeightLayout, trace::Trace,
 };

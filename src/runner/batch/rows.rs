@@ -882,6 +882,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             team.record(ms, self.tokens.len());
             (next, ms)
         } else {
+            // Not under the allocation gate: see tests/decode_allocations.rs.
             runner.pool.install(|| {
                 let team = DecodeTeam::new(runner, None);
                 let started = Instant::now();

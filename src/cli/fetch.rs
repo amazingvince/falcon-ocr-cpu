@@ -42,7 +42,12 @@ fn cache_dir_in(base: &Path) -> PathBuf {
 
 /// The `files` that `dir` lacks, in order: absent, not a regular file, or
 /// of another size than the table's (a copy cut short). Digests are checked
-/// when a file is downloaded, not here.
+/// when a file is downloaded, not here: a download streams into
+/// `<name>.part` and takes its final name only once its size and SHA-256
+/// match, so a file the download left under its name was verified then, and
+/// presence and size keep this check cheap on every run. A file of the
+/// right size that does not load is reported by `Lookup::unloadable` with
+/// the way to fetch it again.
 pub(crate) fn missing<'a>(dir: &Path, files: &[&'a Published]) -> Vec<&'a Published> {
     files
         .iter()
