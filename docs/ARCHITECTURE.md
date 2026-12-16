@@ -507,8 +507,16 @@ refused; and every input path must be UTF-8, since a record names its input
 by its path. A run without `--resume` over a FILE that already holds
 successful records of some inputs warns that they run again.
 
-FILE is created or repaired only after the model has loaded. A device or
-pipe (`/dev/stdout`) is written to as it is, without being read. A closed
+FILE is read once, with the inputs, and created or repaired only after the
+model has loaded, from that read (`book::open_output_checked`). The file
+then opened is read back through the handle the records are written with,
+and must hold exactly the bytes read before (its length and SHA-256), or
+still be absent; a file moved away, replaced (also by one of the same
+length), appended to or created in between ends the run with exit 1 and
+`FILE changed while the run was starting; run it again`, before anything
+is removed from it or written to it. A device or pipe (`/dev/stdout`) is
+written to as it is, without being read, and refused the same way when a
+regular file has taken its place. A closed
 stdout (one warning) or stderr does not stop a run that has a records file.
 Each page is written to the display before its record is appended, so a
 record means the page was shown.
@@ -610,9 +618,11 @@ in a warning and its page runs again, as does a page that failed under
 `--keep-going` while it was held back. A run interrupted during the
 escalation pass repeats that pass on resume. The held file is removed when a
 run ends with every held page's record in the records file, and kept when
-the run stops before that or cannot write the records. If the held file
-itself cannot be read or written, the run warns once and goes on without
-it.
+the run stops before that or cannot write the records. A held file is
+appended to and removed only while it holds exactly what the run read from
+it and appended to it (`book::Held` keeps their SHA-256), so one changed
+since by another run is left as it is. If the held file itself cannot be
+read or written, or changed, the run warns once and goes on without it.
 
 **Escalation.** `--escalate` (`runner/escalate.rs`, `cli/escalate.rs`)
 rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,

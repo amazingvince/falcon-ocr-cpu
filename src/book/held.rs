@@ -12,14 +12,14 @@
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value};
 
-use super::{Run, append, record_line, resume::record_run};
+use super::{Run, append, fingerprint::Fingerprint, record_line, resume::record_run};
 use crate::{GenerationOptions, OcrResult};
 
 /// The held file of the output at `output`: `<output>.held`, beside it.
@@ -49,6 +49,10 @@ pub struct Held {
     owned: bool,
     /// Open for appending once this run holds its first page.
     file: Option<File>,
+    /// The bytes the owned file holds as far as this run knows: what it
+    /// read, then what it appended. The file is written to and removed only
+    /// while it still holds exactly them.
+    bytes: Fingerprint,
     /// What the file held ends without a newline (a record cut by a crash):
     /// the first record appended starts on a line of its own.
     unterminated: bool,
@@ -85,6 +89,7 @@ impl Held {
             header,
             owned: false,
             file: None,
+            bytes: Fingerprint::default(),
             unterminated: false,
             failed: false,
             found: HashMap::new(),
@@ -128,6 +133,7 @@ impl Held {
             return Ok(true);
         }
         lines.next();
+        self.bytes = Fingerprint::of(&bytes);
         self.unterminated = !bytes.ends_with(b"\n");
         for line in lines {
             if let Ok(Value::Object(rec)) = serde_json::from_str(line)
@@ -137,16 +143,6 @@ impl Held {
             }
         }
         Ok(true)
-    }
-
-    /// Verify the actual opened file before changing an existing sidecar.
-    fn has_header(mut file: &File, header: &str) -> Result<bool> {
-        file.rewind()?;
-        let mut line = String::new();
-        BufReader::new(file)
-            .take((header.len() + 2) as u64)
-            .read_line(&mut line)?;
-        Ok(line.trim_end_matches(['\r', '\n']) == header)
     }
 
     /// Whether an earlier run left a record for this input to match against the resolved plan.
@@ -216,28 +212,34 @@ impl Held {
         options: Option<&GenerationOptions>,
     ) -> Result<()> {
         let line = record_line(path, page, Ok(result), options)?;
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => {
-                let mut file = OpenOptions::new()
-                    .create_new(!self.owned)
-                    .read(true)
-                    .append(true)
-                    .open(&self.path)
-                    .context("opening the held pages")?;
-                if !self.owned {
-                    append(&mut file, &self.header)?;
-                    self.owned = true;
-                } else {
-                    ensure!(Self::has_header(&file, &self.header)?, "held file was replaced");
-                    if self.unterminated {
-                        file.write_all(b"\n")?;
-                    }
+        if self.file.is_none() {
+            let mut file = OpenOptions::new()
+                .create_new(!self.owned)
+                .read(true)
+                .append(true)
+                .open(&self.path)
+                .context("opening the held pages")?;
+            if !self.owned {
+                append(&mut file, &self.header)?;
+                self.bytes = Fingerprint::of(format!("{}\n", self.header).as_bytes());
+                self.owned = true;
+            } else {
+                // The file this run read, not one put in its place since.
+                ensure!(
+                    self.bytes.matches(&mut file)?,
+                    "the held file changed since the run read it"
+                );
+                if self.unterminated {
+                    file.write_all(b"\n")?;
+                    self.bytes.add(b"\n");
                 }
-                self.file.insert(file)
             }
-        };
-        append(file, &line)?;
+            self.file = Some(file);
+        }
+        if let Some(file) = &mut self.file {
+            append(file, &line)?;
+            self.bytes.add(format!("{line}\n").as_bytes());
+        }
         self.saved.insert(page, path.to_string_lossy().into_owned());
         Ok(())
     }
@@ -251,8 +253,10 @@ impl Held {
             return;
         }
         drop(self.file);
+        // Only the file this run read and wrote: not one put in its place,
+        // nor one that another run added pages to since.
         if !std::fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
-            || !File::open(&self.path).is_ok_and(|file| Self::has_header(&file, &self.header).unwrap_or(false))
+            || !File::open(&self.path).is_ok_and(|mut file| self.bytes.matches(&mut file).unwrap_or(false))
         {
             return;
         }
@@ -378,6 +382,43 @@ mod tests {
         assert_eq!(std::fs::read_to_string(primary).unwrap(), original);
     }
 
+    /// A held file is appended to and removed only while it holds what this
+    /// run read and wrote: another run's page that lands in it after this
+    /// run read it is kept.
+    #[test]
+    fn a_held_file_changed_since_it_was_read_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("book.jsonl");
+        let path = held_path(&output);
+        let options = GenerationOptions::default();
+        let other = record_line(Path::new("other.png"), 7, Ok(&test_result("other")), Some(&options)).unwrap();
+        let add_other = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{text}{other}\n")).unwrap();
+        };
+        let mut held = Held::open(&output);
+        held.hold(Path::new("p1.png"), 1, &test_result("one"), Some(&options));
+        drop(held);
+        // Changed between the read and this run's first page.
+        let mut held = Held::open(&output);
+        add_other();
+        let before = std::fs::read_to_string(&path).unwrap();
+        held.hold(Path::new("p2.png"), 2, &test_result("two"), Some(&options));
+        assert!(!held.saving());
+        held.finish(|_| true);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Changed after this run's own page.
+        let mut held = Held::open(&output);
+        held.hold(Path::new("p3.png"), 3, &test_result("three"), Some(&options));
+        assert!(held.saving());
+        add_other();
+        held.finish(|_| true);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("p3.png"));
+        // Unchanged since it was read: removed once every page is settled.
+        Held::open(&output).finish(|_| true);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn a_held_file_cut_by_a_crash_keeps_its_whole_records() {
         let dir = tempfile::tempdir().unwrap();
@@ -411,12 +452,6 @@ mod tests {
         assert_eq!(taken.results["p1.png"].text, "new");
         // The failed page and the final record are not first attempts.
         assert_eq!(taken.unused, 2);
-
-        // A read/append handle may start at EOF on some platforms.
-        let mut file = File::open(held.path()).unwrap();
-        file.seek(std::io::SeekFrom::End(0)).unwrap();
-        assert!(Held::has_header(&file, &header).unwrap());
-        drop(file);
 
         // A page held after the cut record starts on its own line.
         held.hold(Path::new("p5.png"), 5, &test_result("five"), Some(&options));

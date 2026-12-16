@@ -159,7 +159,13 @@ fn the_output_file_is_repaired_before_records_are_appended() {
     };
     // Missing: created.
     let (file, existing) = open_output(&path).unwrap();
-    assert_eq!(existing, Existing::default());
+    assert_eq!(
+        existing,
+        Existing {
+            source: Source::Missing,
+            ..Existing::default()
+        }
+    );
     sink_line(file);
     // A record cut inside a multi-byte character is removed.
     let first = std::fs::read_to_string(&path).unwrap();

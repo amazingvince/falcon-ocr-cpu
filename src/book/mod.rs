@@ -3,6 +3,7 @@
 //! record, the records file that `--resume` continues, the pages an
 //! escalating run holds back beside it, and the summary printed at the end.
 
+mod fingerprint;
 mod held;
 mod resume;
 

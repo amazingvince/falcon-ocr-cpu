@@ -285,7 +285,10 @@ focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
 - `--records` appends each page's record to the file as soon as the page is
   done, while stdout still shows the text; each record names its input
   `path` and its `page` index. A resumed run shows only the pages it runs,
-  so take the whole book's text from the records.
+  so take the whole book's text from the records. The file is read before
+  the model loads and opened after; one that changed in between (moved,
+  replaced, appended to, or created) stops the run with exit 1 before
+  anything is written to it, and the same command then reads it anew.
 - `--resume` skips the pages that already have a successful record, matched
   by input path as written (`./p.png` is not `p.png`; a warning says when
   none matches). A run with a record of every input prints its summary and

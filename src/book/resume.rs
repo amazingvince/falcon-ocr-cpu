@@ -5,6 +5,7 @@ mod output;
 
 use std::collections::{BTreeMap, HashSet};
 
+pub(crate) use output::Source;
 pub use output::{is_file_or_missing, open_output, open_output_checked, read_output, scan_output};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -506,9 +507,9 @@ pub struct Existing {
     /// Successful records by how they ran; an escalated record counts
     /// under the mode it started in.
     pub runs: BTreeMap<Run, usize>,
-    /// Bytes of the file when [`read_output`] read it; zero for text that
-    /// [`scan_output`] was given, and for output that is not a regular file.
-    pub len: usize,
+    /// What [`read_output`] found at the output's path, which
+    /// [`open_output_checked`] compares the file it opens with.
+    pub(crate) source: Source,
     /// Bytes to keep: all but a last record that a crash cut short.
     pub keep: usize,
     /// Bytes of that cut record.

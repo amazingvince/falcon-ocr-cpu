@@ -2,14 +2,15 @@
 //! appending after repairing what a crash left in it.
 use std::{
     fs::{File, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Seek, SeekFrom, Write},
     path::Path,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 
 use super::Existing;
+use crate::book::fingerprint::Fingerprint;
 
 /// Read an output file's text: every successful record (a line with `path`
 /// and `text` and no `error`), and how to append after it. JSON escapes NUL,
@@ -93,13 +94,32 @@ pub fn open_output(path: &Path) -> Result<(File, Existing)> {
     Ok((file, existing))
 }
 
+/// What [`read_output`] found at the output's path.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Source {
+    /// Not read: text given to [`scan_output`], or an output that is not a
+    /// regular file (`/dev/stdout`, a pipe), which is written to as it is.
+    #[default]
+    Unread,
+    /// No file, which the open creates.
+    Missing,
+    /// A regular file holding these bytes.
+    File(Fingerprint),
+}
+
 /// Open `path` for appending records, as [`open_output`] does, but from the
 /// `existing` that [`read_output`] returned for it earlier, so that a run
 /// parses the file once and its count of what is left and the repair agree.
 /// `check` validates the remaining inputs against `existing` before the file
-/// is created or repaired. A repair of a cut last record fails when the file
-/// is no longer the length that was read, which would otherwise remove what
-/// another process appended since.
+/// is created or repaired.
+///
+/// The file that is opened is read back through the handle the records are
+/// then written with, and must hold exactly the bytes `existing` was read
+/// from (none where there was no file); otherwise it changed since, and the
+/// run is refused before anything is removed or written: a file moved away
+/// is not created anew, a file that appeared or was replaced is not
+/// repaired or appended to on the strength of what an earlier file held.
+/// An output that was not a regular file must still be none.
 pub fn open_output_checked(
     path: &Path,
     existing: &Existing,
@@ -107,34 +127,44 @@ pub fn open_output_checked(
 ) -> Result<File> {
     ensure!(!path.is_dir(), "the records file {} is a directory", path.display());
     check(existing)?;
-    if !is_file_or_missing(path) {
-        return OpenOptions::new()
-            .append(true)
-            .open(path)
-            .with_context(|| format!("opening the records file {}", path.display()));
+    let opening = || format!("opening the records file {}", path.display());
+    let changed = || anyhow!("{} changed while the run was starting; run it again", path.display());
+    let read = match &existing.source {
+        Source::Unread => {
+            let file = OpenOptions::new().append(true).open(path).with_context(opening)?;
+            if file.metadata().with_context(opening)?.is_file() {
+                return Err(changed());
+            }
+            return Ok(file);
+        }
+        Source::Missing => &Fingerprint::default(),
+        Source::File(read) => read,
+    };
+    let mut options = OpenOptions::new();
+    options.read(true).create(existing.source == Source::Missing);
+    // Unix truncates a file through a handle that appends to it. Windows
+    // needs write access to the data for that, and then writes where the
+    // handle is, which is left at the end below.
+    if cfg!(unix) {
+        options.append(true);
+    } else {
+        options.write(true);
     }
-    if existing.keep < existing.len {
-        let file = OpenOptions::new()
-            .write(true)
-            .open(path)
-            .with_context(|| format!("removing the cut last record of {}", path.display()))?;
-        let now = file
-            .metadata()
-            .with_context(|| format!("removing the cut last record of {}", path.display()))?
-            .len();
-        ensure!(
-            now == existing.len as u64,
-            "{} changed while the run was starting; run it again",
-            path.display()
-        );
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound && existing.source != Source::Missing => {
+            return Err(changed());
+        }
+        Err(error) => return Err(error).with_context(opening),
+    };
+    if !read.matches(&mut file).with_context(opening)? {
+        return Err(changed());
+    }
+    if (existing.keep as u64) < read.len() {
         file.set_len(existing.keep as u64)
             .with_context(|| format!("removing the cut last record of {}", path.display()))?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("opening the records file {}", path.display()))?;
+    file.seek(SeekFrom::End(0)).with_context(opening)?;
     if existing.unterminated {
         file.write_all(b"\n")?;
     }
@@ -154,13 +184,17 @@ pub fn read_output(path: &Path) -> Result<Existing> {
 }
 
 /// What the output at `path` holds (none when it does not exist yet), with
-/// its length. A crash can cut a record inside a multi-byte character;
-/// any other invalid UTF-8 is an error, and so is a line that is not a
-/// record: such a file (an input list, notes, an image) is not an output.
+/// the fingerprint of its bytes. A crash can cut a record inside a
+/// multi-byte character; any other invalid UTF-8 is an error, and so is a
+/// line that is not a record: such a file (an input list, notes, an image)
+/// is not an output.
 fn read_existing(path: &Path) -> Result<Existing> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+    let (bytes, source) = match std::fs::read(path) {
+        Ok(bytes) => {
+            let source = Source::File(Fingerprint::of(&bytes));
+            (bytes, source)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => (Vec::new(), Source::Missing),
         Err(error) => return Err(error).with_context(|| format!("reading the records file {}", path.display())),
     };
     let text = match std::str::from_utf8(&bytes) {
@@ -170,7 +204,7 @@ fn read_existing(path: &Path) -> Result<Existing> {
         Err(_) => bail!("{} is not a UTF-8 JSON-lines file", path.display()),
     };
     let mut existing = scan_output(text);
-    existing.len = bytes.len();
+    existing.source = source;
     if let Some(line) = existing.foreign {
         bail!(
             "{}: its line {line} is not a record (a JSON object with a \"path\"), so records are not appended to it",
