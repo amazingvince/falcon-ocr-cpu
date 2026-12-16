@@ -17,7 +17,7 @@ use super::{
 use crate::{
     GenerationOptions, Mode, OcrResult, Pipeline, RoutePolicy, Runner, RunnerConfig,
     auto::{
-        DEFAULT_OVERLAY, HostInfo, ModelFacts, ModelRequest, WeightsPlan, check_tokenizer, load_model, model_files_dir,
+        HostInfo, ModelFacts, ModelRequest, WeightsPlan, check_tokenizer, holds_fast_weights, load_model,
         recommend_batch_size, with_default_draft_head,
     },
     preprocess::BlankPatchPrune,
@@ -77,22 +77,13 @@ pub(crate) fn reread_plans(
     let near_exact = escalate::near_exact_weights(request).context("--escalate needs a near-exact model")?;
     check_reread(&near_exact, request, "near-exact")?;
     let fast = if plan.mode == Some(Mode::W4) {
-        let fast_packed = Mode::Fast.packed_file_name().unwrap_or_default();
-        let beside_fast = request
-            .model_file
-            .map(|_| model_files_dir(request).join(fast_packed))
-            .filter(|p| p.is_file());
-        let dir_fast = request.model_dir.join(fast_packed);
-        let has_fast_candidate = beside_fast.is_some()
-            || dir_fast.is_file()
-            || (request.model_dir.join("model.safetensors").is_file()
-                && request.model_dir.join(DEFAULT_OVERLAY).is_file());
         match escalate::fast_weights(request) {
             Ok(fast_plan) => {
                 check_reread(&fast_plan, request, "fast")?;
                 Some(fast_plan)
             }
-            Err(error) if has_fast_candidate => {
+            // Fast-mode weights that are there but do not resolve.
+            Err(error) if holds_fast_weights(request) => {
                 return Err(error.context("--escalate fast model is invalid"));
             }
             Err(_) => None,

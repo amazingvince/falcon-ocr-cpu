@@ -97,6 +97,15 @@ impl QatOverlayFacts {
 }
 
 impl Model {
+    /// The FP32 checkpoint's weights, in the folder the checkpoint loader
+    /// reads.
+    pub const CHECKPOINT: &'static str = "model.safetensors";
+    /// The checkpoint's model configuration, beside [`Model::CHECKPOINT`].
+    pub const CHECKPOINT_CONFIG: &'static str = "config.json";
+    /// Every file the checkpoint loader reads from its folder (an overlay
+    /// is named on its own).
+    pub const CHECKPOINT_FILES: [&'static str; 2] = [Self::CHECKPOINT, Self::CHECKPOINT_CONFIG];
+
     /// Loads and verifies the pinned v1.5 checkpoint before exposing tensor views.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_checkpoint(dir.as_ref(), true)
@@ -114,7 +123,7 @@ impl Model {
     /// Load a checkpoint directory, enforcing pinned SHA-256 digests when
     /// `verified` or validating weight finiteness when `!verified`.
     fn load_checkpoint(dir: &Path, verified: bool) -> Result<Self> {
-        let config_path = dir.join("config.json");
+        let config_path = dir.join(Self::CHECKPOINT_CONFIG);
         let config_bytes = std::fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
         if verified {
             ensure!(
@@ -126,7 +135,7 @@ impl Model {
         let config: ModelConfig =
             serde_json::from_slice(&config_bytes).with_context(|| format!("parsing {}", config_path.display()))?;
         config.validate()?;
-        let path = dir.join("model.safetensors");
+        let path = dir.join(Self::CHECKPOINT);
         let file = File::open(&path)
             .with_context(|| format!("opening {}; run scripts/fetch_reference.py first", path.display()))?;
         // SAFETY: read-only mapping lives with Model (when mapped); API documents

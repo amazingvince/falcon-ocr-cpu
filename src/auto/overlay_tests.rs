@@ -1,5 +1,6 @@
 //! Tests of which requests read the folder's default overlay, and that
-//! `doctor` lists it for those alone.
+//! `doctor` lists it for those alone; and of `doctor`'s rows for the sets of
+//! files a loader reads together.
 use super::*;
 use weights::tests::{packed_fixture::fabricate_packed, write_checkpoint_stub};
 
@@ -109,4 +110,50 @@ fn only_fast_mode_s_checkpoint_load_reads_the_default_overlay() {
     assert_eq!(plan_overlay(&request), Some(named.clone()));
     let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
     assert_eq!(report.files.overlay.map(|file| file.path), Some(named));
+    // Beside the published fast file, fast mode reads that file and no
+    // overlay; `pack`, which reads the checkpoint, still reads it.
+    fabricate_packed(&root.join(Mode::Fast.packed_file_name().unwrap()), "w8-body-kv-q8");
+    let fast = ModelRequest {
+        mode: Some(Mode::Fast),
+        ..base.clone()
+    };
+    assert!(!reads_default_overlay(&fast));
+    assert_eq!(plan_overlay(&fast), None);
+    let report = doctor(&fast, &RunnerConfig::default(), false, false).unwrap();
+    assert!(report.plan.is_some());
+    assert_eq!(report.files.overlay, None);
+    assert!(!report.to_string().contains("file: overlay"));
+    let pack = ModelRequest {
+        from_checkpoint: true,
+        ..fast
+    };
+    assert!(reads_default_overlay(&pack));
+    assert_eq!(plan_overlay(&pack), Some(default.clone()));
+}
+
+/// `doctor` reports the tokenizer, and the checkpoint, present only when
+/// every file its loader reads is there, and names the ones that are not.
+#[test]
+fn doctor_reports_a_file_set_present_only_when_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_checkpoint_stub(root);
+    std::fs::write(root.join("tokenizer.json"), b"{}").unwrap();
+    let request = ModelRequest {
+        model_dir: root,
+        ..ModelRequest::default()
+    };
+    let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
+    let tokenizer = &report.files.tokenizer;
+    assert_eq!(tokenizer.path, root.join("tokenizer.json"));
+    assert!(!tokenizer.present && tokenizer.bytes.is_none());
+    assert_eq!(tokenizer.lacks, ["tokenizer_config.json"]);
+    assert!(report.to_string().contains("(missing tokenizer_config.json)"));
+    assert!(report.files.checkpoint.present && report.files.checkpoint.lacks.is_empty());
+    std::fs::write(root.join("tokenizer_config.json"), b"{}").unwrap();
+    std::fs::remove_file(root.join("config.json")).unwrap();
+    let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
+    assert!(report.files.tokenizer.present && report.files.tokenizer.bytes == Some(4));
+    assert_eq!(report.files.checkpoint.lacks, ["config.json"]);
+    assert!(!report.files.checkpoint.present);
 }

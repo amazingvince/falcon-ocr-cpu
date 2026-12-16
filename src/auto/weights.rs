@@ -87,14 +87,37 @@ pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
 /// Whether `request` reads [`DEFAULT_OVERLAY`] from its model folder when the
 /// file is there: only fast mode's load from the FP32 checkpoint does, with
 /// no model file, research profile, W4 overlay or named W8 overlay in the
-/// way. A research profile quantizes round-to-nearest without
-/// `--w8-artifact`, and no other mode has an overlay.
+/// way, and no published fast file in the folder, which [`resolve_weights`]
+/// takes first unless the request reads the checkpoint (`from_checkpoint`).
+/// A research profile quantizes round-to-nearest without `--w8-artifact`,
+/// and no other mode has an overlay.
 pub fn reads_default_overlay(request: &ModelRequest<'_>) -> bool {
     request.model_file.is_none()
         && request.profile.is_none()
         && request.w4_artifact.is_none()
         && request.w8_artifact.is_none()
         && request_mode(request).is_ok_and(|mode| mode == Mode::Fast)
+        && (request.from_checkpoint || !packed_path(request.model_dir, Mode::Fast).is_file())
+}
+
+/// Where the published kernel-ready file of `mode` lies in `dir`, whether or
+/// not it is there.
+pub(super) fn packed_path(dir: &Path, mode: Mode) -> PathBuf {
+    dir.join(mode.packed_file_name().unwrap_or_default())
+}
+
+/// Whether the folder of `request` holds fast-mode weights, whether or not
+/// they load: the published fast file there or beside the request's
+/// `model_file`, or the FP32 checkpoint ([`Model::CHECKPOINT`]) with the
+/// GPTQ overlay [`DEFAULT_OVERLAY`]. A fast-mode load from such a folder
+/// that fails ([`resolve_weights`]) fails over what these files hold; from
+/// any other, over what the folder lacks.
+pub fn holds_fast_weights(request: &ModelRequest<'_>) -> bool {
+    let dir = request.model_dir;
+    let beside = request.model_file.is_some() && packed_path(&model_files_dir(request), Mode::Fast).is_file();
+    beside
+        || packed_path(dir, Mode::Fast).is_file()
+        || (dir.join(Model::CHECKPOINT).is_file() && dir.join(DEFAULT_OVERLAY).is_file())
 }
 
 /// Where the published draft head lies in `dir`, whether or not it is
@@ -189,6 +212,27 @@ impl Mode {
 impl std::fmt::Display for Mode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.label())
+    }
+}
+
+impl WeightsPlan {
+    /// Every file a model of this plan loads from: the kernel-ready file, or
+    /// the checkpoint's files ([`Model::CHECKPOINT_FILES`]) and its overlay;
+    /// then the tokenizer files ([`OcrTokenizer::FILES`]) that serve them,
+    /// `model_dir` being the folder of the request
+    /// ([`WeightsSource::tokenizer_dir`]).
+    pub fn files(&self, model_dir: &Path) -> Vec<PathBuf> {
+        let mut files = match &self.source {
+            WeightsSource::Packed { path } => vec![path.clone()],
+            WeightsSource::Checkpoint { dir, overlay, .. } => Model::CHECKPOINT_FILES
+                .map(|name| dir.join(name))
+                .into_iter()
+                .chain(overlay.clone())
+                .collect(),
+        };
+        let tokenizer = self.source.tokenizer_dir(model_dir);
+        files.extend(OcrTokenizer::FILES.map(|name| tokenizer.join(name)));
+        files
     }
 }
 
@@ -333,7 +377,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
             !request.allow_rtn,
             "--allow-rtn applies to --mode fast, not --w4-artifact"
         );
-        if !dir.join("model.safetensors").is_file() {
+        if !dir.join(Model::CHECKPOINT).is_file() {
             bail!(
                 "--w4-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
                  python scripts/fetch_reference.py --output {}, or drop --w4-artifact to use a packed w4 file",
@@ -439,11 +483,8 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         });
     }
     let mode = request_mode(request)?;
-    if let Some(name) = mode.packed_file_name()
-        && !request.from_checkpoint
-        && request.w8_artifact.is_none()
-    {
-        let packed = dir.join(name);
+    if !request.from_checkpoint && request.w8_artifact.is_none() {
+        let packed = packed_path(dir, mode);
         if packed.is_file() {
             let profile = Model::packed_profile(&packed)?;
             ensure!(
@@ -465,7 +506,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         }
     }
     if let Some(overlay) = request.w8_artifact
-        && !dir.join("model.safetensors").is_file()
+        && !dir.join(Model::CHECKPOINT).is_file()
     {
         bail!(
             "--w8-artifact {} applies to the FP32 checkpoint, which {} lacks: download it with \
@@ -531,22 +572,20 @@ pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
     Ok(mode)
 }
 
-/// Fail unless `dir` holds the FP32 checkpoint the loader reads:
-/// `model.safetensors` and its `config.json`. Without either it fails with
+/// Fail unless `dir` holds the FP32 checkpoint the loader reads
+/// ([`Model::CHECKPOINT_FILES`]). Without its weights it fails with
 /// [`MissingModel`].
 fn require_checkpoint(dir: &Path, mode: Option<Mode>) -> Result<()> {
-    match (
-        dir.join("model.safetensors").is_file(),
-        dir.join("config.json").is_file(),
-    ) {
-        (true, true) => Ok(()),
-        (true, false) => bail!(
-            "{} holds model.safetensors but not its config.json; python scripts/fetch_reference.py --output {} \
-             fetches both",
+    match Model::CHECKPOINT_FILES.map(|name| dir.join(name).is_file()) {
+        [true, true] => Ok(()),
+        [true, false] => bail!(
+            "{} holds {} but not its {}; python scripts/fetch_reference.py --output {} fetches both",
             dir.display(),
+            Model::CHECKPOINT,
+            Model::CHECKPOINT_CONFIG,
             dir.display()
         ),
-        (false, _) => Err(MissingModel {
+        [false, _] => Err(MissingModel {
             mode,
             dir: dir.to_path_buf(),
         }

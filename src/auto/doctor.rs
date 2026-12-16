@@ -10,24 +10,30 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, draft_head_path,
-    load_requested, model_files_dir, reads_default_overlay, request_uses_w4, resolve_weights,
+    load_requested, model_files_dir, reads_default_overlay, request_uses_w4, resolve_weights, weights::packed_path,
 };
 use crate::{
     config::{Drafter, HeadMode, RunnerConfig},
     draft_head::DraftHead,
+    model::{Model, WeightsSource},
     tokenizer::OcrTokenizer,
 };
 
-/// One file `doctor` looked for.
+/// One file `doctor` looked for, or a set of files its loader reads together
+/// (the checkpoint's, the tokenizer's), shown as their first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStatus {
-    /// Checked file path.
+    /// Checked file path: the first file of a set.
     #[serde(serialize_with = "crate::lossy::path")]
     pub path: PathBuf,
-    /// Whether `path` exists as a regular file.
+    /// Whether `path` exists as a regular file, and with it every other file
+    /// of its set.
     pub present: bool,
-    /// File length in bytes when `present` is true.
+    /// File length in bytes when `present` is true: the total of a set.
     pub bytes: Option<u64>,
+    /// The files of a set that are not there, by name, beside `path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lacks: Vec<String>,
 }
 
 impl FileStatus {
@@ -38,6 +44,29 @@ impl FileStatus {
             present: bytes.is_some(),
             bytes,
             path,
+            lacks: Vec::new(),
+        }
+    }
+
+    /// Inspect the files `names` in `dir` that a loader reads together, as
+    /// one row: present only when every one is there.
+    fn of_set(dir: &Path, names: &[&str]) -> Self {
+        let sizes: Vec<_> = names
+            .iter()
+            .map(|name| (*name, Self::of(dir.join(name)).bytes))
+            .collect();
+        let lacks: Vec<_> = sizes
+            .iter()
+            .filter(|(_, bytes)| bytes.is_none())
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
+        Self {
+            path: dir.join(names[0]),
+            present: lacks.is_empty(),
+            bytes: lacks
+                .is_empty()
+                .then(|| sizes.iter().filter_map(|(_, bytes)| *bytes).sum()),
+            lacks,
         }
     }
 }
@@ -56,14 +85,17 @@ pub struct Files {
     /// The kernel-ready INT4 QAT file used by experimental w4 mode.
     #[serde(default = "missing_packed_w4")]
     pub packed_w4: FileStatus,
-    /// Upstream FP32 `model.safetensors` checkpoint.
+    /// Upstream FP32 checkpoint: `model.safetensors` and its `config.json`
+    /// ([`Model::CHECKPOINT_FILES`](crate::Model::CHECKPOINT_FILES)).
     pub checkpoint: FileStatus,
-    /// Quantization overlay: the explicit `--w8-artifact` or `--w4-artifact`,
-    /// or the folder's `w8-gptq.safetensors` when the request reads it
-    /// ([`reads_default_overlay`]); none for a request that cannot use one.
+    /// Quantization overlay: the one the plan reads, when the request
+    /// resolves; else the explicit `--w8-artifact` or `--w4-artifact`, or
+    /// the folder's `w8-gptq.safetensors` when the request would read it
+    /// ([`reads_default_overlay`]); none for a request that reads none.
     #[serde(default)]
     pub overlay: Option<FileStatus>,
-    /// `tokenizer.json` resolved for the active weights.
+    /// The tokenizer files ([`OcrTokenizer::FILES`]) in the folder that
+    /// serves the active weights, shown as `tokenizer.json`.
     pub tokenizer: FileStatus,
     /// Published speculative draft head resolved for the active mode.
     #[serde(default = "missing_draft_head")]
@@ -136,18 +168,19 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
     let dir = request.model_dir;
     let mut files = Files {
         model_file: request.model_file.map(|p| FileStatus::of(p.to_path_buf())),
-        packed_exact: FileStatus::of(dir.join(Mode::Exact.packed_file_name().unwrap_or_default())),
-        packed_near_exact: FileStatus::of(dir.join(Mode::NearExact.packed_file_name().unwrap_or_default())),
-        packed_fast: FileStatus::of(dir.join(Mode::Fast.packed_file_name().unwrap_or_default())),
-        packed_w4: FileStatus::of(dir.join(Mode::W4.packed_file_name().unwrap_or_default())),
-        checkpoint: FileStatus::of(dir.join("model.safetensors")),
+        packed_exact: FileStatus::of(packed_path(dir, Mode::Exact)),
+        packed_near_exact: FileStatus::of(packed_path(dir, Mode::NearExact)),
+        packed_fast: FileStatus::of(packed_path(dir, Mode::Fast)),
+        packed_w4: FileStatus::of(packed_path(dir, Mode::W4)),
+        checkpoint: FileStatus::of_set(dir, &Model::CHECKPOINT_FILES),
+        // Replaced by the plan's own once the request resolves.
         overlay: request
             .w4_artifact
             .or(request.w8_artifact)
             .map(Path::to_path_buf)
             .or_else(|| reads_default_overlay(request).then(|| dir.join(DEFAULT_OVERLAY)))
             .map(FileStatus::of),
-        tokenizer: FileStatus::of(dir.join("tokenizer.json")),
+        tokenizer: FileStatus::of_set(dir, &OcrTokenizer::FILES),
         draft_head: FileStatus::of(draft_head_path(&model_files_dir(request), request_uses_w4(request))),
     };
     let (mut plan, mut load_report) = (None, None);
@@ -160,7 +193,13 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         Err(e) => Some(format!("{e:#}")),
         Ok((weights, (facts, overlay_error))) => {
             let tokenizer_dir = weights.source.tokenizer_dir(dir);
-            files.tokenizer = FileStatus::of(tokenizer_dir.join("tokenizer.json"));
+            files.tokenizer = FileStatus::of_set(&tokenizer_dir, &OcrTokenizer::FILES);
+            files.overlay = match &weights.source {
+                WeightsSource::Checkpoint {
+                    overlay: Some(overlay), ..
+                } => Some(FileStatus::of(overlay.clone())),
+                _ => None,
+            };
             let mut config = config.clone();
             config.tuning.apply_qat_overlay(facts.qat_overlay, facts.profile.kv)?;
             config.tuning.check_kv_layers(facts.profile.kv, facts.config.n_layers)?;
@@ -257,9 +296,10 @@ impl std::fmt::Display for Doctor {
             ("draft head", Some(&self.files.draft_head)),
         ];
         for (name, file) in files.into_iter().filter_map(|(n, f)| f.map(|f| (n, f))) {
-            let size = match file.bytes {
-                Some(b) => format!("({:.0} MB)", b as f64 / 1e6),
-                None => "(missing)".to_owned(),
+            let size = match (file.bytes, file.lacks.as_slice()) {
+                (Some(b), _) => format!("({:.0} MB)", b as f64 / 1e6),
+                (None, []) => "(missing)".to_owned(),
+                (None, lacks) => format!("(missing {})", lacks.join(" and ")),
             };
             writeln!(f, "file: {name:18} {} {size}", file.path.display())?;
         }

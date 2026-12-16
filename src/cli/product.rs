@@ -30,7 +30,6 @@ use crate::{
     config::{Drafter, ModelConfig},
     model::WeightsSource,
     quant::Profile,
-    tokenizer::OcrTokenizer,
     trace::TensorTrace,
 };
 
@@ -265,7 +264,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // A file `pack` or `trace` writes is none of those it reads: the
     // model's files, the config file and, for `trace`, the draft head the
     // runner loads.
-    let mut read = model_files(&plan, &lookup.dir);
+    let mut read = plan.files(&lookup.dir);
     read.extend(settings.path().map(Path::to_owned));
     match &work {
         Work::Pack(output) => check_written("pack", output, &read)?,
@@ -329,7 +328,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]));
         let mut loaded: Vec<PathBuf> = std::iter::once(&plan)
             .chain(rereads)
-            .flat_map(|plan| model_files(plan, &lookup.dir))
+            .flat_map(|plan| plan.files(&lookup.dir))
             .collect();
         loaded.extend(config.draft_head.clone());
         loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
@@ -422,27 +421,6 @@ pub(super) fn warn_of_looser_weights(plan: &WeightsPlan) {
     if plan.mode == Some(Mode::Fast) && matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }) {
         warning!("fast mode: quantizing round-to-nearest at load (--allow-rtn); the GPTQ overlay is closer to FP32");
     }
-}
-
-/// The files the weights of `source` load from: the packed file, or the
-/// checkpoint's two files and its overlay.
-fn weights_files(source: &WeightsSource) -> Vec<PathBuf> {
-    match source {
-        WeightsSource::Packed { path } => vec![path.clone()],
-        WeightsSource::Checkpoint { dir, overlay, .. } => [dir.join("model.safetensors"), dir.join("config.json")]
-            .into_iter()
-            .chain(overlay.clone())
-            .collect(),
-    }
-}
-
-/// The files a model of `plan` loads from: its weights ([`weights_files`])
-/// and the tokenizer files that serve them, `dir` being the lookup's folder.
-fn model_files(plan: &WeightsPlan, dir: &Path) -> Vec<PathBuf> {
-    let tokenizer = plan.source.tokenizer_dir(dir);
-    let mut files = weights_files(&plan.source);
-    files.extend(OcrTokenizer::FILES.map(|name| tokenizer.join(name)));
-    files
 }
 
 /// Refuse `written`, a file that `command` (`pack` or `trace`) would replace,
@@ -568,24 +546,36 @@ mod tests {
             path
         };
         let refusal = |result: Result<()>| format!("{:#}", result.unwrap_err());
-        // pack: the checkpoint's two files and its overlay, or the packed
-        // file, under any spelling of the path.
-        let checkpoint = WeightsSource::Checkpoint {
+        // pack: the checkpoint's two files and its overlay, the tokenizer
+        // files, or the packed file, under any spelling of the path.
+        let plan = |source| WeightsPlan {
+            allow_unverified_weights: false,
+            source,
+            mode: Some(Mode::NearExact),
+            profile: Profile::W16_BODY_KV_Q16,
+        };
+        let checkpoint = plan(WeightsSource::Checkpoint {
             dir: dir.path().to_owned(),
             overlay: Some(file("overlay.safetensors")),
             rtn: false,
-        };
+        });
         file("model.safetensors");
-        let loaded = weights_files(&checkpoint);
-        for name in ["model.safetensors", "./config.json", "overlay.safetensors"] {
+        let loaded = checkpoint.files(dir.path());
+        for name in [
+            "model.safetensors",
+            "./config.json",
+            "overlay.safetensors",
+            "tokenizer_config.json",
+        ] {
             let message = refusal(check_written("pack", &dir.path().join(name), &loaded));
             assert!(message.starts_with("pack would write "), "{message}");
             assert!(message.contains("a file the command reads"), "{message}");
         }
         check_written("pack", &dir.path().join("packed.safetensors"), &loaded).unwrap();
-        let packed = weights_files(&WeightsSource::Packed {
+        let packed = plan(WeightsSource::Packed {
             path: file("near.safetensors"),
-        });
+        })
+        .files(dir.path());
         assert!(check_written("trace", &dir.path().join("./near.safetensors"), &packed).is_err());
         check_written("trace", &dir.path().join("fast.safetensors"), &packed).unwrap();
         // trace: the trace or the result beside it is the fixture, and a
