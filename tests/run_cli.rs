@@ -1,7 +1,8 @@
 //! CLI input, output and standalone packed-model contracts.
 //!
 //! Asset-free tests check errors before loading. Ignored cases exercise
-//! generation, resume, failure recovery and model-file asset discovery.
+//! generation, resume, failure recovery and model-file asset discovery
+//! (`tests/run_cli/weights.rs`).
 use std::{
     fs,
     io::Write,
@@ -19,6 +20,9 @@ use packed_fixture::fabricate_packed;
 #[path = "support/run_case.rs"]
 mod run_case;
 use run_case::{Case, arg, assert_error, focr};
+/// The cases that need real weights, all ignored.
+#[path = "run_cli/weights.rs"]
+mod weights;
 
 /// `falcon-ocr` is the same program as `focr` under its former name: the
 /// same version line, and help that names `focr`.

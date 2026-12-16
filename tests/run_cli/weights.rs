@@ -1,12 +1,12 @@
 //! The `focr` command line with real weights: generation, resume, failure
 //! recovery and model-file asset discovery. Every test is ignored and needs
 //! the published files in `artifacts/packed` (and a corpus page where it
-//! says so); the checks that need no weights are in `tests/run_cli.rs`.
+//! says so); the checks that need no weights are in `tests/run_cli.rs`,
+//! whose test executable these belong to, so that `--test run_cli --
+//! --ignored` runs them.
 use std::{fs, path::Path, process::Stdio};
 
-#[path = "support/run_case.rs"]
-mod run_case;
-use run_case::{Case, arg, assert_error, focr};
+use super::run_case::{Case, arg, assert_error, focr};
 
 #[test]
 #[ignore = "requires artifacts/packed and the looping corpus page"]
