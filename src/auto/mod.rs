@@ -13,6 +13,8 @@ mod keep_fp32_tests;
 mod overlay_tests;
 mod plan;
 #[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
 mod tests;
 mod weights;
 
