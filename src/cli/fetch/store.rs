@@ -192,9 +192,11 @@ fn fetch_file(
 
 /// Bring `part` to the size of `file`, attempt after attempt. A part out of
 /// range is emptied once, without counting an attempt; a second time fails.
-/// Attempts are counted in runs that end when one adds bytes; the first of
-/// a run starts at once, the others after [`BACKOFF`], and a run of
-/// [`ATTEMPTS`] fails.
+/// Attempts are counted in runs that end when one takes the part past the
+/// furthest offset this transfer has reached, so a source that ignores the
+/// resume offset and keeps starting the file again makes progress only by
+/// getting further than before. The first attempt of a run starts at once,
+/// the others after [`BACKOFF`], and a run of [`ATTEMPTS`] fails.
 fn transfer(
     part: &mut Part,
     file: &Published,
@@ -205,20 +207,29 @@ fn transfer(
     let mut started = false;
     let mut restarted = false;
     let mut attempt = 1;
+    // The furthest the part has been, which an existing part counts as.
+    let mut furthest = part.len;
     while part.len != file.size {
-        let before = part.len;
         let reason = match fill(part, file, source, &mut started, progress) {
             Ok(()) => continue,
             Err(Failure::OutOfRange) if part.len > 0 && !restarted => {
                 part.discard()?;
                 restarted = true;
+                // The one emptying that is allowed: the part could not be
+                // continued, so the download is measured from zero again.
+                furthest = 0;
                 continue;
             }
             Err(Failure::OutOfRange) => bail!("{} answered 416 (out of range) at byte {}", url(file), part.len),
             Err(Failure::Transient(reason)) => reason,
             Err(Failure::Fatal(error)) => return Err(error.context(format!("downloading {}", file.name))),
         };
-        attempt = if part.len > before { 1 } else { attempt + 1 };
+        attempt = if part.len > furthest {
+            furthest = part.len;
+            1
+        } else {
+            attempt + 1
+        };
         ensure!(
             attempt <= ATTEMPTS,
             "downloading {} failed {ATTEMPTS} times in a row without progress; the last attempt: {reason}",

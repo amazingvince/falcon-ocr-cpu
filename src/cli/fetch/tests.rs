@@ -44,6 +44,9 @@ enum Reply {
     Cut(usize),
     /// Send this many bytes from the offset, then fail with a reset.
     Reset(usize),
+    /// Ignore the offset and send this many bytes of the whole file, from
+    /// byte zero, then end the stream.
+    WholeCut(usize),
     /// Answer that the offset is out of range.
     OutOfRange,
     /// Fail to open, worth another attempt.
@@ -101,6 +104,7 @@ impl Source for Memory {
             Reply::Range => body(offset, self.data[from..].to_vec(), total),
             Reply::Whole => body(0, self.data.clone(), total),
             Reply::Cut(count) => body(offset, self.data[from..from + count].to_vec(), total),
+            Reply::WholeCut(count) => body(0, self.data[..count].to_vec(), total),
             Reply::Reset(count) => Body {
                 reader: Box::new(Cursor::new(self.data[from..from + count].to_vec()).chain(Dropped)),
                 ..body(offset, Vec::new(), total)
@@ -325,6 +329,63 @@ fn a_link_that_drops_every_few_bytes_still_finishes() {
     let run = fetch_memory(dir.path(), &file, &data, &replies);
     run.result.unwrap();
     assert_eq!(run.offsets, (0..10).map(|i| i * 100).collect::<Vec<u64>>());
+    assert!(run.sleeps.is_empty());
+    assert_in_place(dir.path(), &file, &data);
+}
+
+/// A source that ignores the offset and cuts the whole file alternately at
+/// 100 and 200 bytes gets no further than 200 bytes: the attempts that
+/// restart the part and end at 200 do not count as progress, so the
+/// download fails after five attempts in a row without it, with the lock
+/// released and the part left for a later run to resume.
+#[test]
+fn a_source_that_ignores_the_offset_and_cuts_alternately_gives_up() {
+    let second = Duration::from_secs;
+    let dir = tempfile::tempdir().unwrap();
+    let (data, file) = sample("model.bin", 1_000);
+    let cuts = [100, 200, 100, 200, 100, 200, 100];
+    let replies: Vec<Reply> = cuts.iter().map(|&count| Reply::WholeCut(count)).collect();
+    let run = fetch_memory(dir.path(), &file, &data, &replies);
+    let error = format!("{:#}", run.result.unwrap_err());
+    assert!(
+        error.contains("5 times in a row") && error.contains("closed the connection"),
+        "{error}"
+    );
+    // Progress at the first two attempts only, then five failures in a row.
+    assert_eq!(run.offsets, [0, 100, 200, 100, 200, 100, 200]);
+    assert_eq!(run.sleeps, [second(1), second(2), second(4), second(8)]);
+    // The lock is free again, and the part holds a prefix of the file.
+    drop(lock(dir.path(), &mut |_| panic!("the lock was left held")).unwrap());
+    assert_eq!(fs::read(part_path(dir.path(), &file)).unwrap(), &data[..100]);
+
+    // A later run resumes from it.
+    let run = fetch_memory(dir.path(), &file, &data, &[Reply::Range]);
+    run.result.unwrap();
+    assert_eq!(run.offsets, [100]);
+    assert_in_place(dir.path(), &file, &data);
+}
+
+/// Progress in steps completes however many attempts it takes, with the
+/// resume offset honoured or not.
+#[test]
+fn steady_progress_completes_however_many_attempts_it_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, file) = sample("model.bin", 1_000);
+    let mut replies = vec![Reply::Cut(25); 39];
+    replies.push(Reply::Range);
+    let run = fetch_memory(dir.path(), &file, &data, &replies);
+    run.result.unwrap();
+    assert_eq!(run.offsets, (0..40).map(|i| i * 25).collect::<Vec<u64>>());
+    assert!(run.sleeps.is_empty());
+    assert_in_place(dir.path(), &file, &data);
+
+    // A source that ignores the offset but reaches further every time.
+    let dir = tempfile::tempdir().unwrap();
+    let mut replies: Vec<Reply> = (1..=9).map(|step| Reply::WholeCut(step * 100)).collect();
+    replies.push(Reply::Whole);
+    let run = fetch_memory(dir.path(), &file, &data, &replies);
+    run.result.unwrap();
+    assert_eq!(run.offsets, [0, 100, 200, 300, 400, 500, 600, 700, 800, 900]);
     assert!(run.sleeps.is_empty());
     assert_in_place(dir.path(), &file, &data);
 }

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-12-15.
+Status: current as of 2026-12-16.
 
 ## Model contract
 
@@ -927,7 +927,9 @@ eight published files (`PUBLISHED` in `cli/fetch.rs`) at revision
 with a range request (a server that ignores the range restarts the file). A
 failed attempt is retried after 1, 2, 4 and 8 s, at once after an attempt
 that made progress, and the download gives up after five attempts in a row
-without progress.
+without progress. Progress means the part got longer than it has ever been
+in this download, so a server that ignores the range and keeps cutting the
+file short does not escape the limit by restarting it.
 
 **The lock.** An exclusive lock on `.focr-download.lock` in the folder lets
 concurrent processes share it. Recognition takes it before it announces a
