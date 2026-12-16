@@ -1,7 +1,7 @@
 //! What the per-user cache folder must hold to serve a command: the files
 //! that command reads and no more. Recognition reads every published file of
 //! its mode; `inspect` reads the weights alone, and `trace` (which runs in
-//! exact mode) the weights and the tokenizer, never a draft head. The
+//! exact mode) the weights, tokenizer and any required draft head. The
 //! refusal names only those files, so that the fetch command it gives is
 //! one that makes the command work. Each run is in the sandbox of
 //! `tests/model_lookup.rs`: a cache folder of stand-in files at the
@@ -63,7 +63,7 @@ fn run(sandbox: &Sandbox, command: &str) -> String {
 }
 
 /// A cache folder without the draft head serves `inspect` and `trace`, which
-/// never read one, and not recognition, which does; `inspect` needs no
+/// by default need none, and not recognition, which does; `inspect` needs no
 /// tokenizer either; without the files a command reads it is refused, and
 /// its refusal names those files and fetches no others. The folder named by
 /// `--model` serves the same command with the same files.
@@ -105,6 +105,31 @@ fn the_cache_serves_a_command_the_files_it_reads() {
         ],
     );
     assert!(!no_model(&run(&sandbox, "trace")));
+    // With a head drafter the cache is short of just the head. A readable
+    // weights header lets the check reach the requested drafter.
+    let exact = cache.join(EXACT.0);
+    packed_fixture::fabricate_packed(&exact, "reference");
+    fs::File::options()
+        .write(true)
+        .open(exact)
+        .unwrap()
+        .set_len(EXACT.1)
+        .unwrap();
+    for drafter in ["head", "both"] {
+        let stderr = failure(&sandbox.focr(&[
+            "--offline",
+            "--drafter",
+            drafter,
+            "trace",
+            "--fixture",
+            "fixture.json",
+            "--output",
+            "t.safetensors",
+        ]));
+        assert!(stderr.contains("lacks 1 of the 4 exact files"), "{stderr}");
+        assert!(stderr.contains(NEAR_EXACT[1]) && !stderr.contains("delete"), "{stderr}");
+        assert!(!stderr.contains(EXACT.0) && !stderr.contains(NEAR_EXACT[2]), "{stderr}");
+    }
     fs::remove_file(cache.join(NEAR_EXACT[2])).unwrap();
     let stderr = run(&sandbox, "trace");
     assert!(no_model(&stderr) && stderr.contains(NEAR_EXACT[2]), "{stderr}");

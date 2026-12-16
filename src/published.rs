@@ -109,9 +109,9 @@ pub(crate) fn files_for(mode: Mode, escalate: bool) -> Vec<&'static Published> {
 
 /// The published files a command that never downloads reads in `mode`: the
 /// mode's packed file and, with `tokenizer`, the two tokenizer files, but
-/// no draft head (`inspect` loads the weights alone; `trace` builds a runner
-/// that never drafts). The cache folder serves such a command once it holds
-/// these, and its advice names no more.
+/// no published head (`inspect` loads the weights alone, and `trace` needs
+/// a head only on request). A trace requiring the published head uses
+/// [`files_for`] instead.
 pub(crate) fn files_read(mode: Mode, tokenizer: bool) -> Vec<&'static Published> {
     let mut files = vec![packed_file(mode)];
     if tokenizer {

@@ -202,7 +202,9 @@ group-64 or GPTQ INT8 group-64; the
   or `--w4-artifact`.
 - `inspect`, `pack` and `trace` never download. The cache folder serves
   `inspect` with the weights alone and `trace` with the weights and the
-  tokenizer, and their errors name only those files.
+  tokenizer. With `--drafter head` or `both` and no `--draft-head`, a
+  trace also requires the published head. The fetch advice names only
+  missing files.
 - A missing model is an error that names the command to fetch it.
 - Downloads use HTTPS only, with built-in root certificates, so a proxy that
   intercepts TLS fails. They take an HTTP or HTTPS proxy from `ALL_PROXY`,

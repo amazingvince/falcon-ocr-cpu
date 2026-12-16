@@ -1160,9 +1160,10 @@ per-user cache folder. The cache serves the published model once it holds
 every file the command reads at its published size. For recognition and
 `doctor` those files (`fetch::files_for`) are the mode's packed file, its
 draft head, `tokenizer.json` and `tokenizer_config.json`; `inspect` reads
-the packed file alone and `trace`, which has no draft head, the packed file
-and the tokenizer (`published::files_read`), and the refusal of either names
-and fetches only those. `--escalate` adds the
+the packed file alone and a plain `trace` the packed file and the tokenizer
+(`published::files_read`). A trace with `--drafter head` or `both` and no
+`--draft-head` also needs the published head. The cache check and fetch
+advice use the same file list. `--escalate` adds the
 near-exact packed file and draft head, and in w4 mode, whose first reread
 runs in fast mode, the fast packed file too. A folder found another way
 serves a w4 run without the fast file, and its rereads then go straight to

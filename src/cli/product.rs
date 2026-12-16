@@ -14,7 +14,7 @@ use super::{
     args::{Cli, Format, ProductCommand, TraceArgs, Usage},
     config::Settings,
     escalate::{deferred_escalation, escalation_plans, escalation_refusal},
-    lookup::{LOCAL, Lookup},
+    lookup::{FolderCheck, LOCAL, Lookup},
     preflight::{Refusals, check_product_request, doctor_refusal},
     print_doctor,
     run::RunJob,
@@ -206,7 +206,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // folder. Use the same check for candidates and the final selection
     // (including explicit paths and newly downloaded files).
     let draft_mode = if request_uses_w4(&local) { Some(Mode::W4) } else { mode };
-    let check_heads = |dir: &Path| require_published_heads(cli, dir, draft_mode, escalate);
+    let required = required_heads(cli, draft_mode, escalate);
+    let check_heads = required.as_ref().map(|check| check as FolderCheck<'_>);
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
@@ -246,7 +247,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             let standing = Refusals {
                 request: refusal,
                 folder: lookup.resolve(&request).err(),
-                head: check_heads(&files_dir).err(),
+                head: check_heads.and_then(|check| check(&files_dir).err()),
             }
             .standing(lookup.names_its_weights());
             // The batch size is a plan's: a refused request has none, and
@@ -317,8 +318,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         }
         _ => {}
     }
-    if matches!(work, Work::Runner(_)) {
-        check_heads(&files_dir)?;
+    if matches!(work, Work::Runner(_))
+        && let Some(check) = check_heads
+    {
+        check(&files_dir)?;
     }
     // `run --adaptive` sizes its batch unless --batch-size says otherwise,
     // and a run caps it at its pages.
@@ -402,33 +405,31 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     }
 }
 
-/// Fail, naming the file and --draft-head, when `--drafter head` or `both`
-/// without --draft-head finds no published draft head in `files_dir` for
-/// `draft_mode` ([`with_default_draft_head`]), or with `escalate` from w4
-/// mode none for the fast and near-exact rereads, which draft from the
-/// stock head. Reads no file.
-fn require_published_heads(cli: &Cli, files_dir: &Path, draft_mode: Option<Mode>, escalate: bool) -> Result<()> {
-    let drafter = match cli.runner.drafter {
-        Some(Drafter::Head) => "head",
-        Some(Drafter::Both) => "both",
-        Some(Drafter::Ngram) | None => return Ok(()),
+/// The check of the published heads the flags require, if any. The
+/// lookup needs to know whether a head is required even before it has a
+/// folder to check. A w4 run with escalation also needs the stock head
+/// for its fast and near-exact rereads.
+fn required_heads(cli: &Cli, draft_mode: Option<Mode>, escalate: bool) -> Option<impl Fn(&Path) -> Result<()>> {
+    let drafter = match (cli.runner.drafter, &cli.runner.draft_head) {
+        (Some(Drafter::Head), None) => "head",
+        (Some(Drafter::Both), None) => "both",
+        _ => return None,
     };
-    if cli.runner.draft_head.is_some() {
-        return Ok(());
-    }
-    let w4 = draft_mode == Some(Mode::W4);
-    let rereads = (escalate && w4).then_some(false);
-    for w4 in std::iter::once(w4).chain(rereads) {
-        let path = draft_head_path(files_dir, w4);
-        ensure!(
-            path.is_file(),
-            "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
+    Some(move |files_dir: &Path| {
+        let w4 = draft_mode == Some(Mode::W4);
+        let rereads = (escalate && w4).then_some(false);
+        for w4 in std::iter::once(w4).chain(rereads) {
+            let path = draft_head_path(files_dir, w4);
+            ensure!(
+                path.is_file(),
+                "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
              download the published head with: {}",
-            path.display(),
-            published::draft_head_command(files_dir, w4)
-        );
-    }
-    Ok(())
+                path.display(),
+                published::draft_head_command(files_dir, w4)
+            );
+        }
+        Ok(())
+    })
 }
 
 /// Say, for `doctor --batch-size auto`, that the automatic batch `size` it

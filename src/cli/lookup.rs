@@ -340,7 +340,7 @@ impl Lookup {
         command: &ProductCommand,
         escalate: bool,
         refused: bool,
-        check_heads: impl Fn(&Path) -> Result<()>,
+        check_heads: Option<FolderCheck<'_>>,
     ) -> Self {
         // The file names the weights whatever the folder, and its weights
         // the mode whose files the lookup counts: --kv-cache changes the
@@ -372,7 +372,7 @@ impl Lookup {
         let runner = command.builds_runner();
         // With --model-file the head stays beside the named weights. Trying
         // another tokenizer folder cannot supply it.
-        let heads = (runner && reads != Reads::ModelFile).then_some(&check_heads as FolderCheck<'_>);
+        let heads = check_heads.filter(|_| runner && reads != Reads::ModelFile);
         let check = |dir: &Path| serves(dir, request, runner, escalate, heads);
         let valid = !refused
             && match reads {
@@ -407,7 +407,7 @@ impl Lookup {
         // (a download completes them); `inspect` and `trace` only what they
         // read, which `--model DIR` serves the same way.
         let files = match command {
-            Command::Other("inspect" | "trace") => fetch::files_read(mode, command.builds_runner()),
+            Command::Other("inspect" | "trace") if heads.is_none() => fetch::files_read(mode, runner),
             _ => fetch::files_for(mode, escalate),
         };
         let offline = &settings.offline;
