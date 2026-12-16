@@ -178,6 +178,9 @@ pub(crate) struct RunJob {
     target: Target,
     /// `--records` ([`RunJob::open_records`]).
     pub(crate) records: Option<PathBuf>,
+    /// What the `--records` file held when `new` read it, which
+    /// [`RunJob::open_records`] opens it from without reading it again.
+    existing: Existing,
     /// Recovery records inspected before source image validation.
     held: Option<book::Held>,
     /// Skip inputs already completed in `--records`.
@@ -345,7 +348,6 @@ impl RunJob {
                 );
             }
         }
-        let done = if *resume { existing.done } else { Default::default() };
         let held = records
             .as_deref()
             .filter(|path| (*escalate || *resume) && book::is_file_or_missing(path))
@@ -358,7 +360,7 @@ impl RunJob {
         // The model's resolved plan determines which held records can be reused.
         let mut todo_count = 0_usize;
         for input in &inputs {
-            if !done.contains(input.to_string_lossy().as_ref()) {
+            if !(*resume && existing.done.contains(input.to_string_lossy().as_ref())) {
                 // A page from stdin was decoded already, and is no file.
                 if page.is_none() && !(*resume && held.as_ref().is_some_and(|h| h.contains(input))) {
                     book::check_input(input)?;
@@ -377,6 +379,7 @@ impl RunJob {
             format,
             target,
             records: records.clone(),
+            existing,
             held,
             resume: *resume,
             keep_going: *keep_going,
@@ -405,22 +408,22 @@ impl RunJob {
         );
     }
 
-    /// `--records`, open for appending, and what it already held; a record
-    /// that a crash cut short is removed first. Opened once every other
-    /// check has passed.
-    fn open_records(&self, check: impl FnOnce(&Existing) -> Result<()>) -> Result<Option<(File, Existing)>> {
+    /// `--records`, open for appending; a record that a crash cut short is
+    /// removed first. Opened once every other check has passed, from what
+    /// [`RunJob::new`] read, which `check` validates.
+    fn open_records(&self, check: impl FnOnce(&Existing) -> Result<()>) -> Result<Option<File>> {
         let Some(path) = &self.records else {
             return Ok(None);
         };
-        let (file, existing) = book::open_output_checked(path, check)?;
-        if existing.cut > 0 {
+        let file = book::open_output_checked(path, &self.existing, check)?;
+        if self.existing.cut > 0 {
             warning!(
                 "{}: removed a last record cut short ({} bytes)",
                 path.display(),
-                existing.cut
+                self.existing.cut
             );
         }
-        Ok(Some((file, existing)))
+        Ok(Some(file))
     }
 
     /// Refuse a display that would replace one of `loaded`, the files the
@@ -506,7 +509,7 @@ impl RunJob {
                 .as_ref()
                 .is_some_and(|esc| needs_escalation_with_tuning(result, esc.strict_digits))
         };
-        let output = self.open_records(|existing| {
+        let file = self.open_records(|existing| {
             if self.resume
                 && let Some(held) = &self.held
             {
@@ -525,7 +528,7 @@ impl RunJob {
             }
             Ok(())
         })?;
-        let (file, existing) = output.map_or((None, None), |(file, existing)| (Some(file), Some(existing)));
+        let existing = file.as_ref().map(|_| &self.existing);
         let done = existing.as_ref().filter(|_| self.resume).map(|existing| &existing.done);
 
         if let Some(existing) = existing.as_ref().filter(|_| self.resume)

@@ -509,6 +509,9 @@ pub struct Existing {
     /// Successful records by how they ran; an escalated record counts
     /// under the mode it started in.
     pub runs: BTreeMap<Run, usize>,
+    /// Bytes of the file when [`read_output`] read it; zero for text that
+    /// [`scan_output`] was given, and for output that is not a regular file.
+    pub len: usize,
     /// Bytes to keep: all but a last record that a crash cut short.
     pub keep: usize,
     /// Bytes of that cut record.
@@ -741,27 +744,46 @@ fn starts_like_a_record(text: &str) -> bool {
 /// a directory is refused by its type, not by a failed open (which reads
 /// differently on Windows).
 pub fn open_output(path: &Path) -> Result<(File, Existing)> {
-    open_output_checked(path, |_| Ok(()))
+    let existing = read_output(path)?;
+    let file = open_output_checked(path, &existing, |_| Ok(()))?;
+    Ok((file, existing))
 }
 
-/// Inspect the latest output and validate remaining inputs before creating or repairing it.
-pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<()>) -> Result<(File, Existing)> {
+/// Open `path` for appending records, as [`open_output`] does, but from the
+/// `existing` that [`read_output`] returned for it earlier, so that a run
+/// parses the file once and its count of what is left and the repair agree.
+/// `check` validates the remaining inputs against `existing` before the file
+/// is created or repaired. A repair of a cut last record fails when the file
+/// is no longer the length that was read, which would otherwise remove what
+/// another process appended since.
+pub fn open_output_checked(
+    path: &Path,
+    existing: &Existing,
+    check: impl FnOnce(&Existing) -> Result<()>,
+) -> Result<File> {
     ensure!(!path.is_dir(), "the records file {} is a directory", path.display());
+    check(existing)?;
     if !is_file_or_missing(path) {
-        check(&Existing::default())?;
-        let file = OpenOptions::new()
+        return OpenOptions::new()
             .append(true)
             .open(path)
-            .with_context(|| format!("opening the records file {}", path.display()))?;
-        return Ok((file, Existing::default()));
+            .with_context(|| format!("opening the records file {}", path.display()));
     }
-    let (bytes, existing) = read_existing(path)?;
-    check(&existing)?;
-    if existing.keep < bytes.len() {
-        OpenOptions::new()
+    if existing.keep < existing.len {
+        let file = OpenOptions::new()
             .write(true)
             .open(path)
-            .and_then(|file| file.set_len(existing.keep as u64))
+            .with_context(|| format!("removing the cut last record of {}", path.display()))?;
+        let now = file
+            .metadata()
+            .with_context(|| format!("removing the cut last record of {}", path.display()))?
+            .len();
+        ensure!(
+            now == existing.len as u64,
+            "{} changed while the run was starting; run it again",
+            path.display()
+        );
+        file.set_len(existing.keep as u64)
             .with_context(|| format!("removing the cut last record of {}", path.display()))?;
     }
     let mut file = OpenOptions::new()
@@ -772,25 +794,26 @@ pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<
     if existing.unterminated {
         file.write_all(b"\n")?;
     }
-    Ok((file, existing))
+    Ok(file)
 }
 
 /// What the output at `path` holds ([`scan_output`]), read without changing
-/// it, as [`open_output`] reads it: nothing when it does not exist yet or is
-/// not a regular file. `run --resume` reads it before the model loads to
-/// check only the inputs that still need a record.
+/// it: nothing when it does not exist yet or is not a regular file.
+/// `run --resume` reads it before the model loads to check only the inputs
+/// that still need a record, and opens the file from the result
+/// ([`open_output_checked`]).
 pub fn read_output(path: &Path) -> Result<Existing> {
     if !is_file_or_missing(path) {
         return Ok(Existing::default());
     }
-    read_existing(path).map(|(_, existing)| existing)
+    read_existing(path)
 }
 
-/// The bytes of the output at `path` (none when it does not exist yet) and
-/// what they hold. A crash can cut a record inside a multi-byte character;
+/// What the output at `path` holds (none when it does not exist yet), with
+/// its length. A crash can cut a record inside a multi-byte character;
 /// any other invalid UTF-8 is an error, and so is a line that is not a
 /// record: such a file (an input list, notes, an image) is not an output.
-fn read_existing(path: &Path) -> Result<(Vec<u8>, Existing)> {
+fn read_existing(path: &Path) -> Result<Existing> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -802,14 +825,15 @@ fn read_existing(path: &Path) -> Result<(Vec<u8>, Existing)> {
         Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
         Err(_) => bail!("{} is not a UTF-8 JSON-lines file", path.display()),
     };
-    let existing = scan_output(text);
+    let mut existing = scan_output(text);
+    existing.len = bytes.len();
     if let Some(line) = existing.foreign {
         bail!(
             "{}: its line {line} is not a record (a JSON object with a \"path\"), so records are not appended to it",
             path.display()
         );
     }
-    Ok((bytes, existing))
+    Ok(existing)
 }
 
 /// Whether `path` is a regular file or does not exist yet (the output
