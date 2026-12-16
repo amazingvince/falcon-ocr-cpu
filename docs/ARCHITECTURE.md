@@ -346,6 +346,14 @@ for writing is refused before the model loads.
 
 Checked before the model loads:
 
+- every output, `-o`, `--records`, DIR and each page file, is asked of the
+  file system without creating anything (`sink::resolve::destination`): it
+  exists, or it is "not found" and can be created by name; any other answer
+  (a loop of links, a name longer than the file system takes, a file on the
+  way) refuses the run in the system's words. The names of folders the run
+  will make, and the page file's, are asked in the nearest folder that
+  exists, since the kernel reports a missing folder before it looks at the
+  names after it;
 - `-o` and `--records` are not directories, do not end in a separator
   (which only a folder can be), and the folder the file is created in
   exists: the folder the path names and, when it is a link, the folder of

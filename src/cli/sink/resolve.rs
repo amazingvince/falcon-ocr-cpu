@@ -48,6 +48,46 @@ pub(super) fn metadata(path: &Path) -> io::Result<fs::Metadata> {
     fs::metadata(resolved(path))
 }
 
+/// What the file system answers, asked without creating anything, about
+/// the file that a write to `path` creates or replaces once the run has made
+/// the folders `path` lacks ([`resolved`]): its metadata when it exists,
+/// `None` when it does not, and otherwise the system's own reason why no
+/// file can be there (a loop of links, a name longer than the file system
+/// takes, a folder on the way that is a file or cannot be searched). Every
+/// output is asked this before the model loads, so that a run never reads a
+/// page that it then cannot write.
+///
+/// The names of the folders the run will make, and the file's, are each
+/// asked in the nearest folder that exists: the folders the run makes are on
+/// that file system, and the kernel reports a missing folder before it
+/// looks at the names after it, so asking the whole path would answer "not
+/// found" for a name the file system cannot hold. A name asked this way may
+/// exist there; only an error other than "not found" counts.
+pub(super) fn destination(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    let landing = resolved(path);
+    match fs::metadata(&landing) {
+        Ok(metadata) => return Ok(Some(metadata)),
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+        Err(_) => {}
+    }
+    let mut names = Vec::new();
+    let mut nearest = landing.as_path();
+    while let (Some(folder), Some(name)) = (nearest.parent(), nearest.file_name()) {
+        names.push(name);
+        nearest = folder;
+        if fs::symlink_metadata(nearest).is_ok() {
+            break;
+        }
+    }
+    for name in names {
+        match fs::symlink_metadata(nearest.join(name)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
 /// Whether the name `path` is taken once the run has made the folders it
 /// lacks ([`metadata`]): by a file, a folder or a link, a link to nothing
 /// included, which `create_new` and `create_dir` refuse as they refuse a

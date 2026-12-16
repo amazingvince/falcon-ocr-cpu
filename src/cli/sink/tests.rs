@@ -16,6 +16,8 @@ use crate::{
     diag,
 };
 
+/// Outputs the file system refuses a name for.
+mod names;
 /// How an `--output-dir` page file is replaced.
 mod page_file;
 /// Where an output will be once the run has made its folders.

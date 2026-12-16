@@ -288,6 +288,14 @@ impl Target {
             ),
             _ => {}
         }
+        // Any other reason the file system gives why DIR cannot be there (a
+        // loop of links, a name too long) is the refusal, in its words. The
+        // walk above comes first for what it words better: a file on the
+        // way, and a link to nothing, which the file system answers "not
+        // found" for but `create_dir_all` cannot make.
+        if let Err(error) = resolve::destination(dir) {
+            bail!("--output-dir {}: {error}", dir.display());
+        }
         // Each input's file by `identity`, with the input: one file is two
         // inputs of one name, or two names DIR already holds as links.
         let mut written: HashMap<Identity, (&Path, PathBuf)> = HashMap::new();
@@ -330,18 +338,21 @@ impl Target {
             // `pages::write_page_file` needs, which replaces it by a rename
             // or, where it cannot, writes it in place. Another kind of file
             // is not opened here (a pipe would wait for a reader): the page
-            // is written to it in place, as to any file.
-            match metadata(&file) {
-                Ok(metadata) if metadata.is_dir() => {
+            // is written to it in place, as to any file. A file that does
+            // not exist must be one the file system can create there; any
+            // other answer (a name too long, a loop of links) is the refusal.
+            match resolve::destination(&file) {
+                Ok(Some(metadata)) if metadata.is_dir() => {
                     bail!("--output-dir would write {}, which is a directory", file.display())
                 }
-                Ok(metadata) if metadata.is_file() => {
+                Ok(Some(metadata)) if metadata.is_file() => {
                     OpenOptions::new()
                         .write(true)
                         .open(resolved(&file))
                         .with_context(|| format!("--output-dir would write {}", file.display()))?;
                 }
-                _ => {}
+                Ok(_) => {}
+                Err(error) => bail!("--output-dir would write {}: {error}", file.display()),
             }
             written.entry(id).or_insert((input, file.clone()));
             files.push(file);
@@ -516,10 +527,15 @@ impl Write for Replace {
 /// Refuse `path`, which the option `flag` names (`-o`, `--records`) and the
 /// run opens to create or extend without making its folder, when no file
 /// can exist where that open lands, which would otherwise fail the run once
-/// the model has loaded: a name that ends in a separator can only be a
-/// folder, and the folder the file is created in must exist, both the one
-/// the path names and, for a link, the one its target is in (a link to a
-/// file that does not exist opens, and creates, that file: [`resolved`]).
+/// the model has loaded. The file system is asked about the destination
+/// ([`resolve::destination`]): it must exist (the callers check what kind
+/// of file it is and that it can be written) or be "not found" with the
+/// folder it would be created in existing, both the one the path names and,
+/// for a link, the one its target is in (a link to a file that does not
+/// exist opens, and creates, that file: [`resolved`]); any other answer is
+/// the refusal, with the system's reason. A name that ends in a separator
+/// is refused first: the file system answers "not found" for it in a
+/// folder that exists, but only a folder can have it.
 /// Whether that folder can be written is not probed: a probe would create
 /// something before the run is known to start, and such a folder fails the
 /// run when the file is first written.
@@ -533,6 +549,11 @@ pub(crate) fn check_creatable(flag: &str, path: &Path) -> Result<()> {
         "{flag} {}: a name that ends in a separator can only be a folder",
         path.display()
     );
+    if let Err(error) = resolve::destination(path) {
+        bail!("{flag} {}: {error}", path.display());
+    }
+    // `-o` and `--records` make no folder, so the folder as written must
+    // exist too: `missing/../a.txt` opens nothing while `missing` is absent.
     let landing = resolved(path);
     let missing = [folder(path), folder(&landing)]
         .into_iter()
