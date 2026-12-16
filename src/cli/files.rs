@@ -17,6 +17,7 @@ use super::{
     config::Settings,
     eval, fetch,
     lookup::LOCAL,
+    product::trace_result,
     run_args::RunArgs,
     sink::{folder, page_file, reads_stdin},
     streams::{Files, Why},
@@ -71,7 +72,7 @@ impl Named {
                 paths.push((dir, Why::Given));
             }
             Self::TraceOutput(path) => {
-                paths.push(uses(path.with_extension("json")));
+                paths.push(uses(trace_result(&path)));
                 paths.push(uses(path));
             }
             Self::PageFolder(dir) => {

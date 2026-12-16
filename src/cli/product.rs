@@ -303,7 +303,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         Work::Runner(RunnerWork::Trace(trace)) => {
             let mut loaded = read;
             loaded.extend(config.draft_head.clone());
-            for written in [&trace.output, &trace.output.with_extension("json")] {
+            for written in [&trace.output, &trace_result(&trace.output)] {
                 check_written("trace", written, &loaded)?;
             }
         }
@@ -461,13 +461,19 @@ fn check_written(command: &str, written: &Path, read: &[PathBuf]) -> Result<()> 
     Ok(())
 }
 
+/// The file a trace writes its result to beside its `--output` (product
+/// and `eval`): the same name with the extension `.json`.
+pub(super) fn trace_result(output: &Path) -> PathBuf {
+    output.with_extension("json")
+}
+
 /// Refuse a `trace` whose files would replace one another: an `--output`
 /// with the extension `.json`, which is the name its result takes, and a
 /// trace or result that is the fixture. `focr eval trace` checks the same.
 /// A stdout that is one of them, where the result is printed, was refused
 /// before ([`streams::complete`](super::streams::complete)).
 pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
-    let result = output.with_extension("json");
+    let result = trace_result(output);
     ensure!(
         !sink::same_file(output, &result),
         "trace --output {} is where the trace's result goes; give the trace another extension",
@@ -510,7 +516,7 @@ fn trace_reference(runner: &Runner, trace: &TraceArgs) -> Result<()> {
     let mut tensors = TensorTrace::default();
     let result = runner.trace_reference(&trace.fixture, trace.max_new_tokens, &mut tensors)?;
     tensors.save(&trace.output)?;
-    std::fs::write(trace.output.with_extension("json"), serde_json::to_vec_pretty(&result)?)?;
+    std::fs::write(trace_result(&trace.output), serde_json::to_vec_pretty(&result)?)?;
     sink::print_line(serde_json::to_string(&result)?)
 }
 

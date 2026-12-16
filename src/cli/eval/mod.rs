@@ -256,7 +256,7 @@ pub(super) fn execute(
         Job::Trace(trace) => {
             ensure!(trace.fixture.is_file(), "missing fixture");
             ensure!(
-                !sink::exists(&trace.output) && !sink::exists(&trace.output.with_extension("json")),
+                !sink::exists(&trace.output) && !sink::exists(&super::product::trace_result(&trace.output)),
                 "trace or sidecar already exists"
             );
             super::product::check_trace(&trace.fixture, &trace.output)?;
@@ -432,7 +432,7 @@ fn trace_profile(session: &Session<'_>, trace: &TraceArgs) -> Result<()> {
     }
     tensors.save(&trace.output)?;
     write_new(
-        &trace.output.with_extension("json"),
+        &super::product::trace_result(&trace.output),
         &serde_json::json!({"profile":session.profile,"model_file":session.model_args.model_file,
             "quality_qualified":false,"output":result,"memory_policy":session.memory}),
     )
