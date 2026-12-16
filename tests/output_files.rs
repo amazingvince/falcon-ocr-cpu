@@ -7,108 +7,14 @@
 //! lookup is reached with an absent model folder, and one made after it
 //! with a stub folder whose checkpoint fails its SHA-256 at the load.
 use std::{
-    fs::{self, File, OpenOptions},
-    path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    fs::{self, File},
+    path::Path,
+    process::{Command, Stdio},
 };
 
-use image::{ImageFormat, Rgb, RgbImage};
-
-/// The error of a run that got past every path check to the absent model.
-const NO_MODEL: &str = "no near-exact model in";
-/// The error of a run that got past every path check to the stub's load.
-const STUB_LOAD: &str = "checkpoint SHA-256 mismatch";
-
-/// A temporary working directory with a page in it, `valid.png`.
-struct Case {
-    directory: tempfile::TempDir,
-}
-
-impl Case {
-    fn new() -> Self {
-        let case = Self {
-            directory: tempfile::tempdir().unwrap(),
-        };
-        case.page("valid.png");
-        case
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.directory.path().join(name)
-    }
-
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.path(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    /// A small white PNG page at `name`.
-    fn page(&self, name: &str) -> PathBuf {
-        let path = self.path(name);
-        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-            .save_with_format(&path, ImageFormat::Png)
-            .unwrap();
-        path
-    }
-
-    /// A model folder whose checkpoint is found and fails its SHA-256 at
-    /// the load: `--mode exact` gets past every path check with it.
-    fn stub(&self) -> &'static str {
-        self.write("stub/model.safetensors", b"stub");
-        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model-config.json");
-        fs::copy(config, self.path("stub/config.json")).unwrap();
-        "stub"
-    }
-
-    /// `focr --offline` from the case's directory, reading the config file
-    /// `config` (none: `--no-config`).
-    fn focr(&self, config: Option<&str>) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-        command.current_dir(self.directory.path());
-        match config {
-            Some(config) => command.args(["--config", config]),
-            None => command.arg("--no-config"),
-        };
-        command.arg("--offline");
-        command
-    }
-
-    /// `focr --model <absent> ARGS`, with no config file.
-    fn run(&self, args: &[&str]) -> Command {
-        let mut command = self.focr(None);
-        command.args(["--model", "absent"]).args(args);
-        command
-    }
-
-    /// The file `name` opened for appending, for a redirected stream.
-    fn append(&self, name: &str) -> Stdio {
-        Stdio::from(OpenOptions::new().append(true).open(self.path(name)).unwrap())
-    }
-
-    /// The file `name` opened for reading, for a redirected stdin.
-    fn read(&self, name: &str) -> Stdio {
-        Stdio::from(File::open(self.path(name)).unwrap())
-    }
-}
-
-/// The stderr of `output`, which failed with exit 1 and said `expected`.
-fn fails(output: &Output, expected: &str) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains(expected), "expected {expected:?}, got {stderr:?}");
-    stderr
-}
-
-fn output(command: &mut Command) -> Output {
-    command.output().unwrap()
-}
-
-/// A successful record of `path`.
-fn record(path: &str) -> String {
-    format!("{{\"path\":\"{path}\",\"page\":0,\"text\":\"t\"}}\n")
-}
+#[path = "support/output_case.rs"]
+mod output_case;
+use output_case::{Case, NO_MODEL, STUB_LOAD, arg, fails, output, record};
 
 #[test]
 fn a_file_redirected_to_stdin_is_not_replaced_by_the_display() {
@@ -448,10 +354,6 @@ fn an_output_dir_through_a_link_behind_a_missing_folder_spares_the_list_and_the_
     fails(&accepted, NO_MODEL);
     assert!(!case.path("scratch").exists());
     assert!(!case.path("actual/fresh").exists());
-}
-
-fn arg(path: &Path) -> &str {
-    path.to_str().unwrap()
 }
 
 #[test]
@@ -875,99 +777,6 @@ fn a_page_file_of_a_recorded_input_is_not_replaced_by_another_input() {
         fs::remove_file(&shown).unwrap();
         fails(&run(&done, true, &["b/page.png", "other.png"]), NO_MODEL);
     }
-}
-
-/// The research commands make the folder of their reports, traces and Grams
-/// and never replace one that exists: the check asks the name as it will be
-/// once the folders are made, so `missing/..` does not hide the file, and a
-/// link at the name, to nothing too, is taken as `create_new` takes it. Each
-/// refusal comes before the model is looked for and leaves what is there and
-/// makes nothing; the control, a name that is free, gets past every check.
-#[test]
-fn the_eval_outputs_through_a_folder_not_made_yet_are_never_replaced() {
-    let case = Case::new();
-    let fixture = case.write("fixture.safetensors", b"fixture\n");
-    let fixture = arg(&fixture);
-    let reference = case.write("reference.json", b"{}\n");
-    let reference = arg(&reference);
-    let earlier = |name: &str| case.write(name, b"earlier\n");
-    let (report, dump, trace, sidecar) = (
-        earlier("report.json"),
-        earlier("dump.json"),
-        earlier("trace.safetensors"),
-        earlier("trace.json"),
-    );
-    earlier("grams/layers.0.attention.wqkv.weight.gram.npy");
-    // The commands, each with the file name it must not replace, spelled
-    // `missing/../NAME`, which is NAME, and its refusal.
-    let build = |command: &str, name: &str| -> Command {
-        match command {
-            "bench" => case.run(&["eval", "bench", "--report", name, "valid.png"]),
-            "agree" => case.run(&["eval", "agree", "--reference", reference, "--report", name, "valid.png"]),
-            "agree --dump-topk" => case.run(&[
-                "eval",
-                "agree",
-                "--reference",
-                reference,
-                "--report",
-                "fresh.json",
-                "--dump-topk",
-                name,
-                "valid.png",
-            ]),
-            "capture-gram" => case.run(&["eval", "capture-gram", "--output", name, "valid.png"]),
-            _ => case.run(&["eval", "trace", "--fixture", fixture, "--output", name]),
-        }
-    };
-    // The sidecar alone is enough to refuse a trace.
-    earlier("other.json");
-    let commands = [
-        ("bench", "report.json", "report already exists"),
-        ("agree", "report.json", "report already exists"),
-        ("agree --dump-topk", "dump.json", "top-K dump already exists"),
-        ("capture-gram", "grams", "output directory already exists"),
-        ("trace", "trace.safetensors", "trace or sidecar already exists"),
-        ("trace sidecar", "other.safetensors", "trace or sidecar already exists"),
-    ];
-    for (command, name, refusal) in commands {
-        let through = format!("missing/../{name}");
-        for spelling in [name, through.as_str()] {
-            let refused = output(&mut build(command, spelling));
-            fails(&refused, refusal);
-            assert!(!case.path("missing").exists(), "{command} {spelling}");
-        }
-        // A name that is free: past the checks, to what comes next.
-        let free = format!("missing/../free-{name}");
-        let accepted = output(&mut build(command, &free));
-        let stderr = String::from_utf8_lossy(&accepted.stderr);
-        assert_eq!(accepted.status.code(), Some(1), "{command}: {stderr}");
-        assert!(!stderr.contains("already exists"), "{command}: {stderr}");
-        assert!(!case.path("missing").exists(), "{command}: {stderr}");
-    }
-    for file in [&report, &dump, &trace, &sidecar] {
-        assert_eq!(fs::read_to_string(file).unwrap(), "earlier\n");
-    }
-    assert_eq!(fs::read_dir(case.path("grams")).unwrap().count(), 1);
-}
-
-/// A link at the name of an output is taken, whatever it leads to: writing
-/// the output with `create_new` would refuse it.
-#[cfg(unix)]
-#[test]
-fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
-    use std::os::unix::fs::symlink;
-
-    let case = Case::new();
-    symlink("nowhere/deeper", case.path("dangling.json")).unwrap();
-    symlink("nowhere/deeper", case.path("dangling-grams")).unwrap();
-    for name in ["dangling.json", "missing/../dangling.json"] {
-        let refused = output(&mut case.run(&["eval", "bench", "--report", name, "valid.png"]));
-        fails(&refused, "report already exists");
-    }
-    let refused = output(&mut case.run(&["eval", "capture-gram", "--output", "dangling-grams", "valid.png"]));
-    fails(&refused, "output directory already exists");
-    assert!(!case.path("missing").exists());
-    assert!(!case.path("nowhere").exists());
 }
 
 /// The page file of a page that is a directory, through a folder not made
