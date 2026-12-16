@@ -155,6 +155,23 @@ fn stream_file(handle: io::Result<same_file::Handle>) -> Option<FileId> {
     regular.then_some(handle)
 }
 
+/// Refuse a command that prints its result on stdout and writes `files`
+/// when stdout is a regular file that is one of them (`focr trace … >
+/// t.json`, whose sidecar is `t.json`): the print would follow the file's
+/// content. `command` names it in the refusal.
+pub(crate) fn check_not_stdout(files: &[&Path], command: &str) -> Result<()> {
+    let Some(stdout) = Streams::of_process().stdout.map(Identity::File) else {
+        return Ok(());
+    };
+    if let Some(file) = files.iter().find(|file| identity(file) == stdout) {
+        bail!(
+            "{command} would write {}, which is stdout, where it prints its result",
+            file.display()
+        );
+    }
+    Ok(())
+}
+
 /// Whether `run` reads stdin: `-` among its images (which the parser adds
 /// when nothing else is given and stdin holds data) or `--list -`.
 fn reads_stdin(run: &RunArgs) -> bool {

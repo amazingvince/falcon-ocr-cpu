@@ -568,6 +568,34 @@ fn pack_and_trace_spare_the_config_file_and_the_draft_head() {
     }
 }
 
+#[test]
+fn trace_does_not_print_its_result_into_a_file_it_writes() {
+    let case = Case::new();
+    case.write("fixture.safetensors", b"fixture");
+    let trace = |case: &Case| {
+        let mut command = case.focr(None);
+        command.args(["--model", "absent", "trace", "--fixture", "fixture.safetensors"]);
+        command.args(["--output", "t.safetensors"]);
+        command
+    };
+    // `focr trace … > t.json`, where `t.json` is the result's sidecar, and
+    // the trace itself: refused before the model is looked up (it is
+    // absent), with the file as it was.
+    for name in ["t.json", "t.safetensors"] {
+        let before = case.write(name, b"{\"earlier\":true}\n");
+        let mut command = trace(&case);
+        command.stdout(case.append(name));
+        let refused = output(&mut command);
+        fails(&refused, &format!("trace would write {name}, which is stdout"));
+        assert_eq!(fs::read(&before).unwrap(), b"{\"earlier\":true}\n");
+    }
+    // Any other stdout reaches the lookup.
+    case.write("log.txt", b"");
+    let mut command = trace(&case);
+    command.stdout(case.append("log.txt"));
+    fails(&output(&mut command), "model in");
+}
+
 /// The first line of the held file of the records file `name`.
 fn held_header(name: &str) -> String {
     let bytes: Vec<String> = name.bytes().map(|byte| byte.to_string()).collect();

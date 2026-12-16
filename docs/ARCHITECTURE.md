@@ -363,7 +363,9 @@ files, the draft heads and the config file, also when it does not exist
 yet, and with `--escalate` those of the rereads). The weights stay mapped
 while the model runs, and a blank config file or an empty head reads as an
 empty records file. `pack` and `trace` compare what they write with the
-model's files, the config file and, for `trace`, the draft head. `-o` with
+model's files, the config file and, for `trace`, the draft head, and `trace`
+(also under `eval`) refuses a stdout that is its trace or its sidecar, where
+it prints the result (`check_trace`, before the lookup). `-o` with
 `--resume` is a usage error as well: a resumed run writes only the pages it
 reads, so `-o` would replace the earlier output with them.
 

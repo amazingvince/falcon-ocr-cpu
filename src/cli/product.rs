@@ -157,8 +157,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // head with its options). A command that runs the model also refuses,
     // by the runner's own rule, a cache or weight layout (or `--tune
     // kv-layers`) that the profile cannot take.
-    if matches!(command, ProductCommand::Trace(_)) {
+    if let ProductCommand::Trace(trace) = command {
         check_draft_head(&base_config)?;
+        // The trace's files and stdout, which its flags alone decide.
+        check_trace(&trace.fixture, &trace.output)?;
     }
     if matches!(command, ProductCommand::Run(_) | ProductCommand::Trace(_))
         && let Some(profile) = named_profile
@@ -285,7 +287,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     match &work {
         Work::Pack(output) => check_written("pack", output, &read)?,
         Work::Runner(RunnerWork::Trace(trace)) => {
-            check_trace(&trace.fixture, &trace.output)?;
             let mut loaded = read;
             loaded.extend(config.draft_head.clone());
             for written in [&trace.output, &trace.output.with_extension("json")] {
@@ -459,6 +460,7 @@ pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
     {
         bail!("trace would write {}, which is the --fixture file", written.display());
     }
+    sink::check_not_stdout(&[output, &result], "trace")?;
     Ok(())
 }
 
