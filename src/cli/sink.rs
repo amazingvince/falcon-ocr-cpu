@@ -343,7 +343,7 @@ impl Target {
     /// `files`, which are `what` the message calls them: the files the run
     /// loads its model and settings from, known only once the model is
     /// found (a page written there would replace a file that stays mapped
-    /// while the model runs).
+    /// while the model runs), or the file that keeps held pages.
     pub(crate) fn check_loaded(&self, files: &[PathBuf], what: &str) -> Result<()> {
         let loaded: HashMap<Identity, &Path> = files.iter().map(|file| (identity(file), file.as_path())).collect();
         match self {

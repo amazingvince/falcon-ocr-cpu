@@ -1,9 +1,11 @@
-//! The files a run reads or appends to are never what it writes: the
-//! standard streams redirected to or from them, `--output-dir` paths
-//! through folders not made yet and page files that cannot be written.
-//! Each refusal leaves the file as it was and creates nothing, and each has
-//! a control that gets past the check. No weights: a check made before the
-//! lookup is reached with an absent model folder.
+//! The files a run reads, appends to or loads are never what it writes:
+//! the standard streams redirected to or from them, `--output-dir` paths
+//! through folders not made yet, page files that cannot be written, the
+//! file that keeps held pages, the config file and the draft head. Each
+//! refusal leaves the file as it was and creates nothing, and each has a
+//! control that gets past the check. No weights: a check made before the
+//! lookup is reached with an absent model folder, and one made after it
+//! with a stub folder whose checkpoint fails its SHA-256 at the load.
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
@@ -14,6 +16,8 @@ use image::{ImageFormat, Rgb, RgbImage};
 
 /// The error of a run that got past every path check to the absent model.
 const NO_MODEL: &str = "no near-exact model in";
+/// The error of a run that got past every path check to the stub's load.
+const STUB_LOAD: &str = "checkpoint SHA-256 mismatch";
 
 /// A temporary working directory with a page in it, `valid.png`.
 struct Case {
@@ -47,6 +51,15 @@ impl Case {
             .save_with_format(&path, ImageFormat::Png)
             .unwrap();
         path
+    }
+
+    /// A model folder whose checkpoint is found and fails its SHA-256 at
+    /// the load: `--mode exact` gets past every path check with it.
+    fn stub(&self) -> &'static str {
+        self.write("stub/model.safetensors", b"stub");
+        let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/model-config.json");
+        fs::copy(config, self.path("stub/config.json")).unwrap();
+        "stub"
     }
 
     /// `focr --offline` from the case's directory, reading the config file
@@ -279,4 +292,188 @@ fn two_names_of_one_page_file_are_refused_whatever_its_mode() {
     fs::set_permissions(&a, fs::Permissions::from_mode(0o400)).unwrap();
     let refused = output(&mut case.run(&["--output-dir", "out", "valid.png"]));
     fails(&refused, "--output-dir would write out/valid.txt: ");
+}
+
+#[test]
+fn pack_and_trace_spare_the_config_file_and_the_draft_head() {
+    let case = Case::new();
+    let stub = case.stub();
+    case.write("config.toml", b"");
+    let refused = output(
+        case.focr(Some("config.toml"))
+            .args(["--model", stub, "pack", "--output", "config.toml"]),
+    );
+    fails(
+        &refused,
+        "pack would write config.toml, which is config.toml, a file the command reads",
+    );
+    assert_eq!(fs::read(case.path("config.toml")).unwrap(), b"");
+    // trace: its output is the --draft-head file, or its result beside it
+    // is the config file.
+    let head = case.write("head.safetensors", b"head");
+    case.write("fixture.safetensors", b"");
+    let trace = ["trace", "--fixture", "fixture.safetensors", "--output"];
+    let refused = output(
+        case.focr(None)
+            .args(["--model", stub, "--draft-head", "head.safetensors"])
+            .args(trace)
+            .arg("head.safetensors"),
+    );
+    fails(
+        &refused,
+        "trace would write head.safetensors, which is head.safetensors",
+    );
+    assert_eq!(fs::read(&head).unwrap(), b"head");
+    case.write("x.json", b"");
+    let refused = output(
+        case.focr(Some("x.json"))
+            .args(["--model", stub])
+            .args(trace)
+            .arg("x.safetensors"),
+    );
+    fails(
+        &refused,
+        "trace would write x.json, which is x.json, a file the command reads",
+    );
+    assert_eq!(fs::read(case.path("x.json")).unwrap(), b"");
+    // Other files: both reach the load, and write nothing.
+    let pack = output(
+        case.focr(Some("config.toml"))
+            .args(["--model", stub, "pack", "--output", "new.safetensors"]),
+    );
+    fails(&pack, STUB_LOAD);
+    let traced = output(
+        case.focr(Some("config.toml"))
+            .args(["--model", stub, "--draft-head", "head.safetensors"])
+            .args(trace)
+            .arg("t.safetensors"),
+    );
+    fails(&traced, STUB_LOAD);
+    for name in ["new.safetensors", "t.safetensors", "t.json"] {
+        assert!(!case.path(name).exists(), "{name}");
+    }
+}
+
+/// The first line of the held file of the records file `name`.
+fn held_header(name: &str) -> String {
+    let bytes: Vec<String> = name.bytes().map(|byte| byte.to_string()).collect();
+    format!("{{\"falcon_ocr_held_v1\":[{}]}}\n", bytes.join(","))
+}
+
+#[test]
+fn the_display_is_not_the_file_that_keeps_held_pages() {
+    let case = Case::new();
+    let escalate = ["--mode", "fast", "--escalate", "--records"];
+    // The held file of x, whether it exists yet or holds a page.
+    case.write("x", b"");
+    let held = format!("{}{}", held_header("x"), record("other.png"));
+    for exists in [false, true] {
+        if exists {
+            case.write("x.held", held.as_bytes());
+        }
+        let refused = output(case.run(&escalate).args(["x", "-o", "x.held", "valid.png"]));
+        fails(
+            &refused,
+            "-o x.held is x.held, the file that keeps held pages for --resume, which -o would replace",
+        );
+        match exists {
+            true => assert_eq!(fs::read_to_string(case.path("x.held")).unwrap(), held),
+            false => assert!(!case.path("x.held").exists()),
+        }
+    }
+    // Another file at y.held puts the held pages in y.held.v1.
+    case.write("y", b"");
+    case.write("y.held", b"private notes\n");
+    let held = format!("{}{}", held_header("y"), record("other.png"));
+    case.write("y.held.v1", held.as_bytes());
+    let refused = output(case.run(&escalate).args(["y", "-o", "y.held.v1", "valid.png"]));
+    fails(&refused, "-o y.held.v1 is y.held.v1, the file that keeps held pages");
+    assert_eq!(fs::read_to_string(case.path("y.held.v1")).unwrap(), held);
+    // Any other file reaches the model, and so does --records alone.
+    let accepted = output(case.run(&escalate).args(["x", "-o", "other.txt", "valid.png"]));
+    fails(&accepted, "no fast model in");
+    assert_eq!(fs::read_to_string(case.path("y.held")).unwrap(), "private notes\n");
+}
+
+/// A symbolic link is created without a privilege on Unix only.
+#[cfg(unix)]
+#[test]
+fn a_link_to_the_held_file_is_that_file() {
+    let case = Case::new();
+    case.write("z", b"");
+    let held = format!("{}{}", held_header("z"), record("other.png"));
+    case.write("z.held", held.as_bytes());
+    std::os::unix::fs::symlink("z.held", case.path("alias.txt")).unwrap();
+    fs::create_dir(case.path("sub")).unwrap();
+    for display in ["alias.txt", "sub/../z.held"] {
+        let escalate = ["--mode", "fast", "--escalate", "--records", "z"];
+        let refused = output(case.run(&escalate).args(["-o", display, "valid.png"]));
+        fails(&refused, "the file that keeps held pages for --resume");
+        assert_eq!(fs::read_to_string(case.path("z.held")).unwrap(), held);
+    }
+}
+
+#[test]
+fn the_records_file_is_none_of_the_files_the_run_loads() {
+    let case = Case::new();
+    let stub = case.stub();
+    // A blank config file is an empty records file to `--records`.
+    case.write("blank.toml", b" \n\n");
+    let refused = output(case.focr(Some("blank.toml")).args([
+        "--model",
+        stub,
+        "--mode",
+        "exact",
+        "--records",
+        "blank.toml",
+        "valid.png",
+    ]));
+    fails(
+        &refused,
+        "--records blank.toml is blank.toml, a file the run loads, which records would be appended to",
+    );
+    assert_eq!(fs::read(case.path("blank.toml")).unwrap(), b" \n\n");
+    // An ordinary empty records file gets as far as the load, untouched.
+    case.write("empty.jsonl", b"");
+    let accepted = output(case.focr(Some("blank.toml")).args([
+        "--model",
+        stub,
+        "--mode",
+        "exact",
+        "--records",
+        "empty.jsonl",
+        "valid.png",
+    ]));
+    fails(&accepted, STUB_LOAD);
+    assert_eq!(fs::read(case.path("empty.jsonl")).unwrap(), b"");
+}
+
+/// The config file looked for in its default place, not made yet.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_records_file_is_not_the_config_file_not_made_yet() {
+    let case = Case::new();
+    let stub = case.stub();
+    fs::create_dir_all(case.path("xdg/falcon-ocr")).unwrap();
+    let run = |records: &str| {
+        Command::new(env!("CARGO_BIN_EXE_focr"))
+            .current_dir(case.directory.path())
+            .env("XDG_CONFIG_HOME", case.path("xdg"))
+            .args([
+                "--offline",
+                "--model",
+                stub,
+                "--mode",
+                "exact",
+                "--records",
+                records,
+                "valid.png",
+            ])
+            .output()
+            .unwrap()
+    };
+    let refused = run("xdg/falcon-ocr/config.toml");
+    fails(&refused, "a file the run loads, which records would be appended to");
+    assert!(!case.path("xdg/falcon-ocr/config.toml").exists());
+    fails(&run("xdg/falcon-ocr/book.jsonl"), STUB_LOAD);
 }

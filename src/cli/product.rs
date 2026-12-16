@@ -231,12 +231,17 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     let plan = lookup.resolve(&request)?;
-    // A file `pack` or `trace` writes is none of those it reads.
+    // A file `pack` or `trace` writes is none of those it reads: the
+    // model's files, the config file and, for `trace`, the draft head the
+    // runner loads.
+    let mut read = model_files(&plan, &lookup.dir);
+    read.extend(settings.path().map(Path::to_owned));
     match &work {
-        Work::Pack(output) => check_written("pack", output, &model_files(&plan, &lookup.dir))?,
+        Work::Pack(output) => check_written("pack", output, &read)?,
         Work::Runner(RunnerWork::Trace(trace)) => {
             check_trace(&trace.fixture, &trace.output)?;
-            let loaded = model_files(&plan, &lookup.dir);
+            let mut loaded = read;
+            loaded.extend(config.draft_head.clone());
             for written in [&trace.output, &trace.output.with_extension("json")] {
                 check_written("trace", written, &loaded)?;
             }
@@ -281,11 +286,13 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
         _ => None,
     };
     if let Some(job) = job {
-        // A page's file is none of the files the run loads: the model of
-        // the run and of its rereads, the draft heads and the config file.
-        // The --records file is left out on purpose. It is only appended
-        // to, and `RunJob::new` has already refused one that holds anything
-        // but records (`book::read_output`), which every such file does.
+        // A page's file, and the --records file, is none of the files the
+        // run loads: the model of the run and of its rereads, the draft
+        // heads and the config file (also when it does not exist yet).
+        // `RunJob::new` refused a records file that holds anything but
+        // records (`book::read_output`), but a file with no bytes or only
+        // blank lines passes there: an empty config file, or an empty file
+        // at the name of a head the run does not use.
         let rereads = escalation_plan
             .iter()
             .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]));
@@ -408,11 +415,12 @@ fn model_files(plan: &WeightsPlan, dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Refuse `written`, a file that `command` (`pack` or `trace`) would replace,
-/// when it is one of `loaded`, the files the command's model loads from.
-fn check_written(command: &str, written: &Path, loaded: &[PathBuf]) -> Result<()> {
-    if let Some(file) = loaded.iter().find(|file| sink::same_file(file, written)) {
+/// when it is one of `read`, the files the command reads: its model's, the
+/// config file and the draft head.
+fn check_written(command: &str, written: &Path, read: &[PathBuf]) -> Result<()> {
+    if let Some(file) = read.iter().find(|file| sink::same_file(file, written)) {
         bail!(
-            "{command} would write {}, which is {}, a file the model loads from",
+            "{command} would write {}, which is {}, a file the command reads",
             written.display(),
             file.display()
         );
@@ -541,7 +549,7 @@ mod tests {
         for name in ["model.safetensors", "./config.json", "overlay.safetensors"] {
             let message = refusal(check_written("pack", &dir.path().join(name), &loaded));
             assert!(message.starts_with("pack would write "), "{message}");
-            assert!(message.contains("a file the model loads from"), "{message}");
+            assert!(message.contains("a file the command reads"), "{message}");
         }
         check_written("pack", &dir.path().join("packed.safetensors"), &loaded).unwrap();
         let packed = weights_files(&WeightsSource::Packed {

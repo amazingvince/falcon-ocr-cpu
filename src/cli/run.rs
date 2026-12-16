@@ -180,11 +180,11 @@ pub(crate) struct RunJob {
 impl RunJob {
     /// The job of `run`, showing each page in `format`, after reading the
     /// inputs ([`input::collect`], which reads stdin for `-` and decodes an
-    /// image there) and checking the flags, the display ([`Target::new`])
-    /// and that every input file it will read (under `--resume`, those
-    /// without a successful record) is a readable PNG or JPEG file. Inputs
-    /// and flags that cannot go together are [`Usage`] errors. Nothing is
-    /// written.
+    /// image there) and checking the flags, the display ([`Target::new`],
+    /// which is not the held file either) and that every input file it
+    /// will read (under `--resume`, those without a successful record) is
+    /// a readable PNG or JPEG file. Inputs and flags that cannot go
+    /// together are [`Usage`] errors. Nothing is written.
     pub(crate) fn new(run: &RunArgs, config: &RunnerConfig, format: Format) -> Result<Self> {
         let (options, pipeline, adaptive) = run_settings(run)?;
         let RunArgs {
@@ -316,6 +316,11 @@ impl RunJob {
             .as_deref()
             .filter(|path| (*escalate || *resume) && book::is_file_or_missing(path))
             .map(book::Held::open);
+        // The held file this run would save its pages in, the one
+        // `Held::open` chose, is no display file.
+        if let Some(held) = &held {
+            target.check_loaded(&[held.path().to_owned()], "the file that keeps held pages for --resume")?;
+        }
         // The model's resolved plan determines which held records can be reused.
         let mut todo_count = 0_usize;
         for input in &inputs {
@@ -382,9 +387,23 @@ impl RunJob {
     }
 
     /// Refuse a display that would replace one of `loaded`, the files the
-    /// run loads ([`Target::check_loaded`]).
+    /// run loads ([`Target::check_loaded`]), and a `--records` file that is
+    /// one of them: a file with no record in it (an empty config file, an
+    /// empty file at a draft head's name, a config file not created yet)
+    /// passes as an empty records file, and a record appended to it would
+    /// break it.
     pub(crate) fn check_loaded(&self, loaded: &[PathBuf]) -> Result<()> {
-        self.target.check_loaded(loaded, "a file the run loads")
+        self.target.check_loaded(loaded, "a file the run loads")?;
+        if let Some(records) = &self.records
+            && let Some(file) = loaded.iter().find(|file| sink::same_file(file, records))
+        {
+            bail!(
+                "--records {} is {}, a file the run loads, which records would be appended to",
+                records.display(),
+                file.display()
+            );
+        }
+        Ok(())
     }
 
     /// What the run reads and where its text goes, as the banner's second

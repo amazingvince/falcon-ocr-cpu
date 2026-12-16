@@ -340,14 +340,21 @@ Checked before the model loads:
   the run has a page: the run then fails at its first page;
 - stdout, when it is the display and a regular file, is none of those
   files, and stderr as a regular file is not the records file (stdout and
-  stderr may share one). A pipe, a terminal or a device is not compared.
+  stderr may share one). A pipe, a terminal or a device is not compared;
+  and
+- with `--escalate` or `--resume`, the display is not the held file the run
+  would save pages in (`<records>.held`, or `.held.v1` when another file
+  holds that name).
 
-Once the model is found, the same targets and stdout as a file are compared
-with the files the run loads (the weights, the tokenizer files, the draft
-heads and the config file, and with `--escalate` those of the rereads),
-since the weights stay mapped while the model runs. `-o` with `--resume` is
-a usage error as well: a resumed run writes only the pages it reads, so `-o`
-would replace the earlier output with them.
+Once the model is found, the same targets, stdout as a file and the records
+file are compared with the files the run loads (the weights, the tokenizer
+files, the draft heads and the config file, also when it does not exist
+yet, and with `--escalate` those of the rereads). The weights stay mapped
+while the model runs, and a blank config file or an empty head reads as an
+empty records file. `pack` and `trace` compare what they write with the
+model's files, the config file and, for `trace`, the draft head. `-o` with
+`--resume` is a usage error as well: a resumed run writes only the pages it
+reads, so `-o` would replace the earlier output with them.
 
 A page is shown first and recorded second. A display write error (the `-o`
 file, a file in `--output-dir`, or stdout other than a closed pipe) stops

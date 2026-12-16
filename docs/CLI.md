@@ -73,10 +73,10 @@ adds `-q` still accepts a `-q`.
   `--records`, with one warning and exit 0.
 - Before the model loads, an output is refused when it is, under any name,
   an input, the `--list` or `--records` file, the file stdin reads, another
-  page's output or a file the run loads (a model file, the config file); so
-  is stdout redirected to one of them
-  (`--records book.jsonl > book.jsonl`), and stderr redirected to the
-  `--records` file. An `--output-dir` must be a folder that can be
+  page's output, a file the run loads (a model file, a draft head, the
+  config file) or the file that keeps held pages; so is stdout redirected to
+  one of them (`--records book.jsonl > book.jsonl`), and stderr redirected
+  to the `--records` file. An `--output-dir` must be a folder that can be
   made, and a page file that exists in it a file that can be written.
   Whether a new folder or file can be written is not checked, since that
   would create it before the run has a page: such a run fails at its first
