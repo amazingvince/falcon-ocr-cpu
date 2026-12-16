@@ -142,7 +142,7 @@ impl Model {
         let path = dir.join(Self::CHECKPOINT);
         let file = File::open(&path).with_context(|| {
             format!(
-                "opening {}; run {} first",
+                "opening {}: fetch the checkpoint first with: {}",
                 path.display(),
                 crate::published::fetch_reference_command(dir)
             )

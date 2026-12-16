@@ -4,7 +4,7 @@ use clap::ValueEnum;
 
 use super::*;
 use crate::{
-    auto::{HostInfo, doctor, fabricate_packed, recommend_batch_size},
+    auto::{HostInfo, doctor, fabricate_packed, recommend_batch_size, resolve_weights},
     cli::args::{Action, parse},
 };
 

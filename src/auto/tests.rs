@@ -513,8 +513,9 @@ fn plans_count_exception_columns_from_headers() {
     assert_eq!(with.bytes.head_per_token, without.bytes.head_per_token);
 }
 
-/// A missing or unreadable `--w8-artifact` still gets a plan (counting no
-/// exception columns); the report says why instead of failing.
+/// A `--w8-artifact` that is not a file is the reason there is no plan; one
+/// that cannot be read still gets a plan (counting no exception columns),
+/// and the report says why instead of failing.
 #[test]
 fn doctor_reports_an_unreadable_overlay_and_still_plans() {
     let dir = tempfile::tempdir().unwrap();
@@ -527,20 +528,30 @@ fn doctor_reports_an_unreadable_overlay_and_still_plans() {
     .unwrap();
     let stub = root.join("stub.safetensors");
     std::fs::write(&stub, b"not safetensors").unwrap();
-    for (overlay, present) in [(root.join("missing.safetensors"), false), (stub, true)] {
-        let request = ModelRequest {
-            model_dir: root,
-            mode: Some(Mode::Fast),
-            w8_artifact: Some(&overlay),
-            ..ModelRequest::default()
-        };
-        let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
-        assert_eq!(report.plan.as_ref().unwrap().bytes.weights_per_token, 179_232_768);
-        assert_eq!(report.files.overlay.as_ref().map(|file| file.present), Some(present));
-        let error = report.error.as_deref().unwrap();
-        assert!(error.contains(&overlay.display().to_string()), "{error}");
-        assert!(report.to_string().contains("warning: W8 overlay header"));
-    }
+    let missing = root.join("missing.safetensors");
+    let request = ModelRequest {
+        model_dir: root,
+        mode: Some(Mode::Fast),
+        w8_artifact: Some(&missing),
+        ..ModelRequest::default()
+    };
+    let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
+    assert!(report.plan.is_none());
+    assert_eq!(
+        report.error.as_deref(),
+        Some(format!("W8 overlay missing: {}", missing.display()).as_str())
+    );
+    assert_eq!(report.files.overlay.as_ref().map(|file| file.present), Some(false));
+    let request = ModelRequest {
+        w8_artifact: Some(&stub),
+        ..request
+    };
+    let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
+    assert_eq!(report.plan.as_ref().unwrap().bytes.weights_per_token, 179_232_768);
+    assert_eq!(report.files.overlay.as_ref().map(|file| file.present), Some(true));
+    let error = report.error.as_deref().unwrap();
+    assert!(error.contains(&stub.display().to_string()), "{error}");
+    assert!(report.to_string().contains("warning: W8 overlay header"));
 }
 
 #[test]

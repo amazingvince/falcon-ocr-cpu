@@ -22,7 +22,7 @@ use super::{
 };
 use crate::{
     GenerationOptions, Model, Runner, RunnerConfig,
-    auto::{ModelRequest, auto_batch_size, load_requested, resolve_weights},
+    auto::{ModelRequest, auto_batch_size, load_requested, qat_profile_needs_weights, resolve_runner_weights},
     model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
     trace::TensorTrace,
@@ -188,18 +188,35 @@ pub(super) fn execute(
         EvalCommand::Route(route) => return route_pages(route),
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
-            let mut config = checked_config(model, runner, opts)?;
-            // A profile the commands refuse has no mode to recommend for,
-            // and the report says why there is no plan.
-            let profile = run_profile(model.model_file.as_deref(), opts.profile).ok();
-            // As `focr doctor` does, the report says why a configuration
-            // that the commands refuse has no plan.
-            let request = doctor_refusal(check_runner_request(&config, profile, None))?;
+            let mut config = runner_config(runner)?;
+            // What the commands refuse before they look at the model is the
+            // reason there is no plan, as `focr doctor` reports it: only a
+            // usage error ends the command. A profile the commands refuse
+            // has no mode to recommend for.
+            let (profile, request) = match check_loader_options(model, opts)
+                .and_then(|()| run_profile(model.model_file.as_deref(), opts.profile))
+            {
+                Ok(profile) => (
+                    Some(profile),
+                    doctor_refusal(check_runner_request(&config, Some(profile), None))?,
+                ),
+                Err(refused) => {
+                    doctor_refusal(check_runner_request(&config, None, None))?;
+                    (None, Some(refused))
+                }
+            };
             apply_auto_batch_size(&mut config, runner, profile);
             // The same report as `focr doctor`, for the weights
-            // `Session::load` reads.
+            // `Session::load` reads: a folder that cannot serve them (no
+            // checkpoint, no tokenizer) is the reason there is no plan.
+            let loader = loader_request(model, opts);
+            let folder = if request.is_none() {
+                resolve_runner_weights(&loader).err()
+            } else {
+                None
+            };
             return print_doctor(
-                &loader_request(model, opts),
+                &loader,
                 &config,
                 format,
                 doctor.load,
@@ -208,6 +225,7 @@ pub(super) fn execute(
                 Some(&settings.report(format)),
                 Refusals {
                     request,
+                    folder,
                     ..Refusals::default()
                 }
                 .standing(false),
@@ -291,6 +309,14 @@ fn route_pages(route: &RouteArgs) -> Result<()> {
 /// logical CPU (a usage error) or when a checkpoint loader option meets a
 /// kernel-ready file. The flags' own ranges are their parsers'.
 fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) -> Result<RunnerConfig> {
+    let config = runner_config(runner)?;
+    check_loader_options(model, opts)?;
+    Ok(config)
+}
+
+/// The runner configuration of `runner` over the reference one, refused
+/// (as a usage error) when `--threads 0` asks for every logical CPU.
+fn runner_config(runner: &RunnerArgs) -> Result<RunnerConfig> {
     let config = runner.apply(RunnerConfig::reference())?;
     ensure!(
         config.threads > 0,
@@ -299,13 +325,18 @@ fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) ->
                 .to_owned()
         )
     );
-    // A kernel-ready file carries its own weights; the loader options of the
-    // checkpoint would be ignored while the reports record them.
+    Ok(config)
+}
+
+/// Refuse a checkpoint loader option that meets a kernel-ready file: the
+/// file carries its own weights, so the option would be ignored while the
+/// reports record it.
+fn check_loader_options(model: &ModelArgs, opts: &EvalOptions) -> Result<()> {
     ensure!(
         model.model_file.is_none() || (model.w8_artifact.is_none() && opts.keep_fp32.is_empty() && !opts.weights_bf16),
         "--w8-artifact, --keep-fp32 and --weights-bf16 apply to the checkpoint loader, not to --model-file"
     );
-    Ok(config)
+    Ok(())
 }
 
 /// Set `config`'s batch size to the automatic size ([`auto_batch_size`])
@@ -351,7 +382,7 @@ impl<'a> Session<'a> {
     /// without --w8-artifact quantizes round-to-nearest, with a warning.
     fn load(model_args: &'a ModelArgs, opts: &'a EvalOptions, config: RunnerConfig) -> Result<Self> {
         let request = loader_request(model_args, opts);
-        let plan = resolve_weights(&request)?;
+        let plan = resolve_runner_weights(&request)?;
         sink::guard_stderr(|| plan.files(model_args.eval_dir()))?;
         let started = Instant::now();
         let model = Arc::new(load_requested(&request, &plan)?);
@@ -436,11 +467,9 @@ fn digest(path: &Path) -> Result<String> {
 fn run_profile(model_file: Option<&Path>, requested: Option<Profile>) -> Result<Profile> {
     let Some(path) = model_file else {
         let profile = requested.unwrap_or(Profile::REFERENCE);
-        ensure!(
-            profile.weights != Weights::Int4,
-            "4-bit profile {} requires QAT weights: pass --model-file <packed-w4>",
-            profile.label()
-        );
+        if profile.weights == Weights::Int4 {
+            return Err(qat_profile_needs_weights(profile));
+        }
         return Ok(profile);
     };
     let recorded = Model::packed_profile(path)?;

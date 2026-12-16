@@ -52,8 +52,8 @@ fn a_checkpoint_without_its_config_is_named_before_the_load() {
     assert_eq!(
         error.to_string(),
         format!(
-            "{} holds model.safetensors but not its config.json; python scripts/fetch_reference.py --output {} \
-             fetches both",
+            "{} holds model.safetensors but not its config.json; to fetch both checkpoint files: python \
+             scripts/fetch_reference.py --output {}",
             root.display(),
             quoted(root)
         )
@@ -115,10 +115,10 @@ fn a_missing_w4_model_names_only_its_packed_file() {
     .to_string();
     assert_eq!(
         message,
-        "no w4 model in models: download the packed files: hf download BEE-spoke-data/falcon-ocr-v1.5-cpu \
-         falcon-ocr-v1.5-int4-qat-g32.safetensors falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json \
-         tokenizer_config.json --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir models (or pass \
-         --model-file)"
+        "no w4 model in models: pass --model-file, or download the packed files: hf download \
+         BEE-spoke-data/falcon-ocr-v1.5-cpu falcon-ocr-v1.5-int4-qat-g32.safetensors \
+         falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json tokenizer_config.json --revision \
+         8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir models"
     );
 }
 
@@ -370,6 +370,7 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
         }
     ));
     let overlay = root.join("w8-other.safetensors");
+    std::fs::write(&overlay, b"stub").unwrap();
     let named_plan = resolve_weights(&ModelRequest {
         w8_artifact: Some(&overlay),
         ..named.clone()
@@ -426,6 +427,11 @@ fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
         w8_artifact: Some(&overlay),
         ..fast
     };
+    // A named overlay that is not a file is refused first, whatever the
+    // folder holds.
+    let error = resolve_weights(&with_overlay).unwrap_err().to_string();
+    assert_eq!(error, format!("W8 overlay missing: {}", overlay.display()));
+    std::fs::write(&overlay, b"stub").unwrap();
     // Without a checkpoint the overlay has nothing to apply to.
     let error = resolve_weights(&with_overlay).unwrap_err().to_string();
     assert!(

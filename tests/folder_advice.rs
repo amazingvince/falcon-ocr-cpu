@@ -26,11 +26,11 @@ const CONFIG: &str = "config.json";
 const OVERLAY: &str = "w8-gptq.safetensors";
 /// What a folder that completes the checkpoint is told, where nothing more is
 /// needed: both files, and nothing about another file.
-const FETCHES_BOTH: &str = "but not its config.json; python scripts/fetch_reference.py --output";
-/// What follows it when the mode needs more than the checkpoint.
-const BUT_FAST: &str = "fetches both, but fast mode needs the GPTQ overlay";
+const FETCHES_BOTH: &str = "to fetch both checkpoint files: python scripts/fetch_reference.py --output";
+/// What it says first when the mode needs more than the checkpoint.
+const BUT_FAST: &str = "but not its config.json, and fast mode needs the GPTQ overlay";
 /// The same for w4.
-const BUT_W4: &str = "fetches both, but w4 mode needs QAT weights";
+const BUT_W4: &str = "but not its config.json, and w4 mode needs QAT weights";
 
 /// One folder state and request, and what its error must say.
 struct Case {
@@ -53,13 +53,13 @@ const CASES: &[Case] = &[
         files: &[WEIGHTS],
         flags: &["--mode", "exact"],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but"],
+        omits: &["but not its config.json, and"],
     },
     Case {
         files: &[WEIGHTS],
         flags: &[],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but"],
+        omits: &["but not its config.json, and"],
     },
     Case {
         files: &[WEIGHTS],
@@ -71,19 +71,19 @@ const CASES: &[Case] = &[
         files: &[WEIGHTS],
         flags: &["--mode", "fast", "--allow-rtn"],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but"],
+        omits: &["but not its config.json, and"],
     },
     Case {
         files: &[WEIGHTS, OVERLAY],
         flags: &["--mode", "fast"],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but"],
+        omits: &["but not its config.json, and"],
     },
     Case {
         files: &[WEIGHTS, "named-overlay.safetensors"],
         flags: &["--mode", "fast", "--w8-artifact", "named-overlay.safetensors"],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but"],
+        omits: &["but not its config.json, and"],
     },
     Case {
         files: &[WEIGHTS],
@@ -96,7 +96,7 @@ const CASES: &[Case] = &[
         files: &[WEIGHTS, "named-overlay.safetensors"],
         flags: &["--w4-artifact", "named-overlay.safetensors"],
         says: &[FETCHES_BOTH],
-        omits: &["fetches both, but", "config.json: No such file"],
+        omits: &["but not its config.json, and", "config.json: No such file"],
     },
     // The config without the weights is no checkpoint: the packed files, and
     // the checkpoint only where it would serve.
@@ -140,6 +140,20 @@ const CASES: &[Case] = &[
         says: &["w4 mode needs QAT weights", "int4-qat-g32.safetensors", "--w4-artifact"],
         omits: &["holds model.safetensors"],
     },
+    // A named overlay that is not a file is refused first, whatever the
+    // folder holds (the cases below, with the file there, are the controls).
+    Case {
+        files: &[],
+        flags: &["--w4-artifact", "no-such-overlay.safetensors"],
+        says: &["W4 overlay missing: no-such-overlay.safetensors"],
+        omits: &["fetch_reference.py"],
+    },
+    Case {
+        files: &[WEIGHTS, CONFIG],
+        flags: &["--mode", "fast", "--w8-artifact", "no-such-overlay.safetensors"],
+        says: &["W8 overlay missing: no-such-overlay.safetensors"],
+        omits: &["fetch_reference.py"],
+    },
     // Nothing at all: the artifact flags need the checkpoint.
     Case {
         files: &[],
@@ -162,6 +176,28 @@ const CASES: &[Case] = &[
         omits: &[],
     },
 ];
+
+/// Every command in `text` that fetches files (`... --local-dir DIR`,
+/// `... --output DIR`) can be pasted as it stands: its last word is the
+/// folder and nothing is attached to it (no comma, bracket or full stop, and
+/// no parenthesis after it), though a `;` may end the clause.
+fn assert_pasteable(text: &str, context: &str) {
+    for marker in ["--local-dir ", "--output "] {
+        for (at, _) in text.match_indices(marker) {
+            let mut words = text[at + marker.len()..].split_whitespace();
+            let folder = words.next().unwrap_or_default();
+            let folder = folder.strip_suffix(';').unwrap_or(folder);
+            assert!(
+                !folder.is_empty() && !folder.ends_with([',', ')', '.']),
+                "{context}: {folder:?} ends a command in {text}"
+            );
+            assert!(
+                !words.next().is_some_and(|next| next.starts_with('(')),
+                "{context}: a parenthesis follows the command in {text}"
+            );
+        }
+    }
+}
 
 /// A folder `name` in the working directory holding `files`.
 fn folder(sandbox: &Sandbox, name: &str, files: &[&str]) {
@@ -196,6 +232,7 @@ fn a_folder_that_cannot_serve_a_mode_is_told_what_to_fetch_for_that_mode() {
         for needle in case.omits {
             assert!(!stderr.contains(needle), "{context}: {needle:?} in {stderr}");
         }
+        assert_pasteable(&stderr, &context);
         // `doctor` gives the reason there is no plan, in the same words.
         let output = sandbox.focr(&[&["--offline", "--model", &name], case.flags, &["doctor", "--json"]].concat());
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -235,7 +272,8 @@ fn pack_asks_for_the_checkpoint_in_every_mode() {
 }
 
 /// A folder that lacks a tokenizer file says which, with the command that
-/// fetches exactly those, where the load reads it (`doctor --load`).
+/// fetches exactly those, as the reason `doctor` has no plan (it asks before
+/// any weights load, `--load` or not), and a run refuses it the same way.
 #[test]
 fn a_folder_without_its_tokenizer_files_is_told_how_to_fetch_them() {
     let sandbox = Sandbox::new();
@@ -244,22 +282,43 @@ fn a_folder_without_its_tokenizer_files_is_told_how_to_fetch_them() {
         &sandbox.path("work/model/falcon-ocr-v1.5-int16-g64.safetensors"),
         "w16-body-kv-q16",
     );
-    let load = |sandbox: &Sandbox| failure(&sandbox.focr(&["--offline", "--model", "model", "doctor", "--load"]));
-    let stderr = load(&sandbox);
-    assert!(
-        stderr.contains("model lacks tokenizer.json and tokenizer_config.json, which recognition reads; fetch them with: hf download"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains(" tokenizer.json tokenizer_config.json --revision "),
-        "{stderr}"
-    );
+    let reasons = |sandbox: &Sandbox| {
+        let doctor = sandbox.focr(&["--offline", "--model", "model", "doctor", "--load"]);
+        assert!(doctor.status.success(), "{}", String::from_utf8_lossy(&doctor.stderr));
+        let report = String::from_utf8(doctor.stdout).unwrap();
+        assert!(!report.contains("load:"), "{report}");
+        let report = report
+            .lines()
+            .find(|line| line.starts_with("plan: "))
+            .unwrap()
+            .to_owned();
+        assert!(report.starts_with("plan: none ("), "{report}");
+        let run = failure(&sandbox.focr(&["--offline", "--model", "model", "page.png"]));
+        (report, run)
+    };
+    let (report, run) = reasons(&sandbox);
+    for text in [&report, &run] {
+        assert!(
+            text.contains("model lacks tokenizer.json and tokenizer_config.json, which recognition reads; fetch them with: hf download"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" tokenizer.json tokenizer_config.json --revision "),
+            "{text}"
+        );
+    }
     fs::write(sandbox.path("work/model/tokenizer.json"), b"{}").unwrap();
-    let stderr = load(&sandbox);
-    assert!(
-        stderr.contains("model lacks tokenizer_config.json, which recognition reads; fetch it with: hf download"),
-        "{stderr}"
-    );
-    assert!(stderr.contains(" tokenizer_config.json --revision "), "{stderr}");
-    assert!(!stderr.contains(" tokenizer.json "), "{stderr}");
+    let (report, run) = reasons(&sandbox);
+    for text in [&report, &run] {
+        assert!(
+            text.contains("model lacks tokenizer_config.json, which recognition reads; fetch it with: hf download"),
+            "{text}"
+        );
+        assert!(text.contains(" tokenizer_config.json --revision "), "{text}");
+        assert!(!text.contains(" tokenizer.json "), "{text}");
+    }
+    // The control: with both files the folder is not refused for them.
+    fs::write(sandbox.path("work/model/tokenizer_config.json"), b"{}").unwrap();
+    let report = String::from_utf8(sandbox.focr(&["--offline", "--model", "model", "doctor"]).stdout).unwrap();
+    assert!(!report.contains("lacks tokenizer"), "{report}");
 }

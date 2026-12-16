@@ -269,3 +269,122 @@ fn eval_commands_refuse_the_requests_of_the_product_commands() {
         "{error}"
     );
 }
+
+/// `eval doctor` reports exactly what the `eval` command that runs a model
+/// would print for the same request, worded for the command line it
+/// answers: a flag that `eval` refuses is never offered, a refusal that
+/// holds whatever the folder holds comes before the folder's, a model folder
+/// that is a file is called one, a named overlay that is not a file is
+/// refused, and a folder without the tokenizer is refused where it stands.
+/// The last case is the control: a request nothing refuses reaches the
+/// missing-checkpoint error in both.
+#[test]
+fn eval_doctor_reports_what_eval_bench_prints() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path("work");
+    let (file, overlay, missing) = ("afile", "overlay.safetensors", "no-overlay.safetensors");
+    fs::write(work.join(file), b"x").unwrap();
+    fs::write(work.join(overlay), b"stub").unwrap();
+    let config = include_str!("fixtures/model-config.json");
+    for folder in ["bare", "withtok"] {
+        fs::create_dir(work.join(folder)).unwrap();
+        fs::write(work.join(folder).join("model.safetensors"), b"stub").unwrap();
+        fs::write(work.join(folder).join("config.json"), config).unwrap();
+    }
+    packed_fixture::fabricate_tokenizer(&work.join("withtok"));
+    fs::create_dir(work.join("empty")).unwrap();
+    let cases: [(&[&str], &str, &[&str]); 9] = [
+        // A 4-bit profile has no QAT weights here: eval names its own flag.
+        (
+            &["--profile", "w4-body-kv-q4r", "--model", "withtok"],
+            "requires QAT weights: pass --model-file <packed-w4>",
+            &["--w4-artifact", "--allow-rtn"],
+        ),
+        // A loader option that meets a kernel-ready file is a refusal, not
+        // an error that ends the doctor.
+        (
+            &["--model-file", "f.safetensors", "--keep-fp32", "x"],
+            "apply to the checkpoint loader, not to --model-file",
+            &[],
+        ),
+        (
+            &["--model-file", "f.safetensors", "--w8-artifact", overlay],
+            "apply to the checkpoint loader, not to --model-file",
+            &[],
+        ),
+        // A model folder that is a file: no advice to fetch into it.
+        (
+            &["--model", file],
+            "is not a folder: name the folder that holds the model files",
+            &["fetch_reference"],
+        ),
+        // What the flags decide comes before what the folder holds.
+        (
+            &["--w8-artifact", overlay, "--model", "empty"],
+            "--w8-artifact applies to 8-bit profiles",
+            &["FP32 checkpoint"],
+        ),
+        (
+            &[
+                "--profile",
+                "w8-body-kv-q8",
+                "--w8-artifact",
+                missing,
+                "--model",
+                "empty",
+            ],
+            "W8 overlay missing:",
+            &["FP32 checkpoint"],
+        ),
+        // The tokenizer is asked for before any weights load.
+        (
+            &["--model", "bare"],
+            "bare lacks tokenizer.json and tokenizer_config.json, which recognition reads; fetch them with: hf download",
+            &[],
+        ),
+        // The controls: a request nothing refuses reaches the folder's
+        // checks, the missing checkpoint and the stubs' own load.
+        (
+            &["--model", "empty"],
+            "no FP32 checkpoint (model.safetensors and config.json) in",
+            &[],
+        ),
+        (&["--model", "withtok"], "", &[]),
+    ];
+    let message = |stderr: &str| stderr.trim_end().strip_prefix("error: ").unwrap_or(stderr).to_owned();
+    for (flags, says, omits) in cases {
+        let context = format!("{flags:?}");
+        let bench = sandbox.focr(
+            &[
+                &["--offline", "eval"],
+                flags,
+                &["bench", "--report", "r.json", "page.png"],
+            ]
+            .concat(),
+        );
+        let bench_stderr = String::from_utf8_lossy(&bench.stderr).into_owned();
+        let doctor = sandbox.focr(&[&["--offline", "eval"], flags, &["doctor"]].concat());
+        assert_eq!(
+            doctor.status.code(),
+            Some(0),
+            "{context}: {}",
+            String::from_utf8_lossy(&doctor.stderr)
+        );
+        let report: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        if says.is_empty() {
+            // Nothing refuses it: the doctor has a plan, and the bench goes on to the load.
+            assert!(report["plan"].is_object(), "{context}: {report}");
+            assert_eq!(report["error"], Value::Null, "{context}: {report}");
+            assert!(!bench_stderr.contains("lacks tokenizer"), "{context}: {bench_stderr}");
+            continue;
+        }
+        assert_eq!(bench.status.code(), Some(1), "{context}: {bench_stderr}");
+        assert_eq!(report["plan"], Value::Null, "{context}: {report}");
+        let reason = report["error"].as_str().unwrap_or_default();
+        assert_eq!(reason, message(&bench_stderr), "{context}");
+        assert!(reason.contains(says), "{context}: {reason}");
+        for omit in omits {
+            assert!(!reason.contains(omit), "{context}: {reason}");
+        }
+    }
+}

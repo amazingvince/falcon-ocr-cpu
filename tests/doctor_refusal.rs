@@ -37,6 +37,7 @@ fn model_folder(sandbox: &Sandbox) -> &'static str {
     let dir = sandbox.path("work/model");
     fs::create_dir(&dir).unwrap();
     packed_fixture::fabricate_packed(&dir.join(NEAR_EXACT_FILE), "w16-body-kv-q16");
+    packed_fixture::fabricate_tokenizer(&dir);
     "model"
 }
 
@@ -161,6 +162,7 @@ fn w4_checkpoint(sandbox: &Sandbox) -> (&'static str, String) {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("model.safetensors"), b"stub").unwrap();
     fs::write(dir.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    packed_fixture::fabricate_tokenizer(&dir);
     let overlay = dir.join("mixed.safetensors");
     let data = [0u8; 64];
     let view = safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![64], &data).unwrap();

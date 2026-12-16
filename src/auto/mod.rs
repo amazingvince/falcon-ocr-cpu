@@ -22,14 +22,15 @@ pub use host::{CpuFeatures, HostInfo, auto_batch_size, recommend_batch_size};
 #[cfg(test)]
 pub(crate) use plan::tests as plan_fixtures;
 pub use plan::{ByteBudget, DecodePlan, ModelFacts, PlanRow, Resolved, ThreadPlan};
+pub(crate) use weights::qat_profile_needs_weights;
 /// Kernel-ready headers for tests outside `auto` that load no tensors.
 #[cfg(test)]
 pub(crate) use weights::tests::packed_fixture::fabricate_packed;
 pub use weights::{
     DEFAULT_OVERLAY, DRAFT_HEAD_FILE, DRAFT_HEAD_W4_FILE, FolderFile, MissingModel, MissingTokenizer, Mode,
-    ModelRequest, WeightsPlan, check_tokenizer, checkpoint_serves, default_draft_head_path, draft_head_path,
-    holds_fast_weights, load_model, load_requested, model_files_dir, reads_default_overlay, request_mode,
-    request_uses_w4, resolve_weights, with_default_draft_head,
+    ModelRequest, WeightsPlan, check_model_folder, check_tokenizer, checkpoint_serves, default_draft_head_path,
+    draft_head_path, holds_fast_weights, load_model, load_requested, model_files_dir, reads_default_overlay,
+    request_mode, request_uses_w4, resolve_runner_weights, resolve_weights, with_default_draft_head,
 };
 
 #[cfg(test)]

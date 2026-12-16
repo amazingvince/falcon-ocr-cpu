@@ -414,12 +414,19 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
     let valid = arg(&case.valid);
     let models = case.path("models");
     fs::create_dir(&models).unwrap();
-    fabricate_packed(
-        &models.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
-        "w8-body-kv-q8",
-    );
+    // The run's own weights: a fast file whose folder holds the tokenizer,
+    // asked for before anything loads. The rereads' near-exact weights come
+    // from `models`.
+    let own = case.path("own");
+    fs::create_dir(&own).unwrap();
+    for file in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(own.join(file), b"{}").unwrap();
+    }
+    let own_fast = own.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors");
+    fabricate_packed(&own_fast, "w8-body-kv-q8");
+    let fast_file = ["--model-file", arg(&own_fast)];
     assert_error(
-        &case.run_with(&models, &["--mode", "fast"], &[valid, "--escalate"]),
+        &case.run_with(&models, &fast_file, &[valid, "--escalate"]),
         "--escalate needs a near-exact model",
     );
     fabricate_packed(&models.join("falcon-ocr-v1.5-int16-g64.safetensors"), "w16-body-kv-q16");
@@ -429,7 +436,7 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
         ("tokenizer_config.json", "tokenizer_config.json"),
     ] {
         assert_error(
-            &case.run_with(&models, &["--mode", "fast"], &[valid, "--escalate"]),
+            &case.run_with(&models, &fast_file, &[valid, "--escalate"]),
             &format!(
                 "--escalate needs the tokenizer of its near-exact model: {} lacks {lacks}",
                 models.display()
@@ -437,6 +444,10 @@ fn escalation_needs_fast_mode_and_a_near_exact_model_before_anything_loads() {
         );
         fs::write(models.join(file), b"{}").unwrap();
     }
+    fabricate_packed(
+        &models.join("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
+        "w8-body-kv-q8",
+    );
     // The records file is neither created nor repaired when the check fails.
     let output = case.path("out.jsonl");
     let failed = case.run_with(&models, &[], &[valid, "--escalate", "--records", arg(&output)]);
@@ -518,6 +529,9 @@ fn the_records_file_is_left_alone_until_the_model_loads() {
     let models = case.path("models");
     fs::create_dir(&models).unwrap();
     fabricate_packed(&models.join("falcon-ocr-v1.5-int16-g64.safetensors"), "w16-body-kv-q16");
+    for file in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(models.join(file), b"{}").unwrap();
+    }
     let stderr = assert_error(
         &case.run_with(&models, &[], &run),
         "packed metadata source_sha256 missing",

@@ -277,6 +277,9 @@ fn a_display_that_is_a_file_the_run_loads_is_refused_before_the_load() {
     fs::create_dir(&model).unwrap();
     fs::write(model.join("model.safetensors"), b"stub").unwrap();
     fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(model.join(name), b"{}").unwrap();
+    }
     fs::hard_link(model.join("model.safetensors"), directory.join("alias.txt")).unwrap();
     fs::copy(&cases.valid, directory.join("tokenizer.png")).unwrap();
     let run = |arguments: &[&str]| {
@@ -409,6 +412,9 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     // The doctor's plan names the profile that would run.
     fs::write(model.join("model.safetensors"), b"stub").unwrap();
     fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(model.join(name), b"{}").unwrap();
+    }
     let output = cli()
         .arg("--model")
         .arg(model)
@@ -475,6 +481,9 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         ),
     ]);
     safetensors::serialize_to_file(vec![("t", view)], Some(metadata), &file).unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(temporary.path().join(name), b"{}").unwrap();
+    }
     let doctor = |profile: &str| -> serde_json::Value {
         let output = cli()
             .args(["eval", "--model"])
@@ -509,8 +518,8 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         &["--keep-fp32", "layers.3.*"],
         &["--weights-bf16"],
     ] {
-        for command in [&["bench", "page.png", "--report", "report.json"][..], &["doctor"]] {
-            let output = cli()
+        let eval = |command: &[&str]| {
+            cli()
                 .args(["eval", "--model"])
                 .arg(temporary.path())
                 .arg("--model-file")
@@ -518,9 +527,16 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
                 .args(flag)
                 .args(command)
                 .output()
-                .unwrap();
-            assert_cli_error(output, "apply to the checkpoint loader, not to --model-file");
-        }
+                .unwrap()
+        };
+        let message = "apply to the checkpoint loader, not to --model-file";
+        assert_cli_error(eval(&["bench", "page.png", "--report", "report.json"]), message);
+        // `doctor` ends only for a usage error: this is the reason there is no plan.
+        let output = eval(&["doctor"]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["plan"].is_null(), "{report}");
+        assert!(report["error"].as_str().unwrap().contains(message), "{report}");
     }
     // A packed W4 file succeeds in `focr eval doctor`, while a 4-bit
     // profile without `--model-file` is rejected by both `bench` and `doctor`.
@@ -598,6 +614,9 @@ fn eval_doctor_reports_an_8_bit_profile_s_overlay_as_the_runs_load_it() {
     fs::write(model.join("model.safetensors"), b"stub").unwrap();
     fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
     fs::write(model.join("w8-gptq.safetensors"), b"stub").unwrap();
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(model.join(name), b"{}").unwrap();
+    }
     let doctor = |flags: &[&str], format: &str| -> String {
         let output = cli()
             .args(["eval", "--model"])
