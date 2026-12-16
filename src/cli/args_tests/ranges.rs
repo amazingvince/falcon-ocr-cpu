@@ -127,6 +127,36 @@ fn a_value_out_of_its_range_is_a_usage_error_naming_the_flag() {
     }
 }
 
+/// The step count of `trace` and `eval trace` is bounded above by the
+/// context, as a page's count is, and still accepts 0.
+#[test]
+fn the_steps_of_a_trace_are_bounded_by_the_context() {
+    for command in [&["trace"][..], &["eval", "trace"]] {
+        let line = |value: &str| {
+            let given = format!("--max-new-tokens={value}");
+            let mut line = command.to_vec();
+            line.extend(["--fixture", "f.safetensors", "--output", "t.safetensors", &given]);
+            line.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>()
+        };
+        for value in ["0", "4", "16383"] {
+            let line = line(value);
+            let line: Vec<&str> = line.iter().map(String::as_str).collect();
+            if let Err(error) = focr(&line) {
+                panic!("{line:?}: {error}");
+            }
+        }
+        for value in ["16384", "20000"] {
+            let line = line(value);
+            let line: Vec<&str> = line.iter().map(String::as_str).collect();
+            let (kind, message) = usage_error(&line);
+            assert_eq!(kind, ErrorKind::ValueValidation, "{line:?}: {message}");
+            let named = format!("invalid value '{value}' for '--max-new-tokens <N>'");
+            assert!(message.contains(&named), "{line:?}: {message}");
+            assert!(message.contains("must be in 0..=16383"), "{line:?}: {message}");
+        }
+    }
+}
+
 /// A --tune value is checked on both sides of a subcommand: the side that
 /// clap would otherwise drop too.
 #[test]

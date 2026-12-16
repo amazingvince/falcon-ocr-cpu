@@ -16,12 +16,12 @@ use sha2::{Digest, Sha256};
 
 use super::{
     RunnerArgs,
-    args::{DoctorArgs, Format, ModelArgs, Usage},
+    args::{DoctorArgs, Format, ModelArgs, Usage, number_in},
     preflight::{Refusals, check_runner_request, doctor_refusal},
     print_doctor, sink,
 };
 use crate::{
-    Model, Runner, RunnerConfig,
+    GenerationOptions, Model, Runner, RunnerConfig,
     auto::{ModelRequest, auto_batch_size, load_requested, resolve_weights},
     model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
@@ -115,8 +115,14 @@ pub(crate) struct TraceArgs {
     /// of the result beside it; neither may exist yet.
     #[arg(long, value_name = "FILE")]
     output: PathBuf,
+    // Bounded as `focr trace` bounds it (`args::TraceArgs`).
     /// Number of output decode steps to trace.
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(0..=*GenerationOptions::NEW_TOKENS.end()),
+        default_value_t = 4
+    )]
     max_new_tokens: usize,
 }
 

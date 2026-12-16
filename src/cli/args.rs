@@ -28,7 +28,7 @@ use super::{
     run_args::RunArgs,
     ui::DisplayArgs,
 };
-use crate::{CacheLayout, Mode, WeightLayout, quant::Kv};
+use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
 /// either executable name. Page images without a subcommand run `run`.
@@ -941,7 +941,16 @@ pub(crate) struct TraceArgs {
     /// beside it, with the extension `.json`.
     #[arg(long, value_name = "FILE")]
     pub(crate) output: PathBuf,
+    // Bounded above by the context, as a page's count is, so that a count no
+    // page can fit fails here and not after the model loads. The lower bound
+    // stays 0: a trace builds its own options (`Runner::trace_reference`) and
+    // does not go through `GenerationOptions::validate`.
     /// Number of output decode steps to trace.
-    #[arg(long, value_name = "N", default_value_t = 4)]
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = number_in(0..=*GenerationOptions::NEW_TOKENS.end()),
+        default_value_t = 4
+    )]
     pub(crate) max_new_tokens: usize,
 }
