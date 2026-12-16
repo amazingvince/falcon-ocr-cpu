@@ -291,6 +291,12 @@ pub(crate) fn serves(
     if escalate && check_escalates(&plan).is_ok() {
         reread_plans(&plan, &request)?;
     }
+    // `heads` checks that a required head is there, not that it opens: a
+    // head the run drafts from by default, there but unreadable, leaves the
+    // folder chosen and fails the load, naming the folder, the file and
+    // `--model DIR` (`Lookup::unloadable`). Opening it here would need a
+    // header reader the head's loader does not have, and the drafter
+    // decision (`with_default_draft_head`) before the lookup.
     if let Some(heads) = heads {
         heads(dir)?;
     }
