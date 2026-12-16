@@ -1051,7 +1051,14 @@ w4, or a run that needs a draft head beside the weights
 (`auto::checkpoint_serves` and the draft-head check). One module, `published.rs`, holds the repository, its
 pinned revision, the file table and both commands. `inspect`, `pack` and
 `trace` say that they do not download rather than blaming `--offline`, and
-`pack` asks for the FP32 checkpoint.
+`pack` asks for the FP32 checkpoint. A folder that holds only one of the
+checkpoint's two files says which, and that the script fetches both; for
+fast mode without a GPTQ overlay or `--allow-rtn`, and for w4 without
+`--w4-artifact`, it adds that a whole checkpoint is not enough and what the
+mode needs besides (`beyond_checkpoint`, the one sentence that a complete
+checkpoint without it gets too). A folder that lacks a tokenizer file says
+which, with the `hf download` command for it, in a lookup, a run and
+`doctor --load` alike (`MissingTokenizer::advice`).
 
 **Files that do not load.** A file of the folder the lookup chose that fails
 to load (the weights, the tokenizer or the draft head, in a run or in

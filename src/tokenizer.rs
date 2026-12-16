@@ -1,6 +1,6 @@
 //! The released tokenizer, full-page plain prompt, and upstream text cleanup.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokenizers::Tokenizer;
@@ -44,6 +44,11 @@ impl OcrTokenizer {
 
     /// [`OcrTokenizer::load`]'s work, its errors unmarked.
     fn load_files(model_dir: &Path) -> Result<Self> {
+        // A folder that lacks a file says how to fetch it, as the lookup's
+        // advice does, instead of the bare error of reading it.
+        if let Some(lacking) = crate::auto::MissingTokenizer::lacking(model_dir) {
+            bail!("{}", lacking.advice());
+        }
         let [tokenizer_file, config_file] = Self::FILES;
         let path = model_dir.join(tokenizer_file);
         let tokenizer_bytes = pinned_file(
@@ -214,7 +219,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("tokenizer.json"), b"{}").unwrap();
         let error = OcrTokenizer::load(directory.path()).err().unwrap().to_string();
-        assert!(error.contains("SHA-256 mismatch"));
+        assert!(error.contains("lacks tokenizer_config.json"), "{error}");
+        assert!(error.contains("hf download"), "{error}");
+        std::fs::write(directory.path().join("tokenizer_config.json"), b"{}").unwrap();
+        let error = OcrTokenizer::load(directory.path()).err().unwrap().to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
     }
 
     #[test]
