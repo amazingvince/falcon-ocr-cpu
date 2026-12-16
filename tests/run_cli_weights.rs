@@ -71,7 +71,7 @@ fn dense_adaptive_pages_keep_their_routes_across_batch_sizes() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires the published fast model and /dev/full"]
-fn first_failed_write_counts_the_other_two_pages_as_not_run() {
+fn first_failed_write_counts_its_page_as_not_written_and_the_rest_as_not_run() {
     let case = Case::new();
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
     let page = arg(&case.valid);
@@ -80,10 +80,20 @@ fn first_failed_write_counts_the_other_two_pages_as_not_run() {
         &["--mode", "fast", "--threads", "2", "--batch-size", "1"],
         &["--max-new-tokens", "2", "--records", "/dev/full", page, page, page],
     );
-    // The first page is shown on stdout, then its record cannot be written.
+    // The first page is shown on stdout, then its record cannot be written:
+    // it was recognized, so it is not written and not failed, and with no
+    // held file (the records file is not a regular file) the warning has
+    // nothing to say about where it is kept.
     let stderr = String::from_utf8_lossy(&result.stderr);
-    let failed = result.status.code() == Some(1) && stderr.contains("0 done, 1 failed, 0 skipped, 2 not run");
-    assert!(failed, "{stderr}");
+    assert_eq!(result.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("0 done, 0 failed, 0 skipped, 1 not written, 2 not run"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: 1 finished page(s) are not in the output\n"),
+        "{stderr}"
+    );
 }
 
 #[test]
