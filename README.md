@@ -75,7 +75,8 @@ The build needs:
 To build without CMake and NASM, add `--no-default-features --features
 download,clipboard` (checked on Linux). JPEG then decodes through
 `zune-jpeg`, which gives the pixels of libjpeg-turbo, and so of Pillow, the
-decoder the model was run with, on every file tested.
+decoder the model was run with, on every file tested (it refuses
+arithmetic-coded files).
 [Development](docs/DEVELOPMENT.md#toolchain) has the build helpers and the
 Cargo features.
 

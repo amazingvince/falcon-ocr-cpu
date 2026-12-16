@@ -24,12 +24,16 @@ On macOS, `brew install cmake` provides CMake. `cargo build
 - `turbojpeg` (default): libjpeg-turbo, which decodes JPEG byte for byte as
   the pinned Pillow does and needs CMake and NASM. Without it `zune-jpeg`
   decodes JPEG, and CMake and NASM are not needed; PNG is unaffected. The
-  crate does not promise libjpeg-turbo's bytes, but its pinned version
-  (`=0.5.17`) gave them on every file compared: the JPEG fixtures, which the
-  unit tests check against Pillow's decode and against libjpeg-turbo in every
-  build, and also 53 corpus and fixture files, 263 synthetic files of every
-  layout and 200 colour-marker variants. A new version of the crate needs the
-  same comparisons.
+  crate does not promise libjpeg-turbo's bytes, so its version is pinned
+  exactly (`=0.5.17`) and the unit tests hold it to them: the 16 JPEG
+  fixtures under `tests/fixtures/images` (grayscale, CMYK and YCCK,
+  progressive, restart markers, qualities 10, 75 and 100, and 4:4:4, 4:2:2,
+  4:2:0, 4:1:1 and 4:4:0 subsampling; see `tests/fixtures/README.md`) are
+  compared with Pillow's decode, and in a build with both decoders with each
+  other, as are the fixtures re-marked as extended sequential (SOF1). A new
+  version of the crate needs the same comparisons. The fallback does not
+  read arithmetic-coded files (SOF9 and SOF10), which libjpeg-turbo reads:
+  its error says so and names the default build, which does.
 - `clipboard` (default): `focr -c`, through `arboard`: X11 on Linux, so a
   Wayland session needs XWayland (the code reads `DISPLAY` and
   `WAYLAND_DISPLAY` to tell a missing session from an empty clipboard),

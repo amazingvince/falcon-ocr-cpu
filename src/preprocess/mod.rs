@@ -295,6 +295,14 @@ impl SourceImage {
     }
 }
 
+/// What decodes JPEG in this build, as the plan reports it: libjpeg-turbo.
+#[cfg(feature = "turbojpeg")]
+pub const JPEG_DECODER: &str = "libjpeg-turbo (Pillow-exact)";
+
+/// What decodes JPEG in this build, as the plan reports it: `zune-jpeg`.
+#[cfg(not(feature = "turbojpeg"))]
+pub const JPEG_DECODER: &str = "zune-jpeg (matches libjpeg-turbo on tested files)";
+
 /// Decode a JPEG buffer with libjpeg-turbo, matching Pillow's source mode.
 #[cfg(feature = "turbojpeg")]
 fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
@@ -306,6 +314,24 @@ fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
 #[cfg(not(feature = "turbojpeg"))]
 fn decode_jpeg(bytes: &[u8]) -> Result<SourcePixels> {
     decode_jpeg_zune(bytes)
+}
+
+/// Decoded CMYK samples as libjpeg hands them over, as the source pixels of a
+/// page: Pillow's raw mode `CMYK;I` inverts them before resizing.
+fn cmyk_source(width: usize, height: usize, mut samples: Vec<u8>) -> Result<SourcePixels> {
+    for value in &mut samples {
+        *value = 255 - *value;
+    }
+    let cmyk =
+        RgbaImage::from_raw(width.try_into()?, height.try_into()?, samples).context("inconsistent CMYK dimensions")?;
+    Ok(SourcePixels::Cmyk(cmyk))
+}
+
+/// Decoded interleaved RGB samples as the source pixels of a page.
+fn rgb_source(width: usize, height: usize, samples: Vec<u8>) -> Result<SourcePixels> {
+    let rgb =
+        RgbImage::from_raw(width.try_into()?, height.try_into()?, samples).context("inconsistent JPEG dimensions")?;
+    Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(rgb)))
 }
 
 /// Decode a JPEG buffer with `zune-jpeg` in strict mode. The pinned 0.5.17
@@ -329,52 +355,40 @@ fn decode_jpeg_zune(bytes: &[u8]) -> Result<SourcePixels> {
         .set_strict_mode(true)
         .jpeg_set_out_colorspace(colorspace);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
-    let mut pixels = decoder
-        .decode()
-        .map_err(|error| anyhow::anyhow!("decoding JPEG: {}", error.to_string().trim_end()))?;
+    let mut pixels = decoder.decode().map_err(|error| {
+        let hint = if info.arithmetic { ARITHMETIC_HINT } else { "" };
+        anyhow::anyhow!("decoding JPEG: {}{hint}", error.to_string().trim_end())
+    })?;
     let (width, height) = decoder.dimensions().context("JPEG dimensions")?;
-    let (width, height) = (u32::try_from(width)?, u32::try_from(height)?);
-    Ok(match colorspace {
-        ColorSpace::CMYK => {
-            // Pillow raw mode CMYK;I inverts libjpeg's CMYK samples before resizing.
-            for value in &mut pixels {
-                *value = 255 - *value;
-            }
-            SourcePixels::Cmyk(RgbaImage::from_raw(width, height, pixels).context("inconsistent CMYK dimensions")?)
-        }
-        _ => {
-            if colorspace == ColorSpace::Luma {
-                pixels = pixels.iter().flat_map(|&gray| [gray; 3]).collect();
-            }
-            SourcePixels::Dynamic(DynamicImage::ImageRgb8(
-                RgbImage::from_raw(width, height, pixels).context("inconsistent JPEG dimensions")?,
-            ))
-        }
-    })
+    if colorspace == ColorSpace::CMYK {
+        return cmyk_source(width, height, pixels);
+    }
+    if colorspace == ColorSpace::Luma {
+        pixels = pixels.iter().flat_map(|&gray| [gray; 3]).collect();
+    }
+    rgb_source(width, height, pixels)
 }
+
+/// What the fallback decoder's error says of an arithmetic-coded file, which
+/// libjpeg-turbo reads and `zune-jpeg` (without its `arith` feature) does not.
+#[cfg(any(test, not(feature = "turbojpeg")))]
+const ARITHMETIC_HINT: &str = ": this build reads JPEG without libjpeg-turbo, which cannot read an \
+     arithmetic-coded file; a build with the turbojpeg feature (the default) can";
 
 /// Decode a JPEG buffer using libjpeg-turbo directly matching Pillow's source mode.
 #[cfg(feature = "turbojpeg")]
 fn decode_jpeg_turbo(bytes: &[u8]) -> Result<SourcePixels> {
     let info = check_jpeg_size(bytes)?;
     if info.components == 4 {
-        let mut decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::CMYK)?;
+        let decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::CMYK)?;
         ensure!(decoded.pitch == decoded.width * 4, "unexpected CMYK row stride");
-        // Pillow raw mode CMYK;I inverts libjpeg's CMYK samples before resizing.
-        for value in &mut decoded.pixels {
-            *value = 255 - *value;
-        }
-        let cmyk = RgbaImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
-            .context("inconsistent CMYK dimensions")?;
-        return Ok(SourcePixels::Cmyk(cmyk));
+        return cmyk_source(decoded.width, decoded.height, decoded.pixels);
     }
     // libjpeg-turbo uses the accurate integer IDCT and fancy chroma upsampling
     // by default, as does the pinned Pillow JPEG decoder.
     let decoded = turbojpeg::decompress(bytes, turbojpeg::PixelFormat::RGB)?;
     ensure!(decoded.pitch == decoded.width * 3, "unexpected JPEG row stride");
-    let rgb = RgbImage::from_raw(decoded.width.try_into()?, decoded.height.try_into()?, decoded.pixels)
-        .context("inconsistent JPEG dimensions")?;
-    Ok(SourcePixels::Dynamic(DynamicImage::ImageRgb8(rgb)))
+    rgb_source(decoded.width, decoded.height, decoded.pixels)
 }
 
 /// Convert Pillow-inverted CMYK (`CMYK;I`) pixels to RGB8 matching Pillow's integer formula.
@@ -406,6 +420,10 @@ fn pillow_rgba8(decoded: &DynamicImage, depth: u8) -> RgbaImage {
 struct JpegInfo {
     /// Number of color components declared in the JPEG frame header.
     components: u8,
+    /// True for an arithmetic-coded sequential or progressive frame (SOF9 or
+    /// SOF10), the kinds libjpeg-turbo reads and the fallback does not.
+    #[cfg(any(test, not(feature = "turbojpeg")))]
+    arithmetic: bool,
 }
 
 /// Refuse a JPEG whose header claims more pixels than the pinned Pillow
@@ -422,6 +440,9 @@ fn check_jpeg_size(bytes: &[u8]) -> Result<JpegInfo> {
     );
     Ok(JpegInfo {
         components: bytes[frame + 7],
+        // The marker byte just before the frame's length field.
+        #[cfg(any(test, not(feature = "turbojpeg")))]
+        arithmetic: matches!(bytes[frame - 1], 0xc9 | 0xca),
     })
 }
 

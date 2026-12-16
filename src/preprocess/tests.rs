@@ -179,22 +179,84 @@ fn jpeg_decoders_match_pillow() {
     assert!(failures.is_empty(), "JPEG parity failures: {failures:?}");
 }
 
+/// A decoded JPEG's mode, size and samples, to compare decodes exactly.
+fn raw_pixels(pixels: SourcePixels) -> (&'static str, u32, u32, Vec<u8>) {
+    match pixels {
+        SourcePixels::Dynamic(img) => ("rgb", img.width(), img.height(), img.into_rgb8().into_raw()),
+        SourcePixels::Cmyk(cmyk) => ("cmyk", cmyk.width(), cmyk.height(), cmyk.into_raw()),
+    }
+}
+
 /// The decoders agree with each other on every JPEG fixture, those without a
 /// Pillow decode included, whatever the component layout.
 #[cfg(feature = "turbojpeg")]
 #[test]
 fn the_jpeg_decoders_give_identical_pixels() {
-    let raw = |pixels: SourcePixels| match pixels {
-        SourcePixels::Dynamic(img) => ("rgb", img.width(), img.height(), img.into_rgb8().into_raw()),
-        SourcePixels::Cmyk(cmyk) => ("cmyk", cmyk.width(), cmyk.height(), cmyk.into_raw()),
-    };
     let fixtures = jpeg_fixtures();
     assert!(fixtures.len() >= 16, "{} JPEG fixtures", fixtures.len());
     for path in fixtures {
         let bytes = std::fs::read(&path).unwrap();
-        let zune = raw(decode_jpeg_zune(&bytes).unwrap());
-        let turbo = raw(decode_jpeg_turbo(&bytes).unwrap());
+        let zune = raw_pixels(decode_jpeg_zune(&bytes).unwrap());
+        let turbo = raw_pixels(decode_jpeg_turbo(&bytes).unwrap());
         assert!(zune == turbo, "{}: zune-jpeg and libjpeg-turbo differ", path.display());
+    }
+}
+
+/// A baseline fixture, by file name.
+fn baseline_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/images")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// An extended sequential file (SOF1, 8-bit) is a baseline file with another
+/// frame marker, and both decoders read it as the baseline file.
+#[test]
+fn an_extended_sequential_jpeg_decodes_as_its_baseline_original() {
+    for name in ["rgb-q75-s2.jpg", "gray.jpg", "cmyk.jpg", "rgb-restart.jpg"] {
+        let baseline = baseline_fixture(name);
+        let mut extended = baseline.clone();
+        let marker = jpeg_frame(&extended).unwrap() - 1;
+        assert_eq!(extended[marker], 0xc0, "{name} is baseline");
+        extended[marker] = 0xc1;
+        for (decoder, decode) in jpeg_decoders() {
+            let expected = raw_pixels(decode(&baseline).unwrap());
+            match decode(&extended) {
+                Ok(pixels) => assert!(raw_pixels(pixels) == expected, "{decoder} on {name} as SOF1"),
+                Err(error) => panic!("{decoder} on {name} as SOF1: {error}"),
+            }
+        }
+    }
+}
+
+/// An arithmetic-coded file (SOF9 sequential, SOF10 progressive), made by
+/// libjpeg-turbo's lossless transform of a fixture, is read as the original
+/// by libjpeg-turbo, and refused by the fallback with a line saying what to
+/// build instead.
+#[cfg(feature = "turbojpeg")]
+#[test]
+fn an_arithmetic_coded_jpeg_is_read_by_libjpeg_turbo_and_refused_by_the_fallback() {
+    for (name, progressive, marker) in [("rgb-q75-s2.jpg", false, 0xc9), ("progressive.jpg", true, 0xca)] {
+        let original = baseline_fixture(name);
+        let mut transform = turbojpeg::Transform::op(turbojpeg::TransformOp::None);
+        transform.arithmetic = true;
+        transform.progressive = progressive;
+        let arithmetic = turbojpeg::transform(&transform, &original).unwrap();
+        assert_eq!(arithmetic[jpeg_frame(&arithmetic).unwrap() - 1], marker, "{name}");
+        let expected = raw_pixels(decode_jpeg_turbo(&original).unwrap());
+        assert!(
+            raw_pixels(decode_jpeg_turbo(&arithmetic).unwrap()) == expected,
+            "{name}"
+        );
+        let error = decode_jpeg_zune(&arithmetic)
+            .err()
+            .expect("an arithmetic-coded JPEG")
+            .to_string();
+        assert!(error.starts_with("decoding JPEG: "), "{name}: {error}");
+        assert!(error.ends_with(ARITHMETIC_HINT), "{name}: {error}");
     }
 }
 

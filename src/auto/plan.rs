@@ -376,12 +376,7 @@ impl Resolved {
                     ..budget
                 }
             },
-            image_decoder: if cfg!(feature = "turbojpeg") {
-                "libjpeg-turbo (Pillow-exact)"
-            } else {
-                "zune-jpeg (matches libjpeg-turbo on tested files)"
-            }
-            .to_owned(),
+            image_decoder: crate::preprocess::JPEG_DECODER.to_owned(),
             tuning: config.tuning,
         }
     }
