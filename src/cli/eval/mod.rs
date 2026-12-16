@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use super::{
     RunnerArgs,
     args::{DoctorArgs, Format, ModelArgs, Usage, number_in},
+    files::Named,
     preflight::{Refusals, check_runner_request, doctor_refusal},
     print_doctor, sink,
 };
@@ -273,19 +274,21 @@ pub(super) fn execute(
 
 /// The files `command` reads and writes, as its flags name them: the
 /// images, reports, fixtures and outputs.
-pub(super) fn files(command: &EvalCommand) -> Vec<PathBuf> {
-    match command {
+pub(super) fn files(command: &EvalCommand) -> Vec<Named> {
+    let files = match command {
         EvalCommand::Doctor(_) => Vec::new(),
         EvalCommand::Route(route) => route.images.clone(),
         EvalCommand::Bench(bench) => bench.files(),
-        EvalCommand::Trace(trace) => vec![
-            trace.fixture.clone(),
-            trace.output.clone(),
-            trace.output.with_extension("json"),
-        ],
+        EvalCommand::Trace(trace) => {
+            return vec![
+                Named::File(trace.fixture.clone()),
+                Named::TraceOutput(trace.output.clone()),
+            ];
+        }
         EvalCommand::CaptureGram(gram) => gram.files(),
         EvalCommand::Agree(agree) => agree.files(),
-    }
+    };
+    files.into_iter().map(Named::File).collect()
 }
 
 /// `eval route`: one JSON line per image with the router's choice.

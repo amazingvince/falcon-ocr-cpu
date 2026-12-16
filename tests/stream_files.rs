@@ -274,11 +274,51 @@ fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
             });
         }
     }
-    // A file in a folder an argument names.
+    // The page file an --output-dir would write for an input.
     case.write("pages/q.txt", b"earlier\n");
     case.spared("pages/q.txt", 2, unknown, || {
-        parse(&["--no-config", "--output-dir", "pages", "--no-such-flag"])
+        parse(&["--no-config", "--output-dir", "pages", "--no-such-flag", "q.png"])
     });
+}
+
+#[test]
+fn a_usage_error_of_the_parser_gets_no_file_a_flag_makes_the_commands() {
+    let case = Case::new();
+    let unknown = "unexpected argument '--bogus'";
+    let model_file = case.model_file();
+    case.write("R.jsonl", b"");
+    for held in ["R.jsonl.held", "R.jsonl.held.v1"] {
+        case.write(held, b"{\"falcon_ocr_held_v1\":[]}\n");
+        case.spared(held, 2, unknown, || {
+            case.focr(&["--no-config", "--records", "R.jsonl", "--bogus", "p.png"])
+        });
+    }
+    case.write("T.json", b"{\"old\":1}\n");
+    case.spared("T.json", 2, unknown, || {
+        case.focr(&[
+            "--no-config",
+            "trace",
+            "--fixture",
+            "fx.json",
+            "--output",
+            "T.st",
+            "--bogus",
+        ])
+    });
+    case.spared("w/tokenizer.json", 2, unknown, || {
+        case.focr(&["--no-config", "--model-file", model_file, "--bogus", "p.png"])
+    });
+    // A file beside a page is none of the command's: the usage error is
+    // written there.
+    case.write("run.log", b"");
+    let logged = case
+        .focr(&["--no-config", "--bogus", "p.png"])
+        .stderr(case.append("run.log"))
+        .output()
+        .unwrap();
+    assert_eq!(logged.status.code(), Some(2));
+    let log = fs::read_to_string(case.path("run.log")).unwrap();
+    assert!(log.starts_with("error: unexpected argument '--bogus'"), "{log}");
 }
 
 #[test]

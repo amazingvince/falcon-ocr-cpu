@@ -16,10 +16,13 @@ use clap::{
 
 use serde::Deserialize;
 
+/// A command line read without parsing it.
+mod given;
 mod model_dir;
 /// A usage error on stderr.
 mod usage;
 
+pub(crate) use given::given;
 pub(crate) use model_dir::ModelDir;
 use usage::print_usage;
 

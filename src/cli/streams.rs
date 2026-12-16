@@ -39,8 +39,8 @@ mod raw;
 #[cfg(test)]
 mod tests;
 
-/// The largest file read as a list of inputs at an early exit (an
-/// argument, a `--list` file or stdin): 16 MiB, some 150,000 paths. A
+/// The largest file read as a list of inputs at an early exit (a `--list`
+/// file or stdin): 16 MiB, some 150,000 paths. A
 /// larger list is compared once the run has read it; a command that ends
 /// before that does not read it again only to compare.
 const LIST_CAP: u64 = 16 << 20;
@@ -231,17 +231,14 @@ impl Own {
     }
 
     /// Settle a command that ends while lines are held: add what can still
-    /// be found (the inputs still to come, or, when the arguments did not
-    /// parse, every file they name: [`raw::files`]).
+    /// be found: when the arguments did not parse, every file they name
+    /// ([`raw::files`]), and then the inputs still to come.
     fn settle(&mut self) -> Result<(), StderrIsOutput> {
-        if self.parsed {
-            return self.read_later();
+        if !self.parsed {
+            let files = raw::files(&self.args);
+            self.add_files(files)?;
         }
-        self.add_stdin()?;
-        for path in raw::files(&self.args) {
-            self.add(&path)?;
-        }
-        self.add_inputs(&stdin_list(), None)
+        self.read_later()
     }
 
     /// The refusal of a command that prints on stdout, when stdout is one

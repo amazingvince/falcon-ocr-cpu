@@ -1,12 +1,15 @@
 //! The files a command reads, loads or writes, known from its arguments and
 //! the config file before any line is written: what its stderr, and its
-//! stdout when it prints there, must not be ([`streams::know`]). A folder
-//! the command may read a model from counts with every regular file in it,
-//! whatever its name, so that the files the model lookup can choose, and
-//! the partial downloads and the lock of the cache folder, are all known
-//! before the lookup runs. The inputs a `--list` file or stdin names, and
-//! their page files, come once the run has read them
-//! ([`streams::know_inputs`]).
+//! stdout when it prints there, must not be ([`streams::know`]). Each path
+//! an argument names is [`Named`] by what the command does with it, and
+//! what that makes the command's own is stated once, in [`Named::add`], for
+//! a command line that parsed ([`named`]) and for one that did not
+//! (`streams/raw.rs`). A folder the command may read a model from counts
+//! with every regular file in it, whatever its name, so that the files the
+//! model lookup can choose, and the partial downloads and the lock of the
+//! cache folder, are all known before the lookup runs. The inputs a
+//! `--list` file or stdin names, and their page files, come once the run
+//! has read them ([`streams::know_inputs`]).
 use std::path::{Path, PathBuf};
 
 use super::{
@@ -16,85 +19,139 @@ use super::{
     lookup::LOCAL,
     run_args::RunArgs,
     sink::{folder, page_file, reads_stdin},
-    streams::{Files, Later},
+    streams::Files,
 };
 use crate::book::held_candidates;
+
+/// A path an argument names, by what the command does with it.
+pub(crate) enum Named {
+    /// A file read or written as it is: an image, `-o`, an overlay, a
+    /// report, the config file.
+    File(PathBuf),
+    /// A `--list` file, whose inputs come once it is read.
+    List(PathBuf),
+    /// A `--records` file, with the held files beside it.
+    Records(PathBuf),
+    /// A `--model-file`, with every file of its folder, which the
+    /// tokenizer, the config and the draft heads are read from.
+    ModelFile(PathBuf),
+    /// A folder the model may be read from, with every file in it.
+    ModelFolder(PathBuf),
+    /// A trace's `--output`, with the result beside it (`.json`).
+    TraceOutput(PathBuf),
+    /// An `--output-dir`, with the page file of each input in it.
+    PageFolder(PathBuf),
+}
+
+impl Named {
+    /// Add to `files` what this path makes the command's own, the page
+    /// files those of `inputs` in `format`.
+    fn add(self, inputs: &[PathBuf], format: Format, files: &mut Files) {
+        let paths = &mut files.paths;
+        match self {
+            Self::File(path) => paths.push(path),
+            Self::List(path) => {
+                paths.push(path.clone());
+                files.later.lists.push(path);
+            }
+            Self::Records(path) => {
+                paths.extend(held_candidates(&path));
+                paths.push(path);
+            }
+            Self::ModelFile(path) => {
+                paths.extend(folder_files(folder(&path)));
+                paths.push(path);
+            }
+            Self::ModelFolder(dir) => paths.extend(folder_files(&dir)),
+            Self::TraceOutput(path) => {
+                paths.push(path.with_extension("json"));
+                paths.push(path);
+            }
+            Self::PageFolder(dir) => {
+                paths.extend(inputs.iter().filter_map(|input| page_file(&dir, input, format)));
+                files.later.pages = Some((dir, format));
+            }
+        }
+    }
+}
+
+/// What `named` make the command's own ([`Named::add`]), with `inputs`
+/// the inputs known so far, whose page files are written in `format`.
+pub(super) fn own(named: Vec<Named>, inputs: &[PathBuf], format: Format) -> Files {
+    let mut files = Files::default();
+    for named in named {
+        named.add(inputs, format, &mut files);
+    }
+    files
+}
 
 /// The files `action` of `cli` names, under `settings`: the config file, the
 /// model files and the files of each folder the command may read a model
 /// from, and what the command reads and writes.
 pub(super) fn named(cli: &Cli, action: &Action, settings: &Settings) -> Files {
-    let mut files = Files::default();
-    let paths = &mut files.paths;
-    paths.extend(settings.read_path().map(Path::to_owned));
-    paths.extend(cli.model.model_file.clone());
-    paths.extend(cli.model.w8_artifact.clone());
-    paths.extend(cli.runner.draft_head.clone());
-    // The tokenizer, the config and the draft heads beside a --model-file.
-    if let Some(model_file) = &cli.model.model_file {
-        paths.extend(folder_files(folder(model_file)));
-    }
+    let mut named = Vec::new();
+    named.extend(settings.read_path().map(|path| Named::File(path.to_owned())));
+    named.extend(cli.model.model_file.clone().map(Named::ModelFile));
+    named.extend(cli.model.w8_artifact.clone().map(Named::File));
+    named.extend(cli.runner.draft_head.clone().map(Named::File));
+    let mut run = None;
     match action {
         Action::Product { command, .. } => {
-            paths.extend(cli.product.w4_artifact.clone());
+            named.extend(cli.product.w4_artifact.clone().map(Named::File));
             match &settings.model.value {
-                ModelDir::Dir(dir) => paths.extend(folder_files(dir)),
+                ModelDir::Dir(dir) => named.push(Named::ModelFolder(dir.clone())),
                 ModelDir::Auto => {
-                    paths.extend(folder_files(Path::new(LOCAL)));
-                    paths.extend(fetch::cache_dir().iter().flat_map(|dir| folder_files(dir)));
+                    named.push(Named::ModelFolder(PathBuf::from(LOCAL)));
+                    named.extend(fetch::cache_dir().map(Named::ModelFolder));
                 }
             }
             match command {
-                ProductCommand::Run(run) => run_files(run, settings.format(Format::Text), &mut files),
-                ProductCommand::Pack(pack) => paths.push(pack.output.clone()),
-                ProductCommand::Trace(trace) => paths.extend([
-                    trace.fixture.clone(),
-                    trace.output.clone(),
-                    trace.output.with_extension("json"),
+                ProductCommand::Run(args) => {
+                    run_named(args, &mut named);
+                    run = Some(args);
+                }
+                ProductCommand::Pack(pack) => named.push(Named::File(pack.output.clone())),
+                ProductCommand::Trace(trace) => named.extend([
+                    Named::File(trace.fixture.clone()),
+                    Named::TraceOutput(trace.output.clone()),
                 ]),
                 ProductCommand::Doctor(_) | ProductCommand::Inspect => {}
             }
         }
         Action::Eval(eval) => {
-            paths.extend(folder_files(cli.model.eval_dir()));
-            paths.extend(eval::files(&eval.command));
+            named.push(Named::ModelFolder(cli.model.eval_dir().to_owned()));
+            named.extend(eval::files(&eval.command));
         }
     }
-    files
-}
-
-/// Add the files `run` names to `files`: the images, the `--list` file, the
-/// file stdin is when the run reads it, the `--records` file and the held
-/// file beside it, the `-o` file and the page file of each image under
-/// `--output-dir` (written in `format`; the other files of that folder are
-/// no file of the run, which writes only its pages there); and, still to
-/// come, the inputs the lists name with their page files.
-fn run_files(run: &RunArgs, format: Format, files: &mut Files) {
-    let not_stdin = |path: &&PathBuf| path.as_os_str() != "-";
-    let pages = run.output_dir.clone().map(|dir| (dir, format));
-    let images = run.images.iter().filter(not_stdin);
-    files.paths.extend(images.clone().cloned());
-    if let Some((dir, format)) = &pages {
-        files
-            .paths
-            .extend(images.filter_map(|image| page_file(dir, image, *format)));
-    }
-    files.paths.extend(run.list.iter().filter(not_stdin).cloned());
-    if let Some(records) = &run.records {
-        files.paths.push(records.clone());
-        files.paths.extend(held_candidates(records));
-    }
-    files.paths.extend(run.output.clone());
+    let Some(run) = run else {
+        return own(named, &[], Format::Text);
+    };
+    let images: Vec<PathBuf> = run.images.iter().filter(|image| !is_stdin(image)).cloned().collect();
+    let mut files = own(named, &images, settings.format(Format::Text));
     files.stdin = reads_stdin(run);
     // The files copied to the clipboard (`-c`) are none of these: they are
     // known once the run has read the clipboard, and a run that ends before
     // that does not read it only to compare, since reading it waits on the
     // display server and the program that owns the clipboard.
-    files.later = Later {
-        lists: run.list.iter().filter(not_stdin).cloned().collect(),
-        stdin: files.stdin,
-        pages,
-    };
+    files.later.stdin = files.stdin;
+    files
+}
+
+/// Whether `path` is `-`, stdin.
+fn is_stdin(path: &Path) -> bool {
+    path.as_os_str() == "-"
+}
+
+/// Add the paths `run` names to `named`: the images, the `--list` file, the
+/// `--records` file, the `-o` file and the `--output-dir` folder, whose
+/// page files are those of the inputs.
+fn run_named(run: &RunArgs, named: &mut Vec<Named>) {
+    let images = run.images.iter().filter(|image| !is_stdin(image));
+    named.extend(images.cloned().map(Named::File));
+    named.extend(run.list.iter().filter(|list| !is_stdin(list)).cloned().map(Named::List));
+    named.extend(run.records.clone().map(Named::Records));
+    named.extend(run.output.clone().map(Named::File));
+    named.extend(run.output_dir.clone().map(Named::PageFolder));
 }
 
 /// Every regular file directly in the folder `dir` (through links), by

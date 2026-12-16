@@ -1,6 +1,10 @@
 //! The command's files against its streams, on an [`Own`] of the test's
 //! making: the process's own streams and diagnostics are not touched.
-use std::{ffi::OsString, fs, path::Path};
+use std::{
+    ffi::{OsStr, OsString},
+    fs,
+    path::Path,
+};
 
 use super::*;
 
@@ -170,10 +174,16 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         "c.toml",
         format!("model = {:?}\n", dir.path().join("m")).as_bytes(),
     );
-    let log = write(dir.path(), "elsewhere/log.txt", b"");
-    let args = |extra: &[&Path]| -> Vec<OsString> {
+    let weights = write(dir.path(), "m/weights.safetensors", b"");
+    let records = write(dir.path(), "R.jsonl", b"");
+    let held = write(dir.path(), "R.jsonl.held", b"");
+    let sidecar = write(dir.path(), "T.json", b"");
+    let page_file = write(dir.path(), "out/p.txt", b"");
+    // Beside the page, and named by nothing.
+    let log = write(dir.path(), "log.txt", b"");
+    let args = |extra: &[&OsStr]| -> Vec<OsString> {
         let mut args = vec![OsString::from("focr"), OsString::from("--no-such-flag")];
-        args.extend(extra.iter().map(|path| path.as_os_str().to_owned()));
+        args.extend(extra.iter().map(|word| word.to_os_string()));
         args
     };
     let settled = |args: Vec<OsString>, stderr: &Path| {
@@ -182,16 +192,28 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         early.parsed = false;
         early.settle()
     };
-    // An argument, a file a list argument names, a file in a folder an
-    // argument names, the config file and the folder its `model` names.
-    assert!(settled(args(&[&page]), &page).is_err());
-    assert!(settled(args(&[&list]), &page).is_err());
-    assert!(settled(args(&[dir.path()]), &list).is_err());
+    let word = |text: &str| OsString::from(text);
+    let (page_arg, list_arg) = (page.as_os_str(), list.as_os_str());
+    // An operand, a file a list names, and the config file and a file of
+    // the folder its `model` names.
+    assert!(settled(args(&[page_arg]), &page).is_err());
+    assert!(settled(args(&[&word("--list"), list_arg]), &page).is_err());
     let config_flag = OsString::from(format!("--config={}", config.display()));
-    let mut with_config = args(&[]);
-    with_config.push(config_flag);
-    assert!(settled(with_config.clone(), &config).is_err());
-    assert!(settled(with_config, &model).is_err());
-    // A file none of them names.
-    assert!(settled(args(&[&page, &list]), &log).is_ok());
+    assert!(settled(args(&[&config_flag]), &config).is_err());
+    assert!(settled(args(&[&config_flag]), &model).is_err());
+    // What a flag's value makes the command's own: the held file of
+    // --records, the files beside --model-file, a trace's result, a page
+    // file of --output-dir, the files of a --model folder.
+    assert!(settled(args(&[&word("--records"), records.as_os_str()]), &held).is_err());
+    assert!(settled(args(&[&word("--model-file"), weights.as_os_str()]), &model).is_err());
+    let output = dir.path().join("T.st");
+    let trace = [&word("trace"), &word("--output"), output.as_os_str()];
+    assert!(settled(args(&trace), &sidecar).is_err());
+    let out = dir.path().join("out");
+    assert!(settled(args(&[&word("--output-dir"), out.as_os_str(), page_arg]), &page_file).is_err());
+    assert!(settled(args(&[&word("--model"), weights.parent().unwrap().as_os_str()]), &model).is_err());
+    // A file none of them names, beside the page, and the result of an
+    // --output that is not a trace's.
+    assert!(settled(args(&[page_arg, &word("--list"), list_arg]), &log).is_ok());
+    assert!(settled(args(&[&word("--output"), output.as_os_str()]), &sidecar).is_ok());
 }

@@ -1,100 +1,80 @@
-//! The files a command line names before it is parsed: what a usage error
-//! of the parser must not be written into. Nothing is known of the command
-//! then, so every argument counts as a file it may read or write: each
-//! argument that names a regular file, with the value of `--flag=value`
-//! and of a short flag's attached value (`-ofile`) on their own, and the
-//! files of the folders the arguments name; a small text file among them is
-//! read as a list of inputs ([`super::read_list`]), whose existing files
-//! count too. To them come the config file the command would read and the
-//! model folder its `model` key names, and the folders a model is looked
-//! for in by default.
-use std::{
-    ffi::{OsStr, OsString},
-    path::{Path, PathBuf},
-};
+//! The files a command line names when it does not parse: what a usage
+//! error of the parser must not be written into. The line is read as clap
+//! reads it ([`args::given`]), which tells the subcommands it names, the
+//! argument each option's value is given to and the operands, and each
+//! path is [`Named`] as the parsed command would name it, so that the
+//! files it makes the command's own are those of [`Named::add`]: a
+//! `--records` file with its held files, a trace's `--output` with its
+//! result, a `--model-file` and a model folder with the files of their
+//! folders, an `--output-dir` with the page files of the operands. An
+//! operand, and the value of any other option, is a file as it is: the
+//! folder of a path no option names a folder of is none of the command's.
+//! To them come the config file the command would read and the model
+//! folder its `model` key names, and the folders a model is looked for in
+//! by default. The inputs a `--list` file or stdin names come at the
+//! settle, as for a command that parsed (`Own::read_later`).
+use std::{ffi::OsString, path::PathBuf};
 
 use clap::CommandFactory;
 
-use super::super::{
-    args::{Cli, ModelDir},
-    config::{self, ConfigArgs, State},
-    fetch,
-    files::folder_files,
-    lookup::LOCAL,
+use super::{
+    super::{
+        args::{self, Cli, Format, ModelDir},
+        config::{self, ConfigArgs, State},
+        fetch,
+        files::{self, Named},
+        lookup::LOCAL,
+    },
+    Files,
 };
 
 /// The files the command line `args` (the program name first) names, as
 /// far as can be told without parsing it ([`raw`](self)).
-pub(super) fn files(args: &[OsString]) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    for arg in args.iter().skip(1) {
-        for path in candidates(arg) {
-            named(Path::new(path), &mut files);
-        }
-    }
+pub(super) fn files(args: &[OsString]) -> Files {
     let mut command = Cli::command();
     command.build();
+    let given = args::given(&command, args);
+    let trace = given.subcommands.last().is_some_and(|name| name == "trace");
+    let inputs: Vec<PathBuf> = given.operands.iter().map(PathBuf::from).collect();
+    let mut named: Vec<Named> = inputs.iter().cloned().map(Named::File).collect();
+    for (id, value) in given.values {
+        named.push(named_by(&id, trace, PathBuf::from(value)));
+    }
     let loaded = config::load(&ConfigArgs::of_arguments(&command, args));
     if loaded.state != State::Disabled {
-        files.extend(loaded.path);
+        named.extend(loaded.path.map(Named::File));
     }
     if let Some(ModelDir::Dir(dir)) = &loaded.values.model {
-        files.extend(folder_files(dir));
+        named.push(Named::ModelFolder(dir.clone()));
     }
-    files.extend(folder_files(Path::new(LOCAL)));
-    files.extend(fetch::cache_dir().iter().flat_map(|dir| folder_files(dir)));
+    named.push(Named::ModelFolder(PathBuf::from(LOCAL)));
+    named.extend(fetch::cache_dir().map(Named::ModelFolder));
+    // The format as the parsed command would settle it: the later of
+    // --text and --json, else the config file's `output`.
+    let format = match args::given_last(&command, args, &["text", "json"]) {
+        Some(0) => Format::Text,
+        Some(_) => Format::Json,
+        None => loaded.values.output.unwrap_or(Format::Text),
+    };
+    let mut files = files::own(named, &inputs, format);
+    // Whether the command reads stdin is not known: a list on stdin counts.
+    files.stdin = true;
+    files.later.stdin = true;
     files
 }
 
-/// The paths `arg` may name: itself, the value after the first `=` of a
-/// long flag, and what follows a short flag's letter. An argument that is
-/// not UTF-8 is taken whole.
-fn candidates(arg: &OsStr) -> Vec<&OsStr> {
-    let mut paths = vec![arg];
-    if let Some(text) = arg.to_str() {
-        if let Some((_, value)) = text.strip_prefix("--").and_then(|long| long.split_once('=')) {
-            paths.push(OsStr::new(value));
-        } else if let Some(short) = text.strip_prefix('-').filter(|rest| !rest.starts_with('-'))
-            && let Some((letter, _)) = short.char_indices().nth(1)
-        {
-            paths.push(OsStr::new(&short[letter..]));
-        }
-    }
-    paths
-}
-
-/// Add what `path` names to `files`: a regular file, with the existing
-/// files of the list it holds when it is one, or the files of a folder.
-fn named(path: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return;
-    };
-    if metadata.is_dir() {
-        files.extend(folder_files(path));
-    } else if metadata.is_file() {
-        files.push(path.to_owned());
-        files.extend(super::read_list(path).into_iter().filter(|listed| listed.is_file()));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_argument_names_a_path_alone_after_an_equals_sign_or_after_a_short_flag() {
-        let names = |arg: &str| -> Vec<String> {
-            candidates(OsStr::new(arg))
-                .iter()
-                .map(|path| path.to_string_lossy().into_owned())
-                .collect()
-        };
-        assert_eq!(names("page.png"), ["page.png"]);
-        assert_eq!(names("--config=c.toml"), ["--config=c.toml", "c.toml"]);
-        assert_eq!(names("--records=a=b.jsonl"), ["--records=a=b.jsonl", "a=b.jsonl"]);
-        assert_eq!(names("-oout.txt"), ["-oout.txt", "out.txt"]);
-        assert_eq!(names("--json"), ["--json"]);
-        assert_eq!(names("-o"), ["-o"]);
-        assert_eq!(names("-"), ["-"]);
+/// The path `value`, given to the argument `id`, as the parsed command
+/// would name it (`files::named`); `trace` says the subcommand is a
+/// trace's, whose `--output` has a result beside it. Every other argument
+/// that takes a path names a file as it is.
+fn named_by(id: &str, trace: bool, value: PathBuf) -> Named {
+    match id {
+        "records" => Named::Records(value),
+        "list" if value.as_os_str() != "-" => Named::List(value),
+        "model_file" => Named::ModelFile(value),
+        "model" => Named::ModelFolder(value),
+        "output_dir" => Named::PageFolder(value),
+        "output" if trace => Named::TraceOutput(value),
+        _ => Named::File(value),
     }
 }
