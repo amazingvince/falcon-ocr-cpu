@@ -763,7 +763,7 @@ implement.
 | `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The cache folder (the file table is `published.rs`'s); the verified, resumable download; the HTTPS source behind the `download` feature |
 | `cli/ui.rs`, `cli/ui/status.rs`, `cli/ui/stream.rs` | The diagnostics writer, banner and page lines; the live status line; the page text streamed to a terminal |
 | `cli/eval/` | The research commands of `focr eval`: profiles, `route`, `trace`, `bench` with its telemetry, `capture-gram`, `agree` |
-| `cli/files.rs`, `cli/streams.rs`, `cli/streams/raw.rs`, `cli/args/given.rs` | The command's own files and what stdout and stderr may not be ([below](#the-commands-own-files)) |
+| `cli/files.rs`, `cli/streams.rs`, `cli/streams/raw.rs`, `cli/args/given.rs`, `cli/args/lex.rs` | The command's own files and what stdout and stderr may not be ([below](#the-commands-own-files)) |
 
 ### The command's own files
 
@@ -809,8 +809,10 @@ model folder it may use, which the stream must leave.
 A command that ends before its set is complete settles at its exit
 (`streams::finish`): recognition reads its `--list` files and a list on
 stdin, up to 16 MiB each. A command line that did not parse is read as clap
-reads it (`args::given`, built on `walk`), which tells the subcommands it
-names, the argument each option's value is given to and the operands;
+reads it (`args::given`): `args::lex` cuts the words with `clap_lex`, the
+lexer clap uses, and reads them by clap's rules, so the subcommands, the
+argument each value is given to and the operands are those clap's matches
+would hold, which the unit tests of `args/given.rs` check against clap;
 `streams/raw.rs` names each path as the parsed command would, applies
 `Named::add` with the operands as the inputs, and adds the config file the
 arguments select and the model folders. An operand, or the value of an
@@ -832,15 +834,12 @@ What stays open, each with its reason at the code:
   handler cannot;
 - a panic while files are being added drops the held lines and its message
   (`streams::hold_panics`): what stderr is cannot be told then;
-- on a line that does not parse, an option belongs to the innermost
-  subcommand named so far that has it, else to the first command that has
-  it (`args::given`): which command owns an option is known only once the
-  line parses;
-- there, a value attached to its option (`--records=FILE`, `-oFILE`) is
-  read only when the argument is UTF-8 (`args::given`): cutting an argument
-  in another encoding would need its raw bytes back as a path, which safe
-  Rust does not offer. A value in the next argument is read in any
-  encoding.
+- on a line that does not parse, the words after the one clap refuses are
+  read as if it were not there, with two guesses where clap's rules give no
+  answer (`args::lex`): an option that no command named so far has (one
+  given before its subcommand) is the first command's that has it
+  (`named`), and after an operand that no positional takes no word is a
+  subcommand (`walk`). Only a line that parses tells.
 
 ## Kernels: one source per operation, instantiated per ISA
 

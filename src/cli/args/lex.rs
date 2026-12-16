@@ -141,8 +141,9 @@ pub(super) fn walk<'c>(command: &'c clap::Command, args: &[OsString], mut visit:
             continue;
         }
         visit(Read::Operand(&args[start]));
-        // An operand that no positional takes is a usage error; the words
-        // after it are read as after one that fills the page images.
+        // An operand that no positional takes is a usage error, where clap
+        // stops reading, so what follows has no reading of clap's: the
+        // words after it are read as after one that fills the page images.
         let positional = innermost.get_positionals().nth(position);
         filling = positional.is_none_or(takes_more);
         if !filling {

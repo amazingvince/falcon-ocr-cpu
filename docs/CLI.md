@@ -111,17 +111,20 @@ how much it says.
 | 1 | A failure, with one `error:` line |
 | 2 | A usage error, which includes inputs and outputs that cannot go together: stdin named twice, an image beside other inputs, `-o` with `--resume`, a name collision under `--output-dir` |
 
-Exit 1 with nothing on stderr means that stderr is redirected to one of the
-command's own files ([Outputs](#outputs)); the `error:` line that names the
-file, and the folder when the file is in a model folder, is printed on
-stdout when stdout is a terminal. Redirect stderr to another file.
+Exit 1 with no `error:` line on stderr means that the reader of a stdout
+pipe closed it, or that stderr is redirected to one of the command's own
+files ([Outputs](#outputs)). In the second case stderr gets nothing, and the
+`error:` line that names the file, and the folder when the file is in a
+model folder, is printed on stdout when stdout is a terminal; redirect
+stderr to another file.
 
-Once the arguments parse, a broken config file comes first (exit 1; `doctor`
-and `eval doctor` report it instead), then a stdout that is one of the
-command's own files (exit 1), then every other check. So `doctor`, whose request the runner refuses as a usage error (exit
-2), exits 1 when its stdout is such a file. Recognition is the exception:
-it checks its own flags (exit 2) and reads its inputs before it compares
-stdout, since a list may name more of its files.
+Once the arguments parse, a broken config file comes first (exit 1;
+`doctor` and `eval doctor` report it instead), then a stdout that is one of
+the command's own files (exit 1), then every other check. So `doctor`,
+whose request the runner refuses as a usage error (exit 2), exits 1 when
+its stdout is such a file. Recognition is the exception: it checks its own
+flags (exit 2) and reads its inputs before it compares stdout, since a list
+may name more of its files.
 
 On Unix, these signals clear the status line (unless the terminal's output
 is held, by Ctrl-S for one) and end the program by the signal; a shell
