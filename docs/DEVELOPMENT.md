@@ -685,6 +685,14 @@ host metadata in its reports; it does not configure inference.
   files at once, about 2.6 GB.
 - Keep the mapped checkpoint or packed file unchanged while a `Model` is
   alive.
+- libjpeg-turbo's CMake build stamps the day it runs into the library
+  (`libjpeg-turbo version 3.1.0 (build YYYYMMDD)`), which made the static
+  library, and so every executable linked with it, differ from one day or
+  checkout to the next. `.cargo/config.toml` sets `SOURCE_DATE_EPOCH`, which
+  CMake uses for that date, so two checkouts build the same bytes and a
+  compiler cache can serve one from the other. It applies to commands run
+  inside the repository; an environment that sets the variable keeps its
+  own value.
 - `timings.transformer_prefill_ms` has included the per-layer seal since
   2026-11-06; earlier reports, and the transformer-prefill figures recorded
   before then in [PERFORMANCE.md](PERFORMANCE.md), exclude it. Compare
