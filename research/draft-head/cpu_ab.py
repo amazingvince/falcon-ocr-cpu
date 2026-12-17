@@ -63,7 +63,11 @@ def main(argv: list[str] | None = None) -> int:
                          "telemetry; pass the flag that makes the binary print one JSON record per "
                          "page on stdout yourself)")
     a = ap.parse_args(argv)
+    if a.rounds < 1:
+        ap.error("--rounds must be at least 1")
     pages = [p.strip() for p in a.pages.read_text(encoding="utf-8").splitlines() if p.strip()]
+    if not pages:
+        ap.error("--pages must contain at least one page")
     arms = {
         "nospec": ["--speculate", "0"],
         "ngram": ["--speculate", "4", "--drafter", "ngram"],
@@ -101,6 +105,10 @@ def main(argv: list[str] | None = None) -> int:
                 code = subprocess.call(cmd, stdout=fo, stderr=fe)
             wall = time.time() - t0
             results = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+            if code != 0 or len(results) != len(pages):
+                print(f"error: round {r} {name}: exit {code}, {len(results)} of {len(pages)} pages; "
+                      f"see {out} and {err}", file=sys.stderr)
+                return 1
             spec = [tuple(map(float, m.groups())) for m in SPEC.finditer(err.read_text(encoding="utf-8"))]
             runs[name].append({"code": code, "wall": wall, "results": results, "spec": spec})
             print(f"round {r} {name}: exit {code}, {wall:.1f} s, {len(results)} pages", flush=True)
