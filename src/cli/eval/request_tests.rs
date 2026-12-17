@@ -143,7 +143,7 @@ fn auto_batch_size_is_the_recommendation_for_the_profile() {
             panic!("not an eval command");
         };
         let mut config = checked_config(&cli.model, &cli.runner, &eval.opts).unwrap();
-        apply_auto_batch_size(&mut config, &cli.runner, Some(Profile::W8_BODY_KV_Q8));
+        apply_auto_batch_size(&mut config, &eval.opts, Some(Profile::W8_BODY_KV_Q8));
         config
     };
     assert_eq!(config(&[]).batch_size, RunnerConfig::reference().batch_size);
@@ -157,4 +157,24 @@ fn auto_batch_size_is_the_recommendation_for_the_profile() {
         None,
     );
     assert_eq!(auto.batch_size, recommended);
+}
+
+#[test]
+fn research_flags_reach_the_runner_configuration() {
+    for (flags, batch, document) in [
+        (&[][..], 1, false),
+        (&["--batch-size", "3", "--document-drafts"], 3, true),
+        (&["--batch-size", "2", "--document-drafts=false"], 2, false),
+    ] {
+        let args = ["focr", "eval"]
+            .into_iter()
+            .chain(flags.iter().copied())
+            .chain(["doctor"]);
+        let (cli, Action::Eval(eval)) = parse(args).unwrap() else {
+            panic!("not an eval command");
+        };
+        let config = checked_config(&cli.model, &cli.runner, &eval.opts).unwrap();
+        assert_eq!(config.batch_size, batch);
+        assert_eq!(config.document_drafts, document);
+    }
 }

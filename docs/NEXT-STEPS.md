@@ -33,8 +33,8 @@ work, followed by research proposals.
   them English, so a gate on any other category or on English pages needs
   pages from another source. The spent page manifests and locks are
   [archived with checksums and source mappings](../reference/prefill-gate-provenance-v3.md).
-- **Windows and aarch64.** The book runs, the page pipeline, the KV-cache
-  timings and peak memory
+- **Windows and aarch64.** The historical multi-page runs, library page
+  pipeline, KV-cache timings and peak memory
   ([PERFORMANCE.md](PERFORMANCE.md#on-a-ryzen-7-7700x)) were measured on one
   Linux desktop. One aarch64 Linux machine, a Radxa Orion O6, has run the
   model with weights (2026-12-15): its tokens match the 7700X's on 11 pages

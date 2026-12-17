@@ -115,11 +115,6 @@ pub fn output(command: &mut Command) -> Output {
     command.output().unwrap()
 }
 
-/// A successful record of `path`.
-pub fn record(path: &str) -> String {
-    format!("{{\"path\":\"{path}\",\"page\":0,\"text\":\"t\"}}\n")
-}
-
 pub fn arg(path: &Path) -> &str {
     path.to_str().unwrap()
 }

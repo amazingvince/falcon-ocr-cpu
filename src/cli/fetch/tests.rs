@@ -598,7 +598,7 @@ fn waits_for_the_lock_then_fetches_only_what_is_still_missing() {
 #[test]
 fn each_mode_fetches_its_packed_file_draft_head_and_tokenizer() {
     for &mode in Mode::value_variants() {
-        let names: Vec<&str> = files_for(mode, false).iter().map(|file| file.name).collect();
+        let names: Vec<&str> = files_for(mode).iter().map(|file| file.name).collect();
         let head = if mode == Mode::W4 {
             DRAFT_HEAD_W4_FILE
         } else {
@@ -624,25 +624,10 @@ fn each_mode_fetches_its_packed_file_draft_head_and_tokenizer() {
 }
 
 #[test]
-fn escalation_adds_the_files_of_its_rereads_once() {
-    let names =
-        |mode, escalate| -> Vec<&'static str> { files_for(mode, escalate).iter().map(|file| file.name).collect() };
-    let near_exact = Mode::NearExact.packed_file_name().unwrap();
-    assert_eq!(names(Mode::NearExact, true), names(Mode::NearExact, false));
-    let mut fast = names(Mode::Fast, false);
-    fast.push(near_exact);
-    assert_eq!(names(Mode::Fast, true), fast);
-    // W4 rereads in fast mode first, then in near-exact.
-    let mut w4 = names(Mode::W4, false);
-    w4.extend([Mode::Fast.packed_file_name().unwrap(), near_exact, DRAFT_HEAD_FILE]);
-    assert_eq!(names(Mode::W4, true), w4);
-}
-
-#[test]
 fn the_table_holds_exactly_the_files_the_modes_read() {
     let mut read: Vec<&str> = Mode::value_variants()
         .iter()
-        .flat_map(|&mode| files_for(mode, true))
+        .flat_map(|&mode| files_for(mode))
         .map(|file| file.name)
         .collect();
     read.sort_unstable();
@@ -677,7 +662,7 @@ fn the_cache_folder_is_named_after_the_revision() {
 
 #[test]
 fn the_manual_command_names_the_repo_files_revision_and_folder() {
-    let files = files_for(Mode::W4, false);
+    let files = files_for(Mode::W4);
     assert_eq!(
         manual_command(Path::new("/home/u/.cache/falcon-ocr/8a9f909dd6f7"), &files),
         "hf download BEE-spoke-data/falcon-ocr-v1.5-cpu falcon-ocr-v1.5-int4-qat-g32.safetensors \
@@ -703,7 +688,7 @@ fn the_manual_command_names_the_repo_files_revision_and_folder() {
 #[cfg(unix)]
 #[test]
 fn the_manual_command_quotes_a_folder_so_that_nothing_in_it_expands() {
-    let files = files_for(Mode::NearExact, false);
+    let files = files_for(Mode::NearExact);
     let command = manual_command(Path::new(r#"/tmp/a b$HOME`id`"q"\n's"#), &files[2..3]);
     assert!(
         command.ends_with(r#"--local-dir '/tmp/a b$HOME`id`"q"\n'\''s'"#),
@@ -802,7 +787,7 @@ fn a_socks_proxy_is_refused_naming_its_variable() {
 #[test]
 fn a_build_without_download_support_says_so_with_the_manual_command() {
     let dir = tempfile::tempdir().unwrap();
-    let files = files_for(Mode::NearExact, false);
+    let files = files_for(Mode::NearExact);
     let held = super::lock(dir.path(), &files, &mut |_| {}).unwrap();
     let error = fetch(&held, &files, &mut |_| {}).unwrap_err().to_string();
     assert!(error.contains("no downloader"), "{error}");

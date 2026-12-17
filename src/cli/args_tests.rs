@@ -14,7 +14,6 @@ use super::{
 use crate::Mode;
 
 mod given;
-mod legacy_output;
 mod model_dir;
 mod ranges;
 
@@ -49,11 +48,6 @@ fn usage_error(arguments: &[&str]) -> (ErrorKind, String) {
         Ok(_) => panic!("{arguments:?} parsed"),
         Err(error) => (error.kind(), error.to_string()),
     }
-}
-
-/// `names` as paths.
-fn paths(names: &[&str]) -> Vec<PathBuf> {
-    names.iter().map(PathBuf::from).collect()
 }
 
 /// clap's consistency checks of the definition (ids, groups, requirements,
@@ -115,34 +109,30 @@ fn help_groups_the_options_under_pinned_headings() {
         "Arguments:",
         "Options:",
         "Input:",
-        "Output:",
         "Recognition:",
-        "Long runs:",
-        "Performance:",
+        "Output:",
         "Model:",
         "Mode:",
         "Display:",
+        "Performance:",
         "Config file:",
         "Examples:",
     ];
     assert_eq!(headings(&help(&["--help"])), long);
-    // Under `eval`, its own options first; its about text says that it
-    // refuses the flags under Mode.
     let eval = [
         "Commands:",
         "Options:",
         "Profile:",
+        "Performance:",
         "Output:",
         "Model:",
         "Mode:",
         "Display:",
-        "Performance:",
         "Recognition:",
         "Config file:",
     ];
     let eval_help = help(&["eval", "--help"]);
     assert_eq!(headings(&eval_help), eval);
-    // Words, as the terminal's width wraps the lines.
     let words = eval_help.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(words.contains("The flags under Mode are refused here."), "{eval_help}");
     assert_eq!(
@@ -163,24 +153,13 @@ fn help_groups_the_options_under_pinned_headings() {
 fn short_help_leaves_the_tuning_options_to_long_help() {
     let (short, long) = (help(&["-h"]), help(&["--help"]));
     let (short, long) = (listed(&short), listed(&long));
-    for everyday in [
-        "--list",
-        "--clipboard",
-        "--output-dir",
-        "--json",
-        "--model",
-        "--mode",
-        "--quiet",
-    ] {
+    for everyday in ["--clipboard", "--json", "--model", "--mode", "--quiet"] {
         assert!(short.contains(&everyday), "{everyday} not in -h: {short:?}");
     }
     for tuning in [
         "--threads",
         "--speculate",
         "--max-dimension",
-        "--records",
-        "--keep-going",
-        "--escalate",
         "--model-file",
         "--no-quiet",
         "--config",
@@ -188,11 +167,27 @@ fn short_help_leaves_the_tuning_options_to_long_help() {
         assert!(!short.contains(&tuning), "{tuning} in -h");
         assert!(long.contains(&tuning), "{tuning} not in --help: {long:?}");
     }
-    // `-o` has no long name: recognition's `--output` is refused, and hidden.
-    for hidden in ["--exp", "--tune", "--cache-layout", "--kv-cache", "--output"] {
+    for hidden in ["--exp", "--tune", "--cache-layout", "--kv-cache"] {
         assert!(!long.contains(&hidden), "{hidden} in --help");
     }
-    assert!(help(&["-h"]).contains("  -o <FILE>  "), "-o not in -h");
+    for removed in [
+        "--list",
+        "--output",
+        "--output-dir",
+        "--records",
+        "--resume",
+        "--keep-going",
+        "--adaptive",
+        "--no-crop-margins",
+        "--pipeline",
+        "--prefill-threads",
+        "--escalate",
+        "--batch-size",
+        "--document-drafts",
+    ] {
+        assert!(!long.contains(&removed), "{removed} in --help");
+    }
+    assert!(!help(&["-h"]).contains("  -o "), "-o in -h");
 }
 
 #[test]
@@ -221,17 +216,21 @@ fn every_example_in_the_help_parses_and_is_shown() {
 }
 
 #[test]
-fn page_images_without_a_subcommand_run_recognition() {
+fn one_image_without_a_subcommand_runs_recognition() {
     let (_, run, bare) = recognition(&["page.png"]);
     assert!(bare);
-    assert_eq!(run.images, paths(&["page.png"]));
+    assert_eq!(run.image, Some(PathBuf::from("page.png")));
     let (_, run, bare) = recognition(&["run", "page.png"]);
     assert!(!bare);
-    assert_eq!(run.images, paths(&["page.png"]));
-    // --list alone is an input.
-    let (_, run, bare) = recognition(&["--list", "pages.txt"]);
-    assert!(bare && run.images.is_empty());
-    assert_eq!(run.list, Some(PathBuf::from("pages.txt")));
+    assert_eq!(run.image, Some(PathBuf::from("page.png")));
+    for arguments in [
+        &["a.png", "b.png"][..],
+        &["run", "a.png", "b.png"],
+        &["a.png", "--json", "b.png"],
+        &["-", "a.png"],
+    ] {
+        assert!(focr(arguments).is_err(), "{arguments:?} parsed");
+    }
 }
 
 #[test]
@@ -288,39 +287,30 @@ fn global_flags_go_before_or_after_run_or_the_images() {
         assert_eq!(cli.model.explicit_dir(), Some(Path::new("m")), "{arguments:?}");
         assert_eq!(cli.product.mode, Some(Mode::Fast), "{arguments:?}");
         assert_eq!(cli.runner.threads, Some(4), "{arguments:?}");
-        assert_eq!(run.images, paths(&["p.png"]), "{arguments:?}");
+        assert_eq!(run.image, Some(PathBuf::from("p.png")), "{arguments:?}");
         assert_eq!(run.max_new_tokens, Some(8), "{arguments:?}");
     }
 }
 
 #[test]
-fn a_subcommand_name_after_an_image_or_dashes_or_as_a_value_is_not_a_subcommand() {
-    // A positional that is collecting values takes the next word as a page.
-    let (_, run, bare) = recognition(&["a.png", "doctor"]);
-    assert!(bare);
-    assert_eq!(run.images, paths(&["a.png", "doctor"]));
+fn a_subcommand_name_after_dashes_or_as_a_value_is_not_a_subcommand() {
     for (arguments, image) in [(&["--", "doctor"][..], "doctor"), (&["./doctor"], "./doctor")] {
         let (_, run, bare) = recognition(arguments);
         assert!(bare, "{arguments:?}");
-        assert_eq!(run.images, paths(&[image]), "{arguments:?}");
+        assert_eq!(run.image, Some(PathBuf::from(image)), "{arguments:?}");
     }
-    // A flag's value is never a subcommand.
-    let (_, run, _) = recognition(&["-o", "run", "p.png"]);
-    assert_eq!(run.output, Some(PathBuf::from("run")));
-    assert_eq!(run.images, paths(&["p.png"]));
+    let (cli, run, _) = recognition(&["--model", "run", "p.png"]);
+    assert_eq!(cli.model.explicit_dir(), Some(Path::new("run")));
+    assert_eq!(run.image, Some(PathBuf::from("p.png")));
+    assert!(focr(&["a.png", "doctor"]).is_err());
 }
 
 #[test]
 fn recognition_options_before_a_subcommand_are_refused_by_name() {
     for (arguments, flag, subcommand) in [
-        (&["--list", "p.txt", "doctor"][..], "--list", "doctor"),
-        (&["--records", "r.jsonl", "doctor"], "--records", "doctor"),
-        (
-            &["--max-new-tokens", "8", "--list", "p.txt", "run", "p.png"],
-            "--max-new-tokens",
-            "run",
-        ),
-        (&["-o", "o.txt", "eval", "doctor"], "-o", "eval"),
+        (&["--max-new-tokens", "8", "doctor"][..], "--max-new-tokens", "doctor"),
+        (&["--crop-margins", "eval", "doctor"], "--crop-margins", "eval"),
+        (&["--max-dimension", "1024", "run", "p.png"], "--max-dimension", "run"),
     ] {
         let (kind, message) = usage_error(arguments);
         assert_eq!(kind, ErrorKind::ArgumentConflict, "{arguments:?}");
@@ -375,66 +365,35 @@ fn text_and_json_are_one_global_pair() {
     }
 }
 
-/// The display flags of `arguments`: `(quiet, verbose)`, the format, and
-/// the `-o` file.
-fn display(arguments: &[&str]) -> (bool, bool, Format, Option<PathBuf>) {
-    let (cli, action) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
-    let output = match action {
-        Action::Product {
-            command: ProductCommand::Run(run),
-            ..
-        } => run.output,
-        _ => None,
-    };
+/// The display flags of `arguments`: `(quiet, verbose)` and the format.
+fn display(arguments: &[&str]) -> (bool, bool, Format) {
+    let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
     let format = cli.ui.given().unwrap_or(Format::Text);
-    (cli.display.quiet, cli.display.verbose, format, output)
+    (cli.display.quiet, cli.display.verbose, format)
 }
 
 /// Opposite flags on both sides of a subcommand are settled by reading the
-/// command line as clap does: a short that takes a value ends its cluster,
-/// and its value is no flag; `--` ends the options.
+/// command line as clap does; `--` ends the options.
 #[test]
 fn the_later_of_two_opposite_flags_wins_across_a_subcommand() {
     let (text, json) = (Format::Text, Format::Json);
-    let out = |name: &str| Some(PathBuf::from(name));
     for (arguments, expected) in [
-        // Both pairs, both sides, both orders.
-        (&["-q", "run", "p.png", "-v"][..], (false, true, text, None)),
-        (&["-v", "run", "p.png", "-q"], (true, false, text, None)),
+        (&["-q", "run", "p.png", "-v"][..], (false, true, text)),
+        (&["-v", "run", "p.png", "-q"], (true, false, text)),
         (
             &["--quiet", "--json", "run", "p.png", "--text", "-v"],
-            (false, true, text, None),
+            (false, true, text),
         ),
-        (
-            &["-v", "--text", "run", "-q", "p.png", "--json"],
-            (true, false, json, None),
-        ),
-        // `-oq` names the file `q`: the -v before it is the later flag.
-        (&["-q", "run", "p.png", "-v", "-oq"], (false, true, text, out("q"))),
-        (&["-v", "run", "p.png", "-q", "-ov"], (true, false, text, out("v"))),
-        // `-o q`: the value is no flag either.
-        (&["-q", "run", "p.png", "-v", "-o", "q"], (false, true, text, out("q"))),
-        // A short before the one that takes a value counts.
-        (
-            &["-v", "run", "p.png", "-qo", "out.txt"],
-            (true, false, text, out("out.txt")),
-        ),
-        (
-            &["-q", "run", "p.png", "-qo", "out.txt", "-v"],
-            (false, true, text, out("out.txt")),
-        ),
-        (&["-q", "run", "p.png", "-vo=q"], (false, true, text, out("q"))),
-        // After `--` a flag is a page image.
-        (&["-v", "run", "-q", "--", "-v"], (true, false, text, None)),
-        (&["--json", "run", "--text", "--", "--json"], (false, false, text, None)),
+        (&["-v", "--text", "run", "-q", "p.png", "--json"], (true, false, json)),
+        (&["-q", "run", "p.png", "-vq"], (true, false, text)),
+        (&["-v", "run", "p.png", "-qv"], (false, true, text)),
+        (&["-v", "run", "-q", "--", "-v"], (true, false, text)),
+        (&["--json", "run", "--text", "--", "--json"], (false, false, text)),
     ] {
         assert_eq!(display(arguments), expected, "{arguments:?}");
     }
-    let (_, run, _) = recognition(&["--json", "run", "--text", "--", "--json", "-v"]);
-    assert_eq!(run.images, paths(&["--json", "-v"]));
-    // A value that would start like a flag is clap's usage error.
-    let (_, message) = usage_error(&["p.png", "-o", "-q"]);
-    assert!(message.contains("a value is required for '-o <FILE>'"), "{message}");
+    let (_, run, _) = recognition(&["--json", "run", "--text", "--", "--json"]);
+    assert_eq!(run.image, Some(PathBuf::from("--json")));
 }
 
 /// `--model DIR`, `--model=DIR` and `--offline` go on either side of a
@@ -453,7 +412,7 @@ fn the_model_folder_and_offline_go_on_either_side_of_a_subcommand() {
         let (cli, _) = focr(arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
         assert_eq!(cli.model.explicit_dir(), Some(Path::new("m")), "{arguments:?}");
         assert!(cli.model.offline, "{arguments:?}");
-        assert_eq!(display(arguments), (false, true, Format::Text, None), "{arguments:?}");
+        assert_eq!(display(arguments), (false, true, Format::Text), "{arguments:?}");
     }
     let (cli, _) = focr(&["doctor"]).unwrap();
     assert_eq!((cli.model.explicit_dir(), cli.model.offline), (None, false));
@@ -648,28 +607,18 @@ fn a_repeated_flag_counts_once_and_a_repeated_option_takes_its_later_value() {
     }
 }
 
-/// The options that collect values keep every one: --tune and the page
-/// images, and --keep-fp32 under `eval`, on both sides of a subcommand in
-/// either spelling; --list and -o take one.
+/// The options that collect values keep every one: --tune and
+/// --keep-fp32 under `eval`, on both sides of a subcommand.
 #[test]
 fn options_that_collect_values_keep_collecting() {
-    let (cli, run, _) = recognition(&["--tune", "phases=1", "a.png", "--tune=prefill-profile=1", "b.png"]);
+    let (cli, run, _) = recognition(&["--tune", "phases=1", "a.png", "--tune=prefill-profile=1"]);
     assert_eq!(cli.runner.tune, ["phases=1", "prefill-profile=1"]);
-    assert_eq!(run.images, paths(&["a.png", "b.png"]));
-    let (cli, run, _) = recognition(&["run", "a.png", "--tune", "phases=1", "b.png", "--tune", "phases=1"]);
-    assert_eq!(cli.runner.tune, ["phases=1", "phases=1"]);
-    assert_eq!(run.images, paths(&["a.png", "b.png"]));
+    assert_eq!(run.image, Some(PathBuf::from("a.png")));
     let keep_fp32 = |arguments: &[&str]| match focr(arguments) {
         Ok((_, Action::Eval(eval))) => eval.opts.keep_fp32,
         Ok(_) => panic!("{arguments:?} is not eval"),
         Err(error) => panic!("{arguments:?}: {error}"),
     };
-    assert_eq!(
-        keep_fp32(&["eval", "--keep-fp32", "a", "--keep-fp32", "b,c", "doctor"]),
-        ["a", "b", "c"]
-    );
-    // Before and after a subcommand, in both spellings: every value, in
-    // the order given.
     for arguments in [
         &["--tune", "phases=1", "run", "a.png", "--tune=draft-kv=f32"][..],
         &["--tune=phases=1", "a.png", "--tune", "draft-kv=f32"],
@@ -686,30 +635,29 @@ fn options_that_collect_values_keep_collecting() {
     ] {
         assert_eq!(keep_fp32(arguments), ["a", "b", "c"], "{arguments:?}");
     }
-    // After `--` the option is a page image, and a value spelled like it
-    // is the other option's value.
-    let (cli, run, _) = recognition(&["--tune", "phases=1", "run", "--tune=draft-kv=f32", "--", "--tune", "x"]);
+    let (cli, run, _) = recognition(&["--tune", "phases=1", "run", "--tune=draft-kv=f32", "--", "--tune"]);
     assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"]);
-    assert_eq!(run.images, paths(&["--tune", "x"]));
-    for value in [
-        &["run", "p.png", "--output-dir=--tune"][..],
-        &["p.png", "-o--tune"],
-        &["--config=--tune", "doctor"],
-    ] {
-        let arguments = [&["--tune", "phases=1"], value, &["--tune", "draft-kv=f32"]].concat();
-        let (cli, _) = focr(&arguments).unwrap_or_else(|error| panic!("{arguments:?}: {error}"));
-        assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"], "{arguments:?}");
-    }
-    // Only after `=` or in a cluster: on its own it is no value.
-    let (_, message) = usage_error(&["--list", "--tune", "phases=1", "p.png"]);
-    assert!(message.contains("a value is required for '--list <FILE>'"), "{message}");
-    let (_, run, _) = recognition(&["--list", "a.txt", "--list", "b.txt", "-o", "x", "-o", "y"]);
-    assert_eq!((run.list, run.output), (Some("b.txt".into()), Some("y".into())));
+    assert_eq!(run.image, Some(PathBuf::from("--tune")));
+    let (cli, _) = focr(&[
+        "--tune",
+        "phases=1",
+        "--config=--tune",
+        "doctor",
+        "--tune",
+        "draft-kv=f32",
+    ])
+    .unwrap();
+    assert_eq!(cli.runner.tune, ["phases=1", "draft-kv=f32"]);
+    let (_, message) = usage_error(&["--config", "--tune", "phases=1", "p.png"]);
+    assert!(
+        message.contains("a value is required for '--config <FILE>'"),
+        "{message}"
+    );
 }
 
 /// An argument that is not UTF-8 is read as clap reads it: a value after
 /// `--config=` leaves the flag readable to the scan of opposite flags, as
-/// the separate value does, and a short's value ends its cluster.
+/// the separate value does.
 #[cfg(unix)]
 #[test]
 fn a_value_that_is_not_utf8_leaves_its_flag_readable() {
@@ -734,21 +682,10 @@ fn a_value_that_is_not_utf8_leaves_its_flag_readable() {
         assert_eq!(cli.config.config, Some(PathBuf::from(&file)), "{arguments:?}");
         assert!(!cli.config.no_config, "{arguments:?}");
     }
-    let (cli, action) = parsed(&[word(b"-q"), word(b"run"), word(b"p.png"), word(b"-v"), word(b"-o\xffq")]);
-    assert!(cli.display.verbose && !cli.display.quiet);
-    let Action::Product {
-        command: ProductCommand::Run(run),
-        ..
-    } = action
-    else {
-        panic!("not recognition");
-    };
-    assert_eq!(run.output, Some(PathBuf::from(word(b"\xffq"))));
 }
 
-/// [`given_last`] cuts the words as clap does: a cluster ends at its first
-/// short that takes a value, and a next word spelled as an option is no
-/// value but an option (`-o -v`, a usage error).
+/// [`given_last`] cuts clusters as clap does; a next word spelled as an
+/// option is no value (`--model -v`, a usage error).
 #[test]
 fn the_flag_given_last_is_read_from_the_words_as_clap_cuts_them() {
     let mut command = Cli::command();
@@ -756,76 +693,77 @@ fn the_flag_given_last_is_read_from_the_words_as_clap_cuts_them() {
     let args = |words: &[&str]| -> Vec<std::ffi::OsString> { words.iter().map(Into::into).collect() };
     let ids = ["quiet", "verbose"];
     assert_eq!(given_last(&command, &args(&["focr", "p.png"]), &ids), None);
-    assert_eq!(given_last(&command, &args(&["focr", "-qv", "-oqv"]), &ids), Some(1));
-    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "q"]), &ids), Some(0));
-    assert_eq!(given_last(&command, &args(&["focr", "-vq", "-o", "-v"]), &ids), Some(1));
+    assert_eq!(given_last(&command, &args(&["focr", "-qv"]), &ids), Some(1));
+    assert_eq!(
+        given_last(&command, &args(&["focr", "-vq", "--model=q"]), &ids),
+        Some(0)
+    );
+    assert_eq!(
+        given_last(&command, &args(&["focr", "-vq", "--model", "-v"]), &ids),
+        Some(1)
+    );
     assert_eq!(given_last(&command, &args(&["focr", "-v", "--", "-q"]), &ids), Some(1));
 }
 
 #[test]
-fn output_flags_take_their_shapes() {
-    let (_, run, _) = recognition(&["p.png", "-o", "out.txt", "--records", "r.jsonl"]);
-    assert_eq!(run.output, Some(PathBuf::from("out.txt")));
-    assert_eq!(run.records, Some(PathBuf::from("r.jsonl")));
-    let (_, run, _) = recognition(&[
-        "run",
-        "p.png",
+fn removed_book_and_output_flags_are_unknown() {
+    for flag in [
+        "--list",
+        "-o",
+        "--output",
         "--output-dir",
-        "pages",
         "--records",
-        "r.jsonl",
         "--resume",
-    ]);
-    assert_eq!(run.output_dir, Some(PathBuf::from("pages")));
-    assert!(run.resume);
-    // `-o -` is stdout, as if -o were not given: --resume goes with it.
-    for arguments in [&["p.png", "-o", "-"][..], &["run", "p.png", "-o-"]] {
-        assert_eq!(recognition(arguments).1.output, None, "{arguments:?}");
-    }
-    let (_, run, _) = recognition(&["p.png", "-o", "-", "--records", "r.jsonl", "--resume"]);
-    assert_eq!((run.output, run.resume), (None, true));
-    // --resume reads the records file, and writes only the pages it reads,
-    // which -o would replace the earlier pages with; -o and --output-dir
-    // are two displays.
-    for (arguments, kind, expected) in [
-        (
-            &["p.png", "--resume"][..],
-            ErrorKind::MissingRequiredArgument,
-            "--records",
-        ),
-        (
-            &["p.png", "-o", "out.txt", "--records", "r.jsonl", "--resume"],
-            ErrorKind::ArgumentConflict,
-            "-o out.txt cannot be used with --resume: a resumed run writes only the pages it reads",
-        ),
-        (
-            &["run", "--resume", "-o", "out.txt", "--records", "r.jsonl", "p.png"],
-            ErrorKind::ArgumentConflict,
-            "write a file per page with --output-dir DIR, or take every page from the --records file",
-        ),
-        (
-            &["p.png", "-o", "a.txt", "--output-dir", "d"],
-            ErrorKind::ArgumentConflict,
-            "--output-dir",
-        ),
-        (&["p.png", "--progress"], ErrorKind::UnknownArgument, "--progress"),
+        "--keep-going",
+        "--adaptive",
+        "--no-crop-margins",
+        "--pipeline",
+        "--prefill-threads",
+        "--escalate",
+        "--batch-size",
+        "--document-drafts",
     ] {
-        let (actual, message) = usage_error(arguments);
-        assert_eq!(actual, kind, "{arguments:?}: {message}");
-        assert!(message.contains(expected), "{message}");
+        for arguments in [vec!["p.png", flag], vec!["run", "p.png", flag]] {
+            let (kind, message) = usage_error(&arguments);
+            assert_eq!(kind, ErrorKind::UnknownArgument, "{arguments:?}: {message}");
+            assert!(message.contains(flag), "{message}");
+        }
+    }
+    for arguments in [
+        &["pack", "--output", "weights.st"][..],
+        &["trace", "--fixture", "fixture.st", "--output", "trace.st"],
+        &["eval", "trace", "--fixture", "fixture.st", "--output", "trace.st"],
+    ] {
+        assert!(focr(arguments).is_ok(), "{arguments:?}");
     }
 }
 
 #[test]
-fn the_help_says_how_inputs_are_read_and_named() {
+fn the_help_says_how_the_single_image_is_read() {
     let help = help(&["--help"]).split_whitespace().collect::<Vec<_>>().join(" ");
     for sentence in [
-        "Whitespace around each line is trimmed, blank lines and lines starting with `#` are skipped",
-        "Inputs must differ in that name: `a/p.png` and `b/p.jpg` would both write `p.txt`",
-        "Write what stdout would get to FILE instead (`-o -`: stdout)",
-        "Inputs match records by their paths as written: `./p.png` is not `p.png`",
+        "One PNG or JPEG image; `-` reads its bytes from stdin",
+        "Without a path or --clipboard, piped or redirected stdin supplies the image",
+        "Read one image or copied image file from the clipboard",
     ] {
         assert!(help.contains(sentence), "{sentence:?} is not in {help}");
+    }
+}
+
+#[test]
+fn research_batch_and_document_drafts_stay_under_eval() {
+    for arguments in [
+        &["eval", "--batch-size", "3", "--document-drafts", "doctor"][..],
+        &["eval", "doctor", "--batch-size", "3", "--document-drafts"],
+    ] {
+        let (_, Action::Eval(eval)) = focr(arguments).unwrap() else {
+            panic!("not eval");
+        };
+        assert_eq!(eval.opts.batch_size, Some(crate::BatchSize::Fixed(3)));
+        assert_eq!(eval.opts.document_drafts, Some(true));
+    }
+    for arguments in [&["--batch-size", "3", "doctor"][..], &["doctor", "--document-drafts"]] {
+        assert_eq!(usage_error(arguments).0, ErrorKind::UnknownArgument);
     }
 }
 
@@ -882,10 +820,7 @@ fn no_input_reads_a_piped_stdin_and_is_a_usage_error_otherwise() {
             };
             assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument, "{arguments:?}");
             let message = error.to_string();
-            assert!(
-                message.contains("no input: give page images or --list FILE"),
-                "{message}"
-            );
+            assert!(message.contains("no input: give one image path"), "{message}");
             assert!(message.contains("`focr < page.png`"), "{message}");
         }
         // Piped or redirected data stands for `-`.
@@ -899,17 +834,11 @@ fn no_input_reads_a_piped_stdin_and_is_a_usage_error_otherwise() {
         else {
             panic!("{arguments:?} is not recognition");
         };
-        assert_eq!(run.images, paths(&["-"]), "{arguments:?}");
+        assert_eq!(run.image, Some(PathBuf::from("-")), "{arguments:?}");
     }
     // Stdin is asked about only when no input is given.
     let never = || -> StdinKind { panic!("stdin was asked about") };
-    for arguments in [
-        &["p.png"][..],
-        &["-"],
-        &["--list", "-"],
-        &["run", "--list", "l.txt"],
-        &["doctor"],
-    ] {
+    for arguments in [&["p.png"][..], &["-"], &["-c"], &["run", "--clipboard"], &["doctor"]] {
         assert!(parse_with(std::iter::once("focr").chain(arguments.iter().copied()), never).is_ok());
     }
     // A subcommand needs no images.
@@ -938,7 +867,7 @@ fn both_executables_print_the_same_version_and_help() {
     assert_eq!(help.0, ErrorKind::DisplayHelp);
     assert!(
         help.1
-            .contains("Usage: focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>")
+            .contains("Usage: focr [OPTIONS] [IMAGE]\n       focr [OPTIONS] <COMMAND>")
     );
     assert_eq!(output("falcon-ocr", "--help"), help);
 }
@@ -956,16 +885,9 @@ fn a_missing_bare_word_gets_a_subcommand_tip() {
         other.contains("subcommands are run, doctor, inspect, pack, trace, eval"),
         "{other}"
     );
-    // A path, a file name with an extension, a second input, --list, or a
-    // word after `--` that starts like a flag (no subcommand does): none.
-    for arguments in [
-        &["scans/doctr"][..],
-        &["doctr.png"],
-        &["doctr", "page.png"],
-        &["--list", "pages.txt", "doctr"],
-        &["--", "-o"],
-        &["--", "--doctor"],
-    ] {
+    // A path, a file name with an extension, or a word after `--` that
+    // starts like a flag (no subcommand does): none.
+    for arguments in [&["scans/doctr"][..], &["doctr.png"], &["--", "-o"], &["--", "--doctor"]] {
         assert_eq!(tip(arguments), None, "{arguments:?}");
     }
 }

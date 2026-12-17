@@ -10,6 +10,12 @@ Raw 7950X receipts live under `artifacts/phase4/` on that host; they are not
 included in the repository. [DEVELOPMENT.md](DEVELOPMENT.md) gives the
 measurement commands and timing protocol.
 
+Multi-page throughput measurements below used the former multi-page CLI.
+Their `--pipeline`, product `--batch-size` and related flag spellings are
+historical. The library retains these execution paths; the current product
+CLI recognizes one image per invocation, so a shell loop also pays model
+loading for each page.
+
 ## The roofline
 
 Decode streams every body weight, the vocabulary head (or its INT8 screen)
@@ -216,7 +222,7 @@ the page cache under the advised mapping (`CONFIG_READ_ONLY_THP_FOR_FS`
 off, ext4). The knobs and code are at tag
 `checkpoint/hugepages-2026-11-06`.
 
-Multi-page batching (`--batch-size`) is available: on a scanned book it gives
+Library multi-page batching is available: on a scanned book it gave
 2-8% more pages per hour where the page pipeline gives 12-20%
 ([below](#book-runs)). Fixed cohorts gave +14% on short pages in fast mode
 without the draft head.

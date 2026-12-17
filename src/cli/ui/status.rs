@@ -6,24 +6,21 @@
 //!
 //! One thread of ours redraws it every 100 ms. It reads the phase the run
 //! is in: `load` (or another fixed word), a transfer of known size (a bytes
-//! bar), or pages being read, whose words come from the runner's count of
+//! bar), or an image being read, whose words come from the runner's count of
 //! accepted tokens ([`Progress::tokens`]) with no hook in the library:
 //!
 //! ```text
-//! ⠴ page 3/12 · prefill
-//! ⠴ page 3/12 · decode · 1,204 tokens · 28.3 tok/s · 0:51
-//! ⠴ 3/12 pages · 12,345 tokens · 85.1 tok/s · 4:12
+//! ⠴ prefill
+//! ⠴ decode · 1,204 tokens · 28.3 tok/s · 0:51
 //! ```
 //!
 //! A page reads `prefill` until the count moves past its value when the
-//! page began. When several pages decode together (batched or pipelined
-//! runs), their tokens interleave, so the line shows the pages finished and
-//! the run's tokens and rate instead.
+//! page began.
 //!
 //! When a run streams its text to the terminal ([`Status::stream`]), the
 //! same thread writes it: while a page's text goes out the line is cleared,
-//! since redrawing it would erase the text, and it comes back between
-//! pages. The thread runs for the stream alone when the line is not drawn.
+//! since redrawing it would erase the text. The thread runs for the stream
+//! alone when the line is not drawn.
 use std::{
     borrow::Cow,
     io,
@@ -76,54 +73,35 @@ struct Shared {
 
 /// What the line shows.
 enum Phase {
-    /// A word or two: `load`, `escalate · 3 pages`.
+    /// A word or two: `load`.
     Fixed(Cow<'static, str>),
     /// A transfer of known size, drawn as a bytes bar ([`Status::bytes`]).
     Bytes,
-    /// Pages being read.
-    Pages(Pages),
+    /// The image being read.
+    Page(Page),
 }
 
-/// The pages of a run being read, as the line counts them.
-struct Pages {
+/// The image being read, as the line counts its tokens.
+struct Page {
     /// The runner's count of accepted tokens.
     progress: Arc<Progress>,
-    /// Pages to read.
-    total: usize,
-    /// Pages finished so far.
-    finished: usize,
-    /// Whether one page decodes at a time, so the tokens since the page
-    /// began are its own.
-    sequential: bool,
-    /// When the current page began (the run, when pages interleave), and
-    /// the token count then.
+    /// When the page began, and the token count then.
     began: (Instant, u64),
     /// When the line first saw a token past `began`, and the count then:
     /// where its rate counts from.
     first: Option<(Instant, u64)>,
 }
 
-impl Pages {
+impl Page {
     /// The line's words at `now`, with `tokens` accepted so far.
     fn words(&mut self, now: Instant, tokens: u64) -> String {
         let (began, start) = self.began;
         let decoded = tokens.saturating_sub(start);
-        let page = if self.sequential && self.total > 1 {
-            format!("page {}/{} · ", (self.finished + 1).min(self.total), self.total)
-        } else {
-            String::new()
-        };
         if decoded == 0 {
-            return match self.sequential {
-                true => format!("{page}prefill"),
-                false => format!("{}/{} pages · prefill", self.finished, self.total),
-            };
+            return "prefill".to_owned();
         }
         let (since, counted) = *self.first.get_or_insert((now, tokens));
-        let mut words = match self.sequential {
-            true => format!("{page}decode · {} tokens", count(decoded)),
-            false => format!("{}/{} pages · {} tokens", self.finished, self.total, count(decoded)),
-        };
+        let mut words = format!("decode · {} tokens", count(decoded));
         // A rate over less than a second would jump about.
         let seconds = now.duration_since(since).as_secs_f64();
         if seconds >= 1.0 {
@@ -132,15 +110,6 @@ impl Pages {
         words.push_str(" · ");
         words.push_str(&clock(now.duration_since(began)));
         words
-    }
-
-    /// Count a finished page; in a sequential run the next page begins.
-    fn finish_page(&mut self, now: Instant) {
-        self.finished += 1;
-        if self.sequential {
-            self.began = (now, self.progress.tokens());
-            self.first = None;
-        }
     }
 }
 
@@ -177,9 +146,9 @@ impl Shared {
         let words = match &mut *lock(&self.phase) {
             Phase::Fixed(words) => Some(words.clone()),
             Phase::Bytes => None,
-            Phase::Pages(pages) => {
-                let tokens = pages.progress.tokens();
-                Some(Cow::Owned(pages.words(Instant::now(), tokens)))
+            Phase::Page(page) => {
+                let tokens = page.progress.tokens();
+                Some(Cow::Owned(page.words(Instant::now(), tokens)))
             }
         };
         let slot = lock(&self.bar);
@@ -298,9 +267,9 @@ impl Status {
         self.shared.drawn
     }
 
-    /// Write the pages' text to the terminal as they decode, through
-    /// `stream`; the run ends each page through what this returns, in
-    /// place of writing the page to stdout.
+    /// Write the image's text to the terminal as it decodes, through
+    /// `stream`; the run ends it through what this returns, in place of
+    /// writing the image's text to stdout.
     pub(crate) fn stream(&mut self, stream: Stream) -> Streamed {
         *lock(&self.shared.stream) = Some(stream);
         interrupt::install();
@@ -308,7 +277,7 @@ impl Status {
         Streamed(Arc::clone(&self.shared))
     }
 
-    /// Show `words` with the spinner: `load`, `escalate · 3 pages`.
+    /// Show `words` with the spinner, such as `load`.
     pub(crate) fn spin(&self, words: impl Into<Cow<'static, str>>) {
         let words = words.into();
         *lock(&self.shared.phase) = Phase::Fixed(words.clone());
@@ -354,30 +323,18 @@ impl Status {
         }
     }
 
-    /// Show the reading of `total` pages, counted by `progress`, from now:
-    /// page by page when `sequential` (one page decodes at a time), else
-    /// as the run's pages and tokens.
-    pub(crate) fn pages(&self, progress: Arc<Progress>, total: usize, sequential: bool) {
+    /// Show the reading of one image, counted by `progress`, from now.
+    pub(crate) fn page(&self, progress: Arc<Progress>) {
         let (now, tokens) = (Instant::now(), progress.tokens());
-        let mut pages = Pages {
+        let mut page = Page {
             progress,
-            total,
-            finished: 0,
-            sequential,
             began: (now, tokens),
             first: None,
         };
-        let words = pages.words(now, tokens);
-        *lock(&self.shared.phase) = Phase::Pages(pages);
+        let words = page.words(now, tokens);
+        *lock(&self.shared.phase) = Phase::Page(page);
         if self.drawn() {
             self.shared.show(spinner(), Cow::Owned(words));
-        }
-    }
-
-    /// Count a page as finished; in a sequential run the next one begins.
-    pub(crate) fn page_finished(&self) {
-        if let Phase::Pages(pages) = &mut *lock(&self.shared.phase) {
-            pages.finish_page(Instant::now());
         }
     }
 }
@@ -673,12 +630,9 @@ pub(super) mod interrupt {
 mod tests {
     use super::*;
 
-    fn pages(total: usize, sequential: bool, began: Instant) -> Pages {
-        Pages {
+    fn page(began: Instant) -> Page {
+        Page {
             progress: Arc::new(Progress::counting()),
-            total,
-            finished: 0,
-            sequential,
             began: (began, 100),
             first: None,
         }
@@ -688,46 +642,12 @@ mod tests {
     fn a_page_reads_prefill_then_decode_with_its_rate_and_clock() {
         let began = Instant::now();
         let at = |seconds: f64| began + Duration::from_secs_f64(seconds);
-        let mut one = pages(1, true, began);
+        let mut one = page(began);
         assert_eq!(one.words(at(2.0), 100), "prefill");
         assert_eq!(one.words(at(14.2), 101), "decode · 1 tokens · 0:14");
         assert_eq!(one.words(at(14.9), 120), "decode · 20 tokens · 0:14");
         // 1,203 tokens since the first was seen, 36.8 s before.
         assert_eq!(one.words(at(51.0), 1_304), "decode · 1,204 tokens · 32.7 tok/s · 0:51");
-        let mut several = pages(12, true, began);
-        several.finished = 2;
-        assert_eq!(several.words(at(1.0), 100), "page 3/12 · prefill");
-        assert_eq!(several.words(at(3.0), 103), "page 3/12 · decode · 3 tokens · 0:03");
-        // Interleaved pages count the run.
-        let mut batched = pages(12, false, began);
-        assert_eq!(batched.words(at(1.0), 100), "0/12 pages · prefill");
-        batched.finished = 3;
-        batched.words(at(10.0), 200);
-        assert_eq!(
-            batched.words(at(252.0), 12_445),
-            "3/12 pages · 12,345 tokens · 50.6 tok/s · 4:12"
-        );
-    }
-
-    #[test]
-    fn a_finished_page_starts_the_next_one_in_a_sequential_run() {
-        let began = Instant::now();
-        let mut sequential = pages(3, true, began);
-        sequential.words(began + Duration::from_secs(2), 150);
-        sequential.finish_page(began + Duration::from_secs(5));
-        // The counting handle has accepted nothing: the next page begins at 0.
-        assert_eq!(sequential.began.1, 0);
-        assert!(sequential.first.is_none());
-        assert_eq!(
-            sequential.words(began + Duration::from_secs(6), 0),
-            "page 2/3 · prefill"
-        );
-        let mut batched = pages(3, false, began);
-        batched.finish_page(began + Duration::from_secs(5));
-        assert_eq!((batched.finished, batched.began), (1, (began, 100)));
-        // The page count never passes the total.
-        sequential.finished = 3;
-        assert_eq!(sequential.words(began, 0), "page 3/3 · prefill");
     }
 
     /// A terminal to draw on that keeps the text of each frame drawn.
@@ -866,8 +786,7 @@ mod tests {
         status.bytes("model.safetensors", 1_000, 200);
         status.position(400);
         status.position(100);
-        status.pages(Arc::new(Progress::counting()), 2, true);
-        status.page_finished();
+        status.page(Arc::new(Progress::counting()));
         drop(status);
     }
 }

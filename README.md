@@ -18,13 +18,13 @@ The note above, read on a Ryzen 7 7700X. The text goes to stdout and the
 status lines to stderr, so `focr` works in a pipe as it does on a terminal.
 The text is the model's own: it writes the note's title as a `##` heading.
 
-- **Inputs:** PNG and JPEG files, a list of paths, stdin or the clipboard.
-- **Outputs:** text on stdout, a file, one file per page, or a JSON record
-  per page with the text, the tokens and the timings.
+- **Input:** one PNG or JPEG file, image bytes on stdin, or one image or
+  copied file from the clipboard.
+- **Output:** text on stdout, or `--json` for the text, tokens, timings and
+  plan as one JSON object.
 - **The model** downloads on first use (906 MB for the default mode), is
   checked against pinned SHA-256 digests, and is read from the cache after
   that.
-- **Whole books** run as one job that can be stopped and resumed.
 - **Three modes** trade fidelity to the original model for speed and memory.
 
 What to know before installing:
@@ -93,21 +93,19 @@ download, without downloading anything.
 ```sh
 focr page.png                       # print the text of a page
 focr < page.png                     # read the page from stdin
-ls scans/*.png | focr               # read a list of paths from stdin
-focr -c                             # read the clipboard's image or files
-focr page.png -o page.txt           # write the text to page.txt
-focr scans/*.png --output-dir text  # write one text file per page, in text/
-focr page.png --json                # print the page's JSON record instead
+focr -c                             # read one clipboard image or copied file
+focr page.png > page.txt            # save the text with shell redirection
+focr page.png --json                # print the page's OcrResult as JSON
 focr --mode fast page.png           # the faster 8-bit mode
 focr doctor                         # check the host, model files and plan
 ```
 
 What to expect:
 
-- **stdout** gets the text, and nothing else. Several pages on a pipe or in
-  a file are separated by a form-feed line, as `pdftotext` writes them.
-- **stderr** gets a banner, a status line on a terminal, a line per page
-  and a summary. `-q` leaves only warnings and errors.
+- **stdout** gets the page's text, and nothing else, or one `OcrResult`
+  object with `--json`.
+- **stderr** gets a banner, a status line on a terminal and the page's
+  result line. `-q` leaves only warnings and errors.
 - **The plan** of a run (its model, kernels and threads) is printed by `-v`
   and is part of every `--json` record.
 - **Exit status:** 0 is success, 1 a failure with one `error:` line, and 2
@@ -129,26 +127,20 @@ every option. The [command-line reference](docs/CLI.md) covers:
 
 `focr` reads images, so a PDF is first turned into one PNG per page by
 `tools/pdf_to_pages.py` in a clone of this repository. The script also
-writes the list of pages that `--list` reads. The whole book then runs as
-one job:
+writes `pages.txt` and `manifest.json`. A shell loop runs `focr` once per
+page:
 
 ```sh
 pip install -r requirements/tools.txt
 python tools/pdf_to_pages.py book.pdf --output-dir book-pages
-focr --list book-pages/pages.txt --records book.jsonl --keep-going
-# stopped by a crash or Ctrl-C? the same command with --resume runs only the missing pages
-focr --list book-pages/pages.txt --records book.jsonl --keep-going --resume
+while IFS= read -r page; do
+    focr "$page" > "$page.txt" || break
+done < book-pages/pages.txt
 ```
 
-- `--records` appends each page's JSON record to the file as soon as the
-  page is done, and `--resume` skips the pages that have one.
-- `--keep-going` records a page that fails and goes on to the rest.
-- Run one `focr` at a time: two runs that share the cores are each far
-  slower than one alone.
-
-[Books and PDFs](docs/CLI.md#books-and-pdfs) in the reference has the rest:
-how pages are matched on resume, pipelined and batched pages, rereading
-pages that got stuck in a loop, and long runs over SSH.
+Each invocation loads the model and recognizes one page. Run them
+sequentially: two runs that share the cores are each far slower than one
+alone. [Books and PDFs](docs/CLI.md#books-and-pdfs) describes the converter.
 
 ## Modes
 

@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 
 use super::args::Usage;
 use crate::{
-    Pipeline, RunnerConfig,
-    auto::HostInfo,
+    RunnerConfig,
+    auto::{HostInfo, MissingTokenizerAdvice},
     config::{DecodeThreads, Drafter, ModelConfig},
     quant::Profile,
 };
@@ -43,19 +43,14 @@ fn check_draft_head(config: &RunnerConfig) -> Result<()> {
 ///   draft head file ([`check_product_request`] supplies the published head
 ///   beside the model for the commands that look for one);
 /// - a `--draft-head` that is not a file;
-/// - `prefill_threads` and a fixed `--decode-threads` team against the
-///   pool the runner builds ([`HostInfo::pool_threads`]), which are
-///   [`Usage`] errors.
+/// - a fixed `--decode-threads` team against the pool the runner builds
+///   ([`HostInfo::pool_threads`]), which is a [`Usage`] error.
 ///
 /// The layouts come first: they depend on the flags alone, where `validate`
 /// also refuses what the host cannot run, so a request gets one message on
 /// every machine. The library's own checks in `Runner::new` stay as its
 /// guard.
-pub(crate) fn check_runner_request(
-    config: &RunnerConfig,
-    profile: Option<Profile>,
-    prefill_threads: Option<usize>,
-) -> Result<()> {
+pub(crate) fn check_runner_request(config: &RunnerConfig, profile: Option<Profile>) -> Result<()> {
     if let Some(profile) = profile {
         config.check_layouts(profile, ModelConfig::LAYERS)?;
     }
@@ -63,11 +58,6 @@ pub(crate) fn check_runner_request(
     check_draft_head(config)?;
     // The runner's pool, sized as the runner sizes it.
     let pool = HostInfo::detect().pool_threads(config.threads);
-    let counts = Pipeline::prefill_thread_counts(pool);
-    ensure!(
-        prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
-        Usage(format!("--prefill-threads must be {counts:?}, the runner's threads"))
-    );
     if let DecodeThreads::Fixed(team) = config.decode_threads {
         let counts = DecodeThreads::counts(pool);
         ensure!(
@@ -87,11 +77,7 @@ pub(crate) fn check_runner_request(
 /// that head until the lookup has chosen the folder, which checks that it is
 /// there, so the drafter is checked as n-gram until then. `focr eval` has no
 /// such head and calls [`check_runner_request`] as it is.
-pub(crate) fn check_product_request(
-    config: &RunnerConfig,
-    profile: Option<Profile>,
-    prefill_threads: Option<usize>,
-) -> Result<()> {
+pub(crate) fn check_product_request(config: &RunnerConfig, profile: Option<Profile>) -> Result<()> {
     let drafter = if config.draft_head.is_some() {
         config.drafter
     } else {
@@ -103,7 +89,6 @@ pub(crate) fn check_product_request(
             ..config.clone()
         },
         profile,
-        prefill_threads,
     )
 }
 
@@ -126,7 +111,7 @@ pub(crate) struct Refusals {
     /// looks for the model, so it is the reason whatever the folder holds.
     pub(crate) request: Option<anyhow::Error>,
     /// Why the lookup's folder cannot serve the request: no folder holds
-    /// the model, or `--model DIR` does not.
+    /// the model, or `--model DIR` cannot supply it.
     pub(crate) folder: Option<anyhow::Error>,
     /// A folder that serves the weights but lacks the draft head that
     /// `--drafter head` drafts from.
@@ -139,8 +124,7 @@ pub(crate) struct Refusals {
 pub(crate) enum Standing {
     /// Nothing stands against a plan.
     Planned,
-    /// The plan stands with this beside it as a warning: a `--model-file`
-    /// that resolves has its plan whichever folder supplies its tokenizer.
+    /// A `--model-file` plan with a warning about missing tokenizer files.
     Warned(anyhow::Error),
     /// A run could not start: there is no plan, and this is why.
     Refused(anyhow::Error),
@@ -150,21 +134,14 @@ impl Refusals {
     /// Where the request stands. The request's own refusal comes first, as
     /// a run refuses it before it looks for the model; then the folder's
     /// error, as in a run (a folder that holds no model has no head to
-    /// miss); then the head. A folder error beside a `weights_named` request
-    /// is only a warning.
+    /// miss); then the head. Missing tokenizer files alone are a warning
+    /// beside a plan for named weights.
     pub(crate) fn standing(self, weights_named: bool) -> Standing {
-        let Self { request, folder, head } = self;
-        if weights_named && request.is_none() && head.is_none() {
-            return folder.map_or(Standing::Planned, Standing::Warned);
+        match (self.request, self.folder, self.head) {
+            (None, Some(error), None) if weights_named && error.is::<MissingTokenizerAdvice>() => {
+                Standing::Warned(error)
+            }
+            (request, folder, head) => request.or(folder).or(head).map_or(Standing::Planned, Standing::Refused),
         }
-        request.or(folder).or(head).map_or(Standing::Planned, Standing::Refused)
-    }
-}
-
-impl Standing {
-    /// Whether the request is refused, so that nothing derived from a plan
-    /// is computed or shown.
-    pub(crate) fn refused(&self) -> bool {
-        matches!(self, Self::Refused(_))
     }
 }

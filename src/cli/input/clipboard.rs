@@ -1,7 +1,7 @@
 //! `-c/--clipboard`: the input of a run read from the system clipboard. The
-//! files copied there, if any, are the input paths; otherwise the image
-//! copied there is the one page [`CLIPBOARD_PAGE`], decoded already like a
-//! piped image. The clipboard itself sits behind [`Clipboard`], and the
+//! one file copied there, if any, is the input; otherwise the image
+//! copied there is [`CLIPBOARD_PAGE`], decoded like a piped image. The
+//! clipboard itself sits behind [`Clipboard`], and the
 //! Cargo feature `clipboard` decides inside [`system`] whether a real one
 //! exists.
 use std::{path::PathBuf, time::Instant};
@@ -9,7 +9,7 @@ use std::{path::PathBuf, time::Instant};
 use anyhow::{Result, bail, ensure};
 use image::RgbaImage;
 
-use super::{CLIPBOARD_PAGE, Inputs, PipedPage};
+use super::{CLIPBOARD_PAGE, Input};
 use crate::preprocess::SourceImage;
 
 #[cfg(test)]
@@ -43,21 +43,31 @@ pub(super) trait Clipboard {
 }
 
 /// The inputs the system clipboard gives ([`collect_from`]).
-pub(super) fn collect() -> Result<Inputs> {
+pub(super) fn collect() -> Result<Input> {
     collect_from(system::open()?.as_mut())
 }
 
-/// The inputs `clipboard` gives: the copied files as plain paths (they get
-/// every check a path gets), else the copied image as the one page named
-/// [`CLIPBOARD_PAGE`], whose `decode_ms` is the time spent reading it. A
-/// non-empty list of files wins. In every other case (an empty list, none, or
+/// The image `clipboard` gives: one copied file, decoded before model
+/// loading, else the copied image named [`CLIPBOARD_PAGE`], whose
+/// `decode_ms` is the time spent reading it. Copied files win, and more
+/// than one is refused. In every other case (an empty list, none, or
 /// an error) the image is tried, so an owner that fails the request for files
 /// instead of declining it does not hide an image. When neither is found the
 /// run fails, with the text of each error that was set aside.
-fn collect_from(clipboard: &mut dyn Clipboard) -> Result<Inputs> {
+fn collect_from(clipboard: &mut dyn Clipboard) -> Result<Input> {
     let mut failures = Vec::new();
     match clipboard.files() {
-        Ok(Some(paths)) if !paths.is_empty() => return Ok(Inputs { paths, page: None }),
+        Ok(Some(paths)) if !paths.is_empty() => {
+            // A refusal must not append diagnostics to a copied image.
+            super::super::streams::add_inputs(&paths)?;
+            ensure!(
+                paths.len() == 1,
+                "the clipboard holds {} files; copy one PNG or JPEG image file",
+                paths.len()
+            );
+            let path = &paths[0];
+            return Input::file(path);
+        }
         Ok(_) => {}
         Err(error) => failures.push(format!("{error:#}")),
     }
@@ -75,13 +85,10 @@ fn collect_from(clipboard: &mut dyn Clipboard) -> Result<Inputs> {
         "the image on the clipboard has no pixels"
     );
     let source = SourceImage::from_rgba8(image);
-    Ok(Inputs {
-        paths: vec![PathBuf::from(CLIPBOARD_PAGE)],
-        page: Some(PipedPage {
-            origin: "the clipboard",
-            source,
-            decode_ms: started.elapsed().as_secs_f64() * 1000.0,
-        }),
+    Ok(Input {
+        path: PathBuf::from(CLIPBOARD_PAGE),
+        source,
+        decode_ms: started.elapsed().as_secs_f64() * 1000.0,
     })
 }
 

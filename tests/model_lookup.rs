@@ -60,32 +60,26 @@ fn offline_with_no_model_anywhere_fails_naming_the_files_and_the_command() {
         );
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
     }
-    // --escalate adds the near-exact file to the fast mode's.
-    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "page.png", "--escalate"]));
-    assert!(
-        stderr.contains(&manual(&[
+    // Each mode asks only for its own weights, draft head and tokenizer.
+    for (mode, weights, head) in [
+        (
+            "fast",
             "falcon-ocr-v1.5-int8-gptq-g64.safetensors",
             "falcon-ocr-v1.5-draft-head.safetensors",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "falcon-ocr-v1.5-int16-g64.safetensors",
-        ])),
-        "{stderr}"
-    );
-    // W4 rereads in fast mode first, so it adds the fast file as well.
-    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "w4", "page.png", "--escalate"]));
-    assert!(
-        stderr.contains(&manual(&[
+        ),
+        (
+            "w4",
             "falcon-ocr-v1.5-int4-qat-g32.safetensors",
             "falcon-ocr-v1.5-draft-head-w4.safetensors",
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "falcon-ocr-v1.5-int8-gptq-g64.safetensors",
-            "falcon-ocr-v1.5-int16-g64.safetensors",
-            "falcon-ocr-v1.5-draft-head.safetensors",
-        ])),
-        "{stderr}"
-    );
+        ),
+    ] {
+        let stderr = failure(&sandbox.focr(&["--offline", "--mode", mode, "page.png"]));
+        assert!(
+            stderr.contains(&manual(&[weights, head, "tokenizer.json", "tokenizer_config.json"])),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(NEAR_EXACT[0]), "{stderr}");
+    }
     assert!(!cache.exists(), "--offline created {}", cache.display());
 }
 
@@ -151,42 +145,37 @@ fn the_checkpoint_is_advised_only_where_it_would_serve_the_run() {
     assert!(advised(&["--drafter", "head", "--draft-head", head.to_str().unwrap()]));
 }
 
-/// Without --offline: a run that fails its option, output or input checks
-/// (an image on stdin included, which is read and decoded first) fails
-/// before the lookup could download anything.
+/// Invalid options and images fail before a first-use download can take
+/// the cache lock. A valid stdin image reaches lookup normally.
 #[test]
 fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
     let sandbox = Sandbox::new();
     let cache = sandbox.cache();
     let png = fs::read(sandbox.path("work/page.png")).unwrap();
-    let failures = [
-        (sandbox.focr(&["absent.png"]), "absent.png".to_owned()),
+    fs::write(sandbox.path("work/cut.png"), &png[..40]).unwrap();
+    for (output, exit, expected) in [
+        (sandbox.focr(&["absent.png"]), 1, "absent.png"),
+        (sandbox.focr(&["cut.png"]), 1, "error:"),
+        (sandbox.piped(&[], &png[..40]), 1, "decoding the image on stdin"),
         (
-            sandbox.focr(&["page.png", "-o", "absent/page.txt"]),
-            "-o absent/page.txt: the folder absent does not exist".to_owned(),
+            sandbox.focr(&["page.png", "--min-dimension", "200", "--max-dimension", "128"]),
+            2,
+            "--min-dimension",
         ),
         (
-            sandbox.focr(&["page.png", "--output-dir", "page.png"]),
-            "--output-dir page.png is not a directory".to_owned(),
+            sandbox.focr(&["page.png", "--output-dir", "pages"]),
+            2,
+            "unexpected argument '--output-dir'",
         ),
-        (sandbox.piped(&[], &png[..40]), "decoding the image on stdin".to_owned()),
-    ];
-    for (output, expected) in failures {
-        let stderr = failure(&output);
-        assert!(stderr.contains(&expected), "{expected:?} not in {stderr}");
-        assert_eq!(stderr.lines().count(), 1, "{stderr}");
+        (sandbox.focr(&["page.png", "page.png"]), 2, "unexpected argument"),
+    ] {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(exit), "{stderr}");
+        assert!(output.stdout.is_empty());
+        assert!(stderr.contains(expected), "{expected:?} not in {stderr}");
+        assert!(!stderr.contains("downloading"), "{stderr}");
+        assert!(!cache.exists(), "a refused run created {}", cache.display());
     }
-    // An image on stdin with --output-dir: a usage error, exit 2.
-    let output = sandbox.piped(&["--output-dir", "pages"], &png);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(2), "{stderr}");
-    assert!(
-        stderr.starts_with("error: stdin has no file name; use -o FILE"),
-        "{stderr}"
-    );
-    // A whole image on stdin is decoded, and only then is the model looked
-    // up; so is the draft head of --drafter head, which the model's folder
-    // holds.
     let stderr = failure(&sandbox.piped(&["--offline"], &png));
     assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     let stderr = failure(&sandbox.focr(&["--offline", "page.png", "--drafter", "head"]));

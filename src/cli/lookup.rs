@@ -21,14 +21,14 @@ use serde::Serialize;
 use super::{
     args::{ModelDir, ProductCommand},
     config::{Settings, Source},
-    escalate::{check_escalates, reread_plans},
     fetch::{self, Event, Published, REPO, REVISION},
     ui::Status,
 };
 use crate::{
     auto::{
-        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_model_folder,
-        check_tokenizer, checkpoint_serves, model_files_dir, request_mode, resolve_runner_weights, resolve_weights,
+        FolderFile, MissingModel, MissingTokenizer, MissingTokenizerAdvice, Mode, ModelRequest, WeightsPlan,
+        check_model_folder, check_tokenizer, checkpoint_serves, model_files_dir, request_mode, resolve_runner_weights,
+        resolve_weights,
     },
     diag,
     model::Model,
@@ -38,8 +38,6 @@ use crate::{
 
 #[cfg(test)]
 mod advice_tests;
-#[cfg(test)]
-mod escalation_tests;
 mod notes;
 #[cfg(test)]
 mod tests;
@@ -146,7 +144,7 @@ pub(crate) struct Lookup {
     local: PathBuf,
     /// The mode `files` serve.
     mode: Mode,
-    /// The mode's published files (and those `--escalate` adds).
+    /// The mode's published files.
     files: Vec<&'static Published>,
     /// The `files` the cache folder lacks (every one without a cache
     /// folder).
@@ -174,11 +172,6 @@ pub(crate) struct Lookup {
     command: Command,
     /// Whether this build downloads (Cargo feature `download`).
     downloader: bool,
-    /// Whether [`Lookup::download`] completed the cache folder: it
-    /// downloaded what the folder lacked, or found it all there once
-    /// another process's download let go of the lock. The load time starts
-    /// after it.
-    pub(crate) downloaded: bool,
     /// The folders that the FP32 checkpoint alone would make serve the
     /// request as given ([`checkpoint_serves`], and the draft heads the run
     /// requires beside the weights): the ones the advice may send to
@@ -225,7 +218,6 @@ pub(crate) fn find(
         offline: None,
         command: Command::Recognize,
         downloader: cfg!(feature = "download"),
-        downloaded: false,
         checkpoint: Vec::new(),
     };
     if let Some(dir) = explicit {
@@ -264,7 +256,7 @@ pub(crate) fn find(
                     });
                 }
                 // With --model-file, a folder that holds the tokenizer but
-                // fails for another reason (the rereads of --escalate) says
+                // fails for another reason says
                 // more than one that lacks it.
                 let more = reads == Reads::ModelFile
                     && !error.is::<MissingTokenizer>()
@@ -286,19 +278,11 @@ pub(crate) fn find(
 /// A check of what a folder holds, which fails over what it lacks.
 pub(crate) type FolderCheck<'a> = &'a dyn Fn(&Path) -> Result<()>;
 
-/// Check that `dir` serves `request`, whose folder it replaces, as the
-/// loader and the run decide it: the weights resolve ([`resolve_weights`]);
-/// for a command that builds a `runner`, the folder the tokenizer comes
-/// from holds both files ([`check_tokenizer`]) and `heads`, the check of
-/// the draft heads required beside the weights, passes; and with
-/// `escalate`, a fast or w4 run's rereads resolve from it as the run
-/// prepares them ([`reread_plans`]). A run in a mode that does not
-/// escalate fails over that once its folder is chosen, not here.
+/// Check a folder's actual weights, tokenizer, and required draft heads.
 pub(crate) fn serves(
     dir: &Path,
     request: &ModelRequest<'_>,
     runner: bool,
-    escalate: bool,
     heads: Option<FolderCheck<'_>>,
 ) -> Result<()> {
     let request = ModelRequest {
@@ -308,9 +292,6 @@ pub(crate) fn serves(
     let plan = resolve_weights(&request)?;
     if runner {
         check_tokenizer(&plan.source, dir)?;
-    }
-    if escalate && check_escalates(&plan, &request).is_ok() {
-        reread_plans(&plan, &request)?;
     }
     // `heads` checks that a required head is there, not that it opens: a
     // head the run drafts from by default, there but unreadable, leaves the
@@ -328,8 +309,7 @@ pub(crate) fn serves(
 impl Lookup {
     /// The lookup of the product command `command`, whose model folder and
     /// offline setting are those of `settings` and whose weights `request`
-    /// names (its folder is not used); `escalate` adds what `--escalate`
-    /// reads. A `refused` request (one that the runner refuses whatever the
+    /// names (its folder is not used). A `refused` request (one that the runner refuses whatever the
     /// folder holds) is not `valid`: it passes no folder over and downloads
     /// nothing, and `doctor` reports no download for it. `check_heads`
     /// checks the draft heads required beside the weights. A folder from the
@@ -338,7 +318,6 @@ impl Lookup {
         settings: &Settings,
         request: &ModelRequest<'_>,
         command: &ProductCommand,
-        escalate: bool,
         refused: bool,
         check_heads: Option<FolderCheck<'_>>,
     ) -> Self {
@@ -373,7 +352,7 @@ impl Lookup {
         // With --model-file the head stays beside the named weights. Trying
         // another tokenizer folder cannot supply it.
         let heads = check_heads.filter(|_| runner && reads != Reads::ModelFile);
-        let check = |dir: &Path| serves(dir, request, runner, escalate, heads);
+        let check = |dir: &Path| serves(dir, request, runner, heads);
         let valid = !refused
             && match reads {
                 Reads::Published => request_mode(request).is_ok(),
@@ -408,7 +387,7 @@ impl Lookup {
         // read, which `--model DIR` serves the same way.
         let files = match command {
             Command::Other("inspect" | "trace") if heads.is_none() => fetch::files_read(mode, runner),
-            _ => fetch::files_for(mode, escalate),
+            _ => fetch::files_for(mode),
         };
         let offline = &settings.offline;
         Self {
@@ -496,7 +475,6 @@ impl Lookup {
             fetch::fetch(&lock, &self.missing, &mut show)?;
             self.missing.clear();
         }
-        self.downloaded = true;
         self.dir = cache;
         self.found = Found::Cache;
         Ok(())
@@ -710,13 +688,14 @@ impl Lookup {
             .looked_in
             .first()
             .map_or_else(|| PathBuf::from("."), PathBuf::clone);
-        anyhow!(
+        MissingTokenizerAdvice(format!(
             "no folder holds the tokenizer files for the --model-file ({}): looked in {}; pass --model DIR naming a \
              folder that holds them, or fetch them beside the file with: {}",
             OcrTokenizer::FILES.join(" and "),
             places.join(", "),
             published::tokenizer_command(&beside, &OcrTokenizer::FILES)
-        )
+        ))
+        .into()
     }
 
     /// What no folder holds, as the start of a message: `no <mode> model in

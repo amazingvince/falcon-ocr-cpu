@@ -65,11 +65,12 @@ agreement, traces, Gram capture) are `focr eval`. The command line lives in
 the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
 `src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
 
-Page images without a subcommand run `run` (`focr page.png` is
+One page image without a subcommand runs `run` (`focr page.png` is
 `focr run page.png`), so recognition options cannot precede a subcommand.
-The product commands print the plan and the tuner's choices (decode threads, automatic batch size,
-pipeline split) only under `-v`; `focr eval` always prints them, and `-q`
-silences its notes.
+The product commands print the plan and the decode tuner's choices only
+under `-v`; `focr eval` always prints its plan and automatic choices, and
+`-q` silences its notes. Product recognition uses batch size 1;
+`--batch-size` and `--document-drafts` belong to `eval` research commands.
 
 ## The check
 
@@ -183,9 +184,9 @@ token-parity gates are separate checks.
   included in the fixture download.
 - **Integration tests that need no weights** run in CI
   (`cargo test --release --locked --tests`): negative inputs, preprocessing
-  fixtures, tokenizer prompts, and `run`'s flag, input, list and output-file
-  checks (`tests/run_cli.rs`). The router's parity tests (library) compare
-  its 26 statistics, both tree scores and the route bit for bit with the
+  fixtures, tokenizer prompts, and `run`'s flags, single-image inputs and
+  stdout checks (`tests/run_cli.rs`). The router's parity tests (library)
+  compare its 26 statistics, both tree scores and the route bit for bit with the
   Python specification on synthetic pages and the decode fixtures. The
   command line has six more files, each of which runs `focr` from a
   temporary working directory, so no `./artifacts/model` is found, and none
@@ -274,9 +275,9 @@ token-parity gates are separate checks.
   Missing assets fail the test. The self-hosted `weights` CI job runs it
   nightly and on manual dispatch.
 
-  `tests/batch_parity.rs` compares fixed cohorts, continuous batching
-  (`run --batch-size N`) and the page pipeline (`run --pipeline`) with
-  sequential pages: tokens, stops, input sizes, crops and routes, the safety
+  `tests/batch_parity.rs` compares the library's fixed cohorts, continuous
+  batching and page pipeline with sequential pages: tokens, stops, input
+  sizes, crops and routes, the safety
   net included, in the reference configuration and with the packed
   near-exact and fast files under the automatic one. It also checks that a
   page the safety net reads again counts its file decoding before its first
@@ -299,9 +300,9 @@ token-parity gates are separate checks.
   margin crop, and a page with margins reports its crop and fewer input
   tokens on every entry point.
 
-  With the near-exact file in `artifacts/packed`: `run` resumes an
-  interrupted `--records` file, under `--keep-going` records a failing page
-  and runs the rest, and goes on when stderr is closed.
+  With the near-exact file in `artifacts/packed`, the CLI cases exercise
+  one image from a path or stdin, text and raw `OcrResult` JSON output,
+  and closed standard streams.
 - **W4 draft-head packing** checks the published three-feature head against
   its [FP32 source](https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu/blob/e4262befc0dc1b842d9f8027b9506fd7d202f10b/falcon-ocr-v1.5-draft-head-w4-source.safetensors).
   The shared `falcon-ocr-v1.5-draft-head.safetensors` comes from a different
@@ -576,8 +577,8 @@ The page needs the restored corpus. Choose a new `OUT` for another run;
 `--tune phases=1` prints the forward phase split, with a `seal` phase, and
 on Linux memory samples, `memory <label>: rss=<MB> hwm=<MB> anon=<MB>
 file=<MB>`, at load, preprocess, embed, layers 5, 10, 15 and 20, forward,
-sealed, released and decode; `run --batch-size 4` with phase timing also
-reports the verifier phases by packed row count. The `batch drafts` line
+sealed, released and decode. Library batches with phase timing also
+report the verifier phases by packed row count. The `batch drafts` line
 counts all proposed tree nodes and the matching children along the verified
 paths, excluding the bonus token. Its elapsed time covers draft updates,
 proposals and packing.
@@ -593,7 +594,7 @@ Other measurement entry points:
 | `python research/phase4-hillclimb/attempt3/ab.py --help` | Interleaved fresh-process A/B of two binaries on the same pages |
 | `python research/draft-head/cpu_ab.py --help` | Interleaved drafter settings, page totals and token identity against no speculation; an arm's first flag `@<exe>` selects its binary |
 | `cargo test --release --locked --lib panels::panel::tests::prefill_throughput_probe -- --ignored --nocapture` | Panel GEMM versus the `gemm` crate at prefill shapes; the recorded 7950X result was 1.7-1.8 TFLOP/s |
-| `PROBE_OUTPUTS=a.jsonl:b.jsonl cargo test --release --locked --lib repetition::probe::recorded_outputs_probe -- --ignored --nocapture` | Replays the `token_ids` of every JSON line in the listed files (a path list; a `run --records` file or `run --json` output works as it is) through the repetition stop without loading model weights: where the exact and the counting rule would end each output, its most counting cycles, the text around each counting cut, and the time both rules take per token |
+| `PROBE_OUTPUTS=a.jsonl:b.jsonl cargo test --release --locked --lib repetition::probe::recorded_outputs_probe -- --ignored --nocapture` | Replays the `token_ids` of every JSON line in the listed files (`run --json` output or library book records) through the repetition stop without loading model weights: where the exact and the counting rule would end each output, its most counting cycles, the text around each counting cut, and the time both rules take per token |
 | `cargo run --release --locked --example ocr_bench -- --help` | Warm canonical-RGB recognition, with input and model hashes in its reports; provide images, CPU/environment labels and an output path |
 
 For margin cropping, run a few dozen of your own book pages in the same
@@ -631,8 +632,8 @@ polynomials and NEON's polynomial exp do not change with it.
 - `prefill-softmax-fp32=online|static` (the same choice in the FP32 prefill
   tiles of 16- and 8-bit bodies on x86; by default static for 16-bit bodies
   and online for 8-bit ones; it does not affect a BF16 plan or that plan's
-  FP32 fallback calls, but it selects the near-exact rerun's softmax under
-  `--escalate`; see
+  FP32 fallback calls, but it selects a library near-exact escalation
+  rerun's softmax; see
   [MODES.md](MODES.md#static-softmax-in-the-fp32-tiles))
 - `split-chunks=1..4` (position chunks of the split cache scan)
 - `decode-exp=exact|fast` (the exp of decode attention over split caches;
@@ -649,7 +650,8 @@ polynomials and NEON's polynomial exp do not change with it.
   logit margin over the first 64 tokens of an adaptive routed attempt before
   `FinishReason::LowConfidence` reruns; `0` disables) and `strict-digits=N`
   (minimum count of low-margin `L_top1 - L_top2 < 1.25` digits on a `w4`
-  tabular page before `--escalate` rereads it in `fast` mode; `0` disables)
+  tabular page before library escalation rereads it in `fast` mode;
+  `0` disables)
 
 Any other key, such as `prefill-bf16-w16`, is an error. Only the four
 `prefill-bf16`, `prefill-projections` and `prefill-softmax*` knobs,

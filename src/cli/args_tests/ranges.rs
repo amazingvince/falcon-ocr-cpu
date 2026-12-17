@@ -90,6 +90,7 @@ fn command_lines(flag: &str, value: &str) -> Vec<Vec<String>> {
         }
         "--max-dimension" => vec![vec!["p.png", &given], vec!["run", &given, "p.png"]],
         "--samples" => vec![bench],
+        "--batch-size" => vec![bench, vec!["eval", "doctor", &given]],
         _ => vec![
             vec![&given, "p.png"],
             vec!["run", "p.png", &given],

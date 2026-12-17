@@ -4,10 +4,7 @@ use anyhow::Result;
 use clap::{ArgAction, Args};
 
 use super::args::number_in;
-use crate::{
-    auto,
-    config::{Backend, BatchSize, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning},
-};
+use crate::config::{Backend, DecodeThreads, Drafter, ExpMode, HeadMode, RunnerConfig, Speculation, Tuning};
 
 /// Runner flags of every command. Every flag is optional: an unset flag keeps
 /// the base configuration's value ([`RunnerConfig::default`] for
@@ -31,11 +28,6 @@ pub(crate) struct RunnerArgs {
     /// AVX2 panels. `scalar` is for debugging [default: auto].
     #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) backend: Option<Backend>,
-    /// Requests decoded jointly: `1..=12`, or `auto` to size concurrency from
-    /// this host's CPU cores, available RAM, and model footprint [default: 1;
-    /// `auto` under `run --adaptive`].
-    #[arg(long, value_name = "N|auto", global = true, hide_short_help = true)]
-    pub(crate) batch_size: Option<BatchSize>,
     /// FP32 greedy head [default: screened for recognition, full for traces
     /// and `eval`]: `screened` selects the same tokens as `full`
     /// through an exact INT8 screen (53 MB extra); traces always record full
@@ -66,9 +58,7 @@ pub(crate) struct RunnerArgs {
     /// memory-bound, so past bandwidth saturation extra threads and SMT
     /// siblings only contend; `auto` times a few team sizes on the first
     /// decode steps and keeps the smallest within 2% of the fastest (tokens
-    /// never depend on it). Prefill uses every thread in --threads, except
-    /// that `run --pipeline` prefills the next page on a second pool
-    /// (--prefill-threads, by default the threads the team leaves).
+    /// never depend on it). Prefill uses every thread in --threads.
     #[arg(long, value_name = "N|pool|auto", global = true, hide_short_help = true)]
     pub(crate) decode_threads: Option<DecodeThreads>,
     /// Speculative decoding: verify up to N tokens drafted from earlier output
@@ -76,8 +66,7 @@ pub(crate) struct RunnerArgs {
     /// traces and `eval`]. Every verified token is the model's own greedy
     /// choice, so outputs are unchanged. Drafting switches itself off while
     /// drafts are rejected too often to pay (normal text) and on for
-    /// repetitive output (tables, loops). Pages decoded together share the
-    /// 12 rows of each step between their tokens and drafts.
+    /// repetitive output (tables, loops).
     #[arg(
         long,
         value_name = "N",
@@ -95,21 +84,6 @@ pub(crate) struct RunnerArgs {
         hide_short_help = true
     )]
     pub(crate) speculate_min_match: Option<usize>,
-    /// Treat the images of one run as pages of one document: drafts may also
-    /// continue full 4-token matches from earlier pages (running headers,
-    /// names, repeated table headers). Outputs are unchanged [default: on for
-    /// recognition, off for traces and `eval`].
-    #[arg(
-        long,
-        value_name = "BOOL",
-        num_args = 0..=1,
-        require_equals = true,
-        default_missing_value = "true",
-        action = ArgAction::Set,
-        global = true,
-        hide_short_help = true
-    )]
-    pub(crate) document_drafts: Option<bool>,
     /// A trained draft head file for speculative decoding
     /// (`research/draft-head`); selects `--drafter head` unless set.
     #[arg(long, value_name = "FILE", global = true, hide_short_help = true)]
@@ -175,19 +149,13 @@ impl RunnerArgs {
             Some(max_draft) => Some(Speculation { max_draft, min_match }),
             None => base.speculation.map(|s| Speculation { min_match, ..s }),
         };
-        let batch_size = match self.batch_size {
-            Some(BatchSize::Fixed(n)) => n,
-            Some(BatchSize::Auto) | None => base.batch_size,
-        };
-        let config = RunnerConfig {
+        Ok(RunnerConfig {
             threads: self.threads.unwrap_or(base.threads),
             backend: self.backend.unwrap_or(base.backend),
-            batch_size,
             head: self.head.unwrap_or(base.head),
             repetition_stop: self.stop_repetition.unwrap_or(base.repetition_stop),
             decode_threads: self.decode_threads.unwrap_or(base.decode_threads),
             speculation,
-            document_drafts: self.document_drafts.unwrap_or(base.document_drafts),
             drafter: self.drafter.unwrap_or(if self.draft_head.is_some() {
                 Drafter::Head
             } else {
@@ -198,12 +166,6 @@ impl RunnerArgs {
             exp: self.exp.unwrap_or(base.exp),
             tuning: Tuning::from_pairs(&self.tune)?,
             ..base
-        };
-        // `auto` before the weights are known; the commands size it again
-        // once they are.
-        Ok(RunnerConfig {
-            batch_size: auto::auto_batch_size(&config, self.batch_size, false, None, None).unwrap_or(batch_size),
-            ..config
         })
     }
 }
@@ -259,11 +221,11 @@ mod tests {
         assert_eq!(set.decode_threads, DecodeThreads::Pool);
         assert!(set.tuning.phases);
         // Bare boolean flags mean true; `--speculate 0` turns speculation off.
-        let bare = Test::parse_from(["t", "--stop-repetition", "--document-drafts", "--speculate", "0"])
+        let bare = Test::parse_from(["t", "--stop-repetition", "--speculate", "0"])
             .runner
             .apply(RunnerConfig::reference())
             .unwrap();
-        assert!(bare.repetition_stop && bare.document_drafts && bare.speculation.is_none());
+        assert!(bare.repetition_stop && !bare.document_drafts && bare.speculation.is_none());
     }
 
     /// The `--tune` help names every knob the parser accepts (the parser's

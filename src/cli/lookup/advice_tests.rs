@@ -34,7 +34,7 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
         let mut lookup = find(
             folders,
             mode,
-            fetch::files_for(mode, false),
+            fetch::files_for(mode),
             Reads::Published,
             true,
             |dir: &Path| {

@@ -56,7 +56,7 @@ image file -> decode, resize, patches, tokens and positions   (preprocess/)
   (--max-dimension auto|adaptive: the router picks the first resize's cap
    from the page at 1536, or after adaptive crop, before resize   (router/))
   (--crop-margins: the first resize is cut to its content box, peeling
-   narrow dark scanner bezels under --adaptive before resize (preprocess/crop.rs))
+   narrow dark scanner bezels under adaptive routing before resize (preprocess/crop.rs))
   (--prune-patches: uniform blank or flat-scan 16x16 patches are dropped
    after the second resize, keeping 2D coordinates            (preprocess/))
   -> image projection and full bidirectional prefill
@@ -100,8 +100,7 @@ input and output, so exact and near-exact comparisons use a fixed
 resolution. [The router study](../research/resolution-router/README.md)
 reports Python parity, timing and quality results.
 
-`--max-dimension adaptive` and `run --adaptive` (`AdaptivePipeline`,
-`recognize_files_adaptive`) extend routing to four tiers (`{768, 1024, 1280,
+`--max-dimension adaptive` extends routing to four tiers (`{768, 1024, 1280,
 1536}`) with 30 layout statistics (`LAYOUT_FEATURES`, adding column-gutter
 valleys, horizontal/vertical rule ratios and row cell gaps). In `--mode w4`,
 an embedded cost-sensitive regret GBDT (`src/router/trees_w4.json`) pairs the
@@ -156,9 +155,9 @@ progress handle follow in [multi-page execution](#multi-page-execution).
 `Runner::recognize_files_streaming` delivers each page's result or error to
 a callback in input order, as soon as that page and every earlier one are
 done. Returning `ControlFlow::Break` stops the run. Pages run sequentially
-or share joint decode steps up to `--batch-size`; a finished row goes to the
-next page (continuous batching, `runner/batch/`). Each page keeps the output
-budget it would have alone.
+or share joint decode steps up to `RunnerConfig::batch_size`; a finished
+row goes to the next page (continuous batching, `runner/batch/`). Each page
+keeps the output budget it would have alone.
 
 A page failure, such as an unreadable file or a context-budget conflict,
 does not stop other pages, but a failed joint decode step fails every page
@@ -172,7 +171,7 @@ cohort. Traces use `request.{i}` for each page's tensors and `batch.{i}` for
 joint decode, indexed by the first page that decodes (`batch.1` when page 0
 failed to prepare). `recognize_files` stops at the first error.
 
-The page pipeline (`recognize_files_pipelined`, `run --pipeline`,
+The library page pipeline (`recognize_files_pipelined`,
 `runner/pipeline.rs`) splits a sequential call at the prefill/decode
 boundary into `Runner::prefill` and `Runner::decode_prefilled`. A prefetch
 thread reads and prepares pages; a second pool prefills the next page while
@@ -188,16 +187,33 @@ with three or more
 threads, an automatic decode team takes at most half; below three, the pool
 would have fewer than two threads, so prefill runs between decodes. When
 every candidate is larger than half, the tuner measures a half-size team,
-reported as `decode auto {6,8; 4 with --pipeline}`. Explicit
-`--prefill-threads` sizes the pool and leaves the team unlimited, so that
-reserve size goes unused. Prefill outputs are independent of the pool's
-thread count, so the pipeline keeps the sequential run's tokens.
+reported in the decode tuning plan. Explicit `Pipeline::prefill_threads`
+sizes the pool and leaves the team unlimited, so that reserve size goes
+unused. Prefill outputs are independent of the pool's thread count, so the
+pipeline keeps the sequential run's tokens.
 
-The `doctor` and per-page plans report the effective `batch_size`. Automatic
-sizing (`auto::auto_batch_size`, which every command and the escalation
-rereads call) uses the resolved model and, for a run, the number of pages
-to read, which caps the size. `doctor` has no pages, so it reports the size
-of a run of at least 12 pages, and a note on stderr says so.
+Product recognition and `doctor` use batch size 1. Research commands may
+select a batch size with `eval --batch-size N|auto`; library callers set
+`RunnerConfig::batch_size`. Automatic sizing (`auto::auto_batch_size`)
+uses the resolved model, cores and memory.
+
+### Book records and escalation
+
+The public `book` module retains input-list parsing, `record_line`, journal
+reading and resume matching (`Existing`, `Pages`, `Run`), held-page recovery
+(`Held`) and summaries for library applications. `record_line` wraps an
+`OcrResult` with `path`, `page` and generation `options`, or records a page
+error. This is distinct from product `--json`, which serializes only the
+`OcrResult`. The CLI does not manage journals or resume jobs.
+
+`runner::escalate::Escalation` retains the library's `fast -> near-exact`
+and `w4 -> fast -> near-exact` reread policies. Callers supply the runner
+loaders and invoke escalation for a page. Reread results preserve the prior
+attempt in `escalated_from`, include its time, and keep the earlier result
+with `escalation_error` when the reread fails. The
+[mode results](MODES.md#loops-and-the-repetition-stop) describe the measured
+loop-reread policy. Product recognition loads one mode and does not run an
+escalation pass.
 
 ### Progress and text streaming
 
@@ -236,546 +252,48 @@ concatenate to exactly `OcrTokenizer::decode` of all the IDs, and the text
 streamed so far is always a prefix of it, so nothing streamed is ever taken
 back.
 
-When a page ends, the sink writes what its text has beyond the streamed
-prefix; were the streamed text not a prefix (the stream rules that out), a
-warning says so and the whole text follows. A multi-page run's dim page
-headers are printed by the stream as each page's text starts; the runs that
-do not stream have the page report print them (see "On stderr" under
-[long runs](#long-runs)). While a page streams, other diagnostics wait.
+When a page ends, the command writes the rest of its final text and a
+newline. Product text streams only to a terminal and only without
+resolution routing, whose retries may replace an earlier attempt's text.
+Pipes and `--json` receive the completed result.
 
-## Long runs
+## Single-image recognition
 
-`focr run` drives the multi-page runner through `book/` and `cli/run.rs`.
+`cli/run.rs` resolves generation options and decodes exactly one input
+before model lookup: a PNG or JPEG file, PNG/JPEG bytes on stdin, or a
+clipboard image or copied file (`cli/input.rs`). Stdin is read once, up to
+256 MiB, for `-` or implicit redirected input; it is never a path list.
+A terminal, `/dev/null` or a closed stdin without another input is a usage
+error. Clipboard input never reads stdin and refuses multiple copied files.
+Its RGBA pixels use `SourceImage::from_rgba8`, preserving premultiplied
+resizing before the alpha channel is dropped.
 
-**Inputs.** The positional images come first, then the paths of
-`--list FILE`: UTF-8 with or without a byte order mark, one per line with
-the whitespace around it trimmed, blank lines and lines starting with `#`
-skipped, relative paths resolved against the current directory. Before the
-model loads, every input the run will
-read must exist, be a regular file and start like a PNG or JPEG. A JPEG
-above the pinned Pillow's limit (178,956,970 pixels) fails its page when it
-is decoded.
+The command builds a batch-size-1 runner and calls `recognize_source` with
+the decoded image. The result goes to stdout as text plus a newline, or
+as the raw `OcrResult` object with `--json`. Shell redirection owns file
+output; recognition has no journal, output directory or multi-page state.
 
-**Stdin** (`cli/input.rs`) is read, once and at most 256 MiB, for `-` as an
-image or as `--list -`, and for a run with no input at all when it is a
-regular file, a FIFO or a socket; a terminal, `/dev/null` or a closed stdin
-is then a usage error (exit 2), so a run from cron or CI never waits on it.
-Bytes that start with the PNG or JPEG signature are one image, decoded
-before the model loads, named `<stdin>` and recognized alone through
-`Runner::recognize_source`; `--escalate`, `--resume` and `--output-dir`
-need a file and refuse it. Other bytes must be UTF-8 and are a list of
-paths, read as `--list` reads one, in the place of `-`.
+Flag parsers and library validation share the same bounds. Cross-flag size
+checks raise the typed `args::Usage`, which exits 2 like clap's errors.
+A missing or undecodable image, model failure or stdout write failure exits
+1 with one `error:` line. A closed stdout pipe exits 1 quietly. A regular
+stderr file that collides with a command file is sealed, also exiting 1
+without writing to it ([the command's own files](#the-commands-own-files)).
 
-**Usage errors** exit 2, as `clap`'s do. A flag value outside the range the
-library checks it against (`--batch-size 13`, `--speculate 8`,
-`--max-new-tokens 0`, `--max-dimension 17`, an unknown `--tune` knob) is
-`clap`'s own error, naming the flag: the flag's parser and the library's
-`validate` read one statement of the bound, such as `BatchSize::RANGE` or
-`GenerationOptions::NEW_TOKENS`.
+After loading, stderr shows the mode, kernel ISA, prefill threads, drafter
+and load time, followed by the input-to-stdout flow and the page's result
+line. The load time covers the weights, tokenizer and draft head; it
+excludes the earlier input decoding and model download. On a terminal the
+status line shows download, load, prefill and decode
+progress. `-q` leaves errors and warnings; `-v` adds the plan and tuning.
+Every diagnostic goes through `diag::emit`, with a level stated by its
+call site; the installed UI writer adds prefixes, colour and status-line
+suspension. While page text streams, other diagnostics wait.
 
-`args::parse` refuses what `clap` cannot see in the flags alone (`-o` with
-`--resume`, among others), and the checks that need the inputs or another
-flag's value find the rest as the typed error `args::Usage`, which
-`cli::main` prints as `clap` prints its own (the `error:` line, the usage
-and the hint):
-
-- stdin named twice,
-- an image on stdin beside other inputs,
-- `--list -` with an image on stdin,
-- stdin a terminal,
-- `--escalate` or `--resume` with an image on stdin,
-- an input given twice under `--resume`,
-- a name two inputs share under `--output-dir`,
-- an input that is not UTF-8 where a record must name it,
-- `--adaptive` beside `--max-dimension`,
-- a `--min-dimension` or `--crop-margins=PAD` that does not fit the smallest
-  maximum dimension a page runs at,
-- `--prefill-threads` or a fixed `--decode-threads` above `--threads`
-  (`DecodeThreads::counts` and `Pipeline::prefill_thread_counts` give the
-  range, which the runner checks again),
-- `--threads 0` under `eval`, and
-- `--escalate` beside `--stop-repetition=false`.
-
-An empty stdin, a file that is missing, unreadable or undecodable, a display
-or records file that disk refuses, and a failed page are failures, not usage
-errors, and exit 1.
-
-Every usage error is coloured as `--color`, else the config file's `color`,
-says. An error in parsing comes before the file is read, so `args::exit`
-reads `--color`, `--config` and `--no-config` from the arguments `clap`
-refused, as `given_last` reads them, and the file just for its `color`; a
-broken file then colours nothing and the usage error stands. Help and
-version print as `clap` prints them.
-
-**The clipboard** (`-c`, `cli/input/clipboard.rs`; `system.rs` holds the
-`arboard` code behind the `clipboard` Cargo feature) is the run's only
-input, conflicts with images and `--list` and never reads stdin. The copied
-files come first: a non-empty list becomes ordinary path inputs and gets
-every check a path gets. In every other case, including an error from the
-file-list step (an X11 owner that offers only an image can answer the
-request for a file list with a property of another type, which `arboard`
-reports as an error rather than as nothing), the copied image is tried: its
-RGBA8 pixels go through `SourceImage::from_rgba8`, named `<clipboard>`, and
-run alone like a piped image, with the same refusals. `from_rgba8` takes the
-first resize of an 8-bit RGBA PNG, so the alpha channel is resized
-premultiplied and dropped by the RGB conversion, not composited.
-
-With neither files nor an image the run fails, naming each step that failed
-with an error rather than finding nothing, so that a lost X server reads
-differently from an empty clipboard.
-
-On Linux and the BSDs the clipboard is read over X11: the run fails before
-`arboard` is called when `DISPLAY` is unset, saying there is no graphical
-session (neither variable set) or that the Wayland session has no XWayland
-(only `WAYLAND_DISPLAY` set). A build without the feature still parses `-c`
-and fails at run time, telling the user to pipe the file in.
-
-**Records.** Each page gives one JSON record, in input order: `path` (the
-input as given) and `page` (its 0-based index among the inputs of that
-invocation), the `OcrResult` fields, then the generation `options` the run
-asked for. `path` identifies a page in a records file; `page` does not,
-since a resumed run with another input list numbers its own inputs and can
-repeat an index an earlier run wrote. A page
-that fails under `--keep-going` gives `{"path", "page", "error"}` and a line
-on stderr. Without `--keep-going` the run stops at the first failing page,
-after the pages before it, and pages after it that `--batch-size N` or
-`--pipeline` had already finished are not written and count as not
-written.
-
-**The display.** Each page goes to stdout as its text and a newline, or with
-`--json` as its record on one line. On a pipe or in a file, a form-feed line
-(`\f`) goes before every text page but the first, so a one-page run prints
-exactly its text and a newline; a page that failed under `--keep-going`
-keeps its place as an empty page, and in JSON gives its error record.
-
-On a terminal, text streams as each page decodes when nothing can revise a
-page or interleave it with another
-([progress and streaming](#progress-and-text-streaming)):
-
-- the display is stdout (not `-o` or `--output-dir`) showing text,
-- there is no routing (`--max-dimension auto` or `adaptive`, `--adaptive`),
-- there is no `--escalate`,
-- the batch size is 1 (`--pipeline` is fine), and
-- no page was taken over from a held file under `--resume`.
-
-The terminal then gets the bytes a pipe would, less the form feeds.
-
-`-o FILE` receives what stdout would, form feeds included, and `-o -` is
-stdout. FILE is created, or replaced, when the first page is written to it,
-a failed first page under `--keep-going` included (its empty page keeps its
-place); a run that writes no page leaves an existing FILE as it was and
-creates none. `--output-dir DIR` writes each page to `DIR/<input name>.txt`,
-or `.json` with `--json`, and no file for a page that failed (an earlier
-run's file of that page is removed once the failure is recorded, as `-o`
-holds none of its text); DIR is created when missing, and the input name is
-the file name without its extension, so `a/p.png` and `b/p.jpg` both want
-`p.txt`. A page file is written whenever it can be at all, and replaced
-whole or not at all where a rename can replace it
-(`sink::pages::write_page_file`): the page is written to
-`.focr-<process id>-<count>.partial` in the folder of the resolved page
-file, a name whose length does not depend on the page's, then renamed over
-it, so a failed write (a full disk) leaves an earlier run's file, which its
-record still describes, as it was. A run killed between that write and the
-rename leaves the temporary file beside the old page file; no later run
-reads or removes it, and it can be deleted. Where no temporary file can be
-made in the folder or the rename is refused, and where the page file exists
-and is no regular file (a link to `/dev/null`), the page is written in
-place, as a plain write does: a page that has been read is not lost to the
-route. A
-page file that is a link keeps the link, and the file at its end is the
-page's: a finished page replaces it and a failed page removes it (when it
-is a regular file). A regular page file that exists and cannot be opened
-for writing is refused before the model loads.
-
-Checked before the model loads:
-
-- every output, `-o`, `--records`, DIR and each page file, `pack` and
-  `trace` outputs and the `eval` reports, top-K dump, trace and sidecar and
-  Gram folder (`src/cli/sink/creatable.rs`), is asked of the
-  file system without creating anything (`sink::resolve::destination`): it
-  exists, or it is "not found" and can be created by name; any other answer
-  (a loop of links, a name longer than the file system takes, a file on the
-  way) refuses the run in the system's words. The names of folders the run
-  will make, and the page file's, are asked in the nearest folder that
-  exists, since the kernel reports a missing folder before it looks at the
-  names after it;
-- `-o` and `--records` are not directories, do not end in a separator
-  (which only a folder can be), and the folder the file is created in
-  exists: the folder the path names and, when it is a link, the folder of
-  the link's target (`sink::check_creatable`, one check for both);
-- an existing regular FILE opens for writing (without truncating it);
-- `-o` and every `--output-dir` target are none of the run's inputs,
-  `--list` file, records file or, when the run reads stdin, the file stdin
-  is redirected from. Existing regular files compare by file identity
-  (device and inode from the file's metadata on Unix, so that a file that
-  cannot be read is identified too; a `same-file` handle elsewhere), so a
-  hard link to an input is refused, and a file that does not exist yet by
-  path, a link to it counting as that file. A path through folders not made
-  yet is taken as it will be once they are (`resolved` in
-  `src/cli/sink/resolve.rs`, for every comparison of two output paths,
-  `pack`, `trace` and `eval` included): a `..` cancels the folder before it
-  that the run will make (`generated/../pages.txt` is `pages.txt`), and
-  otherwise goes up from where the path has led so far, which a link may
-  have moved (`scratch/../out/..`, with `scratch` absent and `out` a link
-  to `actual/deep`, is `actual`);
-- `--output-dir` gives every input a file of its own, compared the same way:
-  two inputs of one name (case-folded on macOS and Windows) are a usage
-  error, and two names that DIR already holds as links to one file are a
-  failure;
-- with `--records`, a page the run reads does not replace an existing page
-  file that is also the file of another input with a successful record
-  there (`a/p.png` recorded, `b/p.png` run, both `p.txt`), with or without
-  `--resume`: a usage error naming both inputs and the file
-  (`Target::check_recorded`). A page's file whose record names the page
-  itself, or whose record failed or never landed, is the page's own;
-- each folder on the way to DIR can be traversed or made, including
-  those before a `..` and inside a link target. A file, link loop or name
-  too long there stops `create_dir_all`, even when DIR already exists
-  under another spelling. A link can use folders earlier components of
-  DIR would have made; missing folders reached only through its target
-  cannot be made there.
-  The same check applies to the folders of `eval` reports, traces and
-  Grams (`sink::creatable::unmakeable`). The records file cannot take the
-  name of DIR or any folder the path needs, including before a `..`.
-  An existing page file must open for writing and
-  cannot be a directory. Existence checks use the path the write will
-  reach (`sink::resolve::metadata` and `exists`, which read `resolved`).
-  `missing/../pages`, with `missing` absent, is `pages` once the run makes
-  `missing`, and a file that exists there is found. `-o` and `--records` do
-  not make their folder, so their checks ask the path as written (and also
-  whether the folder of a link's target exists). Whether
-  DIR, or the folder of a new `-o` file, can be written is not probed, which
-  would create something before the run has a page: the run then fails at
-  its first page; and
-- with a regular `--records` file, the display is not the held file the run
-  would save pages in (`<records>.held`, or `.held.v1` when another file
-  holds that name).
-
-Once the model is found, the same targets and the records file are compared
-with the files the run loads (the weights, the tokenizer files, the draft
-heads and the config file, also when it does not exist yet but not under
-`--no-config`, which reads none, and with `--escalate` those of the
-rereads). The weights stay mapped while the model runs, and a blank config
-file or an empty head reads as an empty records file. `pack` and `trace`
-compare what they write with the model's files, the config file and, for
-`trace`, the draft head. `-o` with `--resume` is a usage error as well: a
-resumed run writes only the pages it reads, so `-o` would replace the
-earlier output with them.
-
-Stdout and stderr are compared with all of the command's own files, as
-[The command's own files](#the-commands-own-files) describes.
-
-A page is shown first and recorded second. A display write error (the `-o`
-file, a file in `--output-dir`, or stdout other than a closed pipe) stops
-the run with one `error:` line naming the file and exit 1, whatever
-`--records` or `--keep-going` say. A failed display write or a crash before
-the record lands leaves the previous record in force. A resumed run
-skips the page if that record was a success. When stdout is a pipe that
-closes, the run stops and exits 1 without another message, unless a records
-file keeps the records: then it is one warning, the records go on alone and
-the exit is 0.
-
-With `--batch-size N` or `--pipeline`, an attempt's `total_ms` is the sum of
-its own stages (`time_to_first_token_ms + decode_ms`), which overlap other
-pages'. A router safety-net or escalation rerun adds the earlier attempt's
-`total_ms`; that accumulated total is larger than the final attempt's stage
-sum. A page's `time_to_first_token_ms` is that of the attempt whose text it
-keeps: the file decoding (`image_decode_ms`), then that attempt's
-preprocessing and prefill, whether the page ran alone, in a batch or in the
-pipeline. The safety net reruns the page decoded once, so its total counts
-the decoding once; an escalation decodes the file again, and its total
-counts both decodings. A fixed cohort counts a page's time to its first
-token and its total from the start of the cohort, and when the safety net
-reads such a page again, the rerun is timed from its own start and added
-to the cohort-clock total of the attempt it replaces.
-
-**On stderr.** Once the model has loaded, a banner line gives the mode, the
-widest instruction set the kernels use, the prefill threads, the drafter and
-the load time, and a row under it says what is read and where the text goes
-(`12 pages -> out/`, `<stdin> -> book.txt`). Each page gets a line once it
-is written: `done`, `stopped` with the reason or `failed`, then its number,
-output tokens, time, decode rate and path.
-
-**Page numbers.** Every stderr line that numbers a page uses the page
-lines' `N/TOTAL`, counting from 1 (`ui::page_label`: `page 2/3 (x.png)` in
-the repetition-stop and kept-escalation warnings, the queued-for-escalation
-notes and the streamed-text mismatch warning), while the JSON records keep
-their 0-based `page`.
-
-**Failed pages and the summary.** A page that failed under `--keep-going`
-has one line of its own, an error that `-q` still shows: `failed`, its
-number, its path and the reason after it. A run of several pages ends with a
-summary of the pages done, failed, skipped, not written and not run, the
-elapsed time and pages per hour; a run of one page ends with that page's
-line alone, which adds the time to its first token. Failed counts pages
-whose recognition failed, not written the pages recognized whose record
-was not written (the page whose write failed, and finished pages the run
-stopped before), and not run the pages never recognized. The run's end
-counts the pages it leaves (`run::slots::settle`), and the warning about
-the finished pages not written counts the saved first attempts and the
-pages `--resume` skips. These counts can overlap. The skip count uses the
-same last record per path as held-file cleanup (`run::slots::pages_after`).
-
-**The status line.** While a run goes on, a terminal shows a status line
-above which every other line prints: a bytes bar while the model downloads,
-the load, then each page's prefill and decode with its tokens and rate (a
-batched run shows the pages finished and the run's tokens and rate instead)
-and `escalate` for the rereads. It is not drawn under `-q`, when stderr is
-not a terminal or when the terminal is a dumb one (`TERM` unset or `dumb`).
-
-On Unix, Ctrl-C, SIGTERM, SIGHUP and Ctrl-\ (SIGQUIT) clear it, or end a
-line of streamed text, before the program dies by the signal it got
-(`cli/ui/status.rs` writes the clearing bytes with `write(2)`, restores the
-default disposition and re-raises the signal, so a shell reports 130, 143,
-129 and 131, and SIGQUIT still dumps core where cores are enabled); a signal
-that was ignored when the program started stays ignored. The clearing is
-best effort: the bytes go out only when `poll(2)` says the terminal or pipe
-takes them now, so output held by Ctrl-S, or a full pipe, leaves the line
-as it is and cannot keep the program from dying. While a page's text
-streams, the line is cleared and every other line waits for the page's end.
-
-**Page headers and failure.** On a terminal, every page of a multi-page
-text run gets a dim `page N/TOTAL  path` header before its text, whether the
-text streams or is written at the page's end (`RunJob::run` decides it once:
-text on a terminal's stdout and more than one page this run reads, so `N`
-and `TOTAL` count the pages it reads; a streaming run hands the headers to
-the stream, any other to the page report, and a failed page has none). The
-pages' lines are dim, except a failed page's, which keeps its red `failed`.
-A failed run prints one `error:` line, the causes joined by `: `, and exits
-1; a usage error exits 2 (listed under [long runs](#long-runs)); a closed
-stdout pipe ends the run with exit status 1 and no message.
-
-**Diagnostic levels.** Every line the library and the command line print on
-stderr goes through `diag::emit` (`src/diag.rs`) at a level that its call
-site states with a macro:
-
-- `error!` for a failure that ends the command,
-- `warning!` when the run goes on but something was lost, shortened,
-  skipped, repaired or degraded, or the user should know,
-- `note!` for progress, results, hints and anything a flag asked for, and
-- `detail!` for what the automatic configuration chose.
-
-A page that failed under `--keep-going` has a level of its own, shown
-wherever an error is and unlabelled, since its line starts with `failed`. A
-line is its text alone: the writers put the `error: ` or `warning: ` label
-of its level before it, and nothing infers a level from a line's text. Some
-messages that a reader may take for notes are warnings, so `-q` keeps them:
-
-- the unverified-weights notice,
-- fast mode's round-to-nearest notice,
-- `max_new_tokens lowered to N`,
-- the repair of a records file whose last record was cut short,
-- finished pages that were not written, and
-- `--pipeline` falling back to prefilling between decodes.
-
-A program may install one writer (`diag::set_writer`, the first call wins);
-`cli::main` installs `cli/ui.rs`'s once the arguments and the config file
-are read. That writer alone decides which levels show and how a line looks:
-`-q` shows errors, failed pages and warnings, the default adds notes, and
-`-v` adds details (the plan rows, the decode tuner's choice, the automatic
-batch size and the pipeline split), which `focr eval` always shows. Colour
-(`--color`; `auto` follows `NO_COLOR`, `CLICOLOR` and whether stderr is a
-terminal) styles only a line's prefix and only on stderr, so an uncoloured
-line is the line itself. The writer can hold lines back while a page's text
-streams and write every line through the status line's suspend. With no
-writer installed (the library alone, unit tests) each line goes to stderr
-behind its level's label, and a closed stderr drops it instead of
-panicking.
-
-**The records file.** `--records FILE` appends the records to FILE,
-flushed after every page, whatever the display shows. Checked with the
-inputs, before the model loads: FILE's folder must exist; an existing FILE
-must hold only records (JSON objects with a `path`; a byte order mark and
-blank lines are skipped), so an input image or list given as FILE is
-refused; and every input path must be UTF-8, since a record names its input
-by its path. A run without `--resume` over a FILE that already holds
-successful records of some inputs warns that they run again.
-
-FILE is read once, with the inputs, and created or repaired only after the
-model has loaded, from that read (`book::open_output_checked`). The file
-then opened is read back through the handle the records are written with,
-and must hold exactly the bytes read before (its length and SHA-256), or
-still be absent; a file moved away, replaced (also by one of the same
-length), appended to or, where there was none, created with content in
-between ends the run with exit 1 and
-`FILE changed while the run was starting; run it again`, before anything
-is removed from it or written to it. A missing file is created by that
-open, not with `create_new`: a file that appeared since the read passes
-when it is empty, which the empty read matches, and a name that is a
-dangling link still opens and creates its target. A device or pipe
-(`/dev/stdout`) is written to as it is, without being read, and refused the
-same way when a regular file has taken its place. A closed
-stdout (one warning) or stderr does not stop a run that has a records file.
-Each page is written to the display before its record is appended, so a
-record means the page was shown.
-
-**Resume.** `--resume` needs a regular `--records` file and skips the inputs
-whose path, as given, already has a successful record there. A page
-recorded more than once (by a run without `--resume`) is what its last
-record says: done or not, and in which mode for the warnings below. Paths
-are compared as written: `./p.png` is not `p.png`, so a run that has
-successful records and no input among them warns, naming one recorded path
-(one with the first input's file name when there is one) and the first
-input, and then runs every page; inputs that are, by file identity, a
-recorded file under another spelling are named instead, each with the
-path its record gives, and run again. A held result (below) is matched to
-an input the same way, by its path as written, and an input that is the
-file of a held result under another spelling is named in a warning that
-says to give the input as the held result spells it; it runs again, and
-the held file stays. Skipped inputs are not read, so they need not exist any
-more, and no input may be listed twice. A run that has a successful record
-of every input prints its summary, every page skipped, and exits 0 right
-after the input and flag checks: no lookup, download or load, so it neither
-repairs a cut-short last record nor prints the warnings that need the loaded
-plan. `-o` is refused with `--resume` (a usage error).
-
-A last record cut short by a crash, or the NUL bytes a power loss can leave
-in its place, is removed, so its page runs again. A record never holds a raw
-NUL byte, so a line that does is damage from a power loss, which can
-leave NULs in place of earlier records: it is skipped, unless a whole record
-follows its leading NULs, and the pages of the records it replaced run
-again (a file with damaged lines and no record is refused).
-
-A record that ran with different settings is kept and skipped with a
-warning naming the difference. This warning and the one below about
-unreread loops count only the inputs the run skips
-(`book::Existing::of_inputs`); the records of pages that are no inputs of
-the run, another chapter's, are not this run's to warn about. A difference
-is one of:
-
-- the mode or precision,
-- the GPTQ overlay or round-to-nearest weights,
-- `--max-dimension`, `--min-dimension`, `--max-new-tokens`, crop padding or
-  `--prune-patches`,
-- `--stop-repetition` (with the stop on, a record whose plan lacks
-  `repetition_counting` warns as "repetition stop without counting loops"),
-- `--exp`,
-- the prefill attention (BF16 or the FP32 tiles, each with the online or the
-  static softmax; NEON; scalar),
-- BF16 or INT16 projections (the AVX2 and AVX-512 forms of the FP32 tiles,
-  and of the INT16 panels, count as one),
-- a pinned `--tune decode-exp`, the `--tune kv-layers` set, the effective
-  `--tune split-chunks`, `--tune routed-margin-floor` or
-  `--tune strict-digits`, or
-- the build's image decoder.
-
-A record without `options` counts as one that ran with different settings.
-Automatic chunking matches an explicit mode default, and compact caches
-ignore the split-cache knob. A near-exact record naming online attention
-(`avx512-wide` or `avx2`) therefore warns when resumed with the static
-softmax default.
-
-The counting threshold is not recorded or compared by `--resume`: completed
-pages stay skipped regardless of the threshold used for them. To reread
-those pages with a different threshold, use a new records file without
-`--resume`.
-
-An escalated record compares its near-exact rerun's kernel settings and the
-weights and prefill kernels of the fast attempt it replaced, which
-`escalated_from` records. The rerun shares the run's tuning but resolves
-against the uniform 16-bit near-exact body. `Resolved::escalation_prefill`
-records that predicted prefill plan for fast runs using the same planner,
-host and configuration as the actual rerun, even when the fast body has a
-partial overlay. Resume reads the attention kind from this field. An
-escalation-specific attention label appears in warnings only for
-mismatching escalated records. For a run with BF16 attention,
-`prefill-softmax-fp32` therefore tells apart only escalated records. The
-fast attempt's prefill must match the run's own attention and projections,
-by the kinds above, since they decide which pages escalate. An escalated
-record written before the weights or the attempt's prefill kernels were
-recorded matches any weights or any prefill kernels.
-
-On resume with `--escalate`, a warning counts fast-mode records that the
-repetition stop ended without a near-exact rerun, since their pages are
-skipped; it comes from the records read before the model loads, so a run
-with a record of every input, which loads none, gives it too. A resumed run
-without `--escalate` warns when the records contain
-escalated ones: completed pages stay skipped, while later looping pages keep
-their fast result unless escalation is enabled.
-
-For W4, resume also compares the packed tensor digest. Two files produced
-from the same checkpoint and overlay can have different packed tensors.
-Escalated records include the primary confidence floor and strict-digit
-threshold. Resume compares Fast availability for W4 rereads and checks a
-W4-to-NearExact record against that rung's KV layer mask.
-
-**Held pages.** Records are written in input order, so a page that finishes
-before an earlier one waits in memory until that one is written: behind an
-earlier page still decoding in a batch (`--batch-size` above 1) or the page
-pipeline, and behind a page queued for escalation, which has no final record
-until the escalation pass after the last page. The runner appends these
-results to `FILE.held` beside a regular `--records FILE` as they finish, in
-every run with such a file, the first run of a book included, and saves a
-result that finishes out of order during continuous batching before the
-ordered callback. A run whose pages never wait creates no held file.
-The recovery file starts with a header identifying its sibling records file
-and stores pages in the record format above. When the usual name is
-occupied by another file, recovery records go to `FILE.held.v1`. A run
-without a regular records file keeps no held file.
-
-`--resume` takes over the held first attempts of the pages that still lack a
-record: a page that was queued is queued again, and the others are written
-in their place, without being read again. Such an input is not checked
-before the model loads, unlike every other input: a usable held result
-needs no page file, which may be gone, and whether the result is usable is
-known only from the loaded runner's plan, so the input is checked then,
-when its held result cannot be used (a missing one fails after the load).
-Only a held record that this run could have produced is used, by the
-comparison above; any other is counted in a warning and its page runs
-again. A page whose last record is a
-failure lacks a successful record, so its held result is taken over like
-any other: a page that failed under `--keep-going` in a run after it was
-held (its image since damaged) gets its held result written, not read
-again. A run interrupted during the
-escalation pass repeats that pass on resume. The held file is removed when a
-run ends with a successful last record of every held page in the records
-file, a resumed run that reads no page included, and kept when the run stops
-before that or cannot write the records. The last record decides as it does
-for `--resume` (`book::Pages`), this run's records included: a page that
-succeeded before and failed in this run (a rerun without `--resume` under
-`--keep-going`) keeps its held result for the next `--resume`. A held file is
-appended to and removed only while it holds exactly what the run read from
-it and appended to it (`book::Held` keeps their SHA-256), so one changed
-since by another run is left as it is. If the held file itself cannot be
-read or written, or changed, the run warns once and goes on without it.
-The held file's names are not checked with `--records`: a run that holds
-no page never needs them, and one that cannot create either (a records
-name within eight bytes of the file system's limit) warns that held pages
-are not saved and loses only that, since a later `--resume` reads those
-pages again.
-
-**Escalation.** `--escalate` (`runner/escalate.rs`, `cli/escalate.rs`)
-rereads looping pages in `fast` mode with `near-exact`. In `w4` mode, loops,
-low optical coverage or low digit margins (`strict-digits`) can trigger a
-`fast` reread. A loop, low confidence, an unclosed table or substantial
-coverage loss on that reread can trigger `near-exact`. Reaching the token
-cap alone does not trigger another rung.
-
-Escalation runs after the primary pass drops its runner and loads one model
-at a time. Each reread uses the primary pass's pipeline setting and fixed
-batch size. With `--batch-size auto`, each rung chooses a batch size for its
-model and page count.
-
-Escalation reruns keep outer `crop_margins` (when not already uncropped by a
-safety-net fallback) with `prune_patches: None` so stock `fast` and
-`near-exact` bodies always see contiguous 2D patch grids. The rerun keeps the
-run's backend and tuning and selects the stock draft head. It clears the W4
-overlay's Q8 layer mask, and a NearExact reread honors explicit
-`--tune kv-layers`. The rerun plans the target mode's kernels:
-
-- INT16/BF16 or FP32 panels for `fast`, and
-- FP32 projection panels plus FP32 tiles with the static softmax for
-  `near-exact`, unless `--tune prefill-softmax-fp32=online` asks for the
-  online one.
-
-The near-exact result replaces the record, keeping the fast attempt in
-`escalated_from` (`mode`, `finish_reason`, `output_tokens`, `total_ms`,
-like `route.safety_net`, and the attempt's `precision`, `overlay_sha256`
-and `prefill`, its plan's prefill kernels); the page's `total_ms` includes
-that attempt. If loading or the rerun fails, the fast result remains with
-`escalation_error` and a warning on stderr. After a failed load, the run
-stops trying. The [mode results](MODES.md#loops-and-the-repetition-stop)
-explain the repetition-only policy and its measured effect.
+On Unix, SIGINT, SIGTERM, SIGHUP and SIGQUIT clear the status line and end
+the program by the received signal. A signal inherited as ignored stays
+ignored. Clearing is best effort, so a full pipe or output held by Ctrl-S
+cannot prevent termination.
 
 ## Modules
 
@@ -785,7 +303,7 @@ explain the repetition-only policy and its measured effect.
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
 | `cli/` | The command line, `cli::main`, with the files [listed below](#the-command-line) |
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
-| `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level its call site states (error, failed page, warning, note or detail), to the one writer a program may install ([diagnostic levels](#long-runs)) |
+| `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level its call site states (error, failed page, warning, note or detail), to the one writer a program may install ([diagnostics](#single-image-recognition)) |
 | `lossy.rs` | Serializing a path with `to_string_lossy`, so that a path that is not UTF-8 does not fail a JSON report |
 | `published.rs` | The published model files: the repository, its pinned revision, the file table, which files a mode reads, and the `hf download` and `scripts/fetch_reference.py` commands every message gives |
 | `preprocess/`, `tokenizer.rs`, `tokenizer/stream.rs` | Pillow-exact image preparation (`SourceImage`: one decode of a file, in-memory bytes or 8-bit RGBA pixels, the first resize at any cap; `resample.rs`: the Pillow resampling port, with 8-bit bilinear and bicubic for the router; `crop.rs`: margin crop and adaptive dark-bezel peeling; `gutter.rs`: 3-zone multi-column gutter planning); the pinned tokenizer and stop ids; `TextStream`, which turns a page's token ids into text incrementally ([progress and streaming](#progress-and-text-streaming)) |
@@ -795,7 +313,7 @@ explain the repetition-only policy and its measured effect.
 | `kernels/` | `Simd` dispatch, `linear*`, `rms_norm*`, GLU; `plan.rs` (`prefill_plan` and the `PrefillPlan`, `PrefillProjection` and `PrefillAttention` it returns); `attention/` (`Geometry`, `CompactKv`, one online-softmax head, the tiled GEMM, fixed-width decode, prefill tiles and their BF16 form, online or static-shift softmax; `prefill64/span.rs`, the one `tile_span` every tile kernel uses for the keys a query tile sees); `panels/` (the shared panel-GEMM scheduler with `VectorIsa` dispatch shared with vocabulary screening across AVX-512, AVX2 and NEON, and the FP32 and INT16 micro-kernels); `exp.rs` |
 | `simd.rs` | The 8-lane `Simd` trait with `Portable`, `Avx2`, `Avx2Fast` and `Neon` implementations (including `load_i4_32`, `load_u4x32` and `dot_u4g32_rows`) |
 | `runner/` | `Runner` (prefill, decode, `recognize_files_adaptive`), `result.rs` (`OcrResult`, `FinishReason`, `Timings`), `single.rs` (one page from a file, in-memory bytes, a decoded `SourceImage` or an RGB buffer), `cohort.rs` (fixed-cohort batches: one prefill per page, joint decode steps), `stream.rs` (results in input order as pages finish), `batch/` (continuous batching up to `MAX_ROWS = 12` with joint speculative tree verification: the scheduler, the page feed, the rows), `pipeline.rs` (`AdaptivePipeline` and the page pipeline), `escalate.rs` (single-rung `fast -> near-exact` and two-rung `w4 -> fast -> near-exact` escalation), `generate.rs` (`Generation`: the one stop ladder and `margin64` / digit-margin probes; results), `progress.rs` (`Progress`: the count, and optionally the tap, of accepted tokens that `Generation` reports to), `speculate.rs` (draft verification) |
-| `book/` | Long runs of `focr run`: the input list, the input check before the model loads, the per-page JSON record, the records file `--resume` continues (`resume.rs`), the pages an escalating run holds back beside it (`held.rs`), the summary |
+| `book/` | Public library helpers for input lists, per-page records, journals and resume matching (`resume.rs`), held-page recovery (`held.rs`) and summaries |
 | `team.rs`, `tune.rs`, `cpu.rs` | The decode spin team; the automatic team-size tuner (`pipeline_decode_cap`) and its report; host topology, performance cores, the bandwidth probe, and `return_large_frees_to_os`, which `cli::main` calls first so that glibc returns large frees to the OS ([measurements](PERFORMANCE.md#peak-memory)) |
 | `head_screen.rs`, `draft.rs`, `repetition.rs` | The exact INT8 vocabulary screen (`1..=12` rows, FP32 or zero-copy BF16 full rows); n-gram drafts, the adaptive draft policy and document history; the repetition stop |
 | `draft_head.rs` | The trained draft head (EAGLE-3 style, `research/draft-head`, `draft_head/attend.rs`, `draft_head/tree.rs`): 3- or N-layer feature fusion (`v1`/`v2`), INT8 group-64 projections for unpacked FP32 heads and `W4G32-Asym` for prepacked W4 heads, its own FP32 or INT8 key/value cache of verified positions (optional `draft_window` sliding window with `draft_sink_tokens` pinned sinks), EAGLE-2 best-first speculative trees (`draft_trees_global_batch` with cross-page budget rollover up to `MAX_ROWS = 12`), an optional low-rank vocabulary head |
@@ -810,15 +328,14 @@ implement.
 | File | Holds |
 |---|---|
 | `cli/mod.rs` | `cli::main`: the config file, the diagnostics writer, the exit status and the one `error:` line; `print_doctor` |
-| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot; `Usage`, the typed error of a problem that only a check after parsing finds (raised in `input.rs`, `run.rs` and `sink.rs`), which exits 2 as clap's errors do; `given_last`, which settles a repeated flag, or two opposite ones, by the later across a subcommand; and `given_values`, which keeps the values of `--tune` and `--keep-fp32` from both sides of a subcommand |
+| `cli/args.rs` | `Cli`, the subcommands, the model, product and output flags; `parse`, which makes the checks clap cannot; `Usage`, the typed error of a problem that only a check after parsing finds (raised in `input.rs` and `run.rs`), which exits 2 as clap's errors do; `given_last`, which settles a repeated flag, or two opposite ones, by the later across a subcommand; and `given_values`, which keeps the values of `--tune` and `--keep-fp32` from both sides of a subcommand |
 | `cli/run_args.rs` | `RunArgs`: the inputs and flags of recognition, with or without `run` |
 | `cli/runner_args.rs` | `RunnerArgs`: the runner flags, shared with `eval` |
 | `cli/config.rs` | The config file: its five keys (`model` and `offline` count only for recognition and `doctor`), the settings they make with the flags, and the report `doctor` and `eval doctor` print |
 | `cli/product.rs` | The mode, model request and runner configuration a command makes; loading; `pack`, `inspect`, `trace` |
-| `cli/run.rs`, `cli/run/slots.rs` | `RunJob`: the checks before the model loads, then the run; the slots that keep pages in input order |
-| `cli/escalate.rs` | The deferred `--escalate` rereads |
-| `cli/input.rs`, `cli/input/clipboard.rs` | The inputs: paths, `--list`, stdin, and the clipboard behind the `clipboard` feature |
-| `cli/sink.rs` | Where each page goes: stdout, `-o`, `--output-dir` and the `--records` file, the display written before the record; the checks before the model loads (file identity); the closed-stdout error |
+| `cli/run.rs` | `RunJob`: generation options, one decoded image, recognition and stdout text or JSON |
+| `cli/input.rs`, `cli/input/clipboard.rs` | One image path, stdin bytes or one clipboard image/file behind the `clipboard` feature |
+| `cli/sink.rs` | Stdout writes, the closed-pipe error and actual file-identity comparisons |
 | `cli/lookup.rs` | The model folder lookup (the first folder that can serve the command, the folders passed over), the notes a download prints, and what `doctor` reports of both |
 | `cli/fetch.rs`, `cli/fetch/store.rs`, `cli/fetch/hub.rs` | The cache folder (the file table is `published.rs`'s); the verified, resumable download; the HTTPS source behind the `download` feature |
 | `cli/ui.rs`, `cli/ui/status.rs`, `cli/ui/stream.rs` | The diagnostics writer, banner and page lines; the live status line; the page text streamed to a terminal |
@@ -827,85 +344,43 @@ implement.
 
 ### The command's own files
 
-Stdout and stderr are compared with every file the command reads, loads or
-writes (`cli/streams.rs`), so that no line or report lands in one. Each
-path an argument or the config file names is a `files::Named`, by what the
-command does with it, and what that makes the command's own is stated once,
-in `Named::add`:
+`cli/files.rs` lists the image, config, model files and explicit outputs
+that a command reads or writes. `cli/streams.rs` compares their actual
+file identities with redirected stdout and stderr. Existing regular files
+compare by device and inode on Unix, or a `same-file` handle elsewhere, so
+hard links and symlinks to the same file compare equal.
 
-- the path itself, whatever is there: a file given as `--model` or
-  `--output-dir` is still a file the command was pointed at;
-- the held files beside `--records`, and the result beside a trace's
-  `--output`;
-- the page file of each input under `--output-dir`;
-- every regular file directly in a model folder (`--model DIR`, else
-  `./artifacts/model` and the cache folder; `eval`'s folder; the config
-  file's `model`; the folder of `--model-file`), whatever its name, so that
-  the files the lookup can choose, a partial download and the download lock
-  are known before the lookup runs. If the folder allows opening files
-  by name but denies a listing, the check uses the names the loader and
-  downloader can open.
+Within a model folder, the set includes known loader and download names:
+the published weights, draft heads and tokenizers, checkpoint files, the
+default overlay, download partials and lock. Explicit model-file, head and
+overlay paths are included directly. Unrelated files, such as an OCR log
+beside the weights, are available for shell redirection.
 
-`files::named` names the parsed arguments: the images, `--list`,
-`--records`, `-o`, `--output-dir`, the files of `pack` and `trace`, the
-reports and images of `eval`, `--model-file`, the overlays, `--draft-head`,
-the config file and, when the run reads stdin, the file stdin is.
-Recognition then adds the inputs a `--list` file, stdin or the clipboard
-names, with their page files (`streams::know_inputs`); every other command
-has its whole set once the arguments are read.
+Diagnostics are held while stderr is a regular file until the relevant
+files are known. A collision seals stderr and exits 1 without writing to
+it; the refusal goes to stdout only when stdout is a terminal. Commands
+that print reports or recognized text also refuse a stdout collision.
+`pack` and `trace` compare their output files with their inputs and loaded
+model/config files. Research outputs use `create_new` so an existing file
+is not overwritten.
 
-When stderr is a regular file, `diag` holds every line in memory from the
-start of `cli::main`, the parser's usage errors included (`diag::hold`). A
-file of the set that is stderr drops the held lines and every later one
-(`diag::seal`), and the command ends with the typed error `StderrIsOutput`:
-exit 1 without a word, the refusal printed on stdout only when that is a
-terminal. Once the set is complete (`streams::complete`, before the model
-lookup, so that a download and the load show as they happen) the held lines
-are written in order, and a command that prints on stdout (every one but
-`pack`, and recognition with `-o` or `--output-dir`) refuses a stdout that
-is a regular file of the set, with an `error:` line and exit 1. One
-function words both refusals (`streams::refusal`) and says why the file is
-the command's: one it reads or writes, a path it was given, or a file in a
-model folder it may use, which the stream must leave.
+Parser errors use the raw argument reader
+(`cli/args/given.rs`, `cli/args/lex.rs`, `cli/streams/raw.rs`) to identify
+files when parsing cannot complete. Help and version print to stdout
+without opening command files. Copied files become known after the
+clipboard is read; an earlier failure does not read the clipboard merely
+to discover them.
 
-Help and version write only to stdout and open no command files, even
-when stderr is a file. A command that ends before its set is complete
-settles at its exit
-(`streams::finish`): recognition reads its `--list` files and a list on
-stdin, up to 16 MiB each. A command line that did not parse is read as clap
-reads it (`args::given`): `args::lex` cuts the words with `clap_lex`, the
-lexer clap uses, and reads them by clap's rules, so the subcommands, the
-argument each value is given to and the operands are those clap's matches
-would hold, which the unit tests of `args/given.rs` check against clap;
-`streams/raw.rs` names each path as the parsed command would, applies
-`Named::add` with the operands as the inputs, and adds the config file the
-arguments select and the model folders. The file check reuses the config
-read for the error's colour, even when it came from a pipe.
-An operand, or the value of an
-option that names no folder, counts as itself, so a log beside a page is
-none of the command's. A panic before the release settles the same way.
+### Threat model and non-goals
 
-What stays open, each with its reason at the code:
-
-- the files the clipboard holds are known only once a run has read it
-  (`files::named`): a run that ends earlier does not read it only to
-  compare, since reading waits on the display server;
-- a list on stdin is read at an exit only on Unix (`streams::stdin_list`):
-  elsewhere the read would move the offset that stdin shares with the
-  shell;
-- a list larger than 16 MiB is compared only once the run reads it
-  (`streams::LIST_CAP`);
-- lines held when a signal ends the command before the release are lost
-  (`streams::start`): settling allocates and reads files, which a signal
-  handler cannot;
-- a panic while files are being added drops the held lines and its message
-  (`streams::hold_panics`): what stderr is cannot be told then;
-- on a line that does not parse, the words after the one clap refuses are
-  read as if it were not there, with two guesses where clap's rules give no
-  answer (`args::lex`): an option that no command named so far has (one
-  given before its subcommand) is the first command's that has it
-  (`named`), and after an operand that no positional takes no word is a
-  subcommand (`walk`). Only a line that parses tells.
+The CLI runs locally as an unprivileged user with trusted user-supplied
+paths. The operating system resolves symlinks, `..`, link loops and path
+errors through ordinary `std::fs` operations. There is no custom path
+traversal prediction or filesystem confinement. Actual input, model,
+config and output identity checks prevent accidental writes into files
+the command uses; they do not defend against a hostile process changing
+paths concurrently. Shell redirection happens before the command starts
+and can already have truncated its destination.
 
 ## Kernels: one source per operation, instantiated per ISA
 
@@ -1059,7 +534,7 @@ next layer, so one layer's compact cache exists at a time
 ([PERFORMANCE.md](PERFORMANCE.md#peak-memory)). The compact `reference`
 profile never seals. `focr` loads it for traces, which always run in
 exact mode, so their tensors stay comparable with the recorded references.
-An exact-mode `run` takes `split-f32` at every batch size, unless the
+An exact-mode `run` takes `split-f32`, unless the
 hidden `--cache-layout expanded` or `--weight-layout phase-packed` keeps
 the reference profile; near-exact and fast seal in every path. Every other
 profile refuses those two flags, and `--tune kv-layers` on a cache that is
@@ -1139,17 +614,12 @@ stands, not passed over):
   fast),
 - `check_tokenizer` for every command but `inspect` and `pack`
   (`tokenizer.json` and `tokenizer_config.json`, both of which the runner
-  reads), and
-- under `--escalate`, the rereads as the run prepares them
-  (`cli/escalate.rs`, `reread_plans`): the near-exact weights and, in w4
-  mode, the fast weights when the folder holds any, each with a header that
-  reads and both tokenizer files where that reread takes them from.
+  reads).
 
 For a runner or `doctor`, `--drafter head` and `--drafter both` without
 `--draft-head` also require the mode's published head beside the weights.
-W4 escalation then needs the W4 head for the first pass and the shared head
-for rereads. The default drafter can use n-grams when the local head is
-absent. A `--draft-head` that is not a file, or whose header the loader
+The default drafter can use n-grams when the local head is absent. A
+`--draft-head` that is not a file, or whose header the loader
 would refuse (`draft_head::check_header`: the length prefix, the format
 string, the layers and the window, read without the tensors), is refused
 before the lookup when the run drafts from it (`--drafter head` or `both`,
@@ -1167,11 +637,7 @@ draft head, `tokenizer.json` and `tokenizer_config.json`; `inspect` reads
 the packed file alone and a plain `trace` the packed file and the tokenizer
 (`published::files_read`). A trace with `--drafter head` or `both` and no
 `--draft-head` also needs the published head. The cache check and fetch
-advice use the same file list. `--escalate` adds the
-near-exact packed file and draft head, and in w4 mode, whose first reread
-runs in fast mode, the fast packed file too. A folder found another way
-serves a w4 run without the fast file, and its rereads then go straight to
-near-exact, with a note. The cache folder is
+advice use the same file list. The cache folder is
 `<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
 the user cache folder from `dirs::cache_dir`: `$XDG_CACHE_HOME` or `~/.cache`
 on Linux, `~/Library/Caches` on macOS and the local AppData folder on
@@ -1213,11 +679,10 @@ it again (see Files that do not load, below). This requires:
 - a build with the downloader, and
 - a platform that provides a cache directory.
 
-The offline setting disables downloads. Recognition first checks its flags,
-outputs and inputs, reading and decoding an image on stdin or the clipboard,
-so that a run that cannot start downloads nothing and takes no lock; then it
-downloads what the cache folder lacks; then it looks up the draft head, the
-weights and the escalation plans there.
+The offline setting disables downloads. Recognition first checks its flags
+and reads and decodes the image, so a run that cannot start downloads
+nothing and takes no lock. It then downloads what the cache folder lacks
+and looks up the draft head and weights there.
 
 In every other case a missing model is an error that names the command to
 fetch it: the `hf download … --revision … --local-dir …` command for the

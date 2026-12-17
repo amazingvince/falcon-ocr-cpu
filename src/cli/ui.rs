@@ -6,7 +6,7 @@
 //!
 //! The writer decides in one place whether a line's level is shown, puts
 //! the `error: ` or `warning: ` label of its level before it and styles
-//! its prefix. Under `-q` only errors, failed pages and warnings show; by
+//! its prefix. Under `-q` only errors and warnings show; by
 //! default notes too; under `-v`, and always under `focr eval`, the details
 //! as well. Colour goes to stderr only and styles only a line's prefix, so
 //! an uncoloured line is the line itself. Lines can be held back while a
@@ -16,7 +16,6 @@ use std::{
     borrow::Cow,
     ffi::OsString,
     io::Write,
-    path::Path,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
@@ -34,7 +33,7 @@ use crate::{
 mod status;
 mod stream;
 
-pub(crate) use status::{Status, Streamed};
+pub(crate) use status::Status;
 pub(crate) use stream::{Stream, Tokens};
 
 /// The display flags, global to every command. Help heading: Display.
@@ -44,15 +43,15 @@ pub(crate) struct DisplayArgs {
     /// Colour the messages on stderr [default: auto].
     ///
     /// Colour styles the error, warning, note and tip prefixes, the
-    /// banner's program name and how each page ended (done, stopped or
-    /// failed), and dims a page's lines around its text on the terminal.
+    /// banner's program name and how recognition ended (done or stopped),
+    /// and dims the timing line after streamed text on the terminal.
     /// `auto` colours when stderr is a terminal and NO_COLOR is unset. The
     /// text on stdout is never coloured.
     #[arg(long, value_enum, value_name = "WHEN", global = true)]
     pub(crate) color: Option<ColorChoice>,
     /// Print only warnings and errors on stderr.
     ///
-    /// No banner, status line, page lines or summary.
+    /// No banner, status line or timing line.
     #[arg(short, long, global = true, overrides_with_all = ["verbose", "no_quiet"])]
     pub(crate) quiet: bool,
     /// Print the notes too, overriding `quiet = true` in the config file
@@ -61,9 +60,8 @@ pub(crate) struct DisplayArgs {
     pub(crate) no_quiet: bool,
     /// Also print the plan and the automatic choices.
     ///
-    /// The resolved plan one fact per row, and the decode threads, batch
-    /// size and pipeline split the automatic configuration chose. `focr
-    /// eval` always prints them.
+    /// The resolved plan one fact per row and the decode threads the
+    /// automatic configuration chose. `focr eval` always prints them.
     #[arg(short, long, global = true, overrides_with = "quiet")]
     pub(crate) verbose: bool,
 }
@@ -193,17 +191,6 @@ impl Ui {
     pub(crate) fn set_hook(&self, hook: Option<Hook>) {
         self.state().hook = hook;
     }
-
-    /// Run `write`, which writes to the terminal stderr shares (a page's
-    /// text on stdout), as a line is written: through the hook, so that a
-    /// status bar is cleared first and drawn again after, and never in the
-    /// middle of another line. `write` only writes.
-    pub(crate) fn suspend(&self, write: &mut dyn FnMut()) {
-        match &self.state().hook {
-            Some(hook) => hook(write),
-            None => write(),
-        }
-    }
 }
 
 impl Ui {
@@ -221,8 +208,8 @@ impl Ui {
         }
     }
 
-    /// Write `line` as a note, all of it dim when colour is on: the header
-    /// and the result line of a page whose text streams to the terminal,
+    /// Write `line` as a note, all of it dim when colour is on: the result
+    /// line of an image whose text streams to the terminal,
     /// which should not draw the eye from the text.
     pub(crate) fn dim(&self, line: &str) {
         if !self.shows(Level::Note) {
@@ -292,17 +279,16 @@ const INDENT: &str = "      ";
 /// The prefixes that are styled: the first that starts a line, after the
 /// line's leading spaces, is styled up to its own trailing spaces, and the
 /// rest of the line is not.
-const PREFIXES: [(&str, Style); 8] = [
+const PREFIXES: [(&str, Style); 7] = [
     ("error:", AnsiColor::Red.on_default().bold()),
     ("warning:", AnsiColor::Yellow.on_default().bold()),
     ("note:", Style::new().bold()),
     ("tip:", Style::new().bold()),
     // The banner's program name.
     ("focr  ", Style::new().bold()),
-    // How a page ended ([`page_line`], [`single_line`]).
+    // How the image ended ([`single_line`]).
     ("done  ", AnsiColor::Green.on_default()),
     ("stopped  ", AnsiColor::Yellow.on_default()),
-    ("failed  ", AnsiColor::Red.on_default()),
 ];
 
 /// `line` with its prefix styled when `color`; without colour, `line`
@@ -364,58 +350,8 @@ fn reason_or_rate(result: &OcrResult) -> Option<String> {
     }
 }
 
-/// The line of page `number` of `total` in a run of several, read from
-/// `path`: `   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  p001.png`,
-/// `stopped  2/12  4,096 tokens  3m 12s  repetition  p002.png`, or for a
-/// page that failed, with its error as the whole chain
-/// ([`anyhow::Error`]'s `{:#}`) after the path: ` failed  3/12  p003.png:
-/// unexpected end of file`. The word is right aligned, so the columns after
-/// it line up; the path is never shortened.
-pub(crate) fn page_line(
-    number: usize,
-    total: usize,
-    path: &Path,
-    result: Result<&OcrResult, &anyhow::Error>,
-) -> String {
-    let (word, mut counts) = match result {
-        Ok(result) => (
-            outcome(result.finish_reason).0,
-            format!(
-                "{} tokens  {}  ",
-                count(result.output_tokens as u64),
-                duration(result.timings.total_ms / 1000.0)
-            ),
-        ),
-        Err(_) => ("failed", String::new()),
-    };
-    if let Some(tail) = result.ok().and_then(reason_or_rate) {
-        counts.push_str(&tail);
-        counts.push_str("  ");
-    }
-    let line = format!("{word:>7}  {number}/{total}  {counts}{}", path.display());
-    match result {
-        Ok(_) => line,
-        Err(error) => format!("{line}: {error:#}"),
-    }
-}
-
-/// Page `number` of `total`, read from `path`, as a line on stderr that is
-/// about it names it: `page 3/12 (scans/p003.png)`, counted from 1 as the
-/// page lines count ([`page_line`]); only a page's record keeps its 0-based
-/// input index.
-pub(crate) fn page_label(number: usize, total: usize, path: &Path) -> String {
-    format!("page {number}/{total} ({})", path.display())
-}
-
-/// The header of page `number` of `total`, read from `path`, before its
-/// text on the terminal, streamed or written at the page's end: `page
-/// 3/12  scans/p003.png`.
-pub(crate) fn page_header(number: usize, total: usize, path: &Path) -> String {
-    format!("page {number}/{total}  {}", path.display())
-}
-
-/// The line of a run of one page, in place of its page line and the
-/// summary: `done  1,204 tokens in 58.1 s · first token 14.2 s · 28.3
+/// The image's timing line: `done  1,204 tokens in 58.1 s · first token
+/// 14.2 s · 28.3
 /// tok/s`, or `stopped  …` with the reason in place of the rate.
 pub(crate) fn single_line(result: &OcrResult) -> String {
     // The first token comes at `time_to_first_token_ms`: for a page run on
@@ -555,7 +491,6 @@ mod tests {
         for (level, line) in [
             (Level::Error, "no model"),
             (Level::Warning, "page 1 stopped"),
-            (Level::Failed, " failed  2/3  b.png: unreadable"),
             (Level::Note, "pages: 1 done"),
             (Level::Note, "tip: a similar subcommand exists"),
             (Level::Detail, "decode threads: 8"),
@@ -601,7 +536,7 @@ mod tests {
             every_level(&ui);
             out.text()
         };
-        let errors = "error: no model\nwarning: page 1 stopped\n failed  2/3  b.png: unreadable\n";
+        let errors = "error: no model\nwarning: page 1 stopped\n";
         let notes = format!("{errors}pages: 1 done\ntip: a similar subcommand exists\n");
         let details = format!("{notes}decode threads: 8\n");
         assert_eq!(lines(false, false, false), notes);
@@ -620,13 +555,9 @@ mod tests {
         let (quiet, out) = ui(false, shown(true, false, false));
         quiet.write(Level::Error, "no model");
         quiet.write(Level::Warning, "page 1 stopped");
-        quiet.write(Level::Failed, " failed  1/1  a.png: unreadable");
         quiet.write(Level::Note, "loaded");
         quiet.write(Level::Detail, "chose");
-        assert_eq!(
-            out.text(),
-            "error: no model\nwarning: page 1 stopped\n failed  1/1  a.png: unreadable\n"
-        );
+        assert_eq!(out.text(), "error: no model\nwarning: page 1 stopped\n");
         // A note or detail whose text spells a label is shown as the level
         // it was emitted at: hidden under `-q`, and not labelled twice.
         let (quiet, out) = ui(false, shown(true, false, false));
@@ -678,16 +609,10 @@ mod tests {
             colored.contains("\u{1b}[1m\u{1b}[31merror:\u{1b}[0m no model\n"),
             "{colored}"
         );
-        // A failed page's line is an error, whose word is red.
-        assert!(
-            colored.contains(" \u{1b}[31mfailed\u{1b}[0m  2/3  b.png: unreadable\n"),
-            "{colored}"
-        );
         let stripped = colored
             .replace("\u{1b}[1m\u{1b}[31m", "")
             .replace("\u{1b}[1m\u{1b}[33m", "")
             .replace("\u{1b}[1m", "")
-            .replace("\u{1b}[31m", "")
             .replace("\u{1b}[0m", "");
         assert_eq!(stripped, plain_out.text());
     }
@@ -746,24 +671,6 @@ mod tests {
         assert_eq!(out.text(), "");
     }
 
-    #[test]
-    fn writes_beside_the_lines_go_through_the_hook_too() {
-        let (ui, out) = ui(false, Level::Note);
-        let bar = out.clone();
-        let mut page = out.clone();
-        let mut write_page = |text: &[u8]| ui.suspend(&mut || page.write_all(text).unwrap());
-        write_page(b"text\n");
-        ui.set_hook(Some(Box::new(move |write: &mut dyn FnMut()| {
-            let mut bar = bar.clone();
-            bar.write_all(b"[").unwrap();
-            write();
-            bar.write_all(b"]").unwrap();
-        })));
-        ui.write(Level::Note, "line");
-        write_page(b"more\n");
-        assert_eq!(out.text(), "text\n[line\n][more\n]");
-    }
-
     /// A page of `tokens` output tokens that ended for `reason`, `total`
     /// seconds in all, `first` to its first token and `decode` decoding.
     fn page(reason: &str, tokens: usize, total: f64, first: f64, decode: f64) -> OcrResult {
@@ -778,33 +685,8 @@ mod tests {
     }
 
     #[test]
-    fn page_lines_say_how_each_page_ended() {
-        let path = Path::new("scans/p001.png");
+    fn the_timing_line_says_how_the_image_ended() {
         let done = page("eos", 1_204, 58.1, 15.6, 42.5);
-        assert_eq!(
-            page_line(1, 12, path, Ok(&done)),
-            "   done  1/12  1,204 tokens  58.1 s  28.3 tok/s  scans/p001.png"
-        );
-        let looped = page("repetition", 4_096, 192.0, 2.0, 190.0);
-        assert_eq!(
-            page_line(2, 12, Path::new("scans/p002.png"), Ok(&looped)),
-            "stopped  2/12  4,096 tokens  3m 12s  repetition  scans/p002.png"
-        );
-        // A page that failed says why on its one line, the whole chain.
-        let broken = anyhow::anyhow!("unexpected end of file").context("preparing the page");
-        assert_eq!(
-            page_line(3, 12, Path::new("scans/p003.png"), Err(&broken)),
-            " failed  3/12  scans/p003.png: preparing the page: unexpected end of file"
-        );
-        let capped = page("length", 8_192, 3600.0, 1.0, 0.0);
-        assert!(page_line(10, 12, path, Ok(&capped)).contains("  1h 00m  token limit  "));
-        // A page that ended at its first token has no rate.
-        let blank = page("eos", 1, 1.0, 1.0, 0.0);
-        assert_eq!(
-            page_line(4, 12, path, Ok(&blank)),
-            "   done  4/12  1 tokens  1.0 s  scans/p001.png"
-        );
-
         assert_eq!(
             single_line(&page("eos", 1_204, 58.1, 14.2, 42.5)),
             "done  1,204 tokens in 58.1 s · first token 14.2 s · 28.3 tok/s"
@@ -813,49 +695,19 @@ mod tests {
             single_line(&page("low_confidence", 64, 3.0, 1.2, 1.8)),
             "stopped  64 tokens in 3.0 s · first token 1.2 s · low confidence"
         );
-        // The word is styled, after the alignment and before the counts.
-        let unreadable = anyhow::anyhow!("unreadable");
-        assert_eq!(
-            styled(&page_line(3, 12, path, Err(&unreadable)), true),
-            " \u{1b}[31mfailed\u{1b}[0m  3/12  scans/p001.png: unreadable"
-        );
         assert_eq!(
             styled(&single_line(&done), true),
             "\u{1b}[32mdone\u{1b}[0m  1,204 tokens in 58.1 s · first token 15.6 s · 28.3 tok/s"
         );
-        assert!(styled(&page_line(2, 12, path, Ok(&looped)), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  2/12"));
-        // A row under the banner is no page line.
+        let looped = page("repetition", 4_096, 192.0, 2.0, 190.0);
+        assert!(styled(&single_line(&looped), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  "));
+        let capped = page("length", 8_192, 3600.0, 1.0, 0.0);
+        assert!(single_line(&capped).ends_with(" · token limit"));
+        // A page that ended at its first token has no decode rate.
+        let blank = page("eos", 1, 1.0, 1.0, 0.0);
+        assert!(!single_line(&blank).contains("tok/s"));
+        // A row under the banner is no timing line.
         assert_eq!(styled(&row("done.png -> stdout"), true), "      done.png -> stdout");
-    }
-
-    #[test]
-    fn a_failed_page_line_is_an_error_and_not_dim_among_the_dim_lines_of_a_streamed_run() {
-        let path = Path::new("scans/p001.png");
-        let done = page_line(1, 2, path, Ok(&page("eos", 17, 0.4, 0.1, 0.3)));
-        let unreadable = anyhow::anyhow!("unreadable");
-        let failed = page_line(2, 2, path, Err(&unreadable));
-        // A streamed run's page lines are dim notes ([`Ui::dim`]); the failed
-        // page's is written as an error: only its word is styled, in red.
-        let (colored, out) = ui(true, Level::Note);
-        colored.dim(&done);
-        colored.write(Level::Failed, &failed);
-        assert_eq!(
-            out.text(),
-            format!("\u{1b}[2m{done}\u{1b}[0m\n \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n")
-        );
-        // Without colour the lines are themselves, and under `-q` only the
-        // failure remains.
-        let (plain, out) = ui(false, Level::Note);
-        plain.dim(&done);
-        plain.write(Level::Failed, &failed);
-        assert_eq!(out.text(), format!("{done}\n{failed}\n"));
-        let (quiet, out) = ui(true, Level::Warning);
-        quiet.dim(&done);
-        quiet.write(Level::Failed, &failed);
-        assert_eq!(
-            out.text(),
-            " \u{1b}[31mfailed\u{1b}[0m  2/2  scans/p001.png: unreadable\n"
-        );
     }
 
     #[test]

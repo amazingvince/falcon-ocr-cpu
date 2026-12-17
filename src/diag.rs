@@ -31,10 +31,6 @@ pub(crate) enum Level {
     /// A failure that ends the command (`error!`): the writers label it
     /// `error:`.
     Error,
-    /// A page that failed, which the run reports as it happens and goes
-    /// on after under `--keep-going`. It is shown wherever an error is,
-    /// and its line starts with its own `failed` word, so it has no label.
-    Failed,
     /// The run goes on, but something was lost, shortened, skipped,
     /// repaired or degraded, or the user should know (`warning!`): the
     /// writers label it `warning:`.
@@ -54,7 +50,7 @@ impl Level {
         match self {
             Level::Error => "error: ",
             Level::Warning => "warning: ",
-            Level::Failed | Level::Note | Level::Detail => "",
+            Level::Note | Level::Detail => "",
         }
     }
 }
@@ -321,7 +317,6 @@ mod tests {
         };
         assert_eq!(written(Level::Error, "x 1"), "error: x 1\n");
         assert_eq!(written(Level::Warning, "x 1"), "warning: x 1\n");
-        assert_eq!(written(Level::Failed, "x 1"), "x 1\n");
         assert_eq!(written(Level::Note, "x 1"), "x 1\n");
         assert_eq!(written(Level::Detail, "x 1"), "x 1\n");
         // The label is the writer's to add, so a line that spells it too
@@ -395,8 +390,7 @@ mod tests {
 
     #[test]
     fn showing_a_level_shows_the_levels_before_it() {
-        assert!(Level::Error < Level::Failed);
-        assert!(Level::Failed < Level::Warning);
+        assert!(Level::Error < Level::Warning);
         assert!(Level::Warning < Level::Note);
         assert!(Level::Note < Level::Detail);
     }

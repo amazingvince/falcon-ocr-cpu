@@ -96,10 +96,7 @@ fn a_usage_error_takes_the_colour_of_the_config_file() {
     let escape = "\u{1b}[";
     let refusals = [
         (&["--bogus", "p.png"][..], "unexpected argument '"),
-        (
-            &["p.png", "-o", "x", "--records", "r.jsonl", "--resume"],
-            "cannot be used with --resume",
-        ),
+        (&["p.png", "--clipboard"], "cannot be used with"),
     ];
     for (flags, expected) in refusals {
         let (code, colored, _) = run(&always, flags);
@@ -246,7 +243,7 @@ fn with_default_config(directory: &tempfile::TempDir) -> Command {
 }
 
 /// A usage error that clap's own check gives: a batch size out of range.
-const BATCH: [&str; 3] = ["--batch-size", "13", "p.png"];
+const BATCH: [&str; 4] = ["eval", "doctor", "--batch-size", "13"];
 
 /// The probe that reads the colour of a usage error from the raw arguments
 /// must hold together itself: in a debug build, which `cargo test` makes of
@@ -317,31 +314,23 @@ fn the_last_colour_or_config_file_colours_a_usage_error() {
     assert!(!coloured(&[word("--color"), word("never"), word("--config"), always]));
 }
 
-/// `--output` was the journal's name once, and `-o` replaces its file: a
-/// command that still says `--output book.jsonl` is refused, and the
-/// journal it names is left as it was.
+/// Recognition has no file output flag: a removed spelling is a usage
+/// error, and does not change the named file.
 #[test]
-fn the_old_output_spelling_is_refused_and_leaves_the_journal_alone() {
+fn a_removed_output_flag_is_refused_and_leaves_the_file_alone() {
     let directory = tempfile::tempdir().unwrap();
     let journal = directory.path().join("book.jsonl");
     let record = "{\"page\":\"a.png\",\"text\":\"kept\"}\n";
     std::fs::write(&journal, record).unwrap();
-    std::fs::write(directory.path().join("pages.txt"), "a.png\n").unwrap();
-    for form in [&["--output", "book.jsonl"][..], &["--output=book.jsonl"]] {
-        let output = focr(&directory)
-            .args(["--list", "pages.txt"])
-            .args(form)
-            .output()
-            .unwrap();
+    for form in [
+        &["--output", "book.jsonl"][..],
+        &["--output=book.jsonl"],
+        &["-o", "book.jsonl"],
+    ] {
+        let output = focr(&directory).arg("page.png").args(form).output().unwrap();
         let errors = stderr(&output);
         assert_eq!(output.status.code(), Some(2), "{errors}");
-        assert!(
-            errors.contains(
-                "--output is not a flag of recognition: --records FILE appends one record per page, \
-                 -o FILE replaces FILE with the pages"
-            ),
-            "{errors}"
-        );
+        assert!(errors.contains("unexpected argument"), "{errors}");
         assert!(output.stdout.is_empty());
         assert_eq!(std::fs::read_to_string(&journal).unwrap(), record, "{form:?}");
     }

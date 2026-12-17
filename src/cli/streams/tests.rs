@@ -23,7 +23,6 @@ fn own(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Ow
         stdout: stdout.map(|path| Identity::File(file(path))),
         stderr: stderr.map(|path| Identity::File(file(path))),
         known: Vec::new(),
-        later: Later::default(),
     }
 }
 
@@ -154,50 +153,9 @@ fn stdout_is_refused_when_it_is_a_file_of_the_command() {
 }
 
 #[test]
-fn the_inputs_a_list_names_and_their_page_files_are_found_at_an_early_exit() {
-    let dir = tempfile::tempdir().unwrap();
-    let page = write(dir.path(), "a.png", b"");
-    let list = write(
-        dir.path(),
-        "list.txt",
-        format!("# pages\n{}\n", page.display()).as_bytes(),
-    );
-    let text = write(dir.path(), "out/a.txt", b"earlier text");
-    let json = write(dir.path(), "out/a.json", b"{}");
-    let later = || Later {
-        lists: vec![list.clone()],
-        stdin: false,
-        pages: Some((dir.path().join("out"), Format::Text)),
-    };
-    // Known only once the list is read: the listed page and its text file.
-    for stderr in [&page, &text] {
-        let mut early = own(None, Some(stderr), None);
-        early
-            .add_files(Files {
-                later: later(),
-                ..Files::default()
-            })
-            .unwrap();
-        assert!(early.settle().is_err(), "{}", stderr.display());
-    }
-    // A page file of another format is no file of this run.
-    let mut other = own(None, Some(&json), None);
-    other.later = later();
-    other.settle().unwrap();
-    // Once the run has read its inputs (which empties what was to come),
-    // they are what counts.
-    own(None, Some(&page), None).settle().unwrap();
-    // A list that does not exist, or a folder, adds nothing.
-    assert!(read_list(&dir.path().join("absent.txt")).is_empty());
-    assert!(read_list(dir.path()).is_empty());
-    assert_eq!(read_list(&list), [page]);
-}
-
-#[test]
 fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let page = write(dir.path(), "p.png", b"page");
-    let list = write(dir.path(), "list.txt", format!("{}\n", page.display()).as_bytes());
     let model = write(dir.path(), "m/tokenizer.json", b"{}");
     let config = write(
         dir.path(),
@@ -205,10 +163,7 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         format!("model = {:?}\n", dir.path().join("m")).as_bytes(),
     );
     let weights = write(dir.path(), "m/weights.safetensors", b"");
-    let records = write(dir.path(), "R.jsonl", b"");
-    let held = write(dir.path(), "R.jsonl.held", b"");
     let sidecar = write(dir.path(), "T.json", b"");
-    let page_file = write(dir.path(), "out/p.txt", b"");
     // Beside the page, and named by nothing.
     let log = write(dir.path(), "log.txt", b"");
     let args = |extra: &[&OsStr]| -> Vec<OsString> {
@@ -223,27 +178,48 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         early.settle()
     };
     let word = |text: &str| OsString::from(text);
-    let (page_arg, list_arg) = (page.as_os_str(), list.as_os_str());
-    // An operand, a file a list names, and the config file and a file of
+    let page_arg = page.as_os_str();
+    // An operand, the config file and a file of
     // the folder its `model` names.
     assert!(settled(args(&[page_arg]), &page).is_err());
-    assert!(settled(args(&[&word("--list"), list_arg]), &page).is_err());
     let config_flag = OsString::from(format!("--config={}", config.display()));
     assert!(settled(args(&[&config_flag]), &config).is_err());
     assert!(settled(args(&[&config_flag]), &model).is_err());
-    // What a flag's value makes the command's own: the held file of
-    // --records, the files beside --model-file, a trace's result, a page
-    // file of --output-dir, the files of a --model folder.
-    assert!(settled(args(&[&word("--records"), records.as_os_str()]), &held).is_err());
+    // Model folders and files beside named weights, plus a trace sidecar.
     assert!(settled(args(&[&word("--model-file"), weights.as_os_str()]), &model).is_err());
     let output = dir.path().join("T.st");
     let trace = [&word("trace"), &word("--output"), output.as_os_str()];
     assert!(settled(args(&trace), &sidecar).is_err());
-    let out = dir.path().join("out");
-    assert!(settled(args(&[&word("--output-dir"), out.as_os_str(), page_arg]), &page_file).is_err());
     assert!(settled(args(&[&word("--model"), weights.parent().unwrap().as_os_str()]), &model).is_err());
     // A file none of them names, beside the page, and the result of an
     // --output that is not a trace's.
-    assert!(settled(args(&[page_arg, &word("--list"), list_arg]), &log).is_ok());
+    assert!(settled(args(&[page_arg]), &log).is_ok());
     assert!(settled(args(&[&word("--output"), output.as_os_str()]), &sidecar).is_ok());
+    for flag in [
+        "--w8-artifact",
+        "--w4-artifact",
+        "--draft-head",
+        "--fixture",
+        "--output",
+        "--report",
+        "--reference",
+        "--dump-topk",
+        "--reference-topk",
+    ] {
+        assert!(settled(args(&[&word(flag), log.as_os_str()]), &log).is_err(), "{flag}");
+    }
+    // Scalar option values are never paths, even on a line that fails to
+    // parse. A log named `2` must not become an input of --threads 2.
+    for (flag, value) in [("--threads", "2"), ("--mode", "fast"), ("--color", "never")] {
+        let files = raw::files(&args(&[&word(flag), &word(value)]), None);
+        assert!(!files.paths.iter().any(|(path, _)| path == Path::new(value)), "{flag}");
+    }
+    let two = write(dir.path(), "2", b"log");
+    assert!(settled(args(&[&word("--threads"), two.as_os_str()]), &two).is_ok());
+    // The reserved value auto asks for the normal lookup. An explicit
+    // path to a file named auto still counts as a given model path.
+    let files = raw::files(&args(&[&word("--model"), &word("auto")]), None);
+    assert!(!files.paths.iter().any(|(path, _)| path == Path::new("auto")));
+    let auto = write(dir.path(), "auto", b"log");
+    assert!(settled(args(&[&word("--model"), auto.as_os_str()]), &auto).is_err());
 }

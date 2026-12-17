@@ -137,8 +137,6 @@ impl Case {
     }
 }
 
-/// Reading the config from a pipe for the colour leaves nothing for
-/// a second read. The same config must protect the model's files.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_parser_error_uses_the_same_config_for_colour_and_model_files() {
@@ -157,8 +155,7 @@ fn a_parser_error_uses_the_same_config_for_colour_and_model_files() {
     assert_eq!(fs::read(tokenizer).unwrap(), b"{}\n");
 }
 
-/// The flags that make recognition a usage error after the arguments
-/// parse.
+/// The flags that make recognition a usage error after parsing.
 const TOO_SMALL: [&str; 4] = ["--min-dimension", "200", "--max-dimension", "128"];
 
 #[test]
@@ -178,41 +175,22 @@ fn help_and_version_do_not_use_command_files() {
 }
 
 #[test]
-fn a_page_that_a_list_names_gets_no_line_before_the_list_is_read() {
+fn the_named_image_gets_no_line_before_option_validation() {
     let case = Case::new();
-    case.write("list.txt", b"# pages\np.png\n");
-    let recognize = |flags: &[&str]| {
-        let mut command = case.focr(&["--no-config", "--offline"]);
-        command.args(flags);
-        command
-    };
-    let usage = "--min-dimension 200 must be at most";
-    // A usage error of the flags, with the page named in a --list file and
-    // in a list on stdin.
-    case.spared("p.png", 2, usage, || {
-        recognize(&[&["--list", "list.txt"][..], &TOO_SMALL].concat())
-    });
-    case.spared("p.png", 2, usage, || {
-        let mut command = recognize(&[&["-"][..], &TOO_SMALL].concat());
-        command.stdin(case.read("list.txt"));
-        command
-    });
-    // A --records folder that does not exist, and a decode team larger
-    // than the pool, which the runner checks first.
-    case.spared("p.png", 1, "the folder nodir does not exist", || {
-        recognize(&["--list", "list.txt", "--records", "nodir/book.jsonl"])
+    case.spared("p.png", 2, "--min-dimension 200 must be at most", || {
+        case.focr(&[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat())
     });
     case.spared("p.png", 2, "--decode-threads must be", || {
-        recognize(&["--list", "list.txt", "--threads", "2", "--decode-threads", "8"])
+        case.focr(&[
+            "--no-config",
+            "--offline",
+            "p.png",
+            "--threads",
+            "2",
+            "--decode-threads",
+            "8",
+        ])
     });
-    // The page file of a listed page, and of a page on the command line,
-    // spared an error about the draft head.
-    case.write("out/p.txt", b"earlier text\n");
-    for inputs in [&["--list", "list.txt"][..], &["p.png"]] {
-        case.spared("out/p.txt", 1, "absent.safetensors", || {
-            recognize(&[inputs, &["--output-dir", "out", "--draft-head", "absent.safetensors"]].concat())
-        });
-    }
 }
 
 #[test]
@@ -223,22 +201,14 @@ fn the_file_stdin_reads_gets_no_line() {
         command.args(flags).stdin(case.read(file));
         command
     };
-    // An image under `--list -`, stdin named twice, and an image that
-    // stops short.
-    case.spared("p.png", 2, "stdin holds an image", || stdin(&["--list", "-"], "p.png"));
-    case.spared("p.png", 2, "stdin can be read only once", || {
-        stdin(&["-", "-"], "p.png")
-    });
+    case.spared("p.png", 2, "unexpected argument", || stdin(&["-", "-"], "p.png"));
     let page = fs::read(case.path("p.png")).unwrap();
     case.write("cut.png", &page[..page.len() / 2]);
     case.spared("cut.png", 1, "decoding the image on stdin", || stdin(&["-"], "cut.png"));
-    // A list of comments only, and bytes that are neither image nor text.
-    case.write("comments.txt", b"# nothing yet\n");
-    case.spared("comments.txt", 1, "stdin lists none", || stdin(&["-"], "comments.txt"));
-    case.write("bytes.bin", b"\xff\xfe\x00data");
-    case.spared("bytes.bin", 1, "neither a PNG or JPEG image", || {
-        stdin(&["-"], "bytes.bin")
-    });
+    for file in ["comments.txt", "bytes.bin"] {
+        case.write(file, b"not an image\n");
+        case.spared(file, 1, "decoding the image on stdin", || stdin(&["-"], file));
+    }
 }
 
 #[cfg(unix)]
@@ -259,6 +229,57 @@ fn a_searchable_model_folder_need_not_allow_listing() {
 }
 
 #[test]
+fn an_unrelated_log_in_the_model_folder_receives_diagnostics() {
+    let case = Case::new();
+    let model_file = case.model_file();
+    case.write("m/tokenizer.json", b"{}\n");
+    case.write("exists.json", b"{}\n");
+    for (log, arguments) in [
+        ("m/ocr.log", &["--no-config", "--offline", "--model", "m", "p.png"][..]),
+        (
+            "m/ocr.log",
+            &["--no-config", "--offline", "--model", "m", "--bad-flag", "p.png"],
+        ),
+        (
+            "w/ocr.log",
+            &[
+                "--no-config",
+                "--offline",
+                "--model-file",
+                model_file,
+                "--mode",
+                "fast",
+                "p.png",
+            ],
+        ),
+        (
+            "m/ocr.log",
+            &[
+                "--no-config",
+                "eval",
+                "--model",
+                "m",
+                "bench",
+                "--report",
+                "exists.json",
+                "p.png",
+            ],
+        ),
+    ] {
+        let control = case.focr(arguments).output().unwrap();
+        assert!(!control.status.success());
+        assert!(!control.stderr.is_empty());
+        case.write(log, b"earlier\n");
+        let logged = case.focr(arguments).stderr(case.append(log)).output().unwrap();
+        assert_eq!(logged.status.code(), control.status.code(), "{arguments:?}");
+        assert_eq!(logged.stdout, control.stdout);
+        let mut expected = b"earlier\n".to_vec();
+        expected.extend_from_slice(&control.stderr);
+        assert_eq!(fs::read(case.path(log)).unwrap(), expected, "{arguments:?}");
+    }
+}
+
+#[test]
 fn the_files_beside_a_model_file_get_no_line() {
     let case = Case::new();
     let model_file = case.model_file();
@@ -276,13 +297,6 @@ fn the_files_beside_a_model_file_get_no_line() {
             focr(&["--mode", "fast", "p.png"])
         });
     }
-    // `doctor` notes the batch size it plans before its report.
-    case.spared(
-        "w/tokenizer.json",
-        0,
-        "is the automatic size for a run of at least",
-        || focr(&["--batch-size", "auto", "doctor"]),
-    );
     case.write("exists.json", b"{}\n");
     case.spared("w/tokenizer.json", 1, "report already exists", || {
         focr(&["eval", "bench", "--report", "exists.json", "p.png"])
@@ -301,44 +315,25 @@ fn the_files_beside_a_model_file_get_no_line() {
 }
 
 #[test]
-fn a_usage_error_of_the_parser_gets_no_file_the_arguments_name() {
+fn a_parser_error_spares_named_image_config_and_model_files() {
     let case = Case::new();
-    let parse = |args: &[&str]| case.focr(args);
     let unknown = "unexpected argument '--no-such-flag'";
-    case.spared("p.png", 2, "--output is not a flag of recognition", || {
-        parse(&["--no-config", "p.png", "--output", "x"])
-    });
-    case.write("list.txt", b"p.png\n");
-    case.spared("list.txt", 2, unknown, || {
-        parse(&["--no-config", "--list", "list.txt", "--no-such-flag"])
-    });
-    // A page that only the list names.
     case.spared("p.png", 2, unknown, || {
-        parse(&["--no-config", "--list", "list.txt", "--no-such-flag"])
+        case.focr(&["--no-config", "p.png", "--no-such-flag"])
     });
-    // The config file, given as `--config=FILE` too, and a file of the
-    // model folder its `model` names.
     case.write("c.toml", b"model = \"m\"\noffline = true\n");
     case.write("m/tokenizer.json", b"{}\n");
     for config in [&["--config", "c.toml"][..], &["--config=c.toml"]] {
         for file in ["c.toml", "m/tokenizer.json"] {
             case.spared(file, 2, unknown, || {
-                parse(&[config, &["--no-such-flag", "p.png"]].concat())
+                case.focr(&[config, &["--no-such-flag", "p.png"]].concat())
             });
         }
     }
-    // The page file an --output-dir would write for an input.
-    case.write("pages/q.txt", b"earlier\n");
-    case.spared("pages/q.txt", 2, unknown, || {
-        parse(&["--no-config", "--output-dir", "pages", "--no-such-flag", "q.png"])
-    });
 }
 
-/// The words of a command line that does not parse are cut as clap cuts
-/// them: a word spelled like a subcommand after `--` or after a page is a
-/// page, and `-o=FILE` names FILE.
 #[test]
-fn a_usage_error_gets_no_file_named_as_clap_reads_the_words() {
+fn parser_error_file_names_follow_claps_argument_boundaries() {
     let case = Case::new();
     let unknown = "unexpected argument '--no-such-flag'";
     for name in ["doctor", "eval", "run", "pack", "inspect", "trace"] {
@@ -347,30 +342,24 @@ fn a_usage_error_gets_no_file_named_as_clap_reads_the_words() {
             case.focr(&["--no-config", "--no-such-flag", "--", name])
         });
     }
-    case.spared("doctor", 2, unknown, || {
-        case.focr(&["--no-config", "--no-such-flag", "p.png", "doctor"])
+    case.write("head.safetensors", b"earlier\n");
+    case.spared("head.safetensors", 2, unknown, || {
+        case.focr(&[
+            "--no-config",
+            "--draft-head=head.safetensors",
+            "--no-such-flag",
+            "p.png",
+        ])
     });
-    case.write("out.txt", b"earlier\n");
-    for output in ["-o=out.txt", "-qo=out.txt"] {
-        case.spared("out.txt", 2, unknown, || {
-            case.focr(&["--no-config", output, "--no-such-flag", "p.png"])
-        });
-    }
-    // A word clap reads as the subcommand names no file, nor does the `=`
-    // before a short's value: the usage error lands in them.
-    for (file, args) in [
-        ("doctor", &["--no-config", "--no-such-flag", "doctor"][..]),
-        ("=out.txt", &["--no-config", "-o=out.txt", "--no-such-flag", "p.png"]),
-    ] {
-        case.write(file, b"earlier\n");
-        let output = case.focr(args).stderr(case.append(file)).output().unwrap();
-        assert_eq!(output.status.code(), Some(2), "{file}");
-        let text = fs::read_to_string(case.path(file)).unwrap();
-        assert!(
-            text.starts_with("earlier\n") && text.contains(unknown),
-            "{file}: {text}"
-        );
-    }
+    // A subcommand word without `--` names no file.
+    case.write("doctor", b"earlier\n");
+    let output = case
+        .focr(&["--no-config", "--no-such-flag", "doctor"])
+        .stderr(case.append("doctor"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(fs::read_to_string(case.path("doctor")).unwrap().contains(unknown));
 }
 
 #[test]
@@ -397,10 +386,6 @@ fn a_file_named_where_a_folder_is_expected_gets_no_line() {
     case.spared("m/tokenizer.json", 1, not_a_folder, || {
         case.focr(&["--config", "c.toml", "p.png"])
     });
-    case.write("pages.txt", b"earlier\n");
-    case.spared("pages.txt", 1, "is not a directory", || {
-        case.focr(&["--no-config", "--offline", "--output-dir", "pages.txt", "p.png"])
-    });
 }
 
 #[test]
@@ -408,13 +393,6 @@ fn a_usage_error_of_the_parser_gets_no_file_a_flag_makes_the_commands() {
     let case = Case::new();
     let unknown = "unexpected argument '--bogus'";
     let model_file = case.model_file();
-    case.write("R.jsonl", b"");
-    for held in ["R.jsonl.held", "R.jsonl.held.v1"] {
-        case.write(held, b"{\"falcon_ocr_held_v1\":[]}\n");
-        case.spared(held, 2, unknown, || {
-            case.focr(&["--no-config", "--records", "R.jsonl", "--bogus", "p.png"])
-        });
-    }
     case.write("T.json", b"{\"old\":1}\n");
     case.spared("T.json", 2, unknown, || {
         case.focr(&[
@@ -510,9 +488,6 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
     );
 }
 
-/// The stderr of `command`, once on a pipe and once appended to a file
-/// that is none of the command's: the same lines, whole and in order, and
-/// the same exit code and stdout.
 fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
     let piped = make().output().unwrap();
     case.write("log.txt", b"");
@@ -525,9 +500,8 @@ fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
 }
 
 #[test]
-fn held_lines_reach_a_file_that_is_none_of_the_commands_whole_and_in_order() {
+fn held_diagnostics_reach_an_unrelated_file_whole_and_in_order() {
     let case = Case::new();
-    // A usage error of the parser, and a usage error of the flags.
     let (output, log) = same_lines(&case, || case.focr(&["--no-config", "--no-such-flag"]));
     assert_eq!(output.status.code(), Some(2));
     assert!(log.starts_with("error: unexpected argument '--no-such-flag'"), "{log}");
@@ -537,40 +511,13 @@ fn held_lines_reach_a_file_that_is_none_of_the_commands_whole_and_in_order() {
     });
     assert_eq!(output.status.code(), Some(2));
     assert!(log.starts_with("error: --min-dimension 200"), "{log}");
-    // A run that succeeds: every page has its record, so it reads none.
-    case.write("book.jsonl", b"{\"path\":\"p.png\",\"page\":0,\"text\":\"t\"}\n");
     let (output, log) = same_lines(&case, || {
-        case.focr(&[
-            "--no-config",
-            "--offline",
-            "--records",
-            "book.jsonl",
-            "--resume",
-            "p.png",
-        ])
-    });
-    assert!(output.status.success(), "{log}");
-    assert!(log.starts_with("pages: 0 done, 0 failed, 1 skipped"), "{log}");
-    // A warning written once the inputs are known, then the error of the
-    // lookup: in that order.
-    let (output, log) = same_lines(&case, || {
-        case.focr(&[
-            "--no-config",
-            "--offline",
-            "--model",
-            "absent",
-            "--records",
-            "book.jsonl",
-            "p.png",
-        ])
+        case.focr(&["--no-config", "--offline", "--model", "absent", "p.png"])
     });
     assert_eq!(output.status.code(), Some(1));
-    let warning = log.find("warning: book.jsonl already holds records of 1").expect(&log);
-    let error = log.find("error: no near-exact model in").expect(&log);
-    assert!(warning < error, "{log}");
+    assert!(log.contains("error: no near-exact model in"), "{log}");
 }
 
-/// The per-user cache folder `focr` downloads to in `case`.
 #[cfg(unix)]
 fn cache(case: &Case) -> PathBuf {
     let output = case
@@ -607,9 +554,6 @@ fn a_partial_download_and_the_download_lock_get_no_line() {
     }
 }
 
-/// A run whose stderr is a file that is none of its own writes its lines
-/// there as they happen: the download's announcement lands before the
-/// download gives up. Only a build with the downloader announces one.
 #[cfg(all(unix, feature = "download"))]
 #[test]
 fn the_download_is_announced_while_it_runs() {

@@ -40,11 +40,11 @@ use super::{
 use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
 
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
-/// either executable name. Page images without a subcommand run `run`.
+/// either executable name. An image without a subcommand runs `run`.
 ///
 /// `-h` shows the everyday options under the headings Input, Output, Model,
-/// Mode and Display, and the examples; `--help` adds Recognition, Long runs
-/// and Performance. A struct's heading comes from its fields, and the
+/// Mode and Display, and the examples; `--help` adds Recognition and
+/// Performance. A struct's heading comes from its fields, and the
 /// headings appear in the order of their first argument here, which is why
 /// recognition's arguments come first.
 ///
@@ -52,8 +52,8 @@ use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
 /// takes its last (`args_override_self`, which every subcommand inherits),
 /// so that `alias focr='focr -q'` still takes `-q`. clap's own check makes
 /// only `Set`, `SetTrue` and `SetFalse` arguments override themselves: the
-/// ones that collect values (`Append`: --tune, --keep-fp32, the images)
-/// keep collecting. Given on both sides of a subcommand, clap keeps only
+/// ones that collect values (`Append`: --tune, --keep-fp32) keep collecting.
+/// Given on both sides of a subcommand, clap keeps only
 /// the later side's values of --tune and --keep-fp32, so [`parse`] reads
 /// them all from the arguments again ([`given_values`]).
 #[derive(Parser)]
@@ -65,7 +65,7 @@ use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
     long_about = None,
     args_override_self = true,
     subcommand_negates_reqs = true,
-    override_usage = "focr [OPTIONS] [IMAGES]...\n       focr [OPTIONS] <COMMAND>",
+    override_usage = "focr [OPTIONS] [IMAGE]\n       focr [OPTIONS] <COMMAND>",
     after_help = examples_help(),
     max_term_width = 100
 )]
@@ -100,15 +100,10 @@ pub(crate) struct Cli {
 /// The examples at the end of `focr -h` and `focr --help`, as `(command,
 /// what it does)`: commands that work as written (the unit tests parse
 /// each one).
-pub(crate) const EXAMPLES: [(&str, &str); 7] = [
+pub(crate) const EXAMPLES: [(&str, &str); 5] = [
     ("focr page.png", "Print the text of a page"),
     ("focr < page.png", "Read the page from stdin"),
-    ("focr -c", "Read the image or files on the clipboard"),
-    ("focr page.png -o page.txt", "Write the text to page.txt"),
-    (
-        "focr scans/*.png --output-dir text",
-        "Write one text file per page, in text/",
-    ),
+    ("focr -c", "Read one image from the clipboard"),
     ("focr page.png --json", "Print the page's JSON record instead"),
     ("focr doctor", "Check the host, model files and plan"),
 ];
@@ -178,10 +173,9 @@ impl Action {
 }
 
 /// A usage error that only a check after parsing finds: inputs or flags
-/// that cannot go together, such as stdin named twice, an image on stdin
-/// beside other inputs, or two inputs that would write one --output-dir
-/// file. How the program was invoked rules the run out, whatever the files
-/// hold, so it exits 2 as clap's usage errors do, and prints as they do
+/// that cannot go together. How the program was invoked rules the run out,
+/// whatever the files hold, so it exits 2 as clap's usage errors do, and
+/// prints as they do
 /// ([`Usage::print`]). Failures of the files themselves (missing,
 /// unreadable, not an image) and of the run are not usage errors.
 #[derive(Debug)]
@@ -207,8 +201,7 @@ impl Usage {
 /// Parse `args` (the program name first) into the flags and the [`Action`]:
 /// clap's own errors first, then the checks it cannot make (recognition
 /// flags before a subcommand, a product-only flag under `eval`, `--kv-cache`
-/// outside `run` and `doctor`, `-o FILE` with `--resume`, and recognition
-/// with no input); `-o -` becomes no `-o` at all, stdout. Every error
+/// outside `run` and `doctor`, and recognition with no input). Every error
 /// here is a usage error, which exits 2, printed by [`exit`] in the colour
 /// the command line and the config file ask for; help and version come
 /// back as errors that exit 0. A flag given twice counts once, and of an
@@ -233,7 +226,7 @@ where
 pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> std::process::ExitCode {
     if !error.use_stderr() {
         // Help and version have no diagnostics or command files. Release
-        // the empty gate so exit never opens a config or list for them.
+        // the empty gate so exit never opens a config for them.
         crate::diag::release();
         let _ = error.print();
         return std::process::ExitCode::SUCCESS;
@@ -261,7 +254,7 @@ fn error_color(args: &[OsString]) -> clap::ColorChoice {
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked
-/// only for recognition with neither images, `--list` nor `--clipboard`,
+/// only for recognition with neither an image nor `--clipboard`,
 /// which then reads stdin as `-` does when it is piped or redirected
 /// ([`StdinKind::Data`]) and is a usage error otherwise, so that a run
 /// whose stdin is a terminal, `/dev/null` or closed never waits on it.
@@ -279,22 +272,11 @@ where
     cli.model.settle(&command, &args);
     cli.config.settle(&command, &args);
     cli.runner.tune = given_values(&command, &args, "tune").map_err(|error| error.format(&mut command))?;
-    let recognition = match &cli.command {
-        Some(Command::Product(ProductCommand::Run(run))) => Some(run),
-        _ => None,
-    };
-    if cli.run.iter().chain(recognition).any(|run| run.legacy_output.is_some()) {
-        return Err(command.error(
-            ErrorKind::UnknownArgument,
-            "--output is not a flag of recognition: --records FILE appends one record per page, \
-             -o FILE replaces FILE with the pages",
-        ));
-    }
     let mut action = match (cli.run.take(), cli.command.take()) {
         (Some(_), Some(_)) => {
             let message = format!(
                 "{} is a recognition option and cannot precede the {} subcommand; recognize with \
-                 `focr [OPTIONS] [IMAGES]...` or `focr run [OPTIONS] [IMAGES]...`",
+                 `focr [OPTIONS] [IMAGE]` or `focr run [OPTIONS] [IMAGE]`",
                 first_run_flag(&command, &matches),
                 matches.subcommand_name().unwrap_or_default()
             );
@@ -342,39 +324,17 @@ where
         command: ProductCommand::Run(run),
         ..
     } = &mut action
-    {
-        // `-o -` is stdout, as if -o were not given.
-        if run.output.as_deref() == Some(Path::new("-")) {
-            run.output = None;
-        }
-        if run.resume
-            && let Some(output) = &run.output
-        {
-            let message = format!(
-                "-o {} cannot be used with --resume: a resumed run writes only the pages it reads, and -o would \
-                 replace the file with them; write a file per page with --output-dir DIR, or take every page \
-                 from the --records file",
-                output.display()
-            );
-            return Err(command.error(ErrorKind::ArgumentConflict, message));
-        }
-    }
-    if let Action::Product {
-        command: ProductCommand::Run(run),
-        ..
-    } = &mut action
-        && run.images.is_empty()
-        && run.list.is_none()
+        && run.image.is_none()
         && !run.clipboard
     {
         if stdin() != StdinKind::Data {
             return Err(command.error(
                 ErrorKind::MissingRequiredArgument,
-                "no input: give page images or --list FILE, pipe in an image or a list of image paths \
-                 (`focr < page.png`), or name a subcommand",
+                "no input: give one image path, pipe in a PNG or JPEG image \
+                 (`focr < page.png`), use --clipboard, or name a subcommand",
             ));
         }
-        run.images.push(PathBuf::from("-"));
+        run.image = Some(PathBuf::from("-"));
     }
     Ok((cli, action))
 }
@@ -405,8 +365,7 @@ where
 }
 
 /// The first recognition argument given at the top level, as the command
-/// line spells it (`--list`, `-o` for a flag with no long name, or
-/// `<IMAGES>` for the positional).
+/// line spells it (`--max-new-tokens`, or `<IMAGE>` for the positional).
 fn first_run_flag(command: &clap::Command, matches: &ArgMatches) -> String {
     let group = <RunArgs as Args>::group_id().expect("RunArgs has an argument group");
     let Some(id) = matches
@@ -489,16 +448,9 @@ fn owner<'a>(command: &'a clap::Command, id: &str) -> Option<&'a clap::Command> 
 /// subcommand never has), so likely a mistyped subcommand: the subcommand
 /// clap would suggest for it, or else the list of subcommands.
 pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
-    let [image] = run.images.as_slice() else {
-        return None;
-    };
+    let image = run.image.as_deref()?;
     let word = image.to_str()?;
-    if run.list.is_some()
-        || word.starts_with('-')
-        || word.contains(['/', '\\'])
-        || image.extension().is_some()
-        || image.exists()
-    {
+    if word.starts_with('-') || word.contains(['/', '\\']) || image.extension().is_some() || image.exists() {
         return None;
     }
     let cli = Cli::command();
@@ -764,10 +716,9 @@ pub(crate) enum Command {
 /// and handle the model files. `run` comes first in the list of commands.
 #[derive(Subcommand)]
 pub(crate) enum ProductCommand {
-    /// Recognize page images (`focr page.png` runs it too).
+    /// Recognize one image (`focr page.png` runs it too).
     ///
-    /// Prints each page's text (--json: its JSON record), in input order,
-    /// each as soon as its page and every earlier one are done.
+    /// Prints its text, or the full OcrResult with --json, on stdout.
     Run(RunArgs),
     /// Show the host, the model files, the plan and the config file.
     ///

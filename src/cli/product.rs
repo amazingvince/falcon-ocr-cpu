@@ -11,21 +11,19 @@ use std::{
 use anyhow::{Result, bail, ensure};
 
 use super::{
-    args::{Cli, Format, ProductCommand, TraceArgs, Usage},
+    args::{Cli, Format, ProductCommand, TraceArgs},
     config::Settings,
-    escalate::{deferred_escalation, escalation_plans, escalation_refusal},
     lookup::{FolderCheck, LOCAL, Lookup},
     preflight::{Refusals, check_product_request, doctor_refusal},
     print_doctor,
     run::RunJob,
-    run_args::RunArgs,
     sink, ui,
 };
 use crate::{
     CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
     auto::{
-        HostInfo, ModelRequest, WeightsPlan, auto_batch_size, draft_head_path, load_requested, model_files_dir,
-        request_uses_w4, resolve_weights, with_default_draft_head,
+        ModelRequest, WeightsPlan, draft_head_path, load_requested, model_files_dir, request_uses_w4,
+        with_default_draft_head,
     },
     config::Drafter,
     model::WeightsSource,
@@ -48,7 +46,7 @@ enum Work<'a> {
 enum RunnerWork<'a> {
     /// `trace`: capture the tensors of a fixture.
     Trace(&'a TraceArgs),
-    /// `run`: recognize the pages of a checked job, shown on its status
+    /// `run`: recognize the image of a checked job, shown on its status
     /// line from the model's load on.
     Recognize(Box<RunJob>, ui::Status),
 }
@@ -56,7 +54,7 @@ enum RunnerWork<'a> {
 /// Whether exact mode uses `Kv::F32Split` for `command` under `cli`
 /// (bit-identical to compact, enabling speculation and ~7% faster decode):
 /// exact recognition and `doctor` do whenever compact cache + unpacked
-/// weights are active, at every batch size `--batch-size` takes; traces and
+/// weights are active; traces and
 /// `pack` keep the reference loader.
 pub(crate) fn compute_split_exact(cli: &Cli, command: &ProductCommand) -> bool {
     matches!(command, ProductCommand::Run(_) | ProductCommand::Doctor(_))
@@ -106,8 +104,7 @@ fn flag_profile(request: &ModelRequest<'_>) -> Option<Profile> {
 /// the weights the flags name, the split FP32 cache where
 /// [`compute_split_exact`] says so, the checkpoint for `pack`, and the
 /// tensor digests checked on load for `--verify-model-file` and always for
-/// `inspect`. Every load of the command, the doctor's and the rereads'
-/// included, reads its options from this one request.
+/// `inspect`. The command and doctor read their options from this request.
 pub(super) fn model_request<'a>(
     cli: &'a Cli,
     command: &ProductCommand,
@@ -136,15 +133,13 @@ pub(super) fn model_request<'a>(
 /// model folder and offline setting of `settings` (the flags over the
 /// config file).
 pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) -> Result<()> {
-    let start = Instant::now();
     let mode = command_mode(cli, command)?;
     // The request of every load the command makes: the lookup's, the
     // doctor's and the run's; the lookup replaces its folder.
     let local = model_request(cli, command, mode, Path::new(LOCAL));
     let base_config = runner_config(cli, command)?;
-    // The mode of a --model-file is known once the file is read, and the
-    // runner and `escalation_plans` check it then. Without one the flags
-    // name the profile.
+    // The mode of a --model-file is known once the file is read. Without
+    // one the flags name the profile.
     let named_profile = flag_profile(&local);
     // A command that builds a runner or plans one refuses, before the
     // model is looked up, what the runner would refuse once it loaded: a
@@ -152,73 +147,39 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // `doctor` reports any other as the reason there is no plan, as it does
     // a missing head.
     let refusal = match command {
-        ProductCommand::Run(run) => {
-            check_product_request(&base_config, named_profile, run.prefill_threads)?;
+        ProductCommand::Run(_) => {
+            check_product_request(&base_config, named_profile)?;
             None
         }
         ProductCommand::Trace(trace) => {
-            check_product_request(&base_config, named_profile, None)?;
+            check_product_request(&base_config, named_profile)?;
             // The trace's files, which its flags alone decide.
             check_trace(&trace.fixture, &trace.output)?;
-            sink::check_tensor_output("trace --output", &trace.output)?;
-            sink::check_writable("the trace's result", &trace_result(&trace.output))?;
             None
         }
-        ProductCommand::Doctor(_) => doctor_refusal(check_product_request(&base_config, named_profile, None))?,
-        // The packed file is written once the model has loaded and been
-        // packed, which a file that cannot be written there would waste.
-        ProductCommand::Pack(pack) => {
-            sink::check_tensor_output("pack --output", &pack.output)?;
-            None
-        }
+        ProductCommand::Doctor(_) => doctor_refusal(check_product_request(&base_config, named_profile))?,
+        ProductCommand::Pack(_) => None,
         ProductCommand::Inspect => None,
     };
-    // `run` checks its options, its outputs and its inputs (reading and
-    // decoding an image on stdin or the clipboard), and `--escalate` its
-    // mode, before the model is looked up, so nothing is downloaded for a
-    // run that cannot start. The lookup checks for required files before
-    // choosing a folder.
+    // Decode the input before lookup, so an invalid image needs no model.
     let job = match command {
-        ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, &base_config, settings.format(Format::Text))?)),
+        ProductCommand::Run(run) => Some(Box::new(RunJob::new(run, settings.format(Format::Text))?)),
         _ => None,
     };
-    // Before the lookup, with the profile the flags name, so that nothing
-    // downloads for a refused run (a usage error); `escalation_plans`
-    // checks a --model-file's once it is read.
-    let escalate = job.as_ref().is_some_and(|job| job.escalate);
-    if escalate
-        && let Some(profile) = named_profile
-        && let Some(refusal) = escalation_refusal(profile, &local)
-    {
-        bail!(Usage(refusal));
-    }
-    // A resumed run that has a record of every input reads no page. No
-    // model is looked up for it, so it cannot say which records ran
-    // otherwise than this run would (`book::resume_warning` compares them
-    // with the resolved plan); it says only what its records file shows.
-    if job.as_ref().is_some_and(|job| job.reads_nothing()) {
-        if let Some(job) = job {
-            job.skip();
-        }
-        return Ok(());
-    }
     // The mode determines which head is required, independently of the
     // folder. Use the same check for candidates and the final selection
     // (including explicit paths and newly downloaded files).
     let draft_mode = if request_uses_w4(&local) { Some(Mode::W4) } else { mode };
-    let required = required_heads(cli, draft_mode, escalate);
+    let required = required_heads(cli, draft_mode);
     let check_heads = required.as_ref().map(|check| check as FolderCheck<'_>);
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(settings, &local, command, escalate, refusal.is_some(), check_heads);
+    let mut lookup = Lookup::of(settings, &local, command, refusal.is_some(), check_heads);
     lookup.announce();
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
     }
-    // The load time leaves out a download, and a wait for another
-    // process's.
-    let start = if lookup.downloaded { Instant::now() } else { start };
     let request = ModelRequest {
         model_dir: &lookup.dir,
         ..local
@@ -227,18 +188,9 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // drafter was chosen (traces run without speculation, so never use
     // it); `--drafter head` or `both` without --draft-head drafts from it.
     let explicit_drafter = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
-    let explicit_kv_layers = cli
-        .runner
-        .tune
-        .iter()
-        .any(|pair| pair.split_once('=').is_some_and(|(k, _)| k == "kv-layers"));
     let files_dir = model_files_dir(&request);
-    let mut config = with_default_draft_head(base_config.clone(), &files_dir, draft_mode, explicit_drafter);
+    let mut config = with_default_draft_head(base_config, &files_dir, draft_mode, explicit_drafter);
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
-    // `run` checked its options and inputs above; the weights (and those
-    // `--escalate` needs) come next, and the model loads and the runner
-    // checks its configuration before the records file is repaired or the
-    // output created, so a run that cannot start leaves no output.
     let work = match command {
         ProductCommand::Doctor(doctor) => {
             // `doctor` reports a refusal, a missing head too, as the reason
@@ -250,17 +202,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 head: check_heads.and_then(|check| check(&files_dir).err()),
             }
             .standing(lookup.names_its_weights());
-            // The batch size is a plan's: a refused request has none, and
-            // `doctor` has no run of pages to cap it with.
-            let automatic = if standing.refused() {
-                None
-            } else {
-                let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
-                auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None)
-            };
-            if let Some(size) = automatic {
-                config.batch_size = size;
-            }
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -268,7 +209,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 &config,
                 format,
                 doctor,
-                automatic,
                 Some(&lookup),
                 Some(&report),
                 standing,
@@ -282,33 +222,12 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             Work::Runner(RunnerWork::Recognize(job, status))
         }
     };
-    let job = match &work {
-        Work::Runner(RunnerWork::Recognize(job, _)) => Some(job),
-        _ => None,
-    };
     let plan = lookup.resolve(&request)?;
-    // The files a recognition loads: the model of the run and of its
-    // rereads, the draft heads and the config file (also when it does not
-    // exist yet). The rereads' plans are only computed here: a plan that
-    // cannot be made is an error where the run needs it (below).
-    let escalation_plan = match job {
-        Some(job) if job.escalate => Some(escalation_plans(&plan, &request)),
-        _ => None,
-    };
     // A file `pack` or `trace` writes is none of those it reads: the
     // model's files, the config file and, for `trace`, the draft head the
     // runner loads.
     let mut read = plan.files(&lookup.dir);
     read.extend(settings.read_path().map(Path::to_owned));
-    let rereads = escalation_plan.iter().flat_map(|plans| {
-        plans
-            .iter()
-            .flat_map(|(fast, near_exact)| fast.iter().chain([near_exact]))
-    });
-    let mut loaded = read.clone();
-    loaded.extend(rereads.flat_map(|plan| plan.files(&lookup.dir)));
-    loaded.extend(config.draft_head.clone());
-    loaded.extend([true, false].map(|w4| draft_head_path(&files_dir, w4)));
     match &work {
         Work::Pack(output) => check_written("pack", output, &read)?,
         Work::Runner(RunnerWork::Trace(trace)) => {
@@ -325,42 +244,10 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     {
         check(&files_dir)?;
     }
-    // `run --adaptive` sizes its batch unless --batch-size says otherwise,
-    // and a run caps it at its pages.
-    let pages = job.map(|j| j.todo_count.max(1));
-    let adaptive = job.is_some_and(|j| j.adaptive.is_some());
-    let auto_batch = auto_batch_size(&config, cli.runner.batch_size, adaptive, plan.mode, pages);
-    if let Some(chosen) = auto_batch {
-        let host = HostInfo::detect();
-        let raw_ram = crate::cpu::available_memory_bytes();
-        config.batch_size = chosen;
-        let ram_note = raw_ram.map_or_else(
-            || "unknown RAM".to_owned(),
-            |b| format!("{:.1} GiB available RAM", b as f64 / (1024.0 * 1024.0 * 1024.0)),
-        );
-        // The count `recommend_batch_size` sizes from, named for what it is.
-        let (cores, kind) = match host.performance_cores {
-            Some(cores) => (cores, "performance"),
-            None => (host.physical_cores, "physical"),
-        };
-        detail!(
-            "auto batch size: {chosen} ({cores} {kind} cores, {ram_note}, mode {}, {} pages)",
-            plan.mode.map_or("research", Mode::label),
-            pages.unwrap_or(0)
-        );
-    }
-    let escalation_plan = escalation_plan.transpose()?;
-    if let Some(job) = job {
-        // A page's file, and the --records file, is none of the files the
-        // run loads. `RunJob::new` refused a records file that holds
-        // anything but records (`book::read_output`), but a file with no
-        // bytes or only blank lines passes there: an empty config file, or
-        // an empty file at the name of a head the run does not use.
-        job.check_loaded(&loaded)?;
-    }
     warn_of_looser_weights(&plan);
     // `inspect` verifies whatever it loads ([`model_request`]); a checkpoint
     // load always does.
+    let start = Instant::now();
     let model = Arc::new(load_requested(&request, &plan).map_err(|error| lookup.unloadable(error))?);
     let work = match work {
         Work::Pack(output) => return pack(&model, output),
@@ -374,21 +261,6 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // The load the banner and the trace line report: the weights, the
     // tokenizer and the draft head the banner names.
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
-    let escalation = escalation_plan.map(|(fast, near_exact)| {
-        deferred_escalation(
-            fast,
-            near_exact,
-            plan.mode,
-            &base_config,
-            &lookup.dir,
-            &files_dir,
-            request.verify,
-            runner.shared_draft_head(),
-            explicit_drafter,
-            explicit_kv_layers,
-            cli.runner.draft_confidence.is_none(),
-        )
-    });
     match work {
         RunnerWork::Recognize(job, status) => {
             // The banner and what goes where, and under -v the plan a row
@@ -398,7 +270,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             for line in ui::plan_lines(runner.resolved()) {
                 detail!("{line}");
             }
-            job.run(runner, escalation, auto_batch.is_some(), status)
+            job.run(runner, status)
         }
         RunnerWork::Trace(trace) => {
             detail!("{} | loaded in {load_ms:.0} ms", runner.resolved());
@@ -409,9 +281,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
 
 /// The check of the published heads the flags require, if any. The
 /// lookup needs to know whether a head is required even before it has a
-/// folder to check. A w4 run with escalation also needs the stock head
-/// for its fast and near-exact rereads.
-fn required_heads(cli: &Cli, draft_mode: Option<Mode>, escalate: bool) -> Option<impl Fn(&Path) -> Result<()>> {
+/// folder to check.
+fn required_heads(cli: &Cli, draft_mode: Option<Mode>) -> Option<impl Fn(&Path) -> Result<()>> {
     let drafter = match (cli.runner.drafter, &cli.runner.draft_head) {
         (Some(Drafter::Head), None) => "head",
         (Some(Drafter::Both), None) => "both",
@@ -419,30 +290,16 @@ fn required_heads(cli: &Cli, draft_mode: Option<Mode>, escalate: bool) -> Option
     };
     Some(move |files_dir: &Path| {
         let w4 = draft_mode == Some(Mode::W4);
-        let rereads = (escalate && w4).then_some(false);
-        for w4 in std::iter::once(w4).chain(rereads) {
-            let path = draft_head_path(files_dir, w4);
-            ensure!(
-                path.is_file(),
-                "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
+        let path = draft_head_path(files_dir, w4);
+        ensure!(
+            path.is_file(),
+            "--drafter {drafter} drafts from a draft head, and there is none at {}: pass --draft-head FILE, or \
              download the published head with: {}",
-                path.display(),
-                published::draft_head_command(files_dir, w4)
-            );
-        }
+            path.display(),
+            published::draft_head_command(files_dir, w4)
+        );
         Ok(())
     })
-}
-
-/// Say, for `doctor --batch-size auto`, that the automatic batch `size` it
-/// plans is a run's of many pages: a run decodes at most as many pages
-/// together as it reads, so a run of fewer pages plans fewer.
-pub(super) fn note_doctor_batch_size(size: usize) {
-    note!(
-        "batch_size={size} is the automatic size for a run of at least {} pages; a run of fewer pages decodes at \
-         most that many together",
-        crate::head_screen::MAX_ROWS
-    );
 }
 
 /// Warn, before the model loads from `plan`, of each choice that loads
@@ -527,6 +384,9 @@ fn trace_reference(runner: &Runner, trace: &TraceArgs) -> Result<()> {
     let mut tensors = TensorTrace::default();
     let result = runner.trace_reference(&trace.fixture, trace.max_new_tokens, &mut tensors)?;
     tensors.save(&trace.output)?;
+    // Creating the trace exposes aliases on case-insensitive file systems.
+    // Compare actual files before the JSON writer can replace the trace.
+    check_trace(&trace.fixture, &trace.output)?;
     std::fs::write(trace_result(&trace.output), serde_json::to_vec_pretty(&result)?)?;
     sink::print_line(serde_json::to_string(&result)?)
 }
@@ -545,26 +405,13 @@ pub(crate) fn runner_config(cli: &Cli, command: &ProductCommand) -> Result<Runne
     } else {
         RunnerConfig::default()
     };
-    let mut config = RunnerConfig {
+    let config = RunnerConfig {
+        batch_size: 1,
+        document_drafts: false,
         cache_layout: cli.product.cache_layout.unwrap_or(CacheLayout::Compact),
         weight_layout: cli.product.weight_layout.unwrap_or_default(),
         ..cli.runner.apply(base)?
     };
-    if matches!(
-        command,
-        ProductCommand::Run(RunArgs {
-            adaptive: true,
-            escalate: true,
-            ..
-        })
-    ) {
-        if config.tuning.routed_margin_floor.is_none() {
-            config.tuning.routed_margin_floor = Some(3.0);
-        }
-        if config.tuning.strict_digits.is_none() {
-            config.tuning.strict_digits = Some(10);
-        }
-    }
     Ok(config)
 }
 
@@ -634,5 +481,49 @@ mod tests {
         let message = refusal(check_trace(&fixture, &dir.path().join("trace.json")));
         assert!(message.contains("give the trace another extension"), "{message}");
         check_trace(&fixture, &dir.path().join("trace.safetensors")).unwrap();
+    }
+
+    #[test]
+    fn trace_refuses_actual_aliases_of_its_fixture_and_sidecar() {
+        for (original, alias, refusal) in [
+            ("fixture.st", "trace.st", "which is the --fixture file"),
+            ("fixture.st", "trace.json", "which is the --fixture file"),
+            ("trace.st", "trace.json", "give the trace another extension"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = dir.path().join("fixture.st");
+            let output = dir.path().join("trace.st");
+            std::fs::write(&fixture, b"fixture").unwrap();
+            if original == "trace.st" {
+                std::fs::write(&output, b"trace").unwrap();
+            }
+            std::fs::hard_link(dir.path().join(original), dir.path().join(alias)).unwrap();
+            let earlier_output = std::fs::read(&output).ok();
+            let message = format!("{:#}", check_trace(&fixture, &output).unwrap_err());
+            assert!(message.contains(refusal), "{message}");
+            assert_eq!(std::fs::read(&fixture).unwrap(), b"fixture");
+            assert_eq!(std::fs::read(&output).ok(), earlier_output);
+        }
+    }
+
+    #[test]
+    fn trace_checks_case_aliases_after_creating_the_tensor_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = dir.path().join("fixture.st");
+        let output = dir.path().join("Trace.JSON");
+        let sidecar = trace_result(&output);
+        std::fs::write(&fixture, b"fixture").unwrap();
+        check_trace(&fixture, &output).unwrap();
+        TensorTrace::default().save(&output).unwrap();
+        // This alias exists only on a case-insensitive file system.
+        if !sidecar.exists() {
+            return;
+        }
+        let tensors = std::fs::read(&output).unwrap();
+        let message = format!("{:#}", check_trace(&fixture, &output).unwrap_err());
+        assert!(message.contains("give the trace another extension"), "{message}");
+        assert_eq!(std::fs::read(&output).unwrap(), tensors);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), tensors);
+        assert_eq!(std::fs::read(&fixture).unwrap(), b"fixture");
     }
 }

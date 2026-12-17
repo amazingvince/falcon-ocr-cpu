@@ -6,7 +6,7 @@
 //! the checks of the runner configuration that need no model, which every
 //! command that runs one asks first (`preflight.rs`), page recognition
 //! (`run.rs`), its inputs (`input.rs`), where it writes
-//! each page (`sink.rs`) and its deferred escalation (`escalate.rs`), the
+//! its text (`sink.rs`), the
 //! files each command reads or writes (`files.rs`), which its stdout and
 //! stderr must not be (`streams.rs`), and the research commands under
 //! `focr eval` (`eval/`). The `focr` and
@@ -25,7 +25,6 @@ mod args;
 #[cfg(test)]
 mod args_tests;
 mod config;
-mod escalate;
 mod eval;
 mod fetch;
 mod files;
@@ -144,7 +143,6 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
 
 /// Print the doctor report for `request` and `config` in `format`, with
 /// `doctor`'s load and probe flags. The product command adds its
-/// `automatic` batch size when the report has a plan, and its
 /// `lookup`, where it looked for the model, the folders it passed over and
 /// what the cache folder holds (rows, or the JSON field `model_lookup`).
 /// `standing` says where the request stands ([`Standing`]): the plan is none,
@@ -160,7 +158,6 @@ pub(crate) fn print_doctor(
     config: &RunnerConfig,
     format: Format,
     doctor: &args::DoctorArgs,
-    automatic: Option<usize>,
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
     standing: Standing,
@@ -181,12 +178,6 @@ pub(crate) fn print_doctor(
     };
     if let Standing::Warned(warning) = &standing {
         report.error = Some(format!("{warning:#}"));
-    }
-    // The resolved profile or overlay can still have refused the request.
-    if report.plan.is_some()
-        && let Some(size) = automatic
-    {
-        product::note_doctor_batch_size(size);
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
     match format {

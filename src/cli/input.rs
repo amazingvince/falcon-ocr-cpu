@@ -1,23 +1,17 @@
-//! The inputs of `focr run`: the page paths, the paths of `--list FILE`,
-//! and stdin (`-`, or implicitly when nothing else is given and stdin is
-//! piped or redirected), which holds either one PNG or JPEG image or a list
-//! of image paths; or, alone, the clipboard (`--clipboard`), which holds
-//! files or one image. Everything is read, and a piped or copied image
-//! decoded, before the model loads.
+//! The one image of `focr run`: a PNG or JPEG file, bytes piped on stdin,
+//! or an image or one file copied to the clipboard. The image is decoded
+//! before the model loads.
 use std::{
     io::{self, IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use super::{args::Usage, run_args::RunArgs};
-use crate::{
-    book,
-    preprocess::{SourceImage, decode_bytes},
-};
+use crate::preprocess::{SourceImage, decode_bytes, decode_file};
 
-/// `--clipboard`: the files or the image copied to the clipboard.
+/// `--clipboard`: one file or the image copied to the clipboard.
 mod clipboard;
 
 #[cfg(test)]
@@ -26,16 +20,10 @@ mod tests;
 /// The most stdin may hold: 256 MiB.
 const CAP: u64 = 256 << 20;
 
-/// The first bytes of every PNG file.
-const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-
-/// The first bytes of every JPEG file.
-const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
-
-/// The name of a page read from stdin, in its record and on stderr.
+/// The name of an image read from stdin, on stderr.
 pub(crate) const STDIN_PAGE: &str = "<stdin>";
 
-/// The name of a page copied to the clipboard, in its record and on stderr.
+/// The name of an image copied to the clipboard, on stderr.
 pub(crate) const CLIPBOARD_PAGE: &str = "<clipboard>";
 
 /// What the process's stdin is, as far as reading inputs from it goes.
@@ -104,115 +92,60 @@ fn kind_of(_: &io::Stdin) -> StdinKind {
     StdinKind::Nothing
 }
 
-/// The inputs of a run, in order.
-pub(crate) struct Inputs {
-    /// The input paths; a page held in memory is named [`STDIN_PAGE`] or
-    /// [`CLIPBOARD_PAGE`].
-    pub(crate) paths: Vec<PathBuf>,
-    /// The page read from stdin or the clipboard, decoded, when it was an
-    /// image; it is then the only input.
-    pub(crate) page: Option<PipedPage>,
-}
-
-/// A page that came as an image in memory (piped on stdin, or copied to the
-/// clipboard) rather than as a file.
-pub(crate) struct PipedPage {
-    /// Where it came from, for messages: `stdin` or `the clipboard`.
-    pub(crate) origin: &'static str,
+/// The image of a run, decoded before the model loads.
+pub(crate) struct Input {
+    /// Its file path, or [`STDIN_PAGE`] or [`CLIPBOARD_PAGE`].
+    pub(crate) path: PathBuf,
     /// Its decoded pixels.
     pub(crate) source: SourceImage,
     /// How long the decode took, in milliseconds.
     pub(crate) decode_ms: f64,
 }
 
-/// What stdin held.
-#[derive(Debug, PartialEq)]
-pub(crate) enum Piped {
-    /// The bytes of one PNG or JPEG image.
-    Image(Vec<u8>),
-    /// The image paths of a list, one per line ([`book::parse_list`]).
-    List(Vec<PathBuf>),
+impl Input {
+    /// Read and decode the image at `path`.
+    fn file(path: &Path) -> Result<Self> {
+        let (source, decode_ms) = decode_file(path)?;
+        Ok(Self {
+            path: path.to_owned(),
+            source,
+            decode_ms,
+        })
+    }
 }
 
-/// Whether `path` is `-`, stdin.
-fn is_stdin(path: &Path) -> bool {
-    path.as_os_str() == "-"
-}
-
-/// The inputs `run` names: the clipboard's under `--clipboard`, which is
-/// the only input and never touches stdin, else the images and lists, with
-/// stdin read for `-` ([`collect_with`]).
-pub(crate) fn collect(run: &RunArgs) -> Result<Inputs> {
+/// The one input `run` names. The clipboard never reads stdin.
+pub(crate) fn collect(run: &RunArgs) -> Result<Input> {
     if run.clipboard {
         return clipboard::collect();
     }
     collect_with(run, read_stdin, CAP)
 }
 
-/// The inputs `run` names, in order: the positional images, with what
-/// stdin lists in place of `-`, then the `--list` paths (stdin's for
-/// `--list -`). `read` reads stdin, at most `cap + 1` bytes, once; an
-/// image there must be the only input, and is decoded here. Stdin named
-/// twice, and an image there beside other inputs or under `--list -`, are
-/// [`Usage`] errors.
-pub(crate) fn collect_with(run: &RunArgs, read: impl FnOnce(u64) -> Result<Vec<u8>>, cap: u64) -> Result<Inputs> {
-    let list_from_stdin = run.list.as_deref().is_some_and(is_stdin);
-    let reads = run.images.iter().filter(|image| is_stdin(image)).count() + usize::from(list_from_stdin);
-    ensure!(reads <= 1, Usage("stdin can be read only once".to_owned()));
-    let mut listed = Vec::new();
-    if reads == 1 {
-        match classify(read(cap)?, cap)? {
-            Piped::Image(bytes) => {
-                ensure!(
-                    !list_from_stdin,
-                    Usage(
-                        "--list - reads a list of image paths, and stdin holds an image; give it as `-` instead"
-                            .to_owned()
-                    )
-                );
-                ensure!(
-                    run.images.len() == 1 && run.list.is_none(),
-                    Usage(
-                        "an image on stdin must be the only input; save it to a file to recognize it with other pages"
-                            .to_owned()
-                    )
-                );
-                let (source, decode_ms) = decode_bytes(&bytes).context("decoding the image on stdin")?;
-                return Ok(Inputs {
-                    paths: vec![PathBuf::from(STDIN_PAGE)],
-                    page: Some(PipedPage {
-                        origin: "stdin",
-                        source,
-                        decode_ms,
-                    }),
-                });
-            }
-            Piped::List(paths) => listed = paths,
-        }
+/// Read the named file, or one image from stdin for `-`. `read` reads at
+/// most `cap + 1` bytes; an empty stdin or more than `cap` bytes fails
+/// before decoding.
+pub(crate) fn collect_with(run: &RunArgs, read: impl FnOnce(u64) -> Result<Vec<u8>>, cap: u64) -> Result<Input> {
+    let path = run
+        .image
+        .as_deref()
+        .expect("recognition has one image or the clipboard");
+    if path.as_os_str() != "-" {
+        return Input::file(path);
     }
-    let mut paths = Vec::new();
-    for image in &run.images {
-        if is_stdin(image) {
-            paths.append(&mut listed);
-        } else {
-            paths.push(image.clone());
-        }
-    }
-    if let Some(list) = &run.list {
-        if list_from_stdin {
-            paths.append(&mut listed);
-        } else {
-            paths.extend(book::read_list(list)?);
-        }
-    }
-    if paths.is_empty() {
-        let source = match &run.list {
-            Some(list) if !list_from_stdin => list.display().to_string(),
-            _ => "stdin".to_owned(),
-        };
-        bail!("no input images: {source} lists none");
-    }
-    Ok(Inputs { paths, page: None })
+    let bytes = read(cap)?;
+    ensure!(!bytes.is_empty(), "stdin is empty; pipe a PNG or JPEG image");
+    ensure!(
+        bytes.len() as u64 <= cap,
+        "stdin holds more than {} MiB; save it to a file and pass its path",
+        cap >> 20
+    );
+    let (source, decode_ms) = decode_bytes(&bytes).context("decoding the image on stdin")?;
+    Ok(Input {
+        path: PathBuf::from(STDIN_PAGE),
+        source,
+        decode_ms,
+    })
 }
 
 /// Read stdin to its end, at most `cap + 1` bytes; a terminal is refused
@@ -221,10 +154,7 @@ fn read_stdin(cap: u64) -> Result<Vec<u8>> {
     let stdin = io::stdin();
     ensure!(
         !stdin.is_terminal(),
-        Usage(
-            "stdin is a terminal; pipe a PNG or JPEG image or a list of image paths into it (`focr - < page.png`)"
-                .to_owned()
-        )
+        Usage("stdin is a terminal; pipe a PNG or JPEG image into it (`focr - < page.png`)".to_owned())
     );
     let mut bytes = Vec::new();
     stdin
@@ -233,45 +163,4 @@ fn read_stdin(cap: u64) -> Result<Vec<u8>> {
         .read_to_end(&mut bytes)
         .context("reading stdin")?;
     Ok(bytes)
-}
-
-/// What `bytes`, read from stdin, hold: an image when they start with the
-/// PNG or JPEG signature, else a list of paths when they are UTF-8 text.
-/// The decision does not use `image::guess_format`, which also matches
-/// `BM` and `P1`..`P7`, the start of many a file name. Empty input, more
-/// than `cap` bytes and anything else are errors.
-pub(crate) fn classify(bytes: Vec<u8>, cap: u64) -> Result<Piped> {
-    ensure!(
-        !bytes.is_empty(),
-        "stdin is empty; pipe a PNG or JPEG image or a list of image paths"
-    );
-    ensure!(
-        bytes.len() as u64 <= cap,
-        "stdin holds more than {} MiB; save it to a file and pass its path",
-        cap >> 20
-    );
-    if bytes.starts_with(PNG_SIGNATURE) || bytes.starts_with(JPEG_SIGNATURE) {
-        return Ok(Piped::Image(bytes));
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(Piped::List(book::parse_list(&text))),
-        Err(error) => {
-            let bytes = error.as_bytes();
-            // Naming what came is all `guess_format` is trusted with here.
-            match image::guess_format(bytes) {
-                Ok(format) => bail!(
-                    "stdin holds a {} image; only PNG and JPEG are supported",
-                    format!("{format:?}").to_uppercase()
-                ),
-                Err(_) => {
-                    let start: Vec<String> = bytes.iter().take(8).map(|byte| format!("{byte:02x}")).collect();
-                    bail!(
-                        "stdin holds neither a PNG or JPEG image nor a UTF-8 list of image paths (it starts with \
-                         bytes {})",
-                        start.join(" ")
-                    )
-                }
-            }
-        }
-    }
 }

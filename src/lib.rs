@@ -49,7 +49,7 @@ mod diag;
 
 /// Host capabilities, model discovery and execution plans.
 pub mod auto;
-/// Long runs of `falcon-ocr run`: input lists, records, `--resume`.
+/// Library helpers for image lists, per-page records and resumable jobs.
 pub mod book;
 mod buf;
 /// The `focr` command line, and the runner flags and doctor report that the

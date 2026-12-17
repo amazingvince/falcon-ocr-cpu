@@ -55,12 +55,7 @@ fn a_folder_that_is_not_utf8_is_an_explicit_folder() {
     assert!(folder.to_str().is_none());
     for form in [
         vec![OsString::from("--model"), folder.clone(), OsString::from("p.png")],
-        vec![
-            OsString::from("p.png"),
-            OsString::from("doctor"),
-            OsString::from("--model"),
-            folder.clone(),
-        ],
+        vec![OsString::from("doctor"), OsString::from("--model"), folder.clone()],
         vec![
             OsString::from_vec([b"--model=".as_slice(), folder.as_bytes()].concat()),
             OsString::from("p.png"),

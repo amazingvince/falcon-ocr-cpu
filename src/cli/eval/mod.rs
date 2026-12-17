@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use clap::{Args, Subcommand};
+use clap::{ArgAction, Args, Subcommand};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -24,6 +24,7 @@ use super::{
 use crate::{
     GenerationOptions, Model, Runner, RunnerConfig,
     auto::{ModelRequest, auto_batch_size, load_requested, qat_profile_needs_weights, resolve_runner_weights},
+    config::BatchSize,
     model::{MemoryReport, WeightsSource},
     quant::{Profile, Weights},
     trace::TensorTrace,
@@ -62,6 +63,24 @@ pub(crate) struct EvalOptions {
     /// serves BF16); arithmetic stays FP32.
     #[arg(long, global = true)]
     pub(crate) weights_bf16: bool,
+    /// Requests decoded jointly: `1..=12`, or `auto` to size concurrency
+    /// from this host's CPU cores, available RAM and model footprint
+    /// [default: 1].
+    #[arg(long, value_name = "N|auto", global = true, help_heading = "Performance")]
+    pub(crate) batch_size: Option<BatchSize>,
+    /// Draft from full 4-token matches on earlier pages of the same run.
+    /// Outputs are unchanged [default: false].
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        action = ArgAction::Set,
+        global = true,
+        help_heading = "Performance"
+    )]
+    pub(crate) document_drafts: Option<bool>,
 }
 
 /// The research commands.
@@ -189,7 +208,7 @@ pub(super) fn execute(
         EvalCommand::Route(route) => return route_pages(route),
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
-            let mut config = runner_config(runner)?;
+            let mut config = runner_config(runner, opts)?;
             // What the commands refuse before they look at the model is the
             // reason there is no plan, as `focr doctor` reports it: only a
             // usage error ends the command. A profile the commands refuse
@@ -199,12 +218,12 @@ pub(super) fn execute(
             {
                 Ok(profile) => (
                     Some(profile),
-                    doctor_refusal(check_runner_request(&config, Some(profile), None))?,
+                    doctor_refusal(check_runner_request(&config, Some(profile)))?,
                 ),
                 // The other eval commands stop here, before runner checks.
                 Err(refused) => (None, Some(refused)),
             };
-            apply_auto_batch_size(&mut config, runner, profile);
+            apply_auto_batch_size(&mut config, opts, profile);
             // The same report as `focr doctor`, for the weights
             // `Session::load` reads: a folder that cannot serve them (no
             // checkpoint, no tokenizer) is the reason there is no plan.
@@ -219,7 +238,6 @@ pub(super) fn execute(
                 &config,
                 format,
                 doctor,
-                None,
                 None,
                 Some(&settings.report(format)),
                 Refusals {
@@ -238,8 +256,8 @@ pub(super) fn execute(
     let mut config = checked_config(model, runner, opts)?;
     let profile = run_profile(model.model_file.as_deref(), opts.profile)?;
     // The checks of the runner configuration are the product commands'.
-    check_runner_request(&config, Some(profile), None)?;
-    apply_auto_batch_size(&mut config, runner, Some(profile));
+    check_runner_request(&config, Some(profile))?;
+    apply_auto_batch_size(&mut config, opts, Some(profile));
     // Fail invalid output/options before model allocation and any recognition.
     let job = match job {
         Job::Bench(bench) => {
@@ -254,7 +272,7 @@ pub(super) fn execute(
         Job::Trace(trace) => {
             ensure!(trace.fixture.is_file(), "missing fixture");
             for file in [&trace.output, &super::product::trace_result(&trace.output)] {
-                sink::check_new_output("trace or sidecar", file, false)?;
+                sink::check_new_output("trace or sidecar", file)?;
             }
             super::product::check_trace(&trace.fixture, &trace.output)?;
             Checked::Trace(trace)
@@ -309,15 +327,26 @@ fn route_pages(route: &RouteArgs) -> Result<()> {
 /// logical CPU (a usage error) or when a checkpoint loader option meets a
 /// kernel-ready file. The flags' own ranges are their parsers'.
 fn checked_config(model: &ModelArgs, runner: &RunnerArgs, opts: &EvalOptions) -> Result<RunnerConfig> {
-    let config = runner_config(runner)?;
+    let config = runner_config(runner, opts)?;
     check_loader_options(model, opts)?;
     Ok(config)
 }
 
 /// The runner configuration of `runner` over the reference one, refused
 /// (as a usage error) when `--threads 0` asks for every logical CPU.
-fn runner_config(runner: &RunnerArgs) -> Result<RunnerConfig> {
-    let config = runner.apply(RunnerConfig::reference())?;
+fn runner_config(runner: &RunnerArgs, opts: &EvalOptions) -> Result<RunnerConfig> {
+    let base = RunnerConfig::reference();
+    let mut config = runner.apply(RunnerConfig {
+        batch_size: match opts.batch_size {
+            Some(BatchSize::Fixed(n)) => n,
+            Some(BatchSize::Auto) | None => base.batch_size,
+        },
+        document_drafts: opts.document_drafts.unwrap_or(base.document_drafts),
+        ..base
+    })?;
+    // Resolve an automatic batch for the initial request check; the
+    // profile-specific choice is applied once the weights are known.
+    apply_auto_batch_size(&mut config, opts, None);
     ensure!(
         config.threads > 0,
         Usage(
@@ -344,9 +373,9 @@ fn check_loader_options(model: &ModelArgs, opts: &EvalOptions) -> Result<()> {
 /// for it. `eval doctor` and the `eval` commands that run share it, and
 /// neither caps the size at a page count, so the report names the batch
 /// size the run uses.
-fn apply_auto_batch_size(config: &mut RunnerConfig, runner: &RunnerArgs, profile: Option<Profile>) {
+fn apply_auto_batch_size(config: &mut RunnerConfig, opts: &EvalOptions, profile: Option<Profile>) {
     let mode = profile.and_then(crate::Mode::of_profile);
-    if let Some(size) = auto_batch_size(config, runner.batch_size, false, mode, None) {
+    if let Some(size) = auto_batch_size(config, opts.batch_size, false, mode, None) {
         config.batch_size = size;
     }
 }
@@ -427,7 +456,11 @@ fn trace_profile(session: &Session<'_>, trace: &TraceArgs) -> Result<()> {
     if let Some(parent) = trace.output.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
+    for file in [&trace.output, &super::product::trace_result(&trace.output)] {
+        sink::check_new_output("trace or sidecar", file)?;
+    }
     tensors.save(&trace.output)?;
+    super::product::check_trace(&trace.fixture, &trace.output)?;
     write_new(
         &super::product::trace_result(&trace.output),
         &serde_json::json!({"profile":session.profile,"model_file":session.model_args.model_file,

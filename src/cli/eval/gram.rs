@@ -53,7 +53,7 @@ impl CaptureGramArgs {
     /// reference, options a page cannot run with (a usage error for sizes
     /// that do not fit) and a missing image before the model loads.
     pub(super) fn check(&self, profile: Profile) -> Result<()> {
-        sink::check_new_output("output directory", &self.output, true)?;
+        sink::check_new_output("output directory", &self.output)?;
         ensure!(
             profile == Profile::REFERENCE,
             "capture the Gram with the FP32 reference profile"

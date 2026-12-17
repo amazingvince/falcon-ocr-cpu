@@ -161,9 +161,9 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
     assert_eq!(sandbox.doctor(&["--drafter", "head"])["model_lookup"]["found"], "local");
 }
 
-/// W4 drafts from its own head and needs the stock head for rereads only.
+/// W4 drafts from its own head; the stock modes' head is not needed.
 #[test]
-fn w4_escalation_checks_both_heads_before_choosing_a_folder() {
+fn w4_uses_its_own_head_before_choosing_a_folder() {
     let sandbox = Sandbox::new();
     let local = sandbox.path("work/artifacts/model");
     fs::create_dir_all(&local).unwrap();
@@ -184,14 +184,7 @@ fn w4_escalation_checks_both_heads_before_choosing_a_folder() {
     );
     fs::write(local.join(w4_head), b"stub").unwrap();
     assert_eq!(sandbox.doctor(&args)["model_lookup"]["found"], "local");
-    let stderr = failure(&sandbox.focr(&[&args[..], &["page.png", "--escalate"]].concat()));
-    let reason = no_head("both", &Path::new("artifacts/model").join(NEAR_EXACT[1]));
-    assert!(
-        stderr
-            .trim_end()
-            .ends_with(&format!("passed over artifacts/model: {reason}")),
-        "{stderr}"
-    );
+    assert!(!local.join(NEAR_EXACT[1]).exists());
 }
 
 /// `doctor --drafter head` in a folder that serves the weights but lacks the
@@ -272,4 +265,73 @@ fn doctor_with_a_head_drafter_and_no_model_anywhere_reports_the_lookup() {
     );
     assert_eq!(record["model_lookup"]["found"], "none", "{record}");
     assert!(!cache.exists(), "doctor created {}", cache.display());
+}
+
+/// The names and sizes of the published files of `mode`, as `doctor` lists
+/// them.
+fn published(sandbox: &Sandbox, mode: &str) -> Vec<(String, u64)> {
+    let record = sandbox.doctor(&["--offline", "--mode", mode]);
+    record["model_lookup"]["cache"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| {
+            (
+                file["name"].as_str().unwrap().to_owned(),
+                file["bytes"].as_u64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// `doctor` counts the files of the mode a packed file's weights belong
+/// to, whatever cache `--kv-cache` gives the profile that runs.
+#[test]
+fn doctor_counts_the_files_of_the_packed_file_s_weights() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.path("fast.safetensors");
+    fabricate_packed(&file, "w8-body-kv-q8");
+    let fast: Vec<_> = published(&sandbox, "fast")
+        .into_iter()
+        .map(|(name, _)| Value::from(name))
+        .collect();
+    for (kv, profile) in [(None, "w8-body-kv-q8"), (Some("q8r"), "w8-body-kv-q8r")] {
+        let mut arguments = vec!["--offline", "--model-file", file.to_str().unwrap()];
+        arguments.extend(kv.iter().flat_map(|kv| ["--kv-cache", *kv]));
+        let record = sandbox.doctor(&arguments);
+        assert_eq!(record["plan"]["profile"], profile, "{record}");
+        let lookup = &record["model_lookup"];
+        assert_eq!(lookup["mode"], "fast", "{record}");
+        let names: Vec<_> = lookup["cache"]["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|file| file["name"].clone())
+            .collect();
+        assert_eq!(names, fast, "{record}");
+    }
+}
+
+/// A command that never downloads points to the recognition that
+/// downloads the files it lists: that of their mode. A build without the
+/// downloader has no such recognition to point to.
+#[cfg(feature = "download")]
+#[test]
+fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
+    let sandbox = Sandbox::new();
+    for (mode, recognition) in [
+        (None, "focr <image>"),
+        (Some("fast"), "focr --mode fast <image>"),
+        (Some("w4"), "focr --mode w4 <image>"),
+    ] {
+        let mut arguments: Vec<&str> = mode.iter().flat_map(|mode| ["--mode", *mode]).collect();
+        arguments.push("inspect");
+        let stderr = failure(&sandbox.focr(&arguments));
+        assert!(
+            stderr.contains(&format!(
+                "(recognition, {recognition}, downloads the model files on first use); fetch "
+            )),
+            "{stderr}"
+        );
+    }
 }

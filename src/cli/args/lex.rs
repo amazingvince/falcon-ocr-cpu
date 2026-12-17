@@ -6,7 +6,7 @@
 //! may stand.
 use std::ffi::{OsStr, OsString};
 
-use clap_lex::{ArgCursor, OsStrExt, RawArgs};
+use clap_lex::{ArgCursor, RawArgs};
 
 /// What [`walk`] reads on a command line.
 pub(super) enum Read<'r, 'c> {
@@ -41,15 +41,14 @@ enum Name<'a> {
 /// - After `--` every word is an operand.
 /// - A word is a subcommand when it names one of the innermost command
 ///   named so far, except where it is an option's value or follows an
-///   operand that fills a positional taking several values (the page
-///   images) with no option in between: `focr page.png doctor` names a
-///   page `doctor`.
-/// - A long takes its value after `=`, or else from the next word; a
-///   short from the rest of its cluster, after an `=` if there is one
-///   (`-oFILE`, `-o=FILE`), or else from the next word. An option whose
-///   value must follow `=` takes no other. The next word is no value when
-///   it is `--` or starts with `-` and is not `-` alone (a negative number
-///   too), which leaves the option without one, a usage error.
+///   operand that fills a positional taking several values (`eval`'s page
+///   images) with no option in between: `focr eval bench --report r.json
+///   page.png doctor` names a page `doctor`.
+/// - A long takes its value after `=`, or else from the next word. An
+///   option whose value must follow `=` takes no other. The next word is
+///   no value when it is `--` or starts with `-` and is not `-` alone (a
+///   negative number too), which leaves the option without one, a usage
+///   error. Every short option in this CLI is a flag without a value.
 pub(super) fn walk<'c>(command: &'c clap::Command, args: &[OsString], mut visit: impl FnMut(Read<'_, 'c>)) {
     let raw = RawArgs::new(args);
     let mut cursor = raw.cursor();
@@ -104,39 +103,11 @@ pub(super) fn walk<'c>(command: &'c clap::Command, args: &[OsString], mut visit:
             filling = false;
             // A short that is not UTF-8 names no option and ends the cluster.
             while let Some(Ok(short)) = shorts.next_flag() {
-                let arg = named(&chain, Name::Short(short));
-                let Some(valued) = arg.filter(|arg| arg.get_action().takes_values()) else {
-                    visit(Read::Option {
-                        arg,
-                        words: &args[start..at],
-                        value: None,
-                    });
-                    continue;
-                };
-                let rest = shorts.clone().next_value_os();
-                let equals = valued.is_require_equals_set();
-                let value = match rest.map(|rest| rest.strip_prefix("=").ok_or(rest)) {
-                    Some(Ok(value)) => Some(value),
-                    // Without `=` the rest of the cluster is more shorts.
-                    Some(Err(_)) if equals => {
-                        visit(Read::Option {
-                            arg,
-                            words: &args[start..at],
-                            value: None,
-                        });
-                        continue;
-                    }
-                    Some(Err(value)) => Some(value),
-                    None if equals => None,
-                    None => next_value(&raw, &mut cursor, &mut at),
-                };
-                let value = value.filter(|value| !value.is_empty());
                 visit(Read::Option {
-                    arg,
+                    arg: named(&chain, Name::Short(short)),
                     words: &args[start..at],
-                    value,
+                    value: None,
                 });
-                break;
             }
             continue;
         }

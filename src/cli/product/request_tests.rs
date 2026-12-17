@@ -5,11 +5,8 @@ use std::path::Path;
 
 use super::*;
 use crate::{
-    auto::{doctor, fabricate_packed},
-    cli::{
-        args::{Action, parse},
-        escalate::check_escalates,
-    },
+    auto::{doctor, fabricate_packed, resolve_weights},
+    cli::args::{Action, parse},
 };
 
 /// The command and the request that `focr <flags> <command…>` makes for
@@ -101,32 +98,4 @@ fn doctor_plans_the_weights_the_run_loads() {
     assert_eq!(planned, 2 * cases.len() - 1);
     let (cli, action) = parsed(&[], &["inspect"]);
     assert!(request_of(&cli, &action, &packed).verify);
-}
-
-/// `--escalate` is refused by one rule before the lookup, with the profile
-/// the flags name, and once the weights resolve: both give one message,
-/// and both let fast and w4 runs through.
-#[test]
-fn escalation_is_refused_alike_before_and_after_the_lookup() {
-    let temporary = tempfile::tempdir().unwrap();
-    let dir = temporary.path();
-    for mode in [Mode::Exact, Mode::NearExact, Mode::Fast, Mode::W4] {
-        fabricate_packed(&dir.join(mode.packed_file_name().unwrap()), mode.profile(false).label());
-    }
-    let cases: [(&[&str], bool); 6] = [
-        (&[], false),
-        (&["--mode", "exact"], false),
-        (&["--mode", "fast"], true),
-        (&["--mode", "w4"], true),
-        (&["--mode", "fast", "--kv-cache", "q16"], false),
-        (&["--mode", "exact", "--kv-cache", "q16"], false),
-    ];
-    for (flags, escalates) in cases {
-        let (cli, action) = parsed(flags, &["run", "page.png", "--escalate"]);
-        let request = request_of(&cli, &action, dir);
-        let before = escalation_refusal(flag_profile(&request).unwrap(), &request);
-        let after = check_escalates(&resolve_weights(&request).unwrap(), &request).err();
-        assert_eq!(before.is_none(), escalates, "{flags:?}");
-        assert_eq!(before, after.map(|error| error.to_string()), "{flags:?}");
-    }
 }

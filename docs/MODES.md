@@ -807,9 +807,9 @@ Each result reports its crop (`crop`: `x`, `y`, `width`, `height` and the
 first-resize `first_width` and `first_height`, all in first-resize pixels);
 `width` and `height` stay those of the model input. Routed pages
 (`--max-dimension auto`) are routed on the whole page and crop the resize
-they run at, as does the safety-net rerun. `run --pipeline`, `--batch-size
-N` and the `--escalate` rerun prepare each page the same way, so every path
-reports the same crop. The library refuses the option for tensor traces and
+they run at, as does the safety-net rerun. Library batching, pipelining and
+escalation prepare each page the same way, so every path reports the same
+crop. The library refuses the option for tensor traces and
 for teacher scoring (`Runner::score_teacher_file`, which `focr eval
 agree` uses; it has no crop flag), since both compare with the
 whole page.
@@ -842,11 +842,9 @@ number "6-7" where the whole pages read "could" and "6".
 [DEVELOPMENT.md](DEVELOPMENT.md) describes how to compare cropped and whole
 pages on a book before choosing this option.
 
-### Adaptive routing and pipeline (experimental)
+### Adaptive routing (experimental)
 
-`run --max-dimension adaptive` (`RoutePolicy::Adaptive`) and the shorthand
-`run --adaptive` (which also enables `--crop-margins=24`, `--pipeline` and
-`--batch-size auto`; pass `--no-crop-margins` to keep full margins) select an
+`run --max-dimension adaptive` (`RoutePolicy::Adaptive`) selects an
 experimental 4-tier `{768, 1024, 1280, 1536}` router paired (in `--mode w4`, or
 when `--prune-patches` is explicitly set) with per-page
 [`safe`/`scan-safe`/`aggressive` blank-patch pruning](#blank-patch-pruning-experimental):
@@ -864,24 +862,28 @@ when `--prune-patches` is explicitly set) with per-page
   128 tokens (periods `<= 64`). Unclosed tables or unusually short output
   can also trigger a retry. If a dense multi-column page still loops or
   ends early, the runner looks for gutters clear of spanning text.
-  Continuous batching prefills each retry or tile between joint steps,
-  then decodes it alongside the other active pages. Under
-  `run --adaptive --escalate`, queued pages escalate in two auto-batched phases
-  (`Mode::Fast` -> `Mode::NearExact`) after the primary `w4` pass.
+  Library continuous batching prefills each retry or tile between joint
+  steps, then decodes it alongside the other active pages. The library also
+  retains the adaptive pipeline and two-rung escalation
+  (`Mode::Fast` -> `Mode::NearExact`) after a primary `w4` pass.
 - **Experimental provenance:** in `--mode w4`, `route_adaptive` evaluates the
   832-page QAT-disjoint regret GBDT (`src/router/trees_w4.json`) with optical
   slide/table/math/dark-background guards (keeping sparse slides unpruned and
   leaving stock `exact`/`near-exact`/`fast` modes on contiguous 2D grids unless
   `--prune-patches` is passed); see
   [Adaptive Pipeline Results](../research/adaptive-pipeline/RESULTS.md) for
-  V4 -> V5 -> V5.2 development benchmarks (on all 118 `english-gate-118` pages
-  at `8,192` token cap, `w4 --adaptive` reached `13.53%` raw / `12.99%`
+  V4 -> V5 -> V5.2 development benchmarks. These used the former multi-page
+  CLI: `--adaptive` combined adaptive routing, margin cropping, pipelining
+  and automatic batching, and `--escalate` added rereads. They measure that
+  historical workflow, not one-image CLI throughput. On all 118
+  `english-gate-118` pages at `8,192` token cap, `w4 --adaptive` reached
+  `13.53%` raw / `12.99%`
   normalized CER at `1,283.8 p/h` and `2,853` mean input tokens vs `13.89%` /
   `13.46%` at `368.1 p/h` and `6,807` tokens for uncropped `1536` `near-exact`,
   which scores `13.36%` unmasked / `12.58%` figure-masked on `check_heldout.py`'s
   117-EOS `4,096`-cap gate; `--backend avx2` reached `1,004.2 p/h`, `-21.8%` vs
   AVX-512 `--adaptive`; and the 150-page `v5_holdout_150` holdout reached
-  `20.40%` / `18.61%` `--escalate` vs `near-exact`'s `22.65%`).
+  `20.40%` / `18.61%` `--escalate` vs `near-exact`'s `22.65%`.
 
 ## Experimental 4-bit QAT mode
 
@@ -945,7 +947,8 @@ when `--prune-patches` is explicitly set) with per-page
      `stress-1536-v2`). The larger `1.8×–2.4×` rates on the `1280 + crop` (+
      `--prune-patches`) rows come mostly from shrinking the image token
      count—flags that also exist on the stock modes and were not enabled on the
-     stock rows here:
+     stock rows here. The table retains the historical multi-page CLI's
+     flag spellings; the current product CLI recognizes one image:
 
 | Benchmark (`b=4`, `--pipeline`, `2026-11-30`) | Mode / Input Policy | Pages/hour | CER (scorer / receipt) | Repetition stops |
 |---|---|---:|---|---:|
@@ -977,8 +980,7 @@ coordinates (`preprocess::prepare_resized_rgb_pruned`). Like `--crop-margins`
 and `--max-dimension auto`, it **changes model input and output**, is refused
 for tensor traces and teacher scoring, and records `pruned_patches` on each
 `OcrResult` (`null` when disabled, `0` when the page has a dark background or
-every patch carries ink, and the dropped patch count otherwise) plus
-`prune_patches` in `--resume` option checks.
+every patch carries ink, and the dropped patch count otherwise).
 
 - `safe` (`bg = p90 >= 160`, ink when `min_luma <= bg - 24` or
   `max_luma - min_luma >= 24`) keeps a 1-patch Chebyshev halo around every ink
@@ -1066,11 +1068,10 @@ CLI prints a warning to stderr naming the page and
 `--stop-repetition=false`. Use that option when the page intentionally
 matches a rule.
 
-`run --escalate` rereads fast-mode pages that either rule ends with the
-near-exact model, and under `--max-dimension auto` the router's
-[safety net](ARCHITECTURE.md#resolution-routing) reruns them at 1536.
-[Long runs](ARCHITECTURE.md#long-runs) describes model selection,
-batching, records and failure handling.
+Under `--max-dimension auto` the router's
+[safety net](ARCHITECTURE.md#resolution-routing) reruns stopped pages at
+1536. Library escalation can reread a fast-mode page with the near-exact
+model; product recognition has no cross-mode reread pass.
 
 The repetition stop ends the 8-bit-induced loops seen on held-out
 handwriting. Rereading only those pages gives near-FP32 output while
@@ -1084,9 +1085,10 @@ loops are almost always FP32's own.
 This follows the loop-rerun proposal (remedy 1) in
 `research/phase4-hillclimb/attempt3/RESULTS-V3.md` §7, using near-exact
 instead of exact. Its effect on those spent held-out pages is unmeasured.
-In a recorded run on the 64 v3 calibration pages (published files, Ryzen
-7 7700X), the stop ended 9 fast-mode pages and `--escalate` reread all 9
-with the tokens of plain near-exact runs. Two ended at EOS (516 and 1,858
+In a historical multi-page CLI run on the 64 v3 calibration pages
+(published files, Ryzen 7 7700X), the stop ended 9 fast-mode pages and
+`--escalate` reread all 9 with the tokens of plain near-exact runs. Two ended
+at EOS (516 and 1,858
 tokens, where fast looped at 335 and 2,139); the other 7 also looped in
 near-exact mode.
 

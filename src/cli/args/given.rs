@@ -51,62 +51,45 @@ mod tests {
     use crate::cli::args::Cli;
 
     /// Command lines that parse, in each shape the reader must cut as clap
-    /// does: values attached after `=` and in short clusters, a lone `-`,
-    /// operands spelled like subcommands after `--` and after an image,
+    /// does: values attached after `=`, short flag clusters, a lone `-`,
+    /// operands spelled like subcommands after `--`,
     /// values spelled like subcommands, options before and after their
     /// subcommand, and the options whose value must follow `=`.
-    const PARSING: [&str; 52] = [
+    const PARSING: &[&str] = &[
         "focr page.png",
         "focr -",
-        "focr -o - -",
-        "focr --list -",
-        "focr --records R.jsonl -o out.txt --list=l.txt page.png",
-        "focr page.png -o out.txt --records=R.jsonl",
-        "focr -oout.txt page.png",
-        "focr -o=out.txt page.png",
-        "focr -qoout.txt page.png",
-        "focr -vqo out.txt page.png",
-        "focr -qo=out.txt page.png",
-        "focr -o--tune page.png",
+        "focr -c",
+        "focr -qv page.png",
         "focr --model=m page.png",
         "focr --model-file=m/w.safetensors page.png",
         "focr --draft-head=H.st page.png",
         "focr --config=c.toml page.png",
         "focr --config c.toml doctor",
-        "focr --list l.txt",
-        "focr --list run",
-        "focr --records run page.png",
-        "focr --records=doctor page.png",
-        "focr --output-dir out page.png",
-        "focr --output-dir=out --json page.png",
-        "focr --json --text --output-dir out imgs/p.png",
+        "focr --model run page.png",
+        "focr --json --text imgs/p.png",
         "focr --crop-margins page.png",
         "focr --crop-margins=8 page.png",
-        "focr --stop-repetition --document-drafts=false page.png",
+        "focr --stop-repetition page.png",
         "focr -- doctor",
         "focr -- eval",
         "focr -- run",
         "focr -- pack",
         "focr -- inspect",
         "focr -- trace",
-        "focr page.png -- -x.png --bogus",
-        "focr page.png doctor",
-        "focr page.png eval trace",
-        "focr page.png -q doctor",
+        "focr -- -x.png",
         "focr doctor --model m",
         "focr --model m doctor",
         "focr --model=m doctor --draft-head H.st",
         "focr inspect --model m",
-        "focr run -o out.txt page.png",
-        "focr run --list l.txt",
-        "focr run --records R.jsonl page.png doctor",
-        "focr --output-dir out run imgs/p.png",
+        "focr run page.png",
         "focr run -- doctor",
         "focr pack --output P.st",
         "focr trace --fixture=f.json --output T.st --model m",
         "focr --model m trace --output=T.st --fixture f.json",
         "focr eval --keep-fp32 a --model m trace --fixture f.json --output T.st",
         "focr eval bench --model m --report rep.json page.png",
+        "focr eval bench --report rep.json a.png b.png",
+        "focr eval --batch-size=3 doctor --document-drafts=false",
         "focr eval agree --reference ref.json --report rep.json --dump-topk t.json page.png",
     ];
 
@@ -177,7 +160,7 @@ mod tests {
         command.build();
         let bogus = OsString::from("--bogus");
         let mut misread = Vec::new();
-        for line in PARSING.map(words) {
+        for line in PARSING.iter().map(|line| words(line)) {
             let expected = parsed(&command, &line);
             let mut prepended = line.clone();
             prepended.insert(1, bogus.clone());
@@ -206,10 +189,10 @@ mod tests {
         let mut command = Cli::command();
         command.build();
         for line in [
-            "focr -o -q page.png",
-            "focr --records --json page.png",
-            "focr -o -1 page.png",
-            "focr --list -- page.png",
+            "focr --model -q page.png",
+            "focr --model-file --json page.png",
+            "focr --threads -1 page.png",
+            "focr --draft-head -- page.png",
         ] {
             let read = given(&command, &words(line));
             assert!(read.values.is_empty(), "{line}: {:?}", read.values);
@@ -227,15 +210,16 @@ mod tests {
         command.build();
         let line = [
             word(b"focr"),
-            word(b"-qo\xffq"),
-            word(b"--records=\xffr"),
+            word(b"-q"),
+            word(b"--model=\xffm"),
+            word(b"--draft-head=\xffh"),
             word(b"--bogus"),
             word(b"p.png"),
         ];
         let read = given(&command, &line);
         let values = [
-            ("output".to_owned(), word(b"\xffq")),
-            ("records".to_owned(), word(b"\xffr")),
+            ("model".to_owned(), word(b"\xffm")),
+            ("draft_head".to_owned(), word(b"\xffh")),
         ];
         assert_eq!(read.values, values);
         assert_eq!(read.operands, [word(b"p.png")]);
@@ -247,7 +231,7 @@ mod tests {
         command.build();
         let read = given(
             &command,
-            &words("focr --records R.jsonl --bogus -oout.txt --list=l.txt page.png -- --model"),
+            &words("focr --model M --bogus --draft-head=H.st page.png -- --model"),
         );
         assert!(read.subcommands.is_empty());
         let values: Vec<(&str, &str)> = read
@@ -255,10 +239,7 @@ mod tests {
             .iter()
             .map(|(id, value)| (id.as_str(), value.to_str().unwrap()))
             .collect();
-        assert_eq!(
-            values,
-            [("records", "R.jsonl"), ("output", "out.txt"), ("list", "l.txt")]
-        );
+        assert_eq!(values, [("model", "M"), ("draft_head", "H.st")]);
         assert_eq!(read.operands, words("page.png --model"));
         // The `--output` of `trace`, and a subcommand of `eval`.
         let read = given(&command, &words("focr trace --fixture f.json --output T.st --bogus"));

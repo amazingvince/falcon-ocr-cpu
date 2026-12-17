@@ -1,23 +1,7 @@
-//! The command's own files against its standard streams. A line on stderr
-//! that lands in a file the command reads, loads or writes corrupts it (a
-//! line in a page list, a records journal, a JSON page, a tokenizer or a
-//! model file), and so does a report on stdout. So, when stderr is a
-//! regular file, every diagnostic is held in memory from the start of
-//! [`super::main`] ([`start`], [`diag::hold`]), and the files the command
-//! reads, loads or writes are compared with stderr as they become known
-//! ([`know`]): from the arguments and the config file, which name the files
-//! and every folder the command may read a model from or write pages to,
-//! and, for recognition, from the inputs once a list, stdin or the
-//! clipboard has given them. A match drops every line for good
-//! ([`diag::seal`]) and ends the command with [`StderrIsOutput`]. Once the
-//! set is complete ([`complete`], before the model is looked up, so that a
-//! download and the load show as they happen) the held lines are written
-//! in order, and stdout, when it is a regular file and the command prints
-//! on it, must be none of those files either. A command that ends before
-//! the set is complete settles at its exit ([`finish`]) from what it can
-//! find without side effects (`raw.rs` when the arguments did not parse).
-//! When stderr is a terminal, a pipe, a socket or a device, nothing is
-//! held, and with stdout none of those files either, nothing is listed.
+//! Compare the command's actual files with redirected standard streams.
+//! Diagnostics are held while stderr is a regular file until the input,
+//! model and config files are known. A collision seals stderr rather than
+//! writing a diagnostic into data the command reads or writes.
 use std::{
     ffi::OsString,
     io::{self, IsTerminal},
@@ -29,22 +13,15 @@ use std::{
 use anyhow::{Result, bail};
 
 use super::{
-    args::Format,
     config::Loaded,
-    sink::{self, FileId, Identity, Streams, identity, page_file},
+    sink::{self, FileId, Identity, Streams, identity},
 };
-use crate::{book, diag};
+use crate::diag;
 
 /// The files a command line names before it is parsed.
 mod raw;
 #[cfg(test)]
 mod tests;
-
-/// The largest file read as a list of inputs at an early exit (a `--list`
-/// file or stdin): 16 MiB, some 150,000 paths. A
-/// larger list is compared once the run has read it; a command that ends
-/// before that does not read it again only to compare.
-const LIST_CAP: u64 = 16 << 20;
 
 /// The error of a command whose stderr is one of its own files: the message
 /// says which. It is the one error that is not printed on stderr
@@ -77,20 +54,6 @@ impl StderrIsOutput {
     }
 }
 
-/// The inputs of a run that come from a list it has not read yet, and the
-/// files they name: read only when the command ends before it reads them
-/// itself ([`finish`]).
-#[derive(Default)]
-pub(crate) struct Later {
-    /// The `--list` files.
-    pub(crate) lists: Vec<PathBuf>,
-    /// Whether stdin may hold a list.
-    pub(crate) stdin: bool,
-    /// The `--output-dir` folder and the format that names each input's
-    /// page file in it.
-    pub(crate) pages: Option<(PathBuf, Format)>,
-}
-
 /// Why a file is one of the command's, as a refusal says it ([`refusal`]).
 pub(crate) enum Why {
     /// The command reads or writes it.
@@ -111,8 +74,6 @@ pub(crate) struct Files {
     /// Whether the file stdin is, if it is one, is among them: the command
     /// reads stdin.
     pub(crate) stdin: bool,
-    /// The inputs still to come.
-    pub(crate) later: Later,
 }
 
 /// One of the command's files that is a regular file, by identity, with
@@ -143,8 +104,6 @@ struct Own {
     stderr: Option<Identity>,
     /// The files known so far that exist.
     known: Vec<Known>,
-    /// The inputs still to come.
-    later: Later,
 }
 
 impl Own {
@@ -158,7 +117,6 @@ impl Own {
             stdout: streams.stdout.map(Identity::File),
             stderr: streams.stderr.map(Identity::File),
             known: Vec::new(),
-            later: Later::default(),
         }
     }
 
@@ -206,16 +164,10 @@ impl Own {
         }
     }
 
-    /// Add `files`: the paths, stdin's file when it is one of them, and the
-    /// inputs still to come. The files of a model folder come last, so
-    /// that a file the command also reads or writes, or was given, is
-    /// refused as that.
+    /// Add the named files and stdin when the command reads it. An
+    /// explicit file takes precedence over its model-folder description.
     fn add_files(&mut self, files: Files) -> Result<(), StderrIsOutput> {
-        let Files {
-            mut paths,
-            stdin,
-            later,
-        } = files;
+        let Files { mut paths, stdin } = files;
         if stdin {
             self.add_stdin()?;
         }
@@ -223,46 +175,16 @@ impl Own {
         for (path, why) in paths {
             self.add_for(&path, why)?;
         }
-        let Later { lists, stdin, pages } = later;
-        self.later.lists.extend(lists);
-        self.later.stdin |= stdin;
-        if pages.is_some() {
-            self.later.pages = pages;
-        }
         Ok(())
     }
 
-    /// Add `inputs` and, with `pages`, the page file of each.
-    fn add_inputs(&mut self, inputs: &[PathBuf], pages: Option<&(PathBuf, Format)>) -> Result<(), StderrIsOutput> {
-        for input in inputs {
-            self.add(input)?;
-            if let Some(file) = pages.and_then(|(dir, format)| page_file(dir, input, *format)) {
-                self.add(&file)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Add the inputs still to come, read now from the lists and from stdin,
-    /// with their page files.
-    fn read_later(&mut self) -> Result<(), StderrIsOutput> {
-        let Later { lists, stdin, pages } = std::mem::take(&mut self.later);
-        let mut inputs: Vec<PathBuf> = lists.iter().flat_map(|list| read_list(list)).collect();
-        if stdin {
-            inputs.extend(stdin_list());
-        }
-        self.add_inputs(&inputs, pages.as_ref())
-    }
-
-    /// Settle a command that ends while lines are held: add what can still
-    /// be found: when the arguments did not parse, every file they name
-    /// ([`raw::files`]), and then the inputs still to come.
+    /// Settle diagnostics from arguments that did not parse.
     fn settle(&mut self) -> Result<(), StderrIsOutput> {
         if !self.parsed {
             let files = raw::files(&self.args, self.usage_config.take());
             self.add_files(files)?;
         }
-        self.read_later()
+        Ok(())
     }
 
     /// The refusal of a command that prints on stdout, when stdout is one
@@ -354,16 +276,16 @@ pub(crate) fn know(files: impl FnOnce() -> Files) -> Result<(), StderrIsOutput> 
     own.add_files(files()).inspect_err(|_| diag::seal())
 }
 
-/// Add the inputs of a run, now read, and with `pages` the page file of
-/// each: the inputs still to come have come.
-pub(crate) fn know_inputs(inputs: &[PathBuf], pages: Option<(&Path, Format)>) -> Result<(), StderrIsOutput> {
+/// Register copied paths before either decoding or refusing their count.
+pub(crate) fn add_inputs(inputs: &[PathBuf]) -> Result<(), StderrIsOutput> {
     let mut guard = own();
     let Some(own) = guard.as_mut().filter(|own| own.compares()) else {
         return Ok(());
     };
-    own.later = Later::default();
-    let pages = pages.map(|(dir, format)| (dir.to_owned(), format));
-    own.add_inputs(inputs, pages.as_ref()).inspect_err(|_| diag::seal())
+    for input in inputs {
+        own.add(input).inspect_err(|_| diag::seal())?;
+    }
+    Ok(())
 }
 
 /// Every file of the command is known: write the held lines, and refuse a
@@ -427,51 +349,4 @@ fn hold_panics() {
             report(info);
         }
     }));
-}
-
-/// The paths of the list file `path` ([`book::parse_list`]), when it is a
-/// regular file of UTF-8 text no larger than [`LIST_CAP`]; else none. A
-/// list that cannot be read names no page that can be known, so it adds
-/// nothing, and the command's own error about it is written.
-fn read_list(path: &Path) -> Vec<PathBuf> {
-    let small = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() <= LIST_CAP);
-    match small.then(|| std::fs::read_to_string(path)) {
-        Some(Ok(text)) => book::parse_list(&text),
-        _ => Vec::new(),
-    }
-}
-
-/// The paths of a list on stdin, read without moving its offset, when stdin
-/// is a regular file of UTF-8 text no larger than [`LIST_CAP`]; else none.
-/// It is read from its start, whatever the offset: the extra lines of a
-/// stdin read from further on are only more paths to compare.
-#[cfg(unix)]
-fn stdin_list() -> Vec<PathBuf> {
-    use std::os::{fd::AsFd, unix::fs::FileExt};
-    let Some(duplicate) = io::stdin().as_fd().try_clone_to_owned().ok() else {
-        return Vec::new();
-    };
-    let file = std::fs::File::from(duplicate);
-    let len = match file.metadata() {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= LIST_CAP => metadata.len(),
-        _ => return Vec::new(),
-    };
-    let mut bytes = vec![0; len as usize];
-    match file
-        .read_exact_at(&mut bytes, 0)
-        .ok()
-        .and_then(|()| String::from_utf8(bytes).ok())
-    {
-        Some(text) => book::parse_list(&text),
-        None => Vec::new(),
-    }
-}
-
-/// None: elsewhere a read of stdin moves the offset it shares with the
-/// process that redirected it, so the paths a list on stdin names are
-/// compared only once the run has read them. The file stdin is, is
-/// compared all the same.
-#[cfg(not(unix))]
-fn stdin_list() -> Vec<PathBuf> {
-    Vec::new()
 }

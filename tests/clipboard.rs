@@ -51,7 +51,7 @@ fn failure(output: &Output, code: i32) -> String {
     stderr
 }
 
-/// The clipboard is the only input: beside page images or a list it is a
+/// The clipboard is the only input: beside a file or stdin it is a
 /// usage error, which exits 2.
 #[test]
 fn the_clipboard_cannot_be_combined_with_other_inputs() {
@@ -59,7 +59,7 @@ fn the_clipboard_cannot_be_combined_with_other_inputs() {
     for arguments in [
         &["--clipboard", "page.png"][..],
         &["-c", "page.png"],
-        &["run", "--clipboard", "--list", "pages.txt"],
+        &["run", "--clipboard", "-"],
     ] {
         let stderr = failure(&focr(directory.path(), arguments), 2);
         assert!(stderr.contains("--clipboard"), "{arguments:?}: {stderr}");

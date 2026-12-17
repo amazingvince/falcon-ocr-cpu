@@ -78,27 +78,49 @@ fn refusal(clipboard: &mut Fake) -> String {
 }
 
 #[test]
-fn copied_files_come_first_and_are_plain_paths() {
+fn one_copied_file_comes_first_and_is_decoded() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.png");
+    picture().save(&path).unwrap();
+    let mut clipboard = Fake::new(Reply::Holds(vec![path.clone()]), Reply::Holds(picture()));
+    let input = collect_from(&mut clipboard).unwrap();
+    assert_eq!(input.path, path);
+    assert_eq!(input.source.dimensions(), (16, 8));
+    assert!(input.decode_ms >= 0.0);
+    // The image is never even asked for.
+    assert_eq!(clipboard.asked, ["files"]);
+}
+
+#[test]
+fn several_copied_files_are_refused_without_trying_the_image() {
     let mut clipboard = Fake::new(
         Reply::Holds(paths(&["/pages/a.png", "/pages/b.jpg"])),
         Reply::Holds(picture()),
     );
-    let inputs = collect_from(&mut clipboard).unwrap();
-    assert_eq!(inputs.paths, paths(&["/pages/a.png", "/pages/b.jpg"]));
-    assert!(inputs.page.is_none());
-    // The image is never even asked for.
+    assert_eq!(
+        refusal(&mut clipboard),
+        "the clipboard holds 2 files; copy one PNG or JPEG image file"
+    );
+    assert_eq!(clipboard.asked, ["files"]);
+}
+
+#[test]
+fn a_broken_copied_file_is_refused_before_model_loading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.png");
+    std::fs::write(&path, b"not an image").unwrap();
+    let mut clipboard = Fake::new(Reply::Holds(vec![path]), Reply::Holds(picture()));
+    assert!(!refusal(&mut clipboard).is_empty());
     assert_eq!(clipboard.asked, ["files"]);
 }
 
 /// The page `clipboard` gives, which must be the 16 x 8 [`picture`] named
 /// `<clipboard>`, after asking for the files and then the image.
 fn assert_picture_page(clipboard: &mut Fake) {
-    let inputs = collect_from(clipboard).unwrap();
-    assert_eq!(inputs.paths, paths(&[CLIPBOARD_PAGE]));
-    let page = inputs.page.unwrap();
-    assert_eq!(page.origin, "the clipboard");
-    assert_eq!(page.source.dimensions(), (16, 8));
-    assert!(page.decode_ms >= 0.0);
+    let input = collect_from(clipboard).unwrap();
+    assert_eq!(input.path, PathBuf::from(CLIPBOARD_PAGE));
+    assert_eq!(input.source.dimensions(), (16, 8));
+    assert!(input.decode_ms >= 0.0);
     assert_eq!(clipboard.asked, ["files", "image"]);
 }
 
@@ -168,11 +190,11 @@ fn errors_are_kept_in_the_message_when_nothing_is_found() {
 /// Copied files are not given up for an image that fails.
 #[test]
 fn copied_files_win_over_an_image_that_would_fail() {
-    let mut clipboard = Fake::new(
-        Reply::Holds(paths(&["/pages/a.png"])),
-        Reply::Fails("image is unreadable"),
-    );
-    assert_eq!(collect_from(&mut clipboard).unwrap().paths, paths(&["/pages/a.png"]));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("page.png");
+    picture().save(&path).unwrap();
+    let mut clipboard = Fake::new(Reply::Holds(vec![path.clone()]), Reply::Fails("image is unreadable"));
+    assert_eq!(collect_from(&mut clipboard).unwrap().path, path);
     assert_eq!(clipboard.asked, ["files"]);
 }
 
@@ -201,16 +223,10 @@ fn run_args(arguments: &[&str]) -> RunArgs {
 fn the_clipboard_is_the_only_input_and_stdin_is_not_read() {
     // Neither piped data nor a terminal is asked about (`run_args` panics
     // if it is), and no `-` is put in the images' place.
-    for arguments in [
-        &["--clipboard"][..],
-        &["-c"],
-        &["run", "-c"],
-        &["--json", "-c", "--pipeline"],
-    ] {
+    for arguments in [&["--clipboard"][..], &["-c"], &["run", "-c"], &["--json", "-c"]] {
         let run = run_args(arguments);
         assert!(run.clipboard, "{arguments:?}");
-        assert!(run.images.is_empty(), "{arguments:?}");
-        assert!(run.list.is_none(), "{arguments:?}");
+        assert!(run.image.is_none(), "{arguments:?}");
     }
     assert!(!run_args(&["page.png"]).clipboard);
     // Nor beside images or a list, with or without the subcommand.
@@ -219,8 +235,6 @@ fn the_clipboard_is_the_only_input_and_stdin_is_not_read() {
         &["page.png", "-c"],
         &["-c", "-"],
         &["run", "-c", "page.png"],
-        &["--clipboard", "--list", "pages.txt"],
-        &["run", "-c", "--list", "-"],
     ] {
         let error = match parse_with(std::iter::once("focr").chain(arguments.iter().copied()), never_asked) {
             Ok(_) => panic!("{arguments:?} parsed"),

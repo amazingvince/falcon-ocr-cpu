@@ -69,7 +69,7 @@ impl BenchArgs {
     /// or cannot be made ([`sink::check_new_output`]), invalid options
     /// (--min-dimension above the cap, a usage error) or a missing image.
     pub(super) fn check(&self) -> Result<()> {
-        sink::check_new_output("report", &self.report, false)?;
+        sink::check_new_output("report", &self.report)?;
         check_options(&self.options())?;
         check_images(&self.images)
     }

@@ -92,9 +92,9 @@ impl AgreeArgs {
     /// The reference files are read here, once, and the pages with what
     /// they hold are returned for [`run`].
     pub(super) fn check(&self) -> Result<Vec<Page>> {
-        sink::check_new_output("report", &self.report, false)?;
+        sink::check_new_output("report", &self.report)?;
         if let Some(dump) = &self.dump_topk {
-            sink::check_new_output("top-K dump", dump, false)?;
+            sink::check_new_output("top-K dump", dump)?;
             ensure!(
                 !sink::same_file(dump, &self.report),
                 "the top-K dump and the report are one file"
@@ -466,9 +466,6 @@ mod tests {
         check(Some("dump.json")).unwrap();
         // Either would fail only after the run, with the report unwritten.
         let error = check(Some("./report.json")).err().unwrap().to_string();
-        assert_eq!(error, "the top-K dump and the report are one file");
-        // Also through a folder that does not exist.
-        let error = check(Some("x/../report.json")).err().unwrap().to_string();
         assert_eq!(error, "the top-K dump and the report are one file");
         case.file("old.json", b"");
         let error = check(Some("old.json")).err().unwrap().to_string();

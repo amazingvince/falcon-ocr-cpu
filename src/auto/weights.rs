@@ -382,7 +382,7 @@ pub fn resolve_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
 /// fetches them ([`MissingTokenizer::advice`]).
 pub fn resolve_runner_weights(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     let plan = resolve_weights(request)?;
-    check_tokenizer(&plan.source, request.model_dir).map_err(|lacking| anyhow::anyhow!(lacking.advice()))?;
+    check_tokenizer(&plan.source, request.model_dir).map_err(|lacking| lacking.advice())?;
     Ok(plan)
 }
 
@@ -746,7 +746,7 @@ impl std::fmt::Display for MissingModel {
     /// [`MissingModel::advice`] with every published file a run in the mode
     /// reads ([`files_for`]).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let files = self.mode.map_or_else(Vec::new, |mode| files_for(mode, false));
+        let files = self.mode.map_or_else(Vec::new, files_for);
         let checkpoint = self.mode.is_some_and(|mode| checkpoint_serves(mode, false));
         f.write_str(&self.advice(&files, checkpoint))
     }
@@ -778,6 +778,19 @@ impl std::fmt::Display for MissingTokenizer {
 
 impl std::error::Error for MissingTokenizer {}
 
+/// A missing-tokenizer error with fetch advice. `doctor` can warn about
+/// missing tokenizer files alongside the plan for a named weights file.
+#[derive(Debug)]
+pub(crate) struct MissingTokenizerAdvice(pub(crate) String);
+
+impl std::fmt::Display for MissingTokenizerAdvice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for MissingTokenizerAdvice {}
+
 impl MissingTokenizer {
     /// The tokenizer files `dir` lacks ([`OcrTokenizer::FILES`]), if any.
     pub(crate) fn lacking(dir: &Path) -> Option<Self> {
@@ -793,12 +806,12 @@ impl MissingTokenizer {
 
     /// The message with the command that fetches the files into the folder,
     /// for a run that reads the tokenizer from it and goes no further.
-    pub(crate) fn advice(&self) -> String {
+    pub(crate) fn advice(&self) -> MissingTokenizerAdvice {
         let them = if self.files.len() == 1 { "it" } else { "them" };
-        format!(
+        MissingTokenizerAdvice(format!(
             "{self}; fetch {them} with: {}",
             tokenizer_command(&self.dir, &self.files)
-        )
+        ))
     }
 }
 

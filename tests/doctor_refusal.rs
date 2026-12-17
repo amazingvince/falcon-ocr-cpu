@@ -138,33 +138,72 @@ fn a_refused_request_recommends_no_download() {
     assert!(text.contains(&format!("plan: none ({NO_SUCH_HEAD_MESSAGE})")), "{text}");
 }
 
-/// The automatic batch size is part of a plan: `doctor --batch-size auto`
-/// says nothing of it for a refused request.
+/// An automatic research batch is reported only inside a usable plan.
 #[test]
-fn a_refused_request_says_nothing_of_a_batch_size() {
+fn a_refused_eval_request_has_no_batch_plan() {
     let sandbox = Sandbox::new();
     let model = model_folder(&sandbox);
-    let base = ["--offline", "--model", model, "--batch-size", "auto"];
-    let control = sandbox.focr(&[&base[..], &["doctor", "--json"]].concat());
-    assert!(String::from_utf8_lossy(&control.stderr).contains("automatic size"));
-    let refused = sandbox.focr(&[&base[..], NO_SUCH_HEAD, &["doctor", "--json"]].concat());
-    let report = record(&refused);
-    assert_eq!(report["plan"], Value::Null, "{report}");
-    let stderr = String::from_utf8_lossy(&refused.stderr);
-    assert!(!stderr.contains("automatic size"), "{stderr}");
+    let near_exact = format!("{model}/{NEAR_EXACT_FILE}");
+    let base = ["eval", "--model-file", &near_exact, "--batch-size", "auto"];
+    let control = record(&sandbox.focr(&[&base[..], &["doctor"]].concat()));
+    assert!(
+        control["plan"]["batch_size"].as_u64().is_some_and(|size| size > 0),
+        "{control}"
+    );
+    let refused = record(&sandbox.focr(&[&base[..], NO_SUCH_HEAD, &["doctor"]].concat()));
+    assert_eq!(refused["plan"], Value::Null, "{refused}");
+    assert!(
+        refused["error"].as_str().unwrap().contains(NO_SUCH_HEAD_MESSAGE),
+        "{refused}"
+    );
 
-    // A model file supplies its profile after the initial request check.
-    // Only then can the doctor refuse kv-layers on an FP32 cache.
+    // A named FP32 file cannot use whole Q8 cache layers.
     packed_fixture::fabricate_packed(&sandbox.path("work/model/exact.st"), "reference");
-    let base = ["--offline", "--model-file", "model/exact.st", "--batch-size", "auto"];
-    let control = sandbox.focr(&[&base[..], &["doctor", "--json"]].concat());
-    assert!(record(&control)["plan"].is_object());
-    assert!(String::from_utf8_lossy(&control.stderr).contains("automatic size"));
-    let refused = sandbox.focr(&[&base[..], &["--tune", "kv-layers=0", "doctor", "--json"]].concat());
-    let report = record(&refused);
-    assert_eq!(report["plan"], Value::Null, "{report}");
-    assert!(report["error"].as_str().unwrap().contains("kv-layers"));
-    assert!(!String::from_utf8_lossy(&refused.stderr).contains("automatic size"));
+    let base = ["eval", "--model-file", "model/exact.st", "--batch-size", "auto"];
+    let control = record(&sandbox.focr(&[&base[..], &["doctor"]].concat()));
+    assert!(control["plan"].is_object(), "{control}");
+    let refused = record(&sandbox.focr(&[&base[..], &["--tune", "kv-layers=0", "doctor"]].concat()));
+    assert_eq!(refused["plan"], Value::Null, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("kv-layers"), "{refused}");
+}
+
+/// With named weights, an explicit model folder must be a folder even
+/// when the weights already have the tokenizer beside them.
+#[test]
+fn an_invalid_model_folder_refuses_a_plan_for_named_weights() {
+    let sandbox = Sandbox::new();
+    let model = model_folder(&sandbox);
+    let file = format!("{model}/{NEAR_EXACT_FILE}");
+    let base = ["--offline", "--model-file", &file, "--threads", "2"];
+    fs::write(sandbox.path("work/not-a-folder"), b"stub").unwrap();
+    let flags = [&base[..], &["--model", "not-a-folder"]].concat();
+    let message = "not-a-folder (--model) is not a folder: name the folder that holds the model files";
+    let run = sandbox.focr(&[&flags[..], &["run", "page.png"]].concat());
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&run.stderr).trim_end(),
+        format!("error: {message}")
+    );
+
+    let doctor = sandbox.focr(&[&flags[..], &["doctor", "--json", "--load", "--probe"]].concat());
+    assert_refused(
+        &record(&doctor),
+        message,
+        "doctor with --model-file and invalid --model",
+    );
+    // With a real folder missing a tokenizer file, the plan stands with
+    // the warning; `--load` does not try to load the incomplete model.
+    fs::remove_file(sandbox.path("work/model/tokenizer_config.json")).unwrap();
+    let warned = record(&sandbox.focr(&[&base[..], &["--model", model, "doctor", "--json", "--load"]].concat()));
+    assert_eq!(warned["plan"]["mode"], "near-exact", "{warned}");
+    assert!(
+        warned["error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("model lacks tokenizer_config.json, which recognition reads; fetch it with: hf download"),
+        "{warned}"
+    );
+    assert_eq!(warned["load"], Value::Null, "{warned}");
 }
 
 /// A 4-bit overlay of the stand-in checkpoint that keeps layers 2 and 11 at

@@ -190,185 +190,96 @@ fn file_preparation_returns_errors_for_missing_empty_unsupported_and_truncated_f
 }
 
 #[test]
-fn cli_requires_an_image_before_attempting_model_load() {
+fn cli_requires_one_image_before_attempting_model_load() {
     let temporary = tempfile::tempdir().unwrap();
-    let absent_model = temporary.path().join("no-model");
-    // `output()` gives the child `/dev/null` as stdin, which is not read.
-    let output = cli().arg("--model").arg(absent_model).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "a usage error");
-    assert_cli_error(output, "no input: give page images or --list FILE");
+    let output = cli()
+        .arg("--model")
+        .arg(temporary.path().join("no-model"))
+        .arg("run")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert_cli_error(output, "no input:");
 }
 
-/// A resumed run writes only the pages it reads: `-o FILE` beside it is a
-/// usage error, and a run that has a record of every input reads none and
-/// needs no model. Inputs match records by their paths as written.
 #[test]
-fn resume_refuses_dash_o_and_needs_no_model_when_every_page_has_a_record() {
+fn cli_reports_missing_empty_and_unsupported_images_before_model_lookup() {
     let cases = FileCases::new();
-    let directory = cases.valid.parent().unwrap();
-    let records = directory.join("book.jsonl");
-    let record = "{\"path\":\"valid.png\",\"page\":0,\"text\":\"t\"}\n";
-    fs::write(&records, record).unwrap();
-    let out = directory.join("out.txt");
-    fs::write(&out, "an earlier run\n").unwrap();
-    let run = |arguments: &[&str]| {
-        cli()
-            .current_dir(directory)
-            .args(["--model", "no-model", "run", "--records", "book.jsonl", "--resume"])
-            .args(arguments)
-            .output()
-            .unwrap()
-    };
-    let output = run(&["valid.png", "-o", "out.txt"]);
-    assert_eq!(output.status.code(), Some(2), "a usage error");
-    assert_cli_error(
-        output,
-        "-o out.txt cannot be used with --resume: a resumed run writes only the pages it reads",
-    );
-    assert_eq!(fs::read_to_string(&out).unwrap(), "an earlier run\n");
-    // Every input has its record: the summary, and no model is looked for.
-    for display in [&[][..], &["-o", "-"]] {
-        let output = run(&[&["valid.png"][..], display].concat());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{display:?}: {stderr}");
-        assert!(output.stdout.is_empty());
-        assert!(stderr.contains("pages: 0 done, 0 failed, 1 skipped"), "{stderr}");
-        assert!(!stderr.contains("model"), "{stderr}");
+    for (_, image, expected) in &cases.invalid[..3] {
+        let output = cli().arg("--model").arg("no-model").arg(image).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_cli_error(output, if expected.is_empty() { "format" } else { expected });
     }
-    assert_eq!(fs::read_to_string(&records).unwrap(), record);
-    // Another spelling of the input matches no record: a warning naming the
-    // record of its file, and the page runs (here into the absent model).
-    let output = run(&["./valid.png"]);
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_cli_error(output, "no near-exact model in");
-    assert!(
-        stderr.contains(
-            "warning: 1 input has no record in book.jsonl as written but is a recorded file under another name: \
-             ./valid.png (recorded as valid.png); --resume compares paths as written, so it runs again"
-        ),
-        "{stderr}"
-    );
 }
 
-/// The files a run loads are known once its model is found. A display that
-/// would replace one of them, which the weights stay mapped from, is refused
-/// before the model loads; here the checkpoint is a stub that cannot load.
 #[test]
-fn a_display_that_is_a_file_the_run_loads_is_refused_before_the_load() {
+fn stdin_content_errors_are_runtime_errors() {
     let cases = FileCases::new();
-    let directory = cases.valid.parent().unwrap();
-    let model = directory.join("model");
-    fs::create_dir(&model).unwrap();
-    fs::write(model.join("model.safetensors"), b"stub").unwrap();
-    fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
-    for name in ["tokenizer.json", "tokenizer_config.json"] {
-        fs::write(model.join(name), b"{}").unwrap();
-    }
-    fs::hard_link(model.join("model.safetensors"), directory.join("alias.txt")).unwrap();
-    fs::copy(&cases.valid, directory.join("tokenizer.png")).unwrap();
-    let run = |arguments: &[&str]| {
-        cli()
-            .current_dir(directory)
-            .args(["--model", "model", "--mode", "exact"])
-            .args(arguments)
-            .output()
-            .unwrap()
-    };
-    for arguments in [
-        // The weights, under their name and another; a tokenizer file; the
-        // published draft head's place; the file --output-dir names.
-        &["valid.png", "-o", "model/model.safetensors"][..],
-        &["valid.png", "-o", "alias.txt"],
-        &["valid.png", "-o", "model/tokenizer_config.json"],
-        &["valid.png", "-o", "model/falcon-ocr-v1.5-draft-head.safetensors"],
-        &["tokenizer.png", "--json", "--output-dir", "model"],
-    ] {
-        let output = run(arguments);
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
-        assert_cli_error(output, "a file the run loads");
-    }
-    // Any other file is accepted, and the run goes on to the load.
-    assert_cli_error(run(&["valid.png", "-o", "out.txt"]), "loading the FP32 checkpoint");
-    assert_eq!(fs::read(model.join("model.safetensors")).unwrap(), b"stub");
-    assert!(!directory.join("out.txt").exists());
-}
-
-/// Inputs and flags that cannot go together exit 2 before anything loads,
-/// printed as clap's usage errors are; what stdin or a file holds is no
-/// usage error, and exits 1.
-#[test]
-fn inputs_and_flags_that_cannot_go_together_are_usage_errors() {
-    let cases = FileCases::new();
-    let directory = cases.valid.parent().unwrap();
     let png = fs::read(&cases.valid).unwrap();
-    let (png, none): (&[u8], &[u8]) = (&png, &[]);
-    let run = |arguments: &[&str], stdin: &[u8]| {
+    for (bytes, expected) in [
+        (&[][..], "stdin is empty"),
+        (&png[..40], "decoding the image on stdin"),
+        (&b"valid.png\n"[..], "decoding the image on stdin"),
+    ] {
         let mut child = cli()
-            .current_dir(directory)
-            .args(["--model", "no-model", "run"])
-            .args(arguments)
+            .args(["--model", "no-model", "run", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // A run that refuses its stdin unread closes the pipe.
-        let _ = child.stdin.take().unwrap().write_all(stdin);
-        child.wait_with_output().unwrap()
+        let _ = child.stdin.take().unwrap().write_all(bytes);
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert_cli_error(output, expected);
+    }
+}
+
+#[test]
+fn invalid_size_combinations_fail_before_the_model_loads() {
+    let cases = FileCases::new();
+    for (flags, expected) in [
+        (
+            &["--min-dimension", "800", "--max-dimension", "auto"][..],
+            "--min-dimension 800 must be at most 768",
+        ),
+        (
+            &["--crop-margins=768", "--max-dimension", "auto"],
+            "--crop-margins=768 must be below 768",
+        ),
+        (&["--decode-threads", "2", "--threads", "1"], "--decode-threads must be"),
+    ] {
+        let output = cli()
+            .arg("--model")
+            .arg("no-model")
+            .arg(&cases.valid)
+            .args(flags)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert_cli_error(output, expected);
+    }
+}
+
+#[test]
+fn cli_crop_margins_takes_an_optional_pixel_padding() {
+    let temporary = tempfile::tempdir().unwrap();
+    let run = |flag: &str| {
+        cli()
+            .arg("--model")
+            .arg(temporary.path().join("no-model"))
+            .args(["run", flag, "page.png"])
+            .output()
+            .unwrap()
     };
-    for (arguments, stdin, expected) in [
-        (&["-", "-"][..], png, "stdin can be read only once"),
-        (&["-", "--list", "-"], png, "stdin can be read only once"),
-        (&["valid.png", "-"], png, "an image on stdin must be the only input"),
-        (
-            &["--list", "-"],
-            png,
-            "--list - reads a list of image paths, and stdin holds an image",
-        ),
-        (
-            &["-", "--output-dir", "pages"],
-            png,
-            "stdin has no file name; use -o FILE",
-        ),
-        (
-            &["-", "--records", "r.jsonl", "--resume"],
-            png,
-            "and the image on stdin has none",
-        ),
-        (
-            &["valid.png", "valid.jpg", "--output-dir", "pages"],
-            none,
-            "would both write",
-        ),
-        (
-            &["valid.png", "valid.png", "--records", "r.jsonl", "--resume"],
-            none,
-            "is an input twice",
-        ),
-        (
-            &["valid.png", "--adaptive", "--max-dimension", "1024"],
-            none,
-            "--adaptive already selects",
-        ),
-    ] {
-        let output = run(arguments, stdin);
-        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_cli_error(output, expected);
-        assert!(
-            stderr.starts_with("error: ") && stderr.contains("\nUsage: focr "),
-            "{stderr}"
-        );
+    for flag in ["--crop-margins", "--crop-margins=40"] {
+        let output = run(flag);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
+        assert_cli_error(output, "reading image");
     }
-    for (arguments, stdin, expected) in [
-        (&["-"][..], none, "error: stdin is empty"),
-        (&["-"], &png[..40], "error: decoding the image on stdin"),
-        (&["missing.png"], none, "error: reading image missing.png"),
-    ] {
-        let output = run(arguments, stdin);
-        assert_eq!(output.status.code(), Some(1), "{arguments:?}");
-        assert_cli_error(output, expected);
-    }
+    let output = run("--crop-margins=wide");
+    assert_eq!(output.status.code(), Some(2));
+    assert_cli_error(output, "--crop-margins");
 }
 
 #[test]
@@ -447,122 +358,6 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
             "{mode}: {error}"
         );
     }
-}
-
-#[test]
-fn cli_crop_margins_takes_an_optional_pixel_padding() {
-    let temporary = tempfile::tempdir().unwrap();
-    let run = |flag: &str| {
-        cli()
-            .arg("--model")
-            .arg(temporary.path().join("no-model"))
-            .args(["run", flag, "page.png"])
-            .output()
-            .unwrap()
-    };
-    // Accepted flags pass Clap and fail at run time with exit 1, not Clap's 2
-    // (here at the input check, which finds no page.png).
-    for flag in ["--crop-margins", "--crop-margins=40"] {
-        let output = run(flag);
-        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
-    }
-    let output = run("--crop-margins=wide");
-    assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
-    assert_cli_error(output, "--crop-margins");
-
-    // Pre-model-load validation rejects `--batch-size 13` (clap, exit 2) and
-    // invalid `--adaptive` flag combinations (usage errors exit 2 as well).
-    let cases = FileCases::new();
-    let valid = cases.valid.to_str().unwrap();
-    let no_model = temporary.path().join("no-model");
-    for (global, run_args, expected) in [
-        (
-            &["--batch-size", "13"][..],
-            &[valid][..],
-            "invalid value '13' for '--batch-size <N|auto>'",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--max-dimension", "auto"],
-            "--adaptive already selects --max-dimension adaptive",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--crop-margins=768"],
-            "--crop-margins=768 must be below 768",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--escalate"],
-            "in near-exact mode, not to --mode near-exact (the default)",
-        ),
-        (
-            &["--mode", "exact"],
-            &[valid, "--adaptive", "--escalate"],
-            "in near-exact mode, not to --mode exact",
-        ),
-        // A `--kv-cache` that leaves no mode is refused by the flags alone,
-        // whichever weights they name.
-        (
-            &["--mode", "fast", "--kv-cache", "q16"],
-            &[valid, "--escalate"],
-            "not to --mode fast with --kv-cache q16, which runs the research profile w8-body-kv-q16",
-        ),
-        (
-            &["--mode", "w4", "--kv-cache", "q8"],
-            &[valid, "--escalate"],
-            "not to --mode w4 with --kv-cache q8, which runs the research profile w4-body-kv-q8",
-        ),
-        (
-            &["--kv-cache", "q8"],
-            &[valid, "--escalate"],
-            "not to --mode near-exact (the default) with --kv-cache q8, which runs the research profile w16-body-kv-q8",
-        ),
-        (
-            &["--mode", "exact", "--kv-cache", "q16"],
-            &[valid, "--escalate"],
-            "not to --mode exact with --kv-cache q16, which runs the research profile kv-q16",
-        ),
-        (
-            &["--w4-artifact", "overlay.safetensors", "--kv-cache", "q8"],
-            &[valid, "--escalate"],
-            "not to --mode w4 with --kv-cache q8, which runs the research profile w4-body-kv-q8",
-        ),
-    ] {
-        let out = cli()
-            .arg("--model")
-            .arg(&no_model)
-            .args(global)
-            .arg("run")
-            .args(run_args)
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(2), "{global:?} {run_args:?}");
-        assert_cli_error(out, expected);
-    }
-    // A mode's own cache leaves its mode: the flags pass and the absent
-    // model fails the run.
-    for global in [
-        &["--mode", "fast", "--kv-cache", "q8"],
-        &["--mode", "w4", "--kv-cache", "q4r"],
-    ] {
-        let out = cli()
-            .arg("--model")
-            .arg(&no_model)
-            .args(global)
-            .args(["run", valid, "--escalate"])
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(1), "{global:?}");
-    }
-    let doc_over = cli()
-        .arg("--model")
-        .arg(&no_model)
-        .args(["--batch-size", "13", "doctor"])
-        .output()
-        .unwrap();
-    assert_eq!(doc_over.status.code(), Some(2));
-    assert_cli_error(doc_over, "invalid value '13' for '--batch-size <N|auto>'");
 }
 
 fn model_directory() -> PathBuf {
@@ -759,37 +554,4 @@ fn public_runner_errors_and_empty_collections_do_not_generate() {
         runner.score_teacher_file(&cases.valid, &[11], &cropped, &mut NoModelWork),
         "teacher scoring compares with the uncropped page",
     );
-}
-
-#[test]
-#[ignore = "requires pinned checkpoint/tokenizer assets; CLI rejection only, no successful generation"]
-fn cli_runtime_errors_exit_nonzero_without_partial_json_results() {
-    let cases = FileCases::new();
-    let run = |arguments: &[&str], files: &[&Path]| {
-        let mut command = cli();
-        command
-            .arg("--model")
-            .arg(model_directory())
-            .args(["--threads", "1", "--backend", "scalar"]);
-        command.args(arguments).arg("run").args(files);
-        command.output().unwrap()
-    };
-    assert_cli_error(
-        run(&["--batch-size", "0"], &[&cases.valid]),
-        "invalid value '0' for '--batch-size <N|auto>'",
-    );
-    let missing = &cases.invalid[0].1;
-    assert_cli_error(run(&[], &[missing]), "reading image");
-    assert_cli_error(run(&["--batch-size", "2"], &[&cases.valid, missing]), "reading image");
-    let unsupported = &cases.invalid[2].1;
-    assert_cli_error(run(&[], &[unsupported]), "only PNG and JPEG");
-    let output = cli()
-        .arg("--model")
-        .arg(model_directory())
-        .args(["--threads", "1", "--backend", "scalar", "run"])
-        .arg(&cases.valid)
-        .args(["--max-new-tokens", "0"])
-        .output()
-        .unwrap();
-    assert_cli_error(output, "invalid value '0' for '--max-new-tokens <N>'");
 }

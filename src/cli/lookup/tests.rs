@@ -694,14 +694,14 @@ fn a_run_that_waited_for_another_download_announces_none_of_its_own() {
         "{lines:?}"
     );
     assert_eq!((&lookup.dir, lookup.found), (&cache, Found::Cache));
-    assert!(lookup.downloaded && lookup.missing.is_empty());
+    assert!(lookup.missing.is_empty());
     // Nothing missing: no lock, no line.
     fs::remove_file(&lock).unwrap();
     let (mut lookup, _) = look(&temp, true, std::slice::from_ref(&cache));
     let status = Status::start();
     let (result, lines) = crate::diag::capture(|| lookup.download(&status));
     result.unwrap();
-    assert!(lines.is_empty() && !lookup.downloaded && !lock.exists(), "{lines:?}");
+    assert!(lines.is_empty() && !lock.exists(), "{lines:?}");
 }
 
 /// The lines of `events`, each at its offset from one start, as the
@@ -754,7 +754,6 @@ fn a_download_is_announced_in_a_warning_that_quiet_shows() {
             ),
         ]
     );
-    assert!(!lookup.downloaded);
 }
 
 /// Of the lines a download's events make, only the wait on another
