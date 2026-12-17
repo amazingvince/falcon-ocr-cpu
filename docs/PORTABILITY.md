@@ -1,6 +1,6 @@
 # Portability
 
-Status: current as of 2026-12-16. Runs and is measured on x86-64 (Windows,
+Status: current as of 2026-12-17. Runs and is measured on x86-64 (Windows,
 Linux under WSL, native Linux). On aarch64 one Linux machine, a Radxa Orion
 O6, has run the model with weights ([below](#what-has-run-on-aarch64)); CI
 cross-checks Linux aarch64 and runs the NEON unit tests on macOS runners, and
@@ -121,15 +121,9 @@ The `gemm` crate selects its own kernels for FP32 projection matrices.
 `--backend scalar` replaces the vector kernels and the projections' GEMM
 for numerical debugging.
 
-Fast mode's INT16 panels are x86-only. `auto` runs the VNNI kernel on CPUs
-with AVX512F and AVX512-VNNI and the AVX2 kernel on other CPUs with AVX2; the
-two agree bitwise. Unlike the BF16 kernels, they do not need AVX512-BF16.
-aarch64 keeps the FP32 panels, and `--backend scalar` and CPUs without AVX2
-run the projections through the `gemm` crate. Fast mode's static softmax
-needs AVX512-BF16 and AVX512BW; a CPU with AVX512-BF16 but not AVX512BW keeps
-the online softmax, and every other CPU keeps its FP32 prefill attention.
-`--tune prefill-projections=fp32` and `--tune prefill-softmax=online` select
-the previous kernels on any CPU.
+Fast mode's [INT16 projection and static-softmax
+selection](MODES.md#int16-projections-and-static-softmax) depends on the
+available x86 instructions; aarch64 retains FP32 prefill.
 
 The generic FP32 static-softmax implementation has Portable and NEON
 oracles, but recognition enables it only on x86 with AVX2 and FMA; aarch64,

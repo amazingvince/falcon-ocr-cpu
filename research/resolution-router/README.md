@@ -105,9 +105,7 @@ gains come from pages where 1536 itself fails badly (academic tables, long
 formula pages cut short), and the fresh pages have few of those. Fast at
 1536 reads them at 13.4% CER against 20.9% on the development set.
 
-Consequence: the router stays opt-in, not the fast-mode default, and reads as
-about a quarter less CPU time for about +0.3 pt CER on printed English. The
-English gate pages are spent for router work; with the development set they
+The English gate pages are spent for router work; with the development set they
 cover every English OmniDocBench page with ground truth outside the corpora,
 so a next router version needs new held-out pages.
 

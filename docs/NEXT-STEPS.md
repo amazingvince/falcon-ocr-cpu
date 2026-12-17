@@ -1,6 +1,6 @@
 # Next steps
 
-Status: current as of 2026-12-16. Unresolved qualification and hardware
+Status: current as of 2026-12-17. Unresolved qualification and hardware
 work, followed by research proposals.
 
 ## Still open
@@ -16,22 +16,16 @@ work, followed by research proposals.
   Linux (glibc) only; aarch64, macOS and musl or MinGW builds have none.
   The tokenizer-decode, RoPE and draft-head parity checks need separate
   fixtures.
-- **The 55-page anchor.** The Ryzen 7 7700X agreement numbers in
-  [MODES.md](MODES.md#the-metric) (exception columns, rotated caches, fast
-  mode's prefill kernels, near-exact's static softmax) are on that host's
-  52-page anchor, so they compare arms with each other. Scored against
-  upstream's `artifacts/phase4/checks/calibration-reference.json`
-  ([DEVELOPMENT.md](DEVELOPMENT.md#token-agreement)), the same arms would
-  give 24,262-step numbers comparable with the modes table, whose
-  near-exact row predates the static softmax.
+- **The 55-page anchor.** Restore upstream's
+  `artifacts/phase4/checks/calibration-reference.json` to compare the
+  7700X arms against the modes table's 24,262 steps rather than only
+  against each other ([token agreement](DEVELOPMENT.md#token-agreement)).
 - **Default qualification.** Held-out gates decide defaults that change
   tokens: margin cropping for books, `--max-dimension 1280`, a rotated
   cache, exception columns and whole layers at Q8. The gate method is in
-  [MODES.md](MODES.md#the-metric). Fresh pages are nearly spent: after
-  [near-exact's gate](MODES.md#near-exacts-held-out-gate), 60
-  OmniDocBench document families stay fresh (tables 54, other 6), none of
-  them English, so a gate on any other category or on English pages needs
-  pages from another source. The spent page manifests and locks are
+  [MODES.md](MODES.md#the-metric). Choose pages within the
+  [remaining fresh-family constraints](MODES.md#near-exacts-held-out-gate),
+  or use another source. The spent page manifests and locks are
   [archived with checksums and source mappings](../reference/prefill-gate-provenance-v3.md).
 - **Windows and aarch64.** The historical multi-page runs, library page
   pipeline, KV-cache timings and peak memory

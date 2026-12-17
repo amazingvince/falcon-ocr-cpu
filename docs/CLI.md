@@ -1,22 +1,13 @@
 # Command line
 
-Status: current as of 2026-12-16.
+Status: current as of 2026-12-17.
 
-This is the reference for `focr`: its inputs, outputs, diagnostics, model
-lookup, config file and every flag. The [README](../README.md) has
-installation and first steps. `focr -h` prints examples with the everyday
-options, and `focr --help` every option.
+`focr` reads one image and writes its text to stdout. See the
+[README](../README.md#get-started) for installation and first steps.
+`focr -h` prints examples with the everyday options, and `focr --help`
+every option.
 
 ## Commands
-
-```sh
-focr page.png                       # print the text of a page
-focr < page.png                     # read the page from stdin
-focr -c                             # read one clipboard image or copied file
-focr page.png > page.txt            # save text with shell redirection
-focr page.png --json                # print the page's OcrResult as JSON
-focr doctor                         # check the host, model files and plan
-```
 
 `focr page.png` is `focr run page.png`: recognition needs no subcommand.
 `falcon-ocr` is the same program under its former name. The subcommands are:
@@ -296,17 +287,8 @@ per page, `pages.txt` containing absolute page paths in order, and
 extracted at its native resolution; other pages are rendered at 1536 pixels
 on their long side (`--help` has the rules).
 
-```sh
-pip install -r requirements/tools.txt
-python tools/pdf_to_pages.py book.pdf --output-dir book-pages
-while IFS= read -r page; do
-    focr "$page" > "$page.txt" || break
-done < book-pages/pages.txt
-```
-
-Each invocation loads the model and recognizes one page. The loop stops
-on the first failure. Run sequentially: decode threads busy-wait, and two
-runs sharing the cores can be much slower than one alone. Applications
+The [conversion and shell-loop example](../README.md#books-and-pdfs)
+loads the model once per page and stops on the first failure. Applications
 that need a persistent model and multi-page scheduling can use the
 [library](ARCHITECTURE.md#multi-page-execution).
 

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-12-16.
+Status: current as of 2026-12-17.
 
 ## Model contract
 
@@ -638,19 +638,12 @@ head that cannot load; `--drafter ngram` does not read it. The published
 head that no flag names is not opened by the lookup: it is looked for with
 the model files and the load reads it.
 
-**The cache folder.** The lookup tries `./artifacts/model` first, then the
-per-user cache folder. The cache serves the published model once it holds
-every file the command reads at its published size. For recognition and
-`doctor` those files (`fetch::files_for`) are the mode's packed file, its
-draft head, `tokenizer.json` and `tokenizer_config.json`; `inspect` reads
-the packed file alone and a plain `trace` the packed file and the tokenizer
-(`published::files_read`). A trace with `--drafter head` or `both` and no
-`--draft-head` also needs the published head. The cache check and fetch
-advice use the same file list. The cache folder is
-`<user cache>/falcon-ocr/<first 12 hex digits of the pinned revision>`, with
-the user cache folder from `dirs::cache_dir`: `$XDG_CACHE_HOME` or `~/.cache`
-on Linux, `~/Library/Caches` on macOS and the local AppData folder on
-Windows.
+**Cache contents.** The [lookup order and platform cache
+paths](CLI.md#lookup) apply before loading. `fetch::files_for` and
+`published::files_read` determine the files required by each command;
+the cache check and fetch advice use that same list. The lookup checks
+presence and published size; a download verifies the published whole-file
+SHA-256. The loader applies its own validation to an existing file.
 
 **Passed-over folders.** A folder that exists and fails those checks for
 another reason than holding no model at all is passed over, and named once
@@ -661,37 +654,21 @@ field `model_lookup.passed_over`). So a stray `model.safetensors` without
 its `config.json`, or a packed file without the tokenizer beside it, does
 not hide the cache folder or the download.
 
-**Named files.** With `--model-file F`, the file names the weights and its
-profile decides the mode; the tokenizer comes from F's own folder when that
-holds both tokenizer files, else from `./artifacts/model`, else from the
-cache folder. The published head stays beside F regardless of the tokenizer
-folder, and nothing downloads. With `--w8-artifact`, `--w4-artifact` or
-`pack`, which read the FP32 checkpoint, only `./artifacts/model` can serve,
-and nothing downloads either. `focr doctor` reports the folders looked in,
-the one used and how it was found, and each of the mode's files in the cache
-folder (rows, or the `model_lookup` field of its JSON report, in which a
-path that is not UTF-8 is written lossily, as `src/lossy.rs` does for every
-path in the report). For F, those are the files of the mode its weights
-belong to, whatever cache `--kv-cache` gives the profile that runs.
+**Named files.** [Explicit model files](CLI.md#lookup) and
+[overlays](CLI.md#download) disable downloading. Requests that need the
+FP32 checkpoint (`pack` or a named overlay) use the explicit model folder
+or `./artifacts/model`; automatic lookup excludes the cache for them.
+A named weights file's profile decides the mode whose files the lookup
+counts, independently of `--kv-cache`. `doctor` exposes this state in `model_lookup`: the folders
+tried, the selected folder and its origin, and each required cache file.
+Paths are serialized lossily through `src/lossy.rs`.
 
-**Downloading.** Only recognition downloads. When no folder serves the
-request, recognition can complete a missing or partial cache if the
-published files suffice. Only the files that are missing or of another size
-than the published one are fetched, so a cache that holds some of them keeps
-those. A download takes its final name only once its size and SHA-256
-match, so the lookup judges a cached file by presence and size alone, and a
-file of the right size that does not load is reported with the way to fetch
-it again (see Files that do not load, below). This requires:
-
-- a valid request without `--model-file`, `--w8-artifact` or
-  `--w4-artifact`,
-- a build with the downloader, and
-- a platform that provides a cache directory.
-
-The offline setting disables downloads. Recognition first checks its flags
-and reads and decodes the image, so a run that cannot start downloads
-nothing and takes no lock. It then downloads what the cache folder lacks
-and looks up the draft head and weights there.
+**Downloading.** Recognition checks its flags and decodes the image before
+taking a download lock. The [download conditions](CLI.md#download) decide
+whether `Lookup::download` can complete the cache. It fetches only missing
+or wrong-sized files, preserving the rest, then selects the draft head and
+weights from that folder. Publication of a verified file is described
+under The transfer below.
 
 In every other case a missing model is an error that names the command to
 fetch it: the `hf download … --revision … --local-dir …` command for the

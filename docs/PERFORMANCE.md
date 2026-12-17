@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-16. Host, unless a section says otherwise:
+Status: current as of 2026-12-17. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -639,11 +639,6 @@ BF16 attention takes 3.06 s (58%) off attention and 38.5% off transformer
 prefill, 2.29 s more than the static softmax; its attention phase is about
 fast mode's 2,151 ms with the same kernel
 ([above](#int16-projections-and-static-softmax)).
-
-Teacher-forced against FP32 the static softmax has the online softmax's 1
-flip and 1.3% more KL, and BF16 attention 13 flips and 127 times the KL;
-on the held-out gate's 207 pages the static softmax changed no token and
-BF16 attention raised the gated micro CER by 0.503 pt.
 
 Under `--tune prefill-profile=1`, on a busy host and so an indication only,
 the softmax stage (in the static tiles: masking, exp and denominators)
