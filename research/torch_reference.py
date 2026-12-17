@@ -12,13 +12,21 @@ import numpy as np
 BLOCK = 32
 
 
-def bf16_up(x: Any) -> Any:
-    """The smallest BF16 value at or above each non-negative FP32 value."""
+def bf16_outward(x: Any, up: bool | None) -> Any:
+    """Round FP32 values to BF16, keeping the result in FP32.
+
+    True rounds toward +inf and False toward -inf. None rounds magnitudes
+    away from zero for block scales.
+    """
     import torch
 
     bits = x.contiguous().view(torch.int32)
-    high = (bits >> 16) + ((bits & 0xFFFF) != 0).to(torch.int32)
-    return (high << 16).view(torch.float32)
+    low = bits & 0xFFFF
+    trunc = bits - low
+    increment = low != 0
+    if up is not None:
+        increment = (x >= 0 if up else x < 0) & increment
+    return torch.where(increment, trunc + 0x10000, trunc).view(torch.float32)
 
 
 def block_quantize(x: Any, levels: int, midrise: bool = False) -> tuple[Any, Any]:
@@ -32,7 +40,7 @@ def block_quantize(x: Any, levels: int, midrise: bool = False) -> tuple[Any, Any
     top = b.abs().amax(-1, keepdim=True)
     limit = 1.5 if midrise else float(levels)
     step = (top.double() / limit).float().clamp_min(float(np.finfo(np.float32).smallest_subnormal))
-    step = torch.where(top == 0, torch.zeros_like(step), bf16_up(step))
+    step = torch.where(top == 0, torch.zeros_like(step), bf16_outward(step, up=None))
     safe = torch.where(step == 0, torch.ones_like(step), step).double()
     if midrise:
         codes = (torch.floor(b.double() / safe) + 0.5).clamp(-1.5, 1.5)

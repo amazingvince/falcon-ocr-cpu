@@ -54,7 +54,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from torch_reference import BLOCK, block_quantize, load_model  # noqa: E402
+from torch_reference import BLOCK, bf16_outward, block_quantize, load_model  # noqa: E402
 
 LAYERS, HEADS, GROUPS, HEAD_DIM = 22, 16, 8, 64
 SCALE = 0.125  # FlexAttention's default 1/sqrt(head_dim)
@@ -97,26 +97,6 @@ DEFAULT_POLICIES = (
     "q8+oracle:1e-4",
     "q8+sketch4:1e-3",
 )
-
-
-# ----------------------------------------------------------------------------
-# Quantizers (torch; imported lazily so `summarize` needs only numpy)
-# ----------------------------------------------------------------------------
-
-
-def bf16_outward(x, up: bool):
-    """Each FP32 value rounded to BF16 toward +inf (up) or -inf (down)."""
-    import torch
-
-    bits = x.contiguous().view(torch.int32)
-    low = bits & 0xFFFF
-    trunc = bits - low  # magnitude truncated: toward zero
-    away = (x < 0) if not up else (x >= 0)
-    return torch.where(away & (low != 0), trunc + 0x10000, trunc).view(torch.float32)
-
-
-def q8(x):
-    return block_quantize(x, 127)[0]
 
 
 # ----------------------------------------------------------------------------
@@ -592,8 +572,8 @@ def teacher_forced(model, mm, page: Page, policy: Policy | None, stats: Stats | 
     if use_q8:
         keys_q8, values_q8 = torch.zeros_like(keys), torch.zeros_like(values)
         for layer in range(LAYERS):
-            keys_q8[layer, :, : page.prefix] = q8(page.k_prefix[layer])
-            values_q8[layer, :, : page.prefix] = q8(page.v_prefix[layer])
+            keys_q8[layer, :, : page.prefix] = block_quantize(page.k_prefix[layer], 127)[0]
+            values_q8[layer, :, : page.prefix] = block_quantize(page.v_prefix[layer], 127)[0]
     geo = Geometry(page.img0, page.img1, page.nb)
     if stats is not None:
         kinds = set(BOUNDS)
@@ -623,8 +603,8 @@ def teacher_forced(model, mm, page: Page, policy: Policy | None, stats: Stats | 
                 keys[layer_id, :, pos] = xk[0, 0]
                 values[layer_id, :, pos] = xv[0, 0, 0::2]
                 if use_q8:
-                    keys_q8[layer_id, :, pos] = q8(xk[0, 0])
-                    values_q8[layer_id, :, pos] = q8(xv[0, 0, 0::2])
+                    keys_q8[layer_id, :, pos] = block_quantize(xk[0, 0], 127)[0]
+                    values_q8[layer_id, :, pos] = block_quantize(xv[0, 0, 0::2], 127)[0]
                 n = pos + 1
                 q = xq[0, 0]
                 if stats is not None:
