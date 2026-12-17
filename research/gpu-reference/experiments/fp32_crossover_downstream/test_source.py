@@ -51,7 +51,7 @@ class SourceTests(unittest.TestCase):
                        lambda p: p["endpoint"].update(coordinate=[112, 249]),
                        lambda p: p["endpoint"].update(original_absolute_bound=1.0),
                        lambda p: p["inputs"]["layer7_gpu_tensors"].update(sha256="0" * 64),
-                       lambda p: p["source_sha256"].pop("research/gpu-reference/experiments/fp32_crossover_downstream/native_segment.py")]:
+                       lambda p: p["source_sha256"].pop("experiments/fp32_crossover_downstream/native_segment.py")]:
             other = copy.deepcopy(base)
             change(other)
             with self.assertRaises(ValueError):
