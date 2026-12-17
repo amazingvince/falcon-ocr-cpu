@@ -162,9 +162,9 @@ fn text_and_json_report_the_same_single_image() {
     let case = Case::new();
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
     let args = [arg(&case.valid), "--max-new-tokens", "8"];
-    let text = case.run_with(&packed, &[], &args);
+    let text = case.run_with(&packed, &["--color", "always"], &args);
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
-    let json = case.run_with(&packed, &[], &[&args[..], &["--json"]].concat());
+    let json = case.run_with(&packed, &["--color", "never"], &[&args[..], &["--json"]].concat());
     assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
     let record: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert!(record["plan"].is_object());
@@ -176,6 +176,13 @@ fn text_and_json_report_the_same_single_image() {
         format!("{}\n", record["text"].as_str().unwrap())
     );
     assert!(!json.stdout.contains(&b'\x0c'));
+    let colored = String::from_utf8(text.stderr).unwrap();
+    let plain = String::from_utf8(json.stderr).unwrap();
+    assert!(colored.contains("\x1b[36mtext"), "{colored}");
+    assert!(plain.contains("json │ ") && !plain.contains('\x1b'), "{plain}");
+    let counts = plain.lines().find(|line| line.contains(" char")).unwrap();
+    assert!(counts.contains(" word") && counts.contains(" line"), "{counts}");
+    assert!(colored.contains(counts.split_once(" │ ").unwrap().1), "{colored}");
 }
 
 #[test]

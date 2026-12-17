@@ -88,13 +88,16 @@ impl RunJob {
         Ok(Self { input, options, format })
     }
 
-    /// The input and stdout, as the banner's second row names them.
+    /// The format, input and destination on the banner's second row.
     pub(crate) fn flow(&self) -> String {
-        format!("{} -> stdout", self.input.path.display())
+        ui::row(
+            self.format.name(),
+            format_args!("{} → stdout", self.input.path.display()),
+        )
     }
 
     /// Recognize the image and write its text or JSON result, then show
-    /// the timing line. Text streams to a terminal when routing cannot
+    /// the summary. Text streams to a terminal when routing cannot
     /// replace an earlier attempt's text.
     pub(crate) fn run(self, mut runner: Runner, mut status: Status) -> Result<()> {
         let streaming = self.format == Format::Text && std::io::stdout().is_terminal() && !self.options.route;
@@ -130,7 +133,7 @@ impl RunJob {
             }
         };
         if let Some(tuning) = &result.decode_tuning {
-            detail!("{tuning}");
+            detail!("{}", ui::row("", tuning));
         }
         if result.finish_reason == FinishReason::Repetition {
             warning!(
@@ -140,18 +143,20 @@ impl RunJob {
                 result.output_tokens
             );
         }
-        match stream {
-            Some(stream) => stream.finish(&result.text).map_err(sink::stdout_error)?,
-            None => match self.format {
+        if let Some(stream) = &stream {
+            stream.finish(&result.text).map_err(sink::stdout_error)?;
+        }
+        // A streamed page clears the spinner as it writes. Clear it
+        // before printing a buffered page on the same terminal, too.
+        drop(status);
+        if stream.is_none() {
+            match self.format {
                 Format::Text => sink::print(format_args!("{}\n", &result.text))?,
                 Format::Json => sink::print(format_args!("{}\n", serde_json::to_string(&result)?))?,
-            },
+            }
         }
-        drop(status);
-        let line = ui::single_line(&result);
-        match ui::installed().filter(|_| streaming) {
-            Some(ui) => ui.dim(&line),
-            None => note!("{line}"),
+        for line in ui::summary(&result) {
+            note!("{line}");
         }
         Ok(())
     }

@@ -4,14 +4,11 @@
 //! run's live status line ([`Status`], `status.rs`) and the page text it
 //! streams to a terminal (`stream.rs`).
 //!
-//! The writer decides in one place whether a line's level is shown, puts
-//! the `error: ` or `warning: ` label of its level before it and styles
-//! its prefix. Under `-q` only errors and warnings show; by
-//! default notes too; under `-v`, and always under `focr eval`, the details
-//! as well. Colour goes to stderr only and styles only a line's prefix, so
-//! an uncoloured line is the line itself. Lines can be held back while a
-//! page's text streams to the terminal ([`Ui::hold`], [`Ui::release`]) and
-//! written through a status bar's suspend ([`Ui::set_hook`]).
+//! The writer filters by level, labels warnings and errors and styles
+//! the run's rows. `-q` keeps only warnings and errors. The default adds
+//! notes, and `-v` and `focr eval` also show details. Lines can wait
+//! while page text streams to the terminal ([`Ui::hold`], [`Ui::release`])
+//! and print above a status bar ([`Ui::set_hook`]).
 use std::{
     borrow::Cow,
     ffi::OsString,
@@ -21,6 +18,7 @@ use std::{
 
 use anstyle::{AnsiColor, Style};
 use clap::{Args, ColorChoice};
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::{args::given_last, config::Settings};
 use crate::{
@@ -125,7 +123,7 @@ pub(crate) type Hook = Box<dyn Fn(&mut dyn FnMut()) + Send>;
 
 /// The diagnostics writer the command line installs ([`install`]).
 pub(crate) struct Ui {
-    /// Whether prefixes are coloured.
+    /// Whether diagnostics are coloured.
     color: bool,
     /// The least important level shown.
     shown: Level,
@@ -159,7 +157,7 @@ impl State {
 }
 
 impl Ui {
-    /// A writer that colours prefixes when `color`, shows levels up to
+    /// A writer that colours diagnostics when `color`, shows levels up to
     /// `shown` and writes to `out`.
     fn new(color: bool, shown: Level, out: Box<dyn Write + Send>) -> Self {
         Self {
@@ -204,20 +202,6 @@ impl Ui {
         if let Some(lines) = state.held.take().filter(|lines| !lines.is_empty()) {
             state.write(&lines.concat());
         }
-    }
-
-    /// Write `line` as a note, all of it dim when colour is on: the result
-    /// line of an image whose text streams to the terminal,
-    /// which should not draw the eye from the text.
-    pub(crate) fn dim(&self, line: &str) {
-        if !self.shows(Level::Note) {
-            return;
-        }
-        let dim = Style::new().dimmed();
-        self.put(match self.color {
-            true => format!("{dim}{line}{dim:#}\n"),
-            false => format!("{line}\n"),
-        });
     }
 
     /// Write `text`, whole lines, unless lines are held back.
@@ -268,37 +252,52 @@ pub(crate) fn installed() -> Option<&'static Ui> {
     UI.get()
 }
 
-/// The program name that starts the banner.
-const PROGRAM: &str = "focr";
+/// Separate the run's metadata from the unadorned OCR text even when
+/// colour is off. A blank label continues the preceding row.
+const DIVIDER: &str = " │ ";
 
-/// The indent that puts a row under the banner's text, after `focr  `.
-const INDENT: &str = "      ";
+/// One row of the banner, verbose plan or summary.
+pub(crate) fn row(label: &str, text: impl std::fmt::Display) -> String {
+    format!("{label:4}{DIVIDER}{text}")
+}
 
-/// The prefixes that are styled: the first that starts a line, after the
-/// line's leading spaces, is styled up to its own trailing spaces, and the
-/// rest of the line is not.
-const PREFIXES: [(&str, Style); 7] = [
+/// Outside the run's rows, style only the diagnostic prefix.
+const PREFIXES: [(&str, Style); 4] = [
     ("error:", AnsiColor::Red.on_default().bold()),
     ("warning:", AnsiColor::Yellow.on_default().bold()),
     ("note:", Style::new().bold()),
     ("tip:", Style::new().bold()),
-    // The banner's program name.
-    ("focr  ", Style::new().bold()),
-    // How the image ended ([`single_line`]).
-    ("done  ", AnsiColor::Green.on_default()),
-    ("stopped  ", AnsiColor::Yellow.on_default()),
 ];
 
-/// `line` with its prefix styled when `color`; without colour, `line`
-/// itself.
-pub(crate) fn styled(line: &str, color: bool) -> Cow<'_, str> {
+/// Give the banner and result distinct labels and keep the model, path,
+/// plan and timings quieter than the recognized text.
+fn styled(line: &str, color: bool) -> Cow<'_, str> {
+    if !color {
+        return Cow::Borrowed(line);
+    }
+    if let Some((label, text)) = line.split_once(DIVIDER) {
+        let dim = Style::new().dimmed();
+        let (head, body) = match label {
+            "focr" | "text" | "json" => (AnsiColor::Cyan.on_default().bold(), dim),
+            "done" => (AnsiColor::Green.on_default().bold(), AnsiColor::Green.on_default()),
+            "stop" => (AnsiColor::Yellow.on_default().bold(), AnsiColor::Yellow.on_default()),
+            "    " => return Cow::Owned(format!("{dim}{line}{dim:#}")),
+            _ => return styled_prefix(line),
+        };
+        return Cow::Owned(format!("{head}{label}{head:#}{body}{DIVIDER}{text}{body:#}"));
+    }
+    styled_prefix(line)
+}
+
+/// The first prefix after any indentation, leaving the message untouched.
+fn styled_prefix(line: &str) -> Cow<'_, str> {
     let body = line.trim_start_matches(' ');
     let prefix = PREFIXES.iter().find(|(prefix, _)| body.starts_with(prefix));
     match prefix {
-        Some((prefix, style)) if color => {
+        Some((prefix, style)) => {
             let (indent, body) = line.split_at(line.len() - body.len());
-            let (head, rest) = body.split_at(prefix.trim_end().len());
-            Cow::Owned(format!("{indent}{style}{head}{style:#}{rest}"))
+            let rest = &body[prefix.len()..];
+            Cow::Owned(format!("{indent}{style}{prefix}{style:#}{rest}"))
         }
         _ => Cow::Borrowed(line),
     }
@@ -317,57 +316,44 @@ pub(crate) fn count(n: u64) -> String {
     grouped
 }
 
-/// A row under the banner's text: `text` indented past `focr  `.
-pub(crate) fn row(text: &str) -> String {
-    format!("{INDENT}{text}")
+/// A count and its unit, in the singular only for one.
+fn quantity(n: usize, unit: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{} {unit}{plural}", count(n as u64))
 }
 
-/// The word a finished page is reported with, `done` when it ended at its
-/// end-of-sequence token and else `stopped`, and why it stopped.
-fn outcome(reason: FinishReason) -> (&'static str, Option<&'static str>) {
-    match reason {
-        FinishReason::Eos => ("done", None),
-        FinishReason::Repetition => ("stopped", Some("repetition")),
-        FinishReason::Length => ("stopped", Some("token limit")),
-        FinishReason::LowConfidence => ("stopped", Some("low confidence")),
-    }
-}
-
-/// What a page line says after its counts: why the page stopped, or else
-/// its decode rate (its output tokens over its `decode_ms`), when it
-/// decoded for any time at all.
-fn reason_or_rate(result: &OcrResult) -> Option<String> {
-    match outcome(result.finish_reason).1 {
-        Some(reason) => Some(reason.to_owned()),
-        None => (result.timings.decode_ms > 0.0).then(|| {
-            format!(
-                "{:.1} tok/s",
-                result.output_tokens as f64 * 1000.0 / result.timings.decode_ms
-            )
-        }),
-    }
-}
-
-/// The image's timing line: `done  1,204 tokens in 58.1 s · first token
-/// 14.2 s · 28.3
-/// tok/s`, or `stopped  …` with the reason in place of the rate.
-pub(crate) fn single_line(result: &OcrResult) -> String {
-    // The first token comes at `time_to_first_token_ms`: for a page run on
-    // its own, its image decode, preprocessing and prefill, whose last step
-    // picks the first token (for a batched or pipelined page, the same
-    // stages of its own, without waiting for a row or a pool).
-    let mut line = format!(
-        "{}  {} tokens in {} · first token {}",
-        outcome(result.finish_reason).0,
-        count(result.output_tokens as u64),
+/// Count the final OCR text, before the CLI adds a newline or encodes
+/// JSON. Unicode words skip punctuation such as Markdown heading marks.
+/// Each extended grapheme cluster counts as one character.
+pub(crate) fn summary(result: &OcrResult) -> [String; 2] {
+    let text = &result.text;
+    let counts = format!(
+        "{} · {} · {}",
+        quantity(text.unicode_words().count(), "word"),
+        quantity(text.graphemes(true).count(), "char"),
+        quantity(text.lines().count(), "line"),
+    );
+    let reason = match result.finish_reason {
+        FinishReason::Eos => None,
+        FinishReason::Repetition => Some("repetition"),
+        FinishReason::Length => Some("token limit"),
+        FinishReason::LowConfidence => Some("low confidence"),
+    };
+    let outcome = match reason {
+        Some(reason) => row("stop", format_args!("{reason} · {counts}")),
+        None => row("done", counts),
+    };
+    let mut timing = format!(
+        "{} in {} · first token {}",
+        quantity(result.output_tokens, "token"),
         duration(result.timings.total_ms / 1000.0),
         duration(result.timings.time_to_first_token_ms / 1000.0)
     );
-    if let Some(tail) = reason_or_rate(result) {
-        line.push_str(" · ");
-        line.push_str(&tail);
+    if reason.is_none() && result.timings.decode_ms > 0.0 {
+        let rate = result.output_tokens as f64 * 1000.0 / result.timings.decode_ms;
+        timing.push_str(&format!(" · {rate:.1} tok/s"));
     }
-    line
+    [outcome, row("", timing)]
 }
 
 /// A duration as the terminal lines print it: `41.2 s` under a minute,
@@ -407,10 +393,13 @@ pub(crate) fn banner(plan: &Resolved, load_seconds: f64) -> String {
     } else {
         duration(load_seconds)
     };
-    format!(
-        "{PROGRAM}  {mode} · {} · {} threads · {drafts} · loaded in {loaded}",
-        kernel_family(plan),
-        plan.threads.prefill,
+    row(
+        "focr",
+        format_args!(
+            "{mode} · {} · {} threads · {drafts} · loaded in {loaded}",
+            kernel_family(plan),
+            plan.threads.prefill,
+        ),
     )
 }
 
@@ -447,7 +436,7 @@ pub(crate) fn plan_lines(plan: &Resolved) -> Vec<String> {
     let rows = plan.rows();
     let width = rows.iter().map(|row| row.label.len()).max().unwrap_or(0);
     rows.iter()
-        .map(|row| format!("{INDENT}{:width$}  {}", row.label, row.value))
+        .map(|fact| row("", format_args!("{:width$}  {}", fact.label, fact.value)))
         .collect()
 }
 
@@ -498,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn the_prefix_is_styled_and_nothing_else() {
+    fn ordinary_messages_style_only_the_prefix() {
         let bold_red = "\u{1b}[1m\u{1b}[31m";
         assert_eq!(
             styled("error: no model in x", true),
@@ -510,7 +499,7 @@ mod tests {
         );
         assert_eq!(styled("note: kept", true), "\u{1b}[1mnote:\u{1b}[0m kept");
         assert_eq!(styled("tip: try doctor", true), "\u{1b}[1mtip:\u{1b}[0m try doctor");
-        assert_eq!(styled("focr  fast · avx2", true), "\u{1b}[1mfocr\u{1b}[0m  fast · avx2");
+        assert_eq!(styled("error: a │ b", true), format!("{bold_red}error:\u{1b}[0m a │ b"));
         // A line with no known prefix, or a prefix later in the line.
         assert_eq!(styled("pages: 1 done", true), "pages: 1 done");
         assert_eq!(styled("page 3: error: x", true), "page 3: error: x");
@@ -520,7 +509,7 @@ mod tests {
             "warning: x",
             "note: y",
             "tip: z",
-            "focr  fast",
+            "focr │ fast",
             "pages: 1",
         ] {
             assert!(matches!(styled(line, false), Cow::Borrowed(same) if same == line));
@@ -597,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_changes_only_the_prefixes() {
+    fn colour_preserves_the_words_at_every_level() {
         let (plain, plain_out) = ui(false, Level::Detail);
         let (colored, colored_out) = ui(true, Level::Detail);
         every_level(&plain);
@@ -654,18 +643,24 @@ mod tests {
     }
 
     #[test]
-    fn a_dim_line_is_a_note_dimmed_whole() {
+    fn metadata_rows_keep_their_labels_and_obey_quiet() {
         let (colored, out) = ui(true, Level::Note);
-        colored.dim("page 1/2  a.png");
-        assert_eq!(out.text(), "\u{1b}[2mpage 1/2  a.png\u{1b}[0m\n");
+        for label in ["focr", "text", "json"] {
+            colored.write(Level::Note, &row(label, "info"));
+            assert!(
+                out.text()
+                    .ends_with(&format!("\x1b[1m\x1b[36m{label}\x1b[0m\x1b[2m │ info\x1b[0m\n"))
+            );
+        }
+        let line = row("text", "done.png → stdout");
         let (plain, out) = ui(false, Level::Note);
         plain.hold();
-        plain.dim("held");
+        plain.write(Level::Note, &line);
         assert_eq!(out.text(), "");
         plain.release();
-        assert_eq!(out.text(), "held\n");
+        assert_eq!(out.text(), "text │ done.png → stdout\n");
         let (quiet, out) = ui(false, Level::Warning);
-        quiet.dim("hidden");
+        quiet.write(Level::Note, &line);
         assert_eq!(out.text(), "");
     }
 
@@ -683,29 +678,44 @@ mod tests {
     }
 
     #[test]
-    fn the_timing_line_says_how_the_image_ended() {
-        let done = page("eos", 1_204, 58.1, 15.6, 42.5);
+    fn summary_counts_the_ocr_text_and_keeps_the_timings() {
+        let mut done = page("eos", 1_204, 58.1, 14.2, 42.5);
         assert_eq!(
-            single_line(&page("eos", 1_204, 58.1, 14.2, 42.5)),
-            "done  1,204 tokens in 58.1 s · first token 14.2 s · 28.3 tok/s"
+            summary(&done),
+            [
+                "done │ 1 word · 1 char · 1 line",
+                "     │ 1,204 tokens in 58.1 s · first token 14.2 s · 28.3 tok/s"
+            ]
         );
+        done.text = "## Cafe\u{301}\n\n42 👩‍💻\n".to_owned();
+        let [counts, timing] = summary(&done);
+        assert_eq!(counts, "done │ 2 words · 14 chars · 3 lines");
+        assert!(styled(&counts, true).starts_with("\x1b[1m\x1b[32mdone"));
+        assert!(styled(&timing, true).starts_with("\x1b[2m     │ 1,204 tokens"));
+
+        let mut blank = page("eos", 1, 1.0, 1.0, 0.0);
+        blank.text.clear();
         assert_eq!(
-            single_line(&page("low_confidence", 64, 3.0, 1.2, 1.8)),
-            "stopped  64 tokens in 3.0 s · first token 1.2 s · low confidence"
+            summary(&blank),
+            [
+                "done │ 0 words · 0 chars · 0 lines",
+                "     │ 1 token in 1.0 s · first token 1.0 s"
+            ]
         );
-        assert_eq!(
-            styled(&single_line(&done), true),
-            "\u{1b}[32mdone\u{1b}[0m  1,204 tokens in 58.1 s · first token 15.6 s · 28.3 tok/s"
-        );
-        let looped = page("repetition", 4_096, 192.0, 2.0, 190.0);
-        assert!(styled(&single_line(&looped), true).starts_with("\u{1b}[33mstopped\u{1b}[0m  "));
-        let capped = page("length", 8_192, 3600.0, 1.0, 0.0);
-        assert!(single_line(&capped).ends_with(" · token limit"));
-        // A page that ended at its first token has no decode rate.
-        let blank = page("eos", 1, 1.0, 1.0, 0.0);
-        assert!(!single_line(&blank).contains("tok/s"));
-        // A row under the banner is no timing line.
-        assert_eq!(styled(&row("done.png -> stdout"), true), "      done.png -> stdout");
+    }
+
+    #[test]
+    fn a_partial_page_names_the_stop_reason_before_the_counts() {
+        for (reason, label) in [
+            ("low_confidence", "low confidence"),
+            ("repetition", "repetition"),
+            ("length", "token limit"),
+        ] {
+            let [counts, timing] = summary(&page(reason, 64, 3.0, 1.2, 1.8));
+            assert_eq!(counts, format!("stop │ {label} · 1 word · 1 char · 1 line"));
+            assert!(styled(&counts, true).starts_with("\x1b[1m\x1b[33mstop"));
+            assert_eq!(timing, "     │ 64 tokens in 3.0 s · first token 1.2 s");
+        }
     }
 
     #[test]
@@ -739,12 +749,12 @@ mod tests {
         let plan = plan_fixtures::near_exact_plan();
         assert_eq!(
             banner(&plan, 2.31),
-            "focr  near-exact · avx512 · 16 threads · draft head · loaded in 2.3 s"
+            "focr │ near-exact · avx512 · 16 threads · draft head · loaded in 2.3 s"
         );
         let mut w4 = plan_fixtures::w4_research_plan();
         assert_eq!(
             banner(&w4, 0.4),
-            "focr  w4 [experimental] · avx2 · 8 threads · no drafts · loaded in 400 ms"
+            "focr │ w4 [experimental] · avx2 · 8 threads · no drafts · loaded in 400 ms"
         );
         // A memory-mapped file loads in tens of milliseconds; a second is
         // where the seconds start.
@@ -764,22 +774,22 @@ mod tests {
         research.drafter = Drafter::Both;
         assert_eq!(
             banner(&research, 61.0),
-            "focr  w8-body-kv-q8r · avx512 · 16 threads · n-gram then draft head · loaded in 1m 01s"
+            "focr │ w8-body-kv-q8r · avx512 · 16 threads · n-gram then draft head · loaded in 1m 01s"
         );
         research.draft_head = None;
         assert!(banner(&research, 1.0).contains(" · n-gram drafts · "));
         assert_eq!(
             plan_lines(&plan),
             [
-                "      mode             near-exact (w16-body-kv-q16)",
-                "      weights          packed models/falcon-ocr-v1.5-int16-g64.safetensors",
-                "      prefill          16 threads, projections panel-avx2, attention avx2-static",
-                "      decode           auto {8,12,16; 6 with --pipeline} threads, avx2 kernels (avx512 decode), kv q16",
-                "      head             Screened",
-                "      speculation      6 drafts (min match 2), draft head models/falcon-ocr-v1.5-draft-head.safetensors",
-                "      repetition stop  on",
-                "      exp              Fast",
-                "      batch_size       1",
+                "     │ mode             near-exact (w16-body-kv-q16)",
+                "     │ weights          packed models/falcon-ocr-v1.5-int16-g64.safetensors",
+                "     │ prefill          16 threads, projections panel-avx2, attention avx2-static",
+                "     │ decode           auto {8,12,16; 6 with --pipeline} threads, avx2 kernels (avx512 decode), kv q16",
+                "     │ head             Screened",
+                "     │ speculation      6 drafts (min match 2), draft head models/falcon-ocr-v1.5-draft-head.safetensors",
+                "     │ repetition stop  on",
+                "     │ exp              Fast",
+                "     │ batch_size       1",
             ]
         );
     }

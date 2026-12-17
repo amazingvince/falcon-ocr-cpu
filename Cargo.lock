@@ -602,6 +602,7 @@ dependencies = [
  "tokenizers",
  "toml",
  "turbojpeg",
+ "unicode-segmentation",
  "ureq",
  "winapi-util",
  "zune-jpeg",

@@ -266,7 +266,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             // The banner and what goes where, and under -v the plan a row
             // per fact.
             note!("{}", ui::banner(runner.resolved(), load_ms / 1000.));
-            note!("{}", ui::row(&job.flow()));
+            note!("{}", job.flow());
             for line in ui::plan_lines(runner.resolved()) {
                 detail!("{line}");
             }
