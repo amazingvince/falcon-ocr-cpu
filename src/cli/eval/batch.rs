@@ -1,0 +1,154 @@
+//! The product-mode batch experiment: one model load, continuous rows,
+//! optional overlapped prefill, and the book library's ordered JSONL records.
+use std::{cell::Cell, ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
+
+use anyhow::{Context, Result, ensure};
+use clap::Args;
+
+use super::EvalOptions;
+use crate::{
+    GenerationOptions, MaxDimension, Mode, Pipeline, Runner, RunnerConfig, auto, book,
+    cli::{
+        args::{Cli, ProductCommand, Usage, number_in},
+        product,
+        run::{check_options, run_settings},
+        run_args::RunArgs,
+        ui,
+    },
+    preprocess::BlankPatchPrune,
+};
+
+/// A batch research trial, with product-mode defaults and explicit model files.
+#[derive(Args)]
+pub(crate) struct BatchArgs {
+    /// Paths read once after parsing, before diagnostics can be released.
+    #[arg(skip)]
+    pub(crate) paths: Vec<PathBuf>,
+    /// Image paths, one per line, relative to the working directory.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) list: PathBuf,
+    /// Append ordered page records to this JSONL file; never resume or skip pages.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) records: PathBuf,
+    /// Overlap the next page's prefill with continuous batch decode.
+    #[arg(long)]
+    pipeline: bool,
+    /// Record failed pages and continue; the command still exits 1.
+    #[arg(long)]
+    keep_going: bool,
+    /// Output token cap; omitted fits the page's available context.
+    #[arg(long, value_parser = number_in(GenerationOptions::NEW_TOKENS))]
+    max_new_tokens: Option<usize>,
+    /// Minimum image side in pixels.
+    #[arg(long, default_value_t = 64, value_parser = number_in(GenerationOptions::MIN_DIMENSIONS))]
+    min_dimension: u32,
+    /// Resolution cap, auto, or adaptive [default: 1536].
+    #[arg(long)]
+    max_dimension: Option<MaxDimension>,
+    /// Crop blank margins, keeping PAD pixels (24 when omitted).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "24")]
+    crop_margins: Option<u32>,
+    /// Blank-background patch pruning policy.
+    #[arg(long, value_enum)]
+    prune_patches: Option<BlankPatchPrune>,
+}
+
+/// Run a batch without the product CLI's single-image or research-profile defaults.
+pub(super) fn run(
+    cli: &Cli,
+    opts: &EvalOptions,
+    args: &BatchArgs,
+    settings: &crate::cli::config::Settings,
+) -> Result<()> {
+    let dir = cli
+        .model
+        .explicit_dir()
+        .ok_or_else(|| Usage("eval batch requires --model DIR; it never searches for or downloads weights".into()))?;
+    let paths = &args.paths;
+    ensure!(!paths.is_empty(), "the input list contains no images");
+    let generation = RunArgs {
+        image: None,
+        clipboard: false,
+        max_new_tokens: args.max_new_tokens,
+        min_dimension: args.min_dimension,
+        max_dimension: args.max_dimension,
+        crop_margins: args.crop_margins,
+        prune_patches: args.prune_patches,
+    };
+    let options = run_settings(&generation)?;
+    check_options(&options)?;
+    let recognition = ProductCommand::Run(generation);
+    let request = product::model_request(cli, &recognition, cli.product.mode, dir);
+    let plan = auto::resolve_runner_weights(&request)?;
+    let mode = if auto::request_uses_w4(&request) {
+        Some(Mode::W4)
+    } else {
+        plan.mode
+    };
+    let mut config = product::runner_config(cli, &recognition)?;
+    config.document_drafts = opts.document_drafts.unwrap_or(RunnerConfig::default().document_drafts);
+    if let Some(batch) = auto::auto_batch_size(&config, opts.batch_size, false, mode, Some(paths.len())) {
+        config.batch_size = batch;
+    } else if let Some(crate::config::BatchSize::Fixed(batch)) = opts.batch_size {
+        config.batch_size = batch;
+    }
+    let explicit = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
+    config = auto::with_default_draft_head(config, &auto::model_files_dir(&request), mode, explicit);
+    product::apply_mode_defaults(&mut config, mode, cli.runner.draft_confidence.is_none());
+    crate::cli::preflight::check_product_request(&config, Some(plan.profile))?;
+    let mut read = plan.files(dir);
+    read.extend(paths.iter().cloned());
+    read.push(args.list.clone());
+    read.extend(config.draft_head.clone());
+    read.extend(settings.read_path().map(std::path::Path::to_owned));
+    product::check_written("eval batch", &args.records, &read)?;
+    product::warn_of_looser_weights(&plan);
+    let load = Instant::now();
+    let model = Arc::new(auto::load_requested(&request, &plan)?);
+    let runner = Runner::new(model, plan.source.tokenizer_dir(dir), config)?;
+    note!("{}", ui::banner(runner.resolved(), load.elapsed().as_secs_f64()));
+    for line in ui::plan_lines(runner.resolved()) {
+        detail!("{line}");
+    }
+    let (mut output, _) = book::open_output(&args.records)?;
+    let start = Instant::now();
+    let mut summary = book::Summary::default();
+    let mut write_error = None;
+    let seen: Vec<_> = paths.iter().map(|_| Cell::new(None)).collect();
+    let mut emit = |index: usize, outcome: Result<crate::OcrResult>| {
+        seen[index].set(Some(outcome.is_ok()));
+        let written = book::record_line(&paths[index], index, outcome.as_ref(), Some(&options))
+            .and_then(|line| book::append(&mut output, &line));
+        if let Err(error) = written {
+            write_error = Some(error);
+            return ControlFlow::Break(());
+        }
+        if outcome.is_ok() {
+            summary.done += 1;
+        }
+        if outcome.is_err() && !args.keep_going {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    let pipeline = args.pipeline.then(Pipeline::default);
+    runner.recognize_files_saving_waiting(paths, &options, pipeline.as_ref(), &mut emit, |index, result| {
+        seen[index].set(Some(result.is_ok()));
+    })?;
+    summary.seconds = start.elapsed().as_secs_f64();
+    summary.failed = seen.iter().filter(|seen| seen.get() == Some(false)).count();
+    summary.unwritten = seen.iter().filter(|seen| seen.get() == Some(true)).count() - summary.done;
+    note!("{summary}");
+    // A stopped callback cannot distinguish unstarted pages from active
+    // pages whose joint step failed before their results were delivered.
+    let unreported = seen.iter().filter(|seen| seen.get().is_none()).count();
+    if unreported != 0 {
+        warning!("{unreported} pages have no reported result");
+    }
+    if let Some(error) = write_error {
+        return Err(error).with_context(|| format!("writing records {}", args.records.display()));
+    }
+    ensure!(summary.failed == 0, "{} pages failed", summary.failed);
+    Ok(())
+}

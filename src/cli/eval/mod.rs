@@ -2,7 +2,8 @@
 //! reference runner configuration: the router's choice (`route`), the
 //! doctor for a profile, tensor traces, timed reports (`bench.rs`), GPTQ
 //! calibration Grams (`gram.rs`) and teacher-forced agreement
-//! (`agree.rs`). None of it is qualified for OCR quality.
+//! (`agree.rs`). `batch` instead preserves product-mode settings for
+//! continuous-batching and pipeline experiments. None is qualified for OCR quality.
 use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -31,6 +32,7 @@ use crate::{
 };
 
 mod agree;
+mod batch;
 mod bench;
 mod gram;
 mod telemetry;
@@ -69,7 +71,7 @@ pub(crate) struct EvalOptions {
     #[arg(long, value_name = "N|auto", global = true, help_heading = "Performance")]
     pub(crate) batch_size: Option<BatchSize>,
     /// Draft from full 4-token matches on earlier pages of the same run.
-    /// Outputs are unchanged [default: false].
+    /// Outputs are unchanged [default: false; true for eval batch].
     #[arg(
         long,
         value_name = "BOOL",
@@ -86,6 +88,9 @@ pub(crate) struct EvalOptions {
 /// The research commands.
 #[derive(Subcommand)]
 pub(crate) enum EvalCommand {
+    /// Run product-mode batch experiments, writing ordered JSONL page records.
+    /// Requires --model DIR; supports continuous batching and --pipeline.
+    Batch(batch::BatchArgs),
     /// Report the host, model files and resolved research profile (JSON
     /// unless --text).
     Doctor(DoctorArgs),
@@ -197,14 +202,15 @@ struct Session<'a> {
 /// in the output format of `settings` (JSON unless they say otherwise),
 /// with the config file and the settings that `eval` reads (the other
 /// commands write their own reports).
-pub(super) fn execute(
-    model: &ModelArgs,
-    runner: &RunnerArgs,
-    settings: &super::config::Settings,
-    eval: &EvalArgs,
-) -> Result<()> {
+pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings, eval: &EvalArgs) -> Result<()> {
+    if let EvalCommand::Batch(batch) = &eval.command {
+        return batch::run(cli, &eval.opts, batch, settings);
+    }
+    let model = &cli.model;
+    let runner = &cli.runner;
     let opts = &eval.opts;
     let job = match &eval.command {
+        EvalCommand::Batch(_) => unreachable!("batch runs with product-mode defaults above"),
         EvalCommand::Route(route) => return route_pages(route),
         EvalCommand::Doctor(doctor) => {
             let format = settings.format(Format::Json);
@@ -291,6 +297,11 @@ pub(super) fn execute(
 /// images, reports, fixtures and outputs.
 pub(super) fn files(command: &EvalCommand) -> Vec<Named> {
     let files = match command {
+        EvalCommand::Batch(batch) => {
+            let mut files = batch.paths.clone();
+            files.extend([batch.list.clone(), batch.records.clone()]);
+            files
+        }
         EvalCommand::Doctor(_) => Vec::new(),
         EvalCommand::Route(route) => route.images.clone(),
         EvalCommand::Bench(bench) => bench.files(),

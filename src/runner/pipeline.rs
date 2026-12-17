@@ -194,9 +194,9 @@ impl Runner {
         self.recognize_files_pipelined_inner(paths, options, pipeline, &mut Emitter::new(&mut on_page))
     }
 
-    /// Stream pages in input order and observe successful results waiting
-    /// behind unfinished pages. The book runner saves those results before
-    /// an interruption can discard the runner's queue.
+    /// Stream pages in input order and observe results waiting behind
+    /// unfinished pages, including failures. A caller can save successful
+    /// waiting pages and account for failures before a stop discards the queue.
     #[doc(hidden)]
     pub fn recognize_files_saving_waiting<P: AsRef<Path> + Sync>(
         &self,
@@ -204,17 +204,12 @@ impl Runner {
         options: &GenerationOptions,
         pipeline: Option<&Pipeline>,
         mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
-        mut on_waiting: impl FnMut(usize, &OcrResult),
+        mut on_waiting: impl FnMut(usize, &Result<OcrResult>),
     ) -> Result<()> {
         if pipeline.is_none() && self.config.batch_size == 1 {
             return self.recognize_files_streaming(paths, options, on_page);
         }
-        let mut waiting = |index, result: &Result<OcrResult>| {
-            if let Ok(page) = result {
-                on_waiting(index, page);
-            }
-        };
-        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut waiting);
+        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut on_waiting);
         if let Some(pipeline) = pipeline {
             self.recognize_files_pipelined_inner(paths, options, pipeline, &mut emit)
         } else {

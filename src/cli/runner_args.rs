@@ -19,7 +19,7 @@ pub(crate) struct RunnerArgs {
     // builds its pool. The checks that compare other counts with the pool
     // read its resolved size (`cpu::pool_threads`).
     /// Prefill and pool threads [default: RAYON_NUM_THREADS, else all logical
-    /// CPUs; 16 under `eval`].
+    /// CPUs; 16 under profile-based `eval`, while `eval batch` uses recognition defaults].
     #[arg(long, value_name = "N", global = true, hide_short_help = true)]
     pub(crate) threads: Option<usize>,
     /// Kernels: `auto` takes the fastest this CPU runs (AVX-512F / AVX2 decode,
@@ -29,7 +29,7 @@ pub(crate) struct RunnerArgs {
     #[arg(long, value_enum, global = true, hide_short_help = true)]
     pub(crate) backend: Option<Backend>,
     /// FP32 greedy head [default: screened for recognition, full for traces
-    /// and `eval`]: `screened` selects the same tokens as `full`
+    /// and profile-based `eval`]: `screened` selects the same tokens as `full`
     /// through an exact INT8 screen (53 MB extra); traces always record full
     /// logits.
     #[arg(long, value_enum, global = true, hide_short_help = true)]
@@ -39,7 +39,7 @@ pub(crate) struct RunnerArgs {
     /// number counting as one) in which only numbers change, each by a fixed
     /// step, 128 times over at least 256 tokens
     /// (finish_reason "repetition"); output up to that step is unchanged
-    /// [default: on for recognition, off for traces and `eval`].
+    /// [default: on for recognition and eval batch, off for traces and profile-based eval].
     /// `--stop-repetition=false` lets loops run to --max-new-tokens.
     #[arg(
         long,
@@ -54,7 +54,7 @@ pub(crate) struct RunnerArgs {
     )]
     pub(crate) stop_repetition: Option<bool>,
     /// Decode threads: a number, `pool` (as many as --threads) or `auto`
-    /// [default: auto for recognition, pool for traces and `eval`]. Decode is
+    /// [default: auto for recognition and eval batch, pool for traces and profile-based eval]. Decode is
     /// memory-bound, so past bandwidth saturation extra threads and SMT
     /// siblings only contend; `auto` times a few team sizes on the first
     /// decode steps and keeps the smallest within 2% of the fastest (tokens
@@ -63,7 +63,7 @@ pub(crate) struct RunnerArgs {
     pub(crate) decode_threads: Option<DecodeThreads>,
     /// Speculative decoding: verify up to N tokens drafted from earlier output
     /// in one step (0 = off, at most 7) [default: 4 for recognition, off for
-    /// traces and `eval`]. Every verified token is the model's own greedy
+    /// traces and profile-based `eval`; `eval batch` uses recognition defaults]. Every verified token is the model's own greedy
     /// choice, so outputs are unchanged. Drafting switches itself off while
     /// drafts are rejected too often to pay (normal text) and on for
     /// repetitive output (tables, loops).
@@ -90,7 +90,7 @@ pub(crate) struct RunnerArgs {
     pub(crate) draft_head: Option<std::path::PathBuf>,
     /// Draft source: `ngram` (matches in earlier output), `head` (the
     /// --draft-head model; without it, the mode's published head beside the
-    /// weights, except under `eval`) or `both` (n-gram matches first)
+    /// weights, except under profile-based `eval`) or `both` (n-gram matches first)
     /// [default: head with --draft-head, otherwise ngram]. Recognition also
     /// drafts from the published head when neither --drafter nor
     /// --draft-head is set and the head is there. Outputs are unchanged.

@@ -5,6 +5,139 @@ use std::{fs, io::Write, path::Path, process::Stdio};
 use super::run_case::{Case, arg, focr};
 
 #[test]
+#[ignore = "requires the published near-exact, fast and W4 packed models"]
+fn research_batch_preserves_tokens_order_append_and_failure_records() {
+    let case = Case::new();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let packed = root.join("artifacts/packed");
+    let page = root.join("docs/assets/note.png");
+    let manifest = case.path("pages.txt");
+    fs::write(&manifest, format!("{}\n", page.display()).repeat(5)).unwrap();
+    for mode in ["near-exact", "fast", "w4"] {
+        let expected = focr()
+            .arg("--model")
+            .arg(&packed)
+            .args(["--mode", mode, "--json", "--max-new-tokens", "8"])
+            .arg(&page)
+            .output()
+            .unwrap();
+        assert!(
+            expected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let expected: serde_json::Value = serde_json::from_slice(&expected.stdout).unwrap();
+        for pipeline in [false, true] {
+            let records = case.path(&format!("{mode}-{pipeline}.jsonl"));
+            let mut command = focr();
+            command
+                .arg("--model")
+                .arg(&packed)
+                .args([
+                    "eval",
+                    "batch",
+                    "--mode",
+                    mode,
+                    "--batch-size",
+                    "4",
+                    "--max-new-tokens",
+                    "8",
+                    "--list",
+                ])
+                .arg(&manifest)
+                .arg("--records")
+                .arg(&records);
+            if pipeline {
+                command.arg("--pipeline");
+            }
+            let result = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{stderr}");
+            assert!(result.stdout.is_empty());
+            assert_eq!(stderr.matches("loaded in").count(), 1, "{stderr}");
+            let rows: Vec<serde_json::Value> = fs::read_to_string(&records)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 5);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["page"], i);
+                assert_eq!(row["path"], serde_json::json!(page));
+                assert_eq!(row["token_ids"], expected["token_ids"], "{mode} pipeline={pipeline}");
+                assert_eq!(row["plan"]["mode"], expected["plan"]["mode"]);
+                assert!(row["options"].is_object());
+            }
+        }
+    }
+    fs::write(
+        &manifest,
+        format!("{}\nmissing.png\n{}\n", page.display(), page.display()),
+    )
+    .unwrap();
+    let records = case.path("failures.jsonl");
+    let command = || {
+        let mut command = focr();
+        command
+            .current_dir(case.directory.path())
+            .arg("--model")
+            .arg(&packed)
+            .args([
+                "eval",
+                "batch",
+                "--batch-size",
+                "4",
+                "--pipeline",
+                "--keep-going",
+                "--max-new-tokens",
+                "8",
+                "--list",
+            ])
+            .arg(&manifest)
+            .arg("--records")
+            .arg(&records);
+        command
+    };
+    for expected_lines in [3, 6] {
+        let result = command().output().unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let rows: Vec<serde_json::Value> = fs::read_to_string(&records)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows.len(), expected_lines);
+        for chunk in rows.chunks(3) {
+            assert!(chunk[0]["token_ids"].is_array());
+            assert!(chunk[1]["error"].as_str().unwrap().contains("missing.png"));
+            assert!(chunk[2]["token_ids"].is_array());
+            assert_eq!(chunk[1]["page"], 1);
+        }
+    }
+    #[cfg(unix)]
+    if Path::new("/dev/full").exists() {
+        let result = focr()
+            .arg("--model")
+            .arg(&packed)
+            .args(["eval", "batch", "--batch-size", "4", "--max-new-tokens", "8", "--list"])
+            .arg(&manifest)
+            .args(["--records", "/dev/full"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("not written"), "{stderr}");
+        assert!(stderr.contains("1 failed"), "{stderr}");
+        assert!(stderr.contains("writing records /dev/full"), "{stderr}");
+    }
+}
+
+#[test]
 #[ignore = "requires artifacts/packed and the looping corpus page"]
 fn text_output_warns_when_the_repetition_stop_ends_a_page() {
     let case = Case::new();

@@ -361,8 +361,13 @@ files are known. A collision seals stderr and exits 1 without writing to
 it; the refusal goes to stdout only when stdout is a terminal. Commands
 that print reports or recognized text also refuse a stdout collision.
 `pack` and `trace` compare their output files with their inputs and loaded
-model/config files. Research outputs use `create_new` so an existing file
-is not overwritten.
+model/config files. Research reports use `create_new` so an existing file
+is not overwritten. `eval batch` instead appends page JSONL through
+`book::open_output` and `book::record_line`, refusing records that alias an
+input, manifest, model, draft head, or config file. Its manifest is read
+once after parsing, before a config or model error can release diagnostics;
+the same resolved paths feed recognition. For an invalid command line,
+the raw reader includes members of a readable regular-file manifest.
 
 Parser errors use the raw argument reader
 (`cli/args/given.rs`, `cli/args/lex.rs`, `cli/streams/raw.rs`) to identify

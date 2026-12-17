@@ -336,3 +336,26 @@ that need a persistent model and multi-page scheduling can use the
 `eval` additionally accepts `--batch-size N|auto` and
 `--document-drafts=false` for research runs. Product recognition always
 runs one image with batch size 1.
+
+For the active QAT and router experiments, `eval batch` keeps the
+product-mode loader and recognition defaults with one model load, continuous
+batching, and optional overlapped prefill:
+
+```sh
+focr --no-config eval batch --model artifacts/packed --mode w4 \
+    --batch-size 4 --pipeline --list pages.txt --records trial.jsonl
+```
+
+The list has one image path per line, relative to the working directory.
+Records append in input order using the library's page JSONL format; existing
+complete records are retained and no page is skipped. The book writer repairs
+an incomplete final record left by an interrupted write before appending.
+`--keep-going` records image
+failures and continues, with exit 1 if any page fails. This command requires
+an explicit `--model DIR` and never downloads. It accepts `--mode`, including
+the QAT `--w4-artifact`, and refuses `--profile`, `--keep-fp32`, and
+`--weights-bf16`. Unlike the other `eval` commands, its runner defaults are
+recognition's: automatic threads and decode team, screened head, speculation
+and repetition stop enabled, with document drafts enabled unless
+`--document-drafts=false`. The wall time reported on stderr excludes loading;
+the Python harnesses continue to measure the whole process as well.

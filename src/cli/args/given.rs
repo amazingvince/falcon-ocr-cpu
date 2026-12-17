@@ -56,6 +56,7 @@ mod tests {
     /// values spelled like subcommands, options before and after their
     /// subcommand, and the options whose value must follow `=`.
     const PARSING: &[&str] = &[
+        "focr --no-config eval batch --model m --mode w4 --batch-size 4 --list pages.txt --records pages.jsonl --pipeline",
         "focr page.png",
         "focr -",
         "focr -c",

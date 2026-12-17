@@ -50,11 +50,12 @@ pub(super) fn files(args: &[OsString], loaded: Option<Loaded>) -> Files {
 fn named_by(id: &str, trace: bool, value: PathBuf) -> Option<Named> {
     Some(match id {
         "model_file" => Named::ModelFile(value),
+        "list" => Named::List(value),
         "model" if value.as_os_str() == "auto" => return None,
         "model" => Named::ModelFolder(value),
         "output" if trace => Named::TraceOutput(value),
         "w8_artifact" | "w4_artifact" | "draft_head" | "config" | "fixture" | "output" | "report" | "reference"
-        | "dump_topk" | "reference_topk" => Named::File(value),
+        | "dump_topk" | "reference_topk" | "records" => Named::File(value),
         _ => return None,
     })
 }

@@ -22,6 +22,8 @@ pub(crate) enum Named {
     /// A file read or written as it is: an image, an overlay, a
     /// report, the config file.
     File(PathBuf),
+    /// A research manifest on an invalid command line, including its readable members.
+    List(PathBuf),
     /// A `--model-file`, with every file of its folder, which the
     /// tokenizer, the config and the draft heads are read from.
     ModelFile(PathBuf),
@@ -38,6 +40,15 @@ impl Named {
         let uses = |path: PathBuf| (path, Why::Uses);
         match self {
             Self::File(path) => paths.push(uses(path)),
+            Self::List(path) => {
+                // Usage errors must not wait on a manifest that is a named pipe.
+                if path.is_file()
+                    && let Ok(inputs) = crate::book::read_list(&path)
+                {
+                    paths.extend(inputs.into_iter().map(uses));
+                }
+                paths.push(uses(path));
+            }
             Self::ModelFile(path) => {
                 paths.extend(in_folder(folder(&path)));
                 paths.push(uses(path));
@@ -71,11 +82,11 @@ pub(super) fn named(cli: &Cli, action: &Action, settings: &Settings) -> Files {
     named.extend(settings.read_path().map(|path| Named::File(path.to_owned())));
     named.extend(cli.model.model_file.clone().map(Named::ModelFile));
     named.extend(cli.model.w8_artifact.clone().map(Named::File));
+    named.extend(cli.product.w4_artifact.clone().map(Named::File));
     named.extend(cli.runner.draft_head.clone().map(Named::File));
     let mut stdin = false;
     match action {
         Action::Product { command, .. } => {
-            named.extend(cli.product.w4_artifact.clone().map(Named::File));
             match &settings.model.value {
                 ModelDir::Dir(dir) => named.push(Named::ModelFolder(dir.clone())),
                 ModelDir::Auto => {

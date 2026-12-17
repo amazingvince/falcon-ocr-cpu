@@ -306,6 +306,10 @@ where
     };
     let scope =
         match &action {
+            Action::Eval(eval) if matches!(eval.command, super::eval::EvalCommand::Batch(_)) => {
+                (eval.opts.profile.is_some() || !eval.opts.keep_fp32.is_empty() || eval.opts.weights_bf16)
+                    .then(|| "eval batch uses --mode and product-mode defaults; --profile, --keep-fp32 and --weights-bf16 belong to the other eval commands".into())
+            },
             Action::Eval(_) => cli.product.given().map(|flag| {
                 format!("{flag} applies to the product commands; eval chooses its weights and KV cache with --profile")
             }),

@@ -871,10 +871,10 @@ def step_b_rust_sweep(
                     cmd = [
                         str(binary),
                         "--no-config",
+                        "eval", "batch",
                         "--model", to_cli_arg(model_dir, win_exe),
                         "--mode", "w4",
                         "--batch-size", str(batch_size),
-                        "run",
                         "--list", to_cli_arg(list_file, win_exe),
                         "--pipeline",
                         "--max-new-tokens", str(max_new_tokens),

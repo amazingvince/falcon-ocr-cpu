@@ -739,6 +739,33 @@ fn removed_book_and_output_flags_are_unknown() {
 }
 
 #[test]
+fn research_batch_accepts_product_modes_and_refuses_reference_loader_flags() {
+    let base = [
+        "eval",
+        "batch",
+        "--model",
+        "m",
+        "--list",
+        "pages.txt",
+        "--records",
+        "r.jsonl",
+    ];
+    for mode in ["exact", "near-exact", "fast", "w4"] {
+        let args = [&base[..], &["--mode", mode, "--batch-size", "4", "--pipeline"]].concat();
+        assert!(focr(&args).is_ok(), "{args:?}");
+    }
+    for flags in [
+        vec!["--profile", "reference"],
+        vec!["--keep-fp32", "a"],
+        vec!["--weights-bf16"],
+    ] {
+        let (kind, message) = usage_error(&[&base[..], flags.as_slice()].concat());
+        assert_eq!(kind, ErrorKind::ArgumentConflict);
+        assert!(message.contains("product-mode defaults"), "{message}");
+    }
+}
+
+#[test]
 fn the_help_says_how_the_single_image_is_read() {
     let help = help(&["--help"]).split_whitespace().collect::<Vec<_>>().join(" ");
     for sentence in [

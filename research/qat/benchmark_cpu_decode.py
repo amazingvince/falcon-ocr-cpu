@@ -25,7 +25,7 @@ def main():
     raw = args.out.with_suffix(".jsonl")
     if raw.exists() or args.out.with_suffix(".json").exists():
         raise FileExistsError(raw)
-    cmd = [str(args.binary.resolve()), "--no-config", "--model", str(args.model), "--threads", str(args.threads),
+    cmd = [str(args.binary.resolve()), "--no-config", "eval", "batch", "--model", str(args.model), "--threads", str(args.threads),
            "--decode-threads", "auto", "--batch-size", "4", "--w4-artifact", str(args.overlay),
            "--draft-head", str(args.head), "--draft-confidence", "0.45"]
     if args.backend != "auto":
@@ -34,7 +34,7 @@ def main():
         cmd += ["--tune", "phases=1"]
     if args.both:
         cmd += ["--drafter", "both", "--speculate-min-match", "4"]
-    cmd += ["run", "--list", str(args.pages), "--max-dimension", str(args.max_dimension), "--pipeline",
+    cmd += ["--list", str(args.pages), "--max-dimension", str(args.max_dimension), "--pipeline",
             "--records", str(raw)]
     if args.limit:
         cmd += ["--max-new-tokens", str(args.limit)]

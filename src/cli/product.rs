@@ -318,7 +318,7 @@ pub(super) fn warn_of_looser_weights(plan: &WeightsPlan) {
 /// Refuse `written`, a file that `command` (`pack` or `trace`) would replace,
 /// when it is one of `read`, the files the command reads: its model's, the
 /// config file and the draft head.
-fn check_written(command: &str, written: &Path, read: &[PathBuf]) -> Result<()> {
+pub(super) fn check_written(command: &str, written: &Path, read: &[PathBuf]) -> Result<()> {
     if let Some(file) = read.iter().find(|file| sink::same_file(file, written)) {
         bail!(
             "{command} would write {}, which is {}, a file the command reads",

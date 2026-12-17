@@ -79,7 +79,7 @@ pub fn main() -> ExitCode {
 /// [`main`] once the streams are known: parse `args`, read the config
 /// file, and run the command.
 fn command(args: &[std::ffi::OsString]) -> ExitCode {
-    let (cli, action) = match args::parse(args) {
+    let (cli, mut action) = match args::parse(args) {
         Ok(parsed) => parsed,
         Err(error) => return args::exit(error, args),
     };
@@ -87,6 +87,21 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
+    // A research list's members must be known even when a config/model
+    // error ends the command. Keep this parsed list for the actual run.
+    let input_error = match &mut action {
+        Action::Eval(eval) => match &mut eval.command {
+            eval::EvalCommand::Batch(batch) => match crate::book::read_list(&batch.list) {
+                Ok(paths) => {
+                    batch.paths = paths;
+                    None
+                }
+                Err(error) => Some(error),
+            },
+            _ => None,
+        },
+        _ => None,
+    };
     // The files the arguments and the config file name: a command whose
     // stderr is one of them would put its messages into that file.
     if let Err(refusal) = streams::know(|| files::named(&cli, &action, &settings)) {
@@ -101,6 +116,7 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
             command: ProductCommand::Run(_),
             ..
         } => Ok(()),
+        Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Batch(_)) => streams::complete(false),
         Action::Product {
             command: ProductCommand::Pack(_),
             ..
@@ -116,10 +132,12 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
     }
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
-    let result = known.and_then(|()| match &action {
-        Action::Eval(eval) => eval::execute(&cli.model, &cli.runner, &settings, eval),
-        Action::Product { command, .. } => product::execute(&cli, &settings, command),
-    });
+    let result = known
+        .and_then(|()| input_error.map_or(Ok(()), Err))
+        .and_then(|()| match &action {
+            Action::Eval(eval) => eval::execute(&cli, &settings, eval),
+            Action::Product { command, .. } => product::execute(&cli, &settings, command),
+        });
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };

@@ -102,12 +102,12 @@ def main():
     for i, arm in enumerate(args.arms):
         label = f"{i+1:02d}-{arm}"
         raw = args.out / f"{label}.jsonl"
-        cmd = [binary, "--no-config", "--model", args.model, "--threads", "32", "--decode-threads", args.decode_threads,
+        cmd = [binary, "--no-config", "eval", "batch", "--model", args.model, "--threads", "32", "--decode-threads", args.decode_threads,
                "--batch-size", "4", "--draft-head", args.fast_draft if arm == "fast" else args.draft]
         if args.draft_confidence is not None:
             cmd += ["--draft-confidence", str(args.draft_confidence)]
         cmd += ["--mode", "fast"] if arm == "fast" else ["--w4-artifact", overlays[arm]]
-        cmd += ["run", "--list", args.pages, "--max-dimension", "1536", "--records", raw]
+        cmd += ["--list", args.pages, "--max-dimension", "1536", "--records", raw]
         if args.pipeline:
             cmd += ["--pipeline"]
         print(f"Starting {label}", flush=True)

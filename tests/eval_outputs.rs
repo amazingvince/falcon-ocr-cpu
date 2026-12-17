@@ -95,3 +95,57 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
     assert!(!case.path("missing").exists());
     assert!(!case.path("nowhere").exists());
 }
+
+/// Parsed, invalid and early-refused list commands all protect list members.
+#[test]
+fn research_batch_diagnostics_never_append_to_a_listed_image() {
+    let case = Case::new();
+    case.write("pages.txt", b"valid.png\n");
+    case.write("broken.toml", b"not valid [toml\n");
+    let before = fs::read(case.path("valid.png")).unwrap();
+    for (config, tail) in [
+        (None, vec![]),
+        (Some("broken.toml"), vec!["--model", "missing"]),
+        (None, vec!["--bogus"]),
+    ] {
+        let result = case
+            .focr(config)
+            .args(["eval", "batch", "--list", "pages.txt", "--records", "out.jsonl"])
+            .args(tail)
+            .stderr(case.append("valid.png"))
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
+        assert!(!case.path("out.jsonl").exists());
+    }
+}
+
+#[test]
+fn research_batch_records_cannot_replace_its_inputs_or_config() {
+    let case = Case::new();
+    case.write("pages.txt", b"valid.png\n");
+    case.write("empty.toml", b"");
+    let model = case.stub();
+    for name in ["pages.txt", "valid.png", "empty.toml", "stub/model.safetensors"] {
+        let before = fs::read(case.path(name)).unwrap();
+        let result = case
+            .focr(Some("empty.toml"))
+            .args([
+                "eval",
+                "batch",
+                "--model",
+                model,
+                "--mode",
+                "exact",
+                "--list",
+                "pages.txt",
+                "--records",
+                name,
+            ])
+            .output()
+            .unwrap();
+        fails(&result, "would write");
+        assert_eq!(fs::read(case.path(name)).unwrap(), before);
+    }
+}
