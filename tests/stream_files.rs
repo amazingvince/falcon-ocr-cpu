@@ -453,13 +453,15 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
         assert!(fs::read(case.path(file)).unwrap() == before, "{file} was written to");
     };
     printed("p.png", reads, &["--no-config", "eval", "route", "p.png"]);
+    let tokenizer = PathBuf::from("w").join("tokenizer.json");
+    let config = PathBuf::from("w").join("config.json");
     printed(
-        "w/tokenizer.json",
+        tokenizer.to_str().unwrap(),
         in_w,
         &["--no-config", "--offline", "--model-file", model_file, "doctor"],
     );
     printed(
-        "w/config.json",
+        config.to_str().unwrap(),
         in_w,
         &["--no-config", "--offline", "--model", "w", "doctor"],
     );
@@ -480,7 +482,7 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
         ],
     );
     printed(
-        "w/config.json",
+        config.to_str().unwrap(),
         in_w,
         &["--no-config", "--offline", "--model-file", model_file, "inspect"],
     );
