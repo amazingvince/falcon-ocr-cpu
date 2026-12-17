@@ -24,6 +24,8 @@ pub(crate) enum Named {
     File(PathBuf),
     /// A research manifest on an invalid command line, including its readable members.
     List(PathBuf),
+    /// A parsed list read failed; its members remain unknown without rereading it.
+    UnreadableList(PathBuf),
     /// A `--model-file`, with every file of its folder, which the
     /// tokenizer, the config and the draft heads are read from.
     ModelFile(PathBuf),
@@ -40,12 +42,29 @@ impl Named {
         let uses = |path: PathBuf| (path, Why::Uses);
         match self {
             Self::File(path) => paths.push(uses(path)),
+            Self::UnreadableList(path) => {
+                let error = format!("reading the input list {}", path.display());
+                paths.push((path, Why::UnreadableList(error)));
+            }
             Self::List(path) => {
                 // Usage errors must not wait on a manifest that is a named pipe.
-                if path.is_file()
-                    && let Ok(inputs) = crate::book::read_list(&path)
-                {
-                    paths.extend(inputs.into_iter().map(uses));
+                let inputs = match std::fs::metadata(&path) {
+                    Ok(meta) if meta.is_file() => Some(crate::book::read_list(&path)),
+                    Ok(meta) if !meta.is_dir() => Some(Err(anyhow::anyhow!(
+                        "cannot inspect the contents of nonregular input list {} while reporting an error",
+                        path.display()
+                    ))),
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Some(Err(error.into())),
+                    _ => None,
+                };
+                if let Some(inputs) = inputs {
+                    match inputs {
+                        Ok(inputs) => paths.extend(inputs.into_iter().map(uses)),
+                        Err(error) => {
+                            paths.push((path, Why::UnreadableList(format!("{error:#}"))));
+                            return;
+                        }
+                    }
                 }
                 paths.push(uses(path));
             }

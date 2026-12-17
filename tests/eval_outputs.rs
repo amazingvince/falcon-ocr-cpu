@@ -101,16 +101,19 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
 fn research_batch_diagnostics_never_append_to_a_listed_image() {
     let case = Case::new();
     case.write("pages.txt", b"valid.png\n");
+    case.write("invalid.txt", b"valid.png\n\xff\n");
     case.write("broken.toml", b"not valid [toml\n");
     let before = fs::read(case.path("valid.png")).unwrap();
-    for (config, tail) in [
-        (None, vec![]),
-        (Some("broken.toml"), vec!["--model", "missing"]),
-        (None, vec!["--bogus"]),
+    for (list, config, tail) in [
+        ("pages.txt", None, vec![]),
+        ("pages.txt", Some("broken.toml"), vec!["--model", "missing"]),
+        ("pages.txt", None, vec!["--bogus"]),
+        ("invalid.txt", None, vec!["--model", "missing"]),
+        ("invalid.txt", None, vec!["--bogus"]),
     ] {
         let result = case
             .focr(config)
-            .args(["eval", "batch", "--list", "pages.txt", "--records", "out.jsonl"])
+            .args(["eval", "batch", "--list", list, "--records", "out.jsonl"])
             .args(tail)
             .stderr(case.append("valid.png"))
             .output()
@@ -118,6 +121,67 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
         assert!(!result.status.success());
         assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
         assert!(!case.path("out.jsonl").exists());
+    }
+    let error = case
+        .focr(None)
+        .args([
+            "eval",
+            "batch",
+            "--model",
+            "missing",
+            "--list",
+            "invalid.txt",
+            "--records",
+            "out.jsonl",
+        ])
+        .output()
+        .unwrap();
+    fails(&error, "stream did not contain valid UTF-8");
+    #[cfg(unix)]
+    if std::path::Path::new("/dev/stdin").exists() {
+        use std::{io::Write, process::Stdio};
+        for extra in [b"".as_slice(), b"\xff\n"] {
+            let mut child = case
+                .focr(None)
+                .args([
+                    "eval",
+                    "batch",
+                    "--model",
+                    "missing",
+                    "--list",
+                    "/dev/stdin",
+                    "--records",
+                    "out.jsonl",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(case.append("valid.png"))
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"valid.png\n").unwrap();
+            stdin.write_all(extra).unwrap();
+            drop(stdin);
+            assert!(!child.wait_with_output().unwrap().status.success());
+            assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
+        }
+        let error = case
+            .focr(None)
+            .args([
+                "eval",
+                "batch",
+                "--list",
+                "/dev/stdin",
+                "--records",
+                "out.jsonl",
+                "--bogus",
+            ])
+            .stdin(Stdio::null())
+            .stderr(case.append("valid.png"))
+            .output()
+            .unwrap();
+        assert!(!error.status.success());
+        assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
     }
 }
 

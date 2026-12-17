@@ -93,7 +93,7 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
         Action::Eval(eval) => match &mut eval.command {
             eval::EvalCommand::Batch(batch) => match crate::book::read_list(&batch.list) {
                 Ok(paths) => {
-                    batch.paths = paths;
+                    batch.paths = Some(paths);
                     None
                 }
                 Err(error) => Some(error),

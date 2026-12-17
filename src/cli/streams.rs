@@ -64,6 +64,8 @@ pub(crate) enum Why {
     /// lookup may read any file there, and in the cache folder a download
     /// creates and replaces files.
     InFolder(PathBuf),
+    /// A regular input list could not be decoded, so its members are unknown.
+    UnreadableList(String),
 }
 
 /// A set of the command's own files, as one step of the command knows it.
@@ -142,6 +144,15 @@ impl Own {
     /// Add the file at `path`, one of the command's for `why`, if it is a
     /// regular file: one that does not exist is neither stream.
     fn add_for(&mut self, path: &Path, why: Why) -> Result<(), StderrIsOutput> {
+        let why = match why {
+            Why::UnreadableList(error) if self.stderr.is_some() => {
+                return Err(StderrIsOutput(format!(
+                    "cannot write diagnostics to redirected stderr because the input list could not be read: {error}"
+                )));
+            }
+            Why::UnreadableList(_) => Why::Uses,
+            why => why,
+        };
         match identity(path) {
             identity @ Identity::File(_) => self.add_known(Known {
                 identity,
@@ -209,7 +220,7 @@ impl Own {
 fn refusal(stream: &str, what: &str, file: &Known) -> String {
     let name = &file.name;
     match &file.why {
-        Why::Uses => format!(
+        Why::Uses | Why::UnreadableList(_) => format!(
             "{stream} is {name}, a file this command reads or writes, where {what} would be written; redirect \
              {stream} elsewhere"
         ),

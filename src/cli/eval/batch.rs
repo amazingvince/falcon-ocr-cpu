@@ -9,7 +9,7 @@ use super::EvalOptions;
 use crate::{
     GenerationOptions, MaxDimension, Mode, Pipeline, Runner, RunnerConfig, auto, book,
     cli::{
-        args::{Cli, ProductCommand, Usage, number_in},
+        args::{Cli, ProductCommand, number_in},
         product,
         run::{check_options, run_settings},
         run_args::RunArgs,
@@ -23,7 +23,7 @@ use crate::{
 pub(crate) struct BatchArgs {
     /// Paths read once after parsing, before diagnostics can be released.
     #[arg(skip)]
-    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) paths: Option<Vec<PathBuf>>,
     /// Image paths, one per line, relative to the working directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) list: PathBuf,
@@ -63,8 +63,8 @@ pub(super) fn run(
     let dir = cli
         .model
         .explicit_dir()
-        .ok_or_else(|| Usage("eval batch requires --model DIR; it never searches for or downloads weights".into()))?;
-    let paths = &args.paths;
+        .expect("the parser requires --model DIR for batch");
+    let paths = args.paths.as_deref().expect("batch inputs are read before execution");
     ensure!(!paths.is_empty(), "the input list contains no images");
     let generation = RunArgs {
         image: None,

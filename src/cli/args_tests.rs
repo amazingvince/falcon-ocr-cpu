@@ -740,6 +740,17 @@ fn removed_book_and_output_flags_are_unknown() {
 
 #[test]
 fn research_batch_accepts_product_modes_and_refuses_reference_loader_flags() {
+    for flags in [vec![], vec!["--model", "auto"]] {
+        let (kind, message) = usage_error(
+            &[
+                &["eval", "batch", "--list", "unopened-list", "--records", "r.jsonl"][..],
+                &flags,
+            ]
+            .concat(),
+        );
+        assert_eq!(kind, ErrorKind::ArgumentConflict);
+        assert!(message.contains("requires --model DIR"), "{message}");
+    }
     let base = [
         "eval",
         "batch",

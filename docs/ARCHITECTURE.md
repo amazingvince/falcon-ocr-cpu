@@ -368,6 +368,9 @@ input, manifest, model, draft head, or config file. Its manifest is read
 once after parsing, before a config or model error can release diagnostics;
 the same resolved paths feed recognition. For an invalid command line,
 the raw reader includes members of a readable regular-file manifest.
+If a list cannot be read or decoded, regular-file stderr stays sealed because
+its members cannot be identified; normal terminal and pipe diagnostics remain
+available. A nonregular list is never read just to report a parser error.
 
 Parser errors use the raw argument reader
 (`cli/args/given.rs`, `cli/args/lex.rs`, `cli/streams/raw.rs`) to identify

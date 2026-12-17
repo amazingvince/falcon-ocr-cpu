@@ -298,7 +298,13 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
 pub(super) fn files(command: &EvalCommand) -> Vec<Named> {
     let files = match command {
         EvalCommand::Batch(batch) => {
-            let mut files = batch.paths.clone();
+            let Some(paths) = &batch.paths else {
+                return vec![
+                    Named::UnreadableList(batch.list.clone()),
+                    Named::File(batch.records.clone()),
+                ];
+            };
+            let mut files = paths.clone();
             files.extend([batch.list.clone(), batch.records.clone()]);
             files
         }
