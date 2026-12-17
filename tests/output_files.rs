@@ -377,12 +377,56 @@ fn an_output_dir_that_cannot_be_made_or_written_is_refused_before_the_model() {
     // the directory on the other side already exists.
     #[cfg(unix)]
     {
+        use std::os::unix::fs::symlink;
+
+        // The journal is opened before output folders are made. It cannot
+        // take the name of a required folder, even one canceled by `..`.
+        symlink("pending", case.path("records-link")).unwrap();
+        for records in ["pending", "records-link"] {
+            for dir in ["pending/../out", "pending/sub/../../out"] {
+                let refused = output(&mut case.run(&["--records", records, "--output-dir", dir, "valid.png"]));
+                fails(
+                    &refused,
+                    &format!("--records {records} would be a file where --output-dir"),
+                );
+                assert!(!case.path("pending").exists());
+            }
+        }
         fs::create_dir(case.path("out")).unwrap();
+        let torn = b"{\"path\":\"forgotten.png\",\"text\":\"hello\"}\n{\"path\":";
+        let records = case.write("torn", torn);
         for dir in ["blocker/../out", "missing/../blocker/../out"] {
-            let refused = output(&mut case.run(&["--output-dir", dir, "valid.png"]));
+            let refused = output(&mut case.run(&["--output-dir", dir, "--records", "torn", "valid.png"]));
             fails(&refused, "blocker is not a directory");
+            assert_eq!(fs::read(&records).unwrap(), torn);
+        }
+        // The same refusal applies inside a link target and before a `..`
+        // that would otherwise hide a link loop from the final destination.
+        symlink("blocker/../out", case.path("blocked")).unwrap();
+        symlink("pending/../out", case.path("unreachable")).unwrap();
+        symlink("loop", case.path("loop")).unwrap();
+        for dir in [
+            "blocked/sub",
+            "missing/../blocked/sub",
+            "unreachable/sub",
+            "loop/../out",
+            "missing/../loop/../out",
+        ] {
+            let refused = output(&mut case.run(&["--output-dir", dir, "--records", "torn", "valid.png"]));
+            fails(&refused, "--output-dir ");
+            assert_eq!(fs::read(&records).unwrap(), torn);
         }
         assert!(!case.path("missing").exists());
+        assert!(!case.path("pending").exists());
+
+        // Creating `pending` earlier in this path makes the link traversable.
+        // Preflight must allow it without creating the directory itself.
+        fails(
+            &output(&mut case.run(&["--output-dir", "pending/../unreachable/sub", "valid.png"])),
+            NO_MODEL,
+        );
+        assert!(!case.path("pending").exists());
+        assert!(!case.path("out/sub").exists());
     }
     assert_eq!(fs::read(case.path("blocker")).unwrap(), b"notes\n");
     // A directory where a page's file goes.

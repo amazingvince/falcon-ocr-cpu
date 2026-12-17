@@ -241,17 +241,28 @@ impl Target {
         };
         // DIR is made by `create_dir_all` once the model has loaded: the
         // nearest of its folders that exists must be a directory, and the
-        // --records file, created before it, must not be DIR or a folder
-        // above it. Whether that folder can be written is not probed: that
-        // would create something before the run has a page, and a folder
-        // that cannot be written fails the run at its first page. Every
+        // --records file, created before it, must not take the name of any
+        // folder the path needs. Whether that folder can be written is not
+        // probed: that would create something before the run has a page,
+        // and a folder that cannot be written fails at its first page. Every
         // question about DIR and its files is asked of where the path lands
         // once DIR is made ([`metadata`]), which is where the pages go: DIR
         // as written may name a folder not made yet before a `..`.
         if let Some(records) = &run.records {
+            let records_place = place(records);
             ensure!(
-                !place(dir).starts_with(place(records)),
+                !place(dir).starts_with(&records_place),
                 "--records {} is the --output-dir folder {} or a folder above it",
+                records.display(),
+                dir.display()
+            );
+            // Unix must traverse even a component canceled by `..`.
+            #[cfg(unix)]
+            ensure!(
+                !dir.ancestors()
+                    .skip(1)
+                    .any(|folder| place(folder).starts_with(&records_place)),
+                "--records {} would be a file where --output-dir {} needs a directory",
                 records.display(),
                 dir.display()
             );

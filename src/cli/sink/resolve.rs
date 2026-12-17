@@ -5,7 +5,7 @@
 //! [`identity`]: super::identity
 //! [`same_file`]: super::same_file
 use std::{
-    ffi::OsString,
+    collections::HashSet,
     fs, io,
     path::{Component, Path, PathBuf},
 };
@@ -28,13 +28,31 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
     if let Ok(resolved) = fs::canonicalize(path) {
         return resolved;
     }
-    let mut walk = Walk {
-        real: fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from(".")),
-        missing: Vec::new(),
-        links: 0,
-    };
-    walk.feed(path);
-    walk.missing.iter().fold(walk.real, |path, name| path.join(name))
+    Walk::resolve(path, &mut |_| {}).real
+}
+
+/// Traverse `dir` from its start, so that links on both sides of a
+/// missing folder count together. A link can use folders made earlier
+/// in the path but cannot make any of its own, even before a `..`.
+pub(super) fn through_made(dir: &Path, made: &HashSet<PathBuf>) -> io::Result<()> {
+    // Win32 resolves `..` before following ordinary paths. Its verbatim
+    // paths, which `absolute` leaves alone, have their own rules.
+    #[cfg(windows)]
+    let dir = &std::path::absolute(dir)?;
+    let mut result = Ok(());
+    let walk = Walk::resolve(dir, &mut |path| {
+        if result.is_ok() && !made.contains(path) {
+            // Looking up `.` inside the folder requires search permission.
+            // Reading the folder's own metadata does not.
+            result = fs::metadata(path.join(".")).map(drop);
+        }
+    });
+    if walk.links > LINKS {
+        return Err(io::Error::other(format!(
+            "more than {LINKS} symbolic links in the path"
+        )));
+    }
+    result
 }
 
 /// The metadata of `path` as the file system will answer it once the run
@@ -108,19 +126,30 @@ pub(super) fn exists(path: &Path) -> bool {
 
 /// A path walked one name at a time.
 struct Walk {
-    /// What the names so far name, as far as it exists: canonical.
+    /// The path so far, canonical as far as it exists.
     real: PathBuf,
-    /// The names after it that do not exist, which the run will make as
-    /// folders, so that a `..` after one is the folder it was made in.
-    missing: Vec<OsString>,
+    /// How many names at the end of `real` do not exist.
+    missing: usize,
     /// The links followed so far.
     links: usize,
 }
 
 impl Walk {
+    /// Visit each name reached, following links, before a later `..` can
+    /// cancel it. For a comparison only the final path matters.
+    fn resolve(path: &Path, visit: &mut impl FnMut(&Path)) -> Self {
+        let mut walk = Self {
+            real: fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from(".")),
+            missing: 0,
+            links: 0,
+        };
+        walk.feed(path, visit);
+        walk
+    }
+
     /// Walk the components of `path`, from the root when it has one, else
     /// from where the walk is.
-    fn feed(&mut self, path: &Path) {
+    fn feed(&mut self, path: &Path, visit: &mut impl FnMut(&Path)) {
         let mut components = path.components().peekable();
         let mut root = PathBuf::new();
         while let Some(&component @ (Component::Prefix(_) | Component::RootDir)) = components.peek() {
@@ -129,33 +158,37 @@ impl Walk {
         }
         if !root.as_os_str().is_empty() {
             self.real = fs::canonicalize(&root).unwrap_or(root);
-            self.missing.clear();
+            self.missing = 0;
         }
         for component in components {
-            self.step(component);
+            self.step(component, visit);
         }
     }
 
     /// Walk one component.
-    fn step(&mut self, component: Component<'_>) {
+    fn step(&mut self, component: Component<'_>, visit: &mut impl FnMut(&Path)) {
         match component {
             Component::Prefix(_) | Component::RootDir | Component::CurDir => {}
             Component::ParentDir => {
-                if self.missing.pop().is_none() {
-                    self.real.pop();
-                }
+                self.missing = self.missing.saturating_sub(1);
+                self.real.pop();
             }
             Component::Normal(name) => {
-                if !self.missing.is_empty() {
-                    self.missing.push(name.to_owned());
-                    return;
+                if self.missing > 0 {
+                    self.real.push(name);
+                    self.missing += 1;
+                } else {
+                    let next = self.real.join(name);
+                    match fs::symlink_metadata(&next) {
+                        Ok(metadata) if metadata.is_symlink() => return self.follow(next, visit),
+                        Ok(_) => self.real = fs::canonicalize(&next).unwrap_or(next),
+                        Err(_) => {
+                            self.real = next;
+                            self.missing = 1;
+                        }
+                    }
                 }
-                let next = self.real.join(name);
-                match fs::symlink_metadata(&next) {
-                    Ok(metadata) if metadata.file_type().is_symlink() => self.follow(next),
-                    Ok(_) => self.real = fs::canonicalize(&next).unwrap_or(next),
-                    Err(_) => self.missing.push(name.to_owned()),
-                }
+                visit(&self.real);
             }
         }
     }
@@ -163,13 +196,14 @@ impl Walk {
     /// Walk what the link `link` holds, from the folder it is in, or from
     /// the root when it is absolute. A link past the limit, or one that
     /// cannot be read, stays as it is.
-    fn follow(&mut self, link: PathBuf) {
+    fn follow(&mut self, link: PathBuf, visit: &mut impl FnMut(&Path)) {
+        self.links += 1;
         match fs::read_link(&link) {
-            Ok(target) if self.links < LINKS => {
-                self.links += 1;
-                self.feed(&target);
+            Ok(target) if self.links <= LINKS => self.feed(&target, visit),
+            _ => {
+                self.real = link;
+                visit(&self.real);
             }
-            _ => self.real = link,
         }
     }
 }

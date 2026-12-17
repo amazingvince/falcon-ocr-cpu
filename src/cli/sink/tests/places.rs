@@ -101,6 +101,12 @@ fn the_output_dir_can_be_made_and_its_files_written() {
             blocker.display()
         )
     );
+    // Win32 collapses a component before `..` in an ordinary path.
+    // Unix requires the component to be a directory.
+    let through = blocker.join("..").join("fresh-via-parent");
+    let checked = target(&["--output-dir", arg(&through)], &[&a], Format::Text);
+    assert!(!dir.path().join("fresh-via-parent").exists());
+    assert_eq!(checked.is_ok(), fs::create_dir_all(through).is_ok());
     // A directory where a page's file goes.
     fs::create_dir_all(out.join("a.txt")).unwrap();
     let message = refusal(&["--output-dir", arg(&out)], &[&a], Format::Text);
@@ -246,6 +252,9 @@ fn the_file_of_a_failed_page_is_removed_through_a_folder_made_for_it() {
     let mut sink = Sink::new(display.open().unwrap(), Format::Json, None, None);
     sink.error(&page, 0, &anyhow::anyhow!("boom")).unwrap();
     assert!(!shown.exists());
+    // Unix must create `missing` to traverse its `..`. Win32 can
+    // resolve the two names away before creating anything.
+    #[cfg(unix)]
     assert!(dir.path().join("missing").is_dir());
 }
 
@@ -340,4 +349,27 @@ fn an_output_dir_through_a_link_to_nothing_is_refused() {
     assert!(out_dir(&path("missing/../pages")).is_ok());
     assert!(!path("missing").exists() && !path("pages").exists());
     assert!(!path("real/missing").exists() && !path("nowhere").exists());
+
+    // A directory that cannot be searched cannot be crossed to reach
+    // its `..`, even if a missing folder hides the error at first.
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir(path("closed")).unwrap();
+    symlink("missing/../closed/../real", path("via-closed")).unwrap();
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o600)).unwrap();
+    if let Err(error) = fs::metadata(path("closed/.")) {
+        for sub in ["closed/../real", "via-closed"] {
+            let dir = path("missing/..").join(sub);
+            let message = refusal(&["--output-dir", arg(&dir)], &[&page], Format::Text);
+            assert!(message.contains(&error.to_string()), "{message}");
+        }
+    }
+    fs::set_permissions(path("closed"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    // The same link becomes reachable when an earlier component makes
+    // the directory it crosses. The check itself must not create it.
+    let through = path("missing/../unreachable/sub");
+    out_dir(&through).unwrap();
+    assert!(!path("missing").exists() && !path("real/sub").exists());
+    fs::create_dir_all(through).unwrap();
+    assert!(path("real/sub").is_dir());
 }

@@ -429,11 +429,15 @@ Checked before the model loads:
   (`Target::check_recorded`). A page's file whose record names the page
   itself, or whose record failed or never landed, is the page's own;
 - each folder on the way to DIR can be traversed or made, including
-  those before a `..`. A file or a dangling link there stops
-  `create_dir_all`, even when DIR already exists under another spelling.
+  those before a `..` and inside a link target. A file, link loop or name
+  too long there stops `create_dir_all`, even when DIR already exists
+  under another spelling. A link can use folders earlier components of
+  DIR would have made; missing folders reached only through its target
+  cannot be made there.
   The same check applies to the folders of `eval` reports, traces and
-  Grams (`sink::creatable::unmakeable`). The records file cannot be DIR or
-  a folder above it. An existing page file must open for writing and
+  Grams (`sink::creatable::unmakeable`). The records file cannot take the
+  name of DIR or any folder the path needs, including before a `..`.
+  An existing page file must open for writing and
   cannot be a directory. Existence checks use the path the write will
   reach (`sink::resolve::metadata` and `exists`, which read `resolved`).
   `missing/../pages`, with `missing` absent, is `pages` once the run makes

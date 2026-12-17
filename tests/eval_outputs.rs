@@ -133,6 +133,8 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
     symlink("nowhere/x", case.path("dangling")).unwrap();
     symlink("nowhere/result", case.path("sidecar.json")).unwrap();
     fs::create_dir(case.path("results")).unwrap();
+    symlink("file.txt/../results", case.path("blocked")).unwrap();
+    symlink("pending/../results", case.path("later")).unwrap();
     symlink("results", case.path("folder.st")).unwrap();
     symlink("folder.st/result.json", case.path("folder.json")).unwrap();
     let long = "n".repeat(name_max(case.directory.path()) + 1);
@@ -186,9 +188,13 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
             (long.as_str(), true, "File name too long"),
             ("la/out", true, "Too many levels of symbolic links"),
             ("file.txt/out", true, ""),
+            ("file.txt/../results/out", true, ""),
+            ("la/../results/out", true, ""),
+            ("blocked/out", true, ""),
             ("dangling/out", true, ""),
             ("new/", !folder, "a name that ends in a separator can only be a folder"),
             ("new/sub/out", !makes_folders, "does not exist"),
+            ("pending/../later/out", !makes_folders, "does not exist"),
             ("free-out", false, ""),
         ];
         for (name, refused, says) in names {
@@ -205,7 +211,7 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
             );
             assert!(!refused || stderr.contains(says), "{command} {shown}: {stderr}");
             assert!(
-                !case.path("new").exists() && !case.path("nowhere").exists(),
+                !case.path("new").exists() && !case.path("nowhere").exists() && !case.path("pending").exists(),
                 "{command} {shown}"
             );
         }

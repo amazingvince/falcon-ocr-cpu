@@ -8,8 +8,10 @@
 //! and the `eval` outputs) and, for an output that must be new, a name
 //! that is not taken.
 use std::{
+    collections::HashSet,
     fmt,
     fs::{self, OpenOptions},
+    io::{self, ErrorKind},
     path::Path,
 };
 
@@ -29,11 +31,14 @@ pub(crate) enum Unmakeable<'a> {
     /// fails on it ("File exists") whether or not the folder of its target
     /// exists, and no folder is made through it.
     LinkToNothing(&'a Path),
+    /// Another failure to traverse a name.
+    System(io::Error),
 }
 
 impl fmt::Display for Unmakeable<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::System(error) => error.fmt(f),
             Self::NotDirectory(folder) => write!(f, "{} is not a directory", folder.display()),
             Self::LinkToNothing(folder) => write!(
                 f,
@@ -47,32 +52,50 @@ impl fmt::Display for Unmakeable<'_> {
     }
 }
 
-/// Why `create_dir_all(dir)` would fail. Check each name where it lands
-/// once its parent folders are made ([`resolve::entry`]), but stop only at a
-/// directory reachable as written. In `file/../out`, `out` can already be
-/// a directory even though the path through `file` cannot reach it.
+/// Why `create_dir_all(dir)` would fail. Check each name in order, before
+/// a `..` can hide it. A link cannot make a folder it points through, but
+/// that folder may be one the run makes earlier in this very path.
 pub(crate) fn unmakeable(dir: &Path) -> Option<Unmakeable<'_>> {
-    dir.ancestors().find_map(|folder| {
-        let folder = if folder.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            folder
-        };
-        // mkdir never creates a missing component inside a link target.
-        // Let the system traverse the link, including any `..` in it.
+    match fs::metadata(dir) {
+        Ok(metadata) => return (!metadata.is_dir()).then_some(Unmakeable::NotDirectory(dir)),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(error) => return Some(Unmakeable::System(error)),
+    }
+    // Only check the names after a directory reachable as written.
+    // Win32 can reach `file\..` where Unix must traverse `file`.
+    let folders: Vec<_> = dir.ancestors().take_while(|folder| !folder.is_dir()).collect();
+    let mut made = HashSet::new();
+    for folder in folders.into_iter().rev() {
+        if folder.file_name().is_none() {
+            continue;
+        }
         let entry = resolve::entry(folder);
         match fs::metadata(&entry) {
-            Ok(metadata) if metadata.is_dir() => folder.is_dir().then_some(None),
-            Ok(_) => Some(Some(Unmakeable::NotDirectory(folder))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && entry.is_symlink() => {
-                Some(Some(Unmakeable::LinkToNothing(folder)))
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Some(Unmakeable::NotDirectory(folder)),
+            Err(error) if error.kind() == ErrorKind::NotFound && entry.is_symlink() => {
+                if let Err(error) = resolve::through_made(folder, &made) {
+                    return Some(match error.kind() {
+                        ErrorKind::NotFound => Unmakeable::LinkToNothing(folder),
+                        _ => Unmakeable::System(error),
+                    });
+                }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory && entry.is_symlink() => {
-                Some(Some(Unmakeable::NotDirectory(folder)))
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                // The missing parent can hide a name too long for its
+                // file system. Check it before a later `..` cancels it.
+                if let Err(error) = resolve::destination(&entry) {
+                    return Some(Unmakeable::System(error));
+                }
+                made.insert(entry);
             }
-            Err(_) => None,
+            Err(error) if error.kind() == ErrorKind::NotADirectory => return Some(Unmakeable::NotDirectory(folder)),
+            Err(error) => return Some(Unmakeable::System(error)),
         }
-    })?
+    }
+    // Looking up individual entries cannot establish that the complete
+    // path stays within the system's link limit or traverses every folder.
+    resolve::through_made(dir, &made).err().map(Unmakeable::System)
 }
 
 /// Whether `path` ends in a separator, a name only a folder can have.

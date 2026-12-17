@@ -50,6 +50,47 @@ fn an_output_through_a_loop_of_links_is_refused() {
     symlink("file.txt", path("to-file")).unwrap();
     assert_eq!(refused(&["-o", arg(&path("to-file"))], &[&page]), None);
     check_creatable("--records", &path("to-file")).unwrap();
+    fs::create_dir(path("out")).unwrap();
+    check_before_dot_dot(&la, &page);
+    assert!(fs::create_dir_all(la.join("../out")).is_err());
+
+    // Linux counts all 40 links together, even across a folder that is
+    // missing at preflight. `p1` follows 39, `p0` follows 40.
+    #[cfg(target_os = "linux")]
+    {
+        symlink(".", path("p39")).unwrap();
+        for n in 0..39 {
+            symlink(format!("p{}", n + 1), path(&format!("p{n}"))).unwrap();
+        }
+        fs::create_dir(path("inner")).unwrap();
+        symlink("inner", path("s")).unwrap();
+        symlink("pending/../s", path("later")).unwrap();
+        let direct = path("p0/pending/../s/../out");
+        let through = path("p1/pending/../later/../out");
+        let limit = path("p1/pending/../s/../out");
+        for out in [&direct, &through] {
+            let message = refused(&["--output-dir", arg(out)], &[&page]).unwrap();
+            assert!(message.contains("symbolic links"), "{message}");
+        }
+        assert_eq!(refused(&["--output-dir", arg(&limit)], &[&page]), None);
+        assert!(!path("pending").exists());
+        assert!(fs::create_dir_all(direct).is_err());
+        assert!(fs::create_dir_all(through).is_err());
+        fs::create_dir_all(limit).unwrap();
+    }
+}
+
+/// A later `..` does not erase a failure to traverse a name, even when
+/// the system first reports a missing folder earlier in the path.
+fn check_before_dot_dot(blocker: &Path, page: &Path) {
+    let dir = blocker.parent().unwrap();
+    let reason = fs::metadata(blocker).unwrap_err().to_string();
+    for prefix in [dir.to_owned(), dir.join("new/..")] {
+        let out = prefix.join(blocker.file_name().unwrap()).join("../out");
+        let message = refused(&["--output-dir", arg(&out)], &[page]).unwrap();
+        assert!(message.contains(&reason), "{message}");
+        assert!(!dir.join("new").exists());
+    }
 }
 
 /// A name one byte longer than the file system takes is refused for `-o`,
@@ -85,5 +126,9 @@ fn an_output_name_longer_than_the_file_system_takes_is_refused() {
         assert!(message.starts_with("--output-dir would write "), "{message}");
         assert_eq!(refused(&["--output-dir", arg(&out)], &[&longest_page]), None);
     }
+    check_before_dot_dot(&long, &page);
+    let nested = path("new").join(long.file_name().unwrap()).join("../../out");
+    assert!(refused(&["--output-dir", arg(&nested)], &[&page]).is_some());
     assert!(!path("new").exists());
+    assert!(fs::create_dir_all(nested).is_err());
 }
