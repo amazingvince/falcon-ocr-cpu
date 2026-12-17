@@ -1,6 +1,6 @@
 # Next steps
 
-Status: current as of 2026-11-11. Unresolved qualification and hardware
+Status: current as of 2026-12-17. Unresolved qualification and hardware
 work, followed by research proposals.
 
 ## Still open
@@ -11,33 +11,35 @@ work, followed by research proposals.
 
 - **Reference-dependent gates.** The [fixture download](DEVELOPMENT.md#tests)
   supplies the original GPTQ overlay and GPU smoke record for local checks.
-  `tools/check.sh --smoke` and the bitwise trace test still use
-  [Windows baselines](DEVELOPMENT.md#the-check). The tokenizer-decode,
-  RoPE and draft-head parity checks need separate fixtures.
-- **The 55-page anchor.** The Ryzen 7 7700X agreement numbers in
-  [MODES.md](MODES.md#the-metric) (exception columns, rotated caches, fast
-  mode's prefill kernels, near-exact's static softmax) are on that host's
-  52-page anchor, so they compare arms with each other. Scored against
-  upstream's `artifacts/phase4/checks/calibration-reference.json`
-  ([DEVELOPMENT.md](DEVELOPMENT.md#token-agreement)), the same arms would
-  give 24,262-step numbers comparable with the modes table, whose
-  near-exact row predates the static softmax.
+  `tools/check.sh --smoke` and the bitwise trace test have
+  [pins](DEVELOPMENT.md#the-check) for x86-64 Windows (MSVC) and x86-64
+  Linux (glibc) only; aarch64, macOS and musl or MinGW builds have none.
+  The tokenizer-decode, RoPE and draft-head parity checks need separate
+  fixtures.
+- **The 55-page anchor.** Restore upstream's
+  `artifacts/phase4/checks/calibration-reference.json` to compare the
+  7700X arms against the modes table's 24,262 steps rather than only
+  against each other ([token agreement](DEVELOPMENT.md#token-agreement)).
 - **Default qualification.** Held-out gates decide defaults that change
   tokens: margin cropping for books, `--max-dimension 1280`, a rotated
   cache, exception columns and whole layers at Q8. The gate method is in
-  [MODES.md](MODES.md#the-metric). Fresh pages are nearly spent: after
-  [near-exact's gate](MODES.md#near-exacts-held-out-gate), 60
-  OmniDocBench document families stay fresh (tables 54, other 6), none of
-  them English, so a gate on any other category or on English pages needs
-  pages from another source. The spent page manifests and locks are
+  [MODES.md](MODES.md#the-metric). Choose pages within the
+  [remaining fresh-family constraints](MODES.md#near-exacts-held-out-gate),
+  or use another source. The spent page manifests and locks are
   [archived with checksums and source mappings](../reference/prefill-gate-provenance-v3.md).
-- **Windows and aarch64.** The book runs, the page pipeline, the KV-cache
-  timings and peak memory
+- **Windows and aarch64.** The historical multi-page runs, library page
+  pipeline, KV-cache timings and peak memory
   ([PERFORMANCE.md](PERFORMANCE.md#on-a-ryzen-7-7700x)) were measured on one
-  Linux desktop; no aarch64 machine has run the model with weights
-  ([PORTABILITY.md](PORTABILITY.md)). The generic static-softmax NEON tiles
-  are test instantiations, not recognition defaults; enabling them needs
-  native token qualification.
+  Linux desktop. One aarch64 Linux machine, a Radxa Orion O6, has run the
+  model with weights (2026-12-15): its tokens match the 7700X's on 11 pages
+  ([PORTABILITY.md](PORTABILITY.md#what-has-run-on-aarch64), speeds in
+  [PERFORMANCE.md](PERFORMANCE.md#on-a-radxa-orion-o6)). Still open:
+  the first weights run on Apple Silicon (an M4) and on Windows on Arm; the
+  weight-backed ignored gates (`tests/modes.rs` and the others), `focr eval`
+  and w4 mode on aarch64; and trace-hash pins for aarch64, which has none.
+
+  The generic static-softmax NEON tiles are test instantiations, not
+  recognition defaults; enabling them needs native token qualification.
 
 ## Proposals (not implemented)
 
@@ -86,6 +88,14 @@ where BF16 projections cost +19%
 ([PERFORMANCE.md](PERFORMANCE.md#int16-projections-and-static-softmax)).
 One piece is left: a NEON kernel, since aarch64 keeps the FP32 panels for
 fast mode.
+
+The measurement on a Radxa Orion O6 shows what it would buy: fast
+mode's prefill there is the same FP32 path as near-exact's (315 s against
+317 s on the 10 validation pages), its 8-bit decode gains only 4% (47.0
+against 45.4 tokens/s) and its one advantage is 350 MB less memory
+([PERFORMANCE.md](PERFORMANCE.md#on-a-radxa-orion-o6)). A NEON INT16
+projection kernel and a NEON static softmax are what would make fast mode
+faster than near-exact on Arm.
 
 INT8 activations, which would double the MAC rate again with `vpdpbusd`,
 were simulated exactly and rejected: on two anchor pages they raise fast

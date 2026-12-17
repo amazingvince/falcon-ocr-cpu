@@ -1,0 +1,10 @@
+# libjpeg-turbo's CMake build (the `turbojpeg` feature) stamps the day it is
+# built into the library as its build string, so two builds of one commit on
+# different days give different static libraries, and every executable that
+# links them looks new to a compiler cache. CMake takes the day from
+# SOURCE_DATE_EPOCH when it is set; this fixed value (noon UTC on 1980-01-01,
+# the same day in every time zone but the two furthest east) makes the build
+# string the same in every checkout. An environment that already sets the
+# variable keeps its own value.
+[env]
+SOURCE_DATE_EPOCH = "315576000"

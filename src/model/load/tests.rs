@@ -224,18 +224,6 @@ fn mixed_v2_overlay_loads_w8g64_and_w4g32_matrices() {
 }
 
 #[test]
-fn glob_matches_names() {
-    let name = "layers.3.feed_forward.w2.weight";
-    assert!(glob_match(name, name));
-    assert!(glob_match("layers.3.*", name));
-    assert!(glob_match("*.w2.weight", name));
-    assert!(glob_match("layers.*.feed_forward.*", name));
-    assert!(!glob_match("layers.30.*", name));
-    assert!(!glob_match("*.w13.weight", name));
-    assert!(!glob_match("layers.3", name));
-}
-
-#[test]
 fn load_unverified_rejects_nonfinite_f32_and_bf16_weights() {
     use safetensors::tensor::TensorView;
     let config_json = include_str!("../../../tests/fixtures/model-config.json");

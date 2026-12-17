@@ -35,6 +35,32 @@ pub fn logical_cpus() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
 }
 
+/// The size of the compute pool for a `requested` thread count, given the
+/// `logical` CPUs the process may use. A request above zero wins. Otherwise
+/// the pool is what Rayon would build for itself: `RAYON_NUM_THREADS` when
+/// it is a positive integer, else the deprecated `RAYON_RS_NUM_CPUS` under
+/// the same rule (a zero `RAYON_NUM_THREADS` skips it), else `logical`. The
+/// runner gives Rayon this number, and every check and plan row that needs
+/// the pool's size reads it here, so they cannot disagree with the pool.
+pub fn pool_threads(requested: usize, logical: usize) -> usize {
+    pool_threads_in(requested, logical, |name| std::env::var(name).ok())
+}
+
+/// [`pool_threads`] with the environment read through `var`.
+fn pool_threads_in(requested: usize, logical: usize, var: impl Fn(&str) -> Option<String>) -> usize {
+    if requested > 0 {
+        return requested;
+    }
+    let parsed = |name| var(name).and_then(|value| value.parse::<usize>().ok());
+    match parsed("RAYON_NUM_THREADS") {
+        Some(0) => logical,
+        Some(threads) => threads,
+        None => parsed("RAYON_RS_NUM_CPUS")
+            .filter(|&threads| threads > 0)
+            .unwrap_or(logical),
+    }
+}
+
 /// Physical cores, or the logical CPU count when the topology is unknown.
 pub fn physical_cores() -> usize {
     let logical = logical_cpus();
@@ -148,9 +174,11 @@ fn detect() -> Option<usize> {
     None
 }
 
-/// Physical performance cores on a hybrid CPU (Intel P-cores, Arm big
-/// cores, Apple performance cores): `None` when every core is alike, when
-/// the OS does not say, or when the answer is not below the core count.
+/// Physical performance cores on a hybrid CPU (Intel P-cores, Apple
+/// performance cores, and on Linux without Intel's core list, the cores
+/// with at least half the largest `cpu_capacity`, which on Arm is every big
+/// core of every tier): `None` when every core is alike, when the OS does
+/// not say, or when the answer is not below the core count.
 pub fn performance_cores() -> Option<usize> {
     detect_performance().filter(|&p| p > 0 && p < physical_cores())
 }
@@ -170,40 +198,56 @@ fn detect_performance() -> Option<usize> {
 /// Count performance cores in the calling thread affinity mask.
 fn detect_performance() -> Option<usize> {
     let allowed = allowed_cpus()?;
+    let root = std::path::Path::new("/sys/devices/system/cpu");
     // Intel hybrid CPUs list the P-cores under the core PMU; Arm DynamIQ
     // systems expose a capacity per CPU. Either way, count physical cores
-    // among the fastest online CPUs.
+    // among the performance CPUs that are online and allowed.
     let cpus: Vec<usize> = match std::fs::read_to_string("/sys/devices/cpu_core/cpus") {
         Ok(list) => parse_cpu_list(&list)
             .into_iter()
             .filter(|cpu| allowed.contains(cpu))
             .collect(),
-        Err(_) => {
-            let mut capacities = Vec::new();
-            for cpu in allowed {
-                let cpu_dir = format!("/sys/devices/system/cpu/cpu{cpu}");
-                if !cpu_is_online(std::path::Path::new(&cpu_dir)) {
-                    continue;
-                }
-                let path = format!("{cpu_dir}/cpu_capacity");
-                if let Ok(text) = std::fs::read_to_string(path)
-                    && let Ok(cap) = text.trim().parse::<u64>()
-                {
-                    capacities.push((cpu, cap));
-                }
-            }
-            let top = capacities.iter().map(|&(_, c)| c).max()?;
-            if capacities.iter().all(|&(_, c)| c == top) {
-                return None;
-            }
-            capacities
-                .iter()
-                .filter(|&&(_, c)| c == top)
-                .map(|&(cpu, _)| cpu)
-                .collect()
-        }
+        Err(_) => big_cpus(&cpu_capacities(root, &allowed))?,
     };
-    count_linux_cores(std::path::Path::new("/sys/devices/system/cpu"), &cpus, logical_cpus())
+    count_linux_cores(root, &cpus, logical_cpus())
+}
+
+/// The `cpu_capacity` of each online CPU in `cpus` that reports one, under
+/// the sysfs CPU directory `root`.
+#[cfg(target_os = "linux")]
+fn cpu_capacities(root: &std::path::Path, cpus: &[usize]) -> Vec<(usize, u64)> {
+    let mut capacities = Vec::new();
+    for &cpu in cpus {
+        let dir = root.join(format!("cpu{cpu}"));
+        if cpu_is_online(&dir)
+            && let Ok(text) = std::fs::read_to_string(dir.join("cpu_capacity"))
+            && let Ok(cap) = text.trim().parse::<u64>()
+        {
+            capacities.push((cpu, cap));
+        }
+    }
+    capacities
+}
+
+/// The big CPUs among `(cpu, capacity)` pairs: those with at least half the
+/// largest capacity, so every big-core tier counts (DynamIQ clusters with
+/// different maximum frequencies, or a prime core beside middle cores) and
+/// the little cores, below half, are left out. `None` when every capacity
+/// is equal or none is known.
+#[cfg(any(target_os = "linux", test))]
+fn big_cpus(capacities: &[(usize, u64)]) -> Option<Vec<usize>> {
+    let top = capacities.iter().map(|&(_, c)| c).max()?;
+    if capacities.iter().all(|&(_, c)| c == top) {
+        return None;
+    }
+    let half = top.div_ceil(2);
+    Some(
+        capacities
+            .iter()
+            .filter(|&&(_, c)| c >= half)
+            .map(|&(cpu, _)| cpu)
+            .collect(),
+    )
 }
 
 /// CPUs in a sysfs list such as `0-7,16-23`.
@@ -518,6 +562,34 @@ pub fn read_bandwidth_gb_s(bytes: usize, threads: usize, passes: usize) -> anyho
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_pool_is_the_request_then_rayons_environment_then_the_logical_cpus() {
+        let pool = |requested, env: &[(&str, &str)]| {
+            super::pool_threads_in(requested, 16, |name| {
+                env.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            })
+        };
+        assert_eq!(pool(0, &[]), 16);
+        assert_eq!(pool(3, &[]), 3);
+        // An explicit count beats the environment, however the variable reads.
+        assert_eq!(pool(2, &[("RAYON_NUM_THREADS", "1")]), 2);
+        assert_eq!(pool(2, &[("RAYON_NUM_THREADS", "x")]), 2);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "1")]), 1);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "40")]), 40);
+        // Zero and text are not a count: zero means the default (and skips the
+        // deprecated variable), text falls through to it.
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "0")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "0"), ("RAYON_RS_NUM_CPUS", "3")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "many")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", " 2")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "many"), ("RAYON_RS_NUM_CPUS", "3")]), 3);
+        assert_eq!(pool(0, &[("RAYON_RS_NUM_CPUS", "5")]), 5);
+        assert_eq!(pool(0, &[("RAYON_RS_NUM_CPUS", "0")]), 16);
+        assert_eq!(pool(0, &[("RAYON_NUM_THREADS", "2"), ("RAYON_RS_NUM_CPUS", "5")]), 2);
+    }
+
+    #[test]
     fn bandwidth_probe_returns_one_positive_figure_per_pass() {
         let passes = super::read_bandwidth_gb_s(8 << 20, 2, 3).unwrap();
         assert_eq!(passes.len(), 3);
@@ -568,6 +640,55 @@ mod tests {
         assert_eq!(super::count_linux_cores(root, &[0, 1, 2, 3], 4), Some(4));
         assert_eq!(super::count_linux_cores(root, &[0, 1, 4, 5], 4), Some(2));
         assert_eq!(super::count_linux_cores(root, &[0, 1, 2, 3], 2), Some(2));
+    }
+
+    #[test]
+    fn big_cpus_have_at_least_half_the_top_capacity() {
+        let numbered = |caps: &[u64]| caps.iter().copied().enumerate().collect::<Vec<_>>();
+        // CIX P1: four A720 clusters at different clocks, four A520s.
+        let cix_p1 = [1024, 1024, 279, 279, 279, 279, 905, 905, 866, 866, 984, 984];
+        assert_eq!(
+            super::big_cpus(&numbered(&cix_p1)),
+            Some(vec![0, 1, 6, 7, 8, 9, 10, 11])
+        );
+        // RK3588-like: four A55s, then four A76s.
+        let rk3588 = [400, 400, 400, 400, 1024, 1024, 1024, 1024];
+        assert_eq!(super::big_cpus(&numbered(&rk3588)), Some(vec![4, 5, 6, 7]));
+        // Three tiers: four little, three middle, one prime core.
+        let phone = [325, 325, 325, 325, 870, 870, 870, 1024];
+        assert_eq!(super::big_cpus(&numbered(&phone)), Some(vec![4, 5, 6, 7]));
+        // Alike cores, or no capacities: no performance cores.
+        assert_eq!(super::big_cpus(&numbered(&[1024; 8])), None);
+        assert_eq!(super::big_cpus(&[]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn performance_cores_count_every_big_tier_of_the_allowed_cpus() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let cix_p1 = [1024, 1024, 279, 279, 279, 279, 905, 905, 866, 866, 984, 984];
+        for (n, cap) in cix_p1.iter().enumerate() {
+            let cpu = root.join(format!("cpu{n}"));
+            fs::create_dir_all(cpu.join("topology")).unwrap();
+            fs::write(cpu.join("cpu_capacity"), format!("{cap}\n")).unwrap();
+            fs::write(cpu.join("topology/physical_package_id"), "0").unwrap();
+            fs::write(cpu.join("topology/core_id"), n.to_string()).unwrap();
+        }
+        let all: Vec<usize> = (0..12).collect();
+        let big = super::big_cpus(&super::cpu_capacities(root, &all)).unwrap();
+        assert_eq!(super::count_linux_cores(root, &big, 12), Some(8));
+        // Only the allowed CPUs count: confined to the A520s, every core is
+        // alike.
+        assert_eq!(super::big_cpus(&super::cpu_capacities(root, &[2, 3, 4, 5])), None);
+        // Offline CPUs are left out, the fastest pair included.
+        fs::write(root.join("cpu0/online"), "0\n").unwrap();
+        fs::write(root.join("cpu1/online"), "0\n").unwrap();
+        assert_eq!(
+            super::big_cpus(&super::cpu_capacities(root, &all)),
+            Some(vec![6, 7, 8, 9, 10, 11])
+        );
     }
 
     #[test]

@@ -1,6 +1,9 @@
 # benchmarks
 
 Benchmark harnesses and the performance evidence before the phase-4 work.
+The historical comparison calls this runner `falcon-ocr` and the separate
+`pszemraj/falcon-ocr.rs` project `focr`; the current runner's executable is
+also named `focr`.
 
 | File | What it did or produced | Status |
 |---|---|---|

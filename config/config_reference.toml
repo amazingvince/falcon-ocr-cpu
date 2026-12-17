@@ -1,0 +1,36 @@
+# config_reference.toml: every key focr reads from its config file. Loadable form: each key is set to its built-in default.
+# A commented-out key has no single default, and its value is an example. Start from example.toml.
+# focr reads <config folder>/falcon-ocr/config.toml, which may be absent. `focr doctor` names the file and each setting's source.
+# The config folder is $XDG_CONFIG_HOME or ~/.config on Linux, ~/Library/Application Support on macOS, and %APPDATA% on Windows.
+# --config FILE reads FILE instead, which must exist. --no-config reads no file.
+# Precedence, lowest to highest: built-in defaults, this file, command-line flags. Each section names the flags of its keys.
+# The file is read once, when focr starts, before it prints anything.
+# It holds only these five top-level keys and no tables. Any other key is an error.
+# None of these keys can change the text focr recognizes.
+# A broken file (unreadable, not TOML, an unknown key, a wrong value) stops focr with one error naming the file, the line and the key.
+# `focr doctor` and `focr eval doctor` report a broken file instead and run on the built-in defaults.
+
+# ---------- Output: every command reads these keys ----------
+# Overridden by: --text and --json for output, --color for color, and -q, --no-quiet and -v for quiet.
+
+# "text" | "json" (optional). What stdout prints: each page's text or its JSON record, and the doctor's report as rows or JSON.
+# Unset: text, except `focr eval doctor`, which prints JSON.
+# output = "json"
+
+# "auto" | "always" | "never". Colour the banner, summary and diagnostic prefixes on stderr.
+# "auto" uses colour on a terminal unless NO_COLOR is set. Help reads --color but skips this file.
+color = "auto"
+
+# bool. Print only warnings and errors on stderr: no banner, status line, page lines or summary.
+quiet = false
+
+# ---------- Model: recognition and `focr doctor` read these keys, other commands ignore them ----------
+# Overridden by: --model for model, and --offline and --no-offline for offline.
+
+# string. The model folder, used as it is and never downloaded into, as with --model DIR. A relative folder resolves against this file's folder.
+# "auto" uses ./artifacts/model when it holds the mode's model, else the per-user cache folder, where recognition downloads the model on first use.
+# Warning: `~` is not expanded. Write the folder out in full, or relative to this file.
+model = "auto"
+
+# bool. Never download: when recognition needs the published model files and no folder holds them, fail and print the command that fetches them.
+offline = false

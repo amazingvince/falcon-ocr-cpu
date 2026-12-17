@@ -10,6 +10,63 @@ fn argmax_handles_ties_and_rejects_nan() {
     assert!(argmax(&[f32::NAN]).is_err());
 }
 
+/// Timings on an attempt's own clock: `prep` and `prefill` to its first
+/// token, `decode` after it.
+fn own_clock(prep: f64, prefill: f64, decode: f64) -> Timings {
+    Timings {
+        preprocessing_ms: prep,
+        prefill_ms: prefill,
+        decode_ms: decode,
+        time_to_first_token_ms: prep + prefill,
+        total_ms: prep + prefill + decode,
+        ..Timings::default()
+    }
+}
+
+#[test]
+fn a_rerun_counts_the_file_decoding_once_and_before_its_first_token() {
+    // A first attempt after 30 s of file decoding: 2 s to its first token,
+    // 5 s in all.
+    let mut first = own_clock(500., 1500., 3000.);
+    first.count_from_page_start(30_000., 30_000.);
+    assert_eq!(first.image_decode_ms, 30_000.);
+    assert_eq!(first.time_to_first_token_ms, 32_000.);
+    assert_eq!(first.total_ms, 35_000.);
+    // The safety net's rerun, on a clock of its own: its first token comes
+    // 3 s after the decoding, and the page took both attempts' time.
+    let mut rerun = own_clock(1000., 2000., 5000.);
+    rerun.count_from_page_start(first.image_decode_ms, first.total_ms);
+    assert_eq!(rerun.image_decode_ms, 30_000.);
+    assert_eq!(rerun.time_to_first_token_ms, 33_000.);
+    assert_eq!(rerun.total_ms, 43_000.);
+    assert_eq!(
+        (rerun.preprocessing_ms, rerun.prefill_ms, rerun.decode_ms),
+        (1000., 2000., 5000.)
+    );
+}
+
+#[test]
+fn counting_stages_replaces_the_sums_then_counts_from_the_page_start() {
+    // 1 s of preprocessing and 2 s of prefill, then 5 s of decode, after
+    // 30 s of file decoding: the stage sum is replaced, not added to.
+    let mut stages = own_clock(1000., 2000., 5000.);
+    stages.time_to_first_token_ms = 1.;
+    stages.total_ms = 1.;
+    stages.count_stages(30_000., 30_000.);
+    assert_eq!(stages.image_decode_ms, 30_000.);
+    assert_eq!(stages.time_to_first_token_ms, 33_000.);
+    assert_eq!(stages.total_ms, 38_000.);
+    // It is `count_from_page_start` on the attempt's own stage sum: the
+    // safety net's rerun adds the earlier attempt's total, not the decoding.
+    let mut rerun = own_clock(1000., 2000., 5000.);
+    rerun.count_stages(30_000., stages.total_ms);
+    let mut expected = own_clock(1000., 2000., 5000.);
+    expected.count_from_page_start(30_000., stages.total_ms);
+    assert_eq!(rerun.time_to_first_token_ms, expected.time_to_first_token_ms);
+    assert_eq!(rerun.total_ms, 8_000. + 38_000.);
+    assert_eq!(rerun.total_ms, expected.total_ms);
+}
+
 #[test]
 #[ignore = "requires packed W4 weights and smoke input PNG"]
 fn results_report_the_decode_team_reclaimed_after_prefill() {

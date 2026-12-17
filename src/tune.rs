@@ -60,7 +60,8 @@ pub(crate) fn auto_candidates(host: &crate::auto::HostInfo, limit: usize, specul
         sizes.remove(0);
     }
     // On a hybrid CPU the performance cores alone are a candidate: a team
-    // that never lands on an efficiency core.
+    // no larger than the fast cores (on Arm, the big cores of every tier),
+    // so it need not run on an efficiency core.
     if let Some(p) = host.performance_cores.filter(|&p| p < host.physical_cores) {
         sizes.push(p.clamp(1, limit.max(1)));
         sizes.sort_unstable();
@@ -467,6 +468,14 @@ mod tests {
         };
         assert_eq!(auto_candidates(&hybrid, 20, false), (vec![6, 7, 10, 14, 17], 3));
         assert_eq!(auto_candidates(&hybrid, 20, true), (vec![6, 10, 14, 17], 2));
+        // Arm with 8 big cores of 12 (several big tiers, four little cores):
+        // the 8-thread team is a candidate.
+        let arm = crate::auto::HostInfo {
+            performance_cores: Some(8),
+            ..host(12, 12)
+        };
+        assert_eq!(auto_candidates(&arm, 12, false), (vec![6, 8, 9, 12], 3));
+        assert_eq!(auto_candidates(&arm, 12, true), (vec![8, 9, 12], 2));
         // 64-core server keeps [16, 24, 32] in its speculative candidate set and starts at 24.
         assert_eq!(
             auto_candidates(&host(64, 128), 128, true),

@@ -12,7 +12,7 @@ use memmap2::Mmap;
 use crate::{
     config::{ModelConfig, WeightLayout},
     head_screen::Screened,
-    kernels::{self, Bf16Kv, PrefillProjection as Projection},
+    kernels::{self, Bf16Kv},
     packed_kernels::PhasePackedLinear,
     trace::Trace,
 };
@@ -20,6 +20,7 @@ use crate::{
 mod body;
 mod cache;
 mod fused;
+mod keep;
 mod load;
 mod packed;
 #[cfg(test)]
@@ -29,6 +30,7 @@ mod rope;
 
 use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
+pub(crate) use keep::{keeps_body_fp32, rounds_body_to_nearest};
 pub use load::{MemoryReport, QatOverlayFacts};
 pub(crate) use load::{overlay_facts, packed_w4_matrix};
 pub(crate) use packed::packed_facts;
@@ -41,14 +43,17 @@ pub enum WeightsSource {
     /// A kernel-ready file written by `pack`.
     Packed {
         /// Path to the packed safetensors file.
+        #[serde(serialize_with = "crate::lossy::path")]
         path: std::path::PathBuf,
     },
     /// The FP32 checkpoint directory; quantized profiles are built at load
     /// from the GPTQ `overlay`, or round-to-nearest (`rtn`).
     Checkpoint {
         /// Checkpoint directory containing `config.json` and `model.safetensors`.
+        #[serde(serialize_with = "crate::lossy::path")]
         dir: std::path::PathBuf,
         /// Optional quantized weight overlay safetensors path.
+        #[serde(serialize_with = "crate::lossy::option")]
         overlay: Option<std::path::PathBuf>,
         /// Whether body weights were quantized round-to-nearest at load without an overlay.
         rtn: bool,
@@ -56,12 +61,14 @@ pub enum WeightsSource {
 }
 
 impl WeightsSource {
-    /// The folder whose `tokenizer.json` serves this model: a kernel-ready
-    /// file's folder when it ships one, otherwise `model_dir`.
+    /// The folder whose tokenizer files (`OcrTokenizer::FILES`) serve this
+    /// model: a kernel-ready file's folder when it holds both, otherwise
+    /// `model_dir`.
     pub fn tokenizer_dir(&self, model_dir: &std::path::Path) -> std::path::PathBuf {
+        let files = crate::tokenizer::OcrTokenizer::FILES;
         if let Self::Packed { path } = self
             && let Some(dir) = path.parent()
-            && dir.join("tokenizer.json").is_file()
+            && files.iter().all(|name| dir.join(name).is_file())
         {
             return dir.to_path_buf();
         }
@@ -71,9 +78,9 @@ impl WeightsSource {
 pub(crate) use profile::{report_decode_phases, report_memory};
 pub(crate) use rope::{image_range, positions};
 
-use fused::fused_prefix_rows;
+use fused::{fused_prefix_rows, panel_out_ffn, panel_qkv};
 use profile::{HeadClock, PhaseClock};
-use rope::{add_residual, rotary_factors, row_scales, split_norm_rope};
+use rope::{add_residual, rotary_factors, split_norm_rope};
 
 /// Tensor slice or quantized projection handle within [`Model`].
 #[derive(Clone)]
@@ -400,7 +407,7 @@ impl Model {
         {
             return Ok(());
         }
-        let packed_rows = packed.is_some() && (2..=8).contains(&rows);
+        let packed_rows = packed.is_some() && (2..=crate::packed_kernels::MAX_ROWS).contains(&rows);
         if w13.quantized.is_none()
             && !packed_rows
             && kernels::linear_glu_with_simd(input, rows, c.dim, self.w(w13), c.ffn_dim, gated, simd)
@@ -1182,7 +1189,7 @@ impl Model {
                 crate::quant::kv::SplitPrefix::attention_decode_batch(
                     &caches[..rows],
                     &work.q[..rows * qdim],
-                    &lens[..rows],
+                    crate::quant::kv::BatchRows::Single(&lens[..rows]),
                     self.w(&layer.sinks),
                     &mut work.attn[..rows * qdim],
                     simd,
@@ -1429,11 +1436,10 @@ impl Model {
                 };
                 caches[p] = cache;
             }
-            crate::quant::kv::SplitPrefix::attention_decode_batch_trees(
+            crate::quant::kv::SplitPrefix::attention_decode_batch(
                 &caches[..pages],
                 &work.q[..total_rows * qdim],
-                row_counts,
-                masks,
+                crate::quant::kv::BatchRows::Trees(row_counts, masks),
                 self.w(&layer.sinks),
                 &mut work.attn[..total_rows * qdim],
                 simd,
@@ -1572,7 +1578,7 @@ fn decode_linear(
     output: &mut [f32],
     simd: kernels::Simd,
 ) {
-    if let Some(packed) = packed.filter(|_| (2..=8).contains(&rows)) {
+    if let Some(packed) = packed.filter(|_| (2..=crate::packed_kernels::MAX_ROWS).contains(&rows)) {
         debug_assert_eq!(simd.resolved(), kernels::Simd::Avx2);
         packed.linear_avx2(input, rows, output);
     } else {
@@ -1590,67 +1596,6 @@ struct LayerStep<'a> {
     simd: kernels::Simd,
     /// Record the linear inputs (`Trace::captures_linear_inputs`).
     capture: bool,
-}
-
-/// Borrow a body matrix's [`crate::quant::linear::QuantLinear`].
-fn quantized(w: &Weight) -> &crate::quant::linear::QuantLinear {
-    w.quantized.as_deref().expect("body_bits checked every body matrix")
-}
-
-/// Panel-GEMM QKV projection of a quantized body: the RMS norm folds into
-/// the row scales, with the same per-element operations as the separate
-/// passes.
-fn panel_qkv(c: &ModelConfig, layer: &Layer, h: &[f32], rows: usize, work: &mut cache::Workspace, kernel: Projection) {
-    row_scales(h, c.dim, &mut work.row_scale);
-    quantized(&layer.qkv).prefill(
-        h,
-        rows,
-        Some(&work.row_scale),
-        kernels::panel_gemm::Epilogue::Store(&mut work.qkv),
-        &mut work.quant_scratch,
-        kernel,
-    );
-}
-
-/// Panel-GEMM output projection and gated FFN of a quantized body: the
-/// residual adds fold into the epilogues.
-fn panel_out_ffn(
-    c: &ModelConfig,
-    layer: &Layer,
-    h: &mut [f32],
-    rows: usize,
-    work: &mut cache::Workspace,
-    kernel: Projection,
-    clock: &mut PhaseClock,
-) {
-    quantized(&layer.wo).prefill(
-        &work.attn,
-        rows,
-        None,
-        kernels::panel_gemm::Epilogue::Add(h),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(5);
-    row_scales(h, c.dim, &mut work.row_scale);
-    quantized(&layer.w13).prefill(
-        h,
-        rows,
-        Some(&work.row_scale),
-        kernels::panel_gemm::Epilogue::Glu(&mut work.gated),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(6);
-    quantized(&layer.w2).prefill(
-        &work.gated,
-        rows,
-        None,
-        kernels::panel_gemm::Epilogue::Add(h),
-        &mut work.quant_scratch,
-        kernel,
-    );
-    clock.mark(7);
 }
 
 /// Row count from which per-row elementwise prefill work uses the pool.

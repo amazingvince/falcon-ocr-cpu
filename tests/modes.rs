@@ -24,12 +24,33 @@ const JOURNAL: &str = "artifacts/corpus/v3/3f294b5e60a0c2d4/canonical-rgb.png";
 const SHORT: &str = "artifacts/corpus/v3/68a0f0e94a55d7ae/canonical-rgb.png";
 /// The FP32 model itself runs into a repetition loop on this page.
 const LOOP: &str = "artifacts/corpus/v3/95928a9b09ccac9e/canonical-rgb.png";
-const SMOKE_TRACE_SHA256: &str = "e2dad223ab7afc252a4a02e6294848ce17258ee0aad76dbd56f441af5fd85309";
-const W16_TRACE_SHA256: &str = "40fd4fb413a60544592570229490853e58141f2df4a36c9e1881dd984507714d";
-const W8_TRACE_SHA256: &str = "916b4df8fbbda7d1e9da73180350057816d88d069e4f82c0ca8332ce791c996b";
+/// The SHA-256 of the three pinned tensor traces: exact mode with the AVX2
+/// backend, then the w16 and w8 profiles. The model takes `powf`, `sin`,
+/// `cos`, `exp` and `ln` from the C maths library (the RoPE tables first), so
+/// the tensors, and these hashes, belong to one library: a set for the
+/// Windows UCRT and a set for glibc (recorded with 2.39; its exact hash is
+/// the one in `reference/projector-intervention-production.json`). A change
+/// to the numerics re-pins every set; no other target has one.
+const TRACE_SHA256: Option<[&str; 3]> = if cfg!(all(target_arch = "x86_64", target_os = "windows", target_env = "msvc"))
+{
+    Some([
+        "e2dad223ab7afc252a4a02e6294848ce17258ee0aad76dbd56f441af5fd85309",
+        "40fd4fb413a60544592570229490853e58141f2df4a36c9e1881dd984507714d",
+        "916b4df8fbbda7d1e9da73180350057816d88d069e4f82c0ca8332ce791c996b",
+    ])
+} else if cfg!(all(target_arch = "x86_64", target_os = "linux", target_env = "gnu")) {
+    Some([
+        "659144c9728086c2647cf319c765c828c72140c643db761b1c37ec563103a5fc",
+        "95223aa64f769e4c80bf75b4de5a816a0cc5dcdac63d5bc94ec900b7cd34d101",
+        "0397a4b2f6dc97d79d16bfb604b9b85ffcd1ecbf75cc4233804a6beacc3eae49",
+    ])
+} else {
+    None
+};
 
 /// `tests/fixtures/modes/*.json`: the first tokens of a mode on a page under
-/// the automatic configuration (regenerate with the CLI; see the README).
+/// the automatic configuration (regenerate with the CLI; see
+/// `tests/fixtures/modes/README.md`).
 #[derive(serde::Deserialize)]
 struct Fixture {
     page: String,
@@ -699,10 +720,54 @@ fn repetition_stop_yields_a_prefix_of_the_unstopped_output() {
     assert_eq!(&free.0[..stopped.0.len()], &stopped.0[..]);
 }
 
+/// The pinned trace hashes of this target, which must be one of the two that
+/// have them.
+fn pinned_trace_hashes() -> [&'static str; 3] {
+    TRACE_SHA256.expect(
+        "no tensor-trace hashes are pinned for this target: x86-64 Windows (MSVC) and x86-64 Linux (glibc) have them",
+    )
+}
+
+/// The built `focr` writes the pinned exact-mode smoke trace: the check that
+/// `tools/check.sh --smoke` and `tools/check.ps1 -Smoke` run, so the hash
+/// lives only in [`TRACE_SHA256`].
+#[test]
+#[ignore = "needs artifacts/model and the smoke fixture"]
+fn the_binary_writes_the_pinned_smoke_trace() {
+    let [smoke_sha256, ..] = pinned_trace_hashes();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("trace.safetensors");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_focr"))
+        .args([
+            "--no-config",
+            "--model",
+            MODEL_DIR,
+            "--threads",
+            "4",
+            "--backend",
+            "avx2",
+            "trace",
+        ])
+        .arg("--fixture")
+        .arg(Path::new(SMOKE_DIR).join("trace.safetensors"))
+        .arg("--output")
+        .arg(&out)
+        .args(["--max-new-tokens", "17"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "focr trace: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(file_sha256(&out), smoke_sha256);
+}
+
 /// The tensor traces the receipts pin, under the reference configuration.
 #[test]
 #[ignore = "needs artifacts/model, the GPTQ overlay and the smoke fixture"]
 fn tensor_traces_are_bitwise_pinned() {
+    let [smoke_sha256, w16_sha256, w8_sha256] = pinned_trace_hashes();
     let fixture = Path::new(SMOKE_DIR).join("trace.safetensors");
     let dir = tempfile::tempdir().unwrap();
     let trace_hash = |model: Arc<Model>, config: RunnerConfig, name: &str| {
@@ -723,17 +788,19 @@ fn tensor_traces_are_bitwise_pinned() {
         },
         "smoke.safetensors",
     );
-    assert_eq!(exact, SMOKE_TRACE_SHA256);
-    // `falcon-ocr-eval --threads 8 --profile <profile> trace`.
+    assert_eq!(exact, smoke_sha256);
+    // `focr eval --threads 8 --profile <profile> trace`, and for the 8-bit
+    // profile `--w8-artifact artifacts/model/w8-gptq.safetensors` as well:
+    // without it `eval` quantizes round-to-nearest, which is another trace.
     let eval = RunnerConfig {
         threads: 8,
         ..RunnerConfig::reference()
     };
     let w16 = Arc::new(Model::load_profile(MODEL_DIR, Profile::W16_BODY_KV_Q16, None).unwrap());
-    assert_eq!(trace_hash(w16, eval.clone(), "w16.safetensors"), W16_TRACE_SHA256);
+    assert_eq!(trace_hash(w16, eval.clone(), "w16.safetensors"), w16_sha256);
     let overlay = Path::new(MODEL_DIR).join("w8-gptq.safetensors");
     let w8 = Arc::new(Model::load_profile(MODEL_DIR, Profile::W8_BODY_KV_Q8, Some(&overlay)).unwrap());
-    assert_eq!(trace_hash(w8, eval, "w8.safetensors"), W8_TRACE_SHA256);
+    assert_eq!(trace_hash(w8, eval, "w8.safetensors"), w8_sha256);
 }
 
 /// `--max-dimension auto`: a routed page is exactly the fixed run at the

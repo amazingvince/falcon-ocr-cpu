@@ -23,82 +23,70 @@ import train_w4_router_v5 as rw4
 class TestV52CpuAgnostic(unittest.TestCase):
     """Verify V5.2 Python router/preprocessing parity with Rust."""
 
-    def test_resweep_discards_truncated_label_and_all_tier_copies_before_resume(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            path = str(root / "page.png")
-            page = {"id": "page", "path": path}
-            features = {"page": {"capped_dims": (100, 100)}}
-            tiers = root / "tiers"
-            tiers.mkdir()
-            stale = {"path": path, "finish_reason": "length", "text": "old"}
-            other = {**stale, "path": str(root / "untouched.png")}
-            views = {vn: {"finish_reason": "eos"} for vn, *_ in rw4.ALL_VIEWS}
-            views["1536_dense"] = stale
-            labels = root / "labels.jsonl"
-            labels.write_text(json.dumps({**page, "views": views}) + "\n")
-            for suffix in ["", ".d1536"]:
-                (tiers / f"1536_dense{suffix}.jsonl").write_text(
-                    json.dumps(stale) + "\n" + json.dumps(other) + "\n"
-                )
+    def test_resweep_refreshes_truncated_views(self):
+        for case in ("normal", "interrupted"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                interrupted = case == "interrupted"
+                page_id = "p" if interrupted else "page"
+                page = {"id": page_id, "path": str(root / f"{page_id}.png")}
+                features = {page_id: {"capped_dims": [100, 100] if interrupted else (100, 100)}}
+                stale = {"path": page["path"], "finish_reason": "length", "text": "stale" if interrupted else "old"}
+                other = {**stale, "path": str(root / "untouched.png")}
+                views = {vn: {"path": page["path"], "finish_reason": "eos"} if interrupted
+                         else {"finish_reason": "eos"} for vn, *_ in rw4.ALL_VIEWS}
+                views["1536_dense"] = stale
+                tiers = root / "tiers"
+                tiers.mkdir()
+                labels = root / "labels.jsonl"
+                labels.write_text(json.dumps({**page, "views": views}) + "\n")
+                tier_rows = ({vn: [row] for vn, row in views.items()} if interrupted else
+                             {f"1536_dense{suffix}": [stale, other] for suffix in ["", ".d1536"]})
+                for name, rows in tier_rows.items():
+                    (tiers / f"{name}.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+                args = ([page], features, pathlib.Path(sys.executable), root, root, labels,
+                        8192, "1", 0.01, 0.01, True, False, 1)
 
-            def decode(cmd, check):
-                self.assertNotIn("--resume", cmd)
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
-                for tier in tiers.glob("*.jsonl"):
-                    self.assertEqual([json.loads(line) for line in tier.read_text().splitlines()], [other])
-                self.assertEqual(labels.read_text(), "")
-                with out.open("a") as f:
-                    f.write(json.dumps({**stale, "finish_reason": "eos", "text": "refreshed"}) + "\n")
-                return rw4.subprocess.CompletedProcess(cmd, 0)
+                if interrupted:
+                    replace = pathlib.Path.replace
 
-            with patch.object(rw4.subprocess, "run", side_effect=decode) as call:
-                results, _ = rw4.step_b_rust_sweep(
-                    [page], features, pathlib.Path(sys.executable), root, root, labels,
-                    8192, "1", 0.01, 0.01, True, False, 1, resweep_truncated=True,
-                )
-            call.assert_called_once()
-            self.assertEqual(results["1536_dense"]["page"]["text"], "refreshed")
+                    def interrupt(src, dest):
+                        if pathlib.Path(dest) == labels and (root / "resweep-pending.json").exists():
+                            raise InterruptedError
+                        return replace(src, dest)
 
-    def test_interrupted_resweep_finishes_before_an_ordinary_resume(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            page = {"id": "p", "path": str(root / "p.png")}
-            features = {"p": {"capped_dims": [100, 100]}}
-            labels = root / "labels.jsonl"
-            tiers = root / "tiers"
-            tiers.mkdir()
-            stale = {"path": page["path"], "finish_reason": "length", "text": "stale"}
-            views = {vn: {"path": page["path"], "finish_reason": "eos"} for vn, *_ in rw4.ALL_VIEWS}
-            views["1536_dense"] = stale
-            for vn, row in views.items():
-                (tiers / f"{vn}.jsonl").write_text(json.dumps(row) + "\n")
-            labels.write_text(json.dumps({**page, "views": views}) + "\n")
-            args = ([page], features, pathlib.Path(sys.executable), root, root, labels,
-                    8192, "1", 0.01, 0.01, True, False, 1)
-            replace = pathlib.Path.replace
+                    with patch.object(pathlib.Path, "replace", interrupt), self.assertRaises(InterruptedError):
+                        rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                    self.assertIn("stale", labels.read_text())
+                    self.assertEqual((tiers / "1536_dense.jsonl").read_text(), "")
 
-            def interrupt(src, dest):
-                if pathlib.Path(dest) == labels and (root / "resweep-pending.json").exists():
-                    raise InterruptedError
-                return replace(src, dest)
+                text = "fresh" if interrupted else "refreshed"
 
-            with patch.object(pathlib.Path, "replace", interrupt), self.assertRaises(InterruptedError):
-                rw4.step_b_rust_sweep(*args, resweep_truncated=True)
-            self.assertIn("stale", labels.read_text())
-            self.assertEqual((tiers / "1536_dense.jsonl").read_text(), "")
+                def decode(cmd, check, stdout):
+                    if not interrupted:
+                        self.assertEqual(cmd[1:4], ["--no-config", "eval", "batch"])
+                        self.assertNotIn("--resume", cmd)
+                        for tier in tiers.glob("*.jsonl"):
+                            self.assertEqual([json.loads(line) for line in tier.read_text().splitlines()], [other])
+                    self.assertEqual(labels.read_text(), "")
+                    out = pathlib.Path(cmd[cmd.index("--records") + 1])
+                    row = json.dumps({**stale, "finish_reason": "eos", "text": text}) + "\n"
+                    if interrupted:
+                        out.write_text(row)
+                    else:
+                        with out.open("a") as f:
+                            f.write(row)
+                    return rw4.subprocess.CompletedProcess(cmd, 0)
 
-            def refresh(cmd, check):
-                self.assertEqual(labels.read_text(), "")
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
-                out.write_text(json.dumps({**stale, "finish_reason": "eos", "text": "fresh"}) + "\n")
-                return rw4.subprocess.CompletedProcess(cmd, 0)
-
-            with patch.object(rw4.subprocess, "run", side_effect=refresh) as call:
-                records, _ = rw4.step_b_rust_sweep(*args)
-            call.assert_called_once()
-            self.assertEqual(records["1536_dense"]["p"]["text"], "fresh")
-            self.assertFalse((root / "resweep-pending.json").exists())
+                with patch.object(rw4.subprocess, "run", side_effect=decode) as call:
+                    if interrupted:
+                        results, _ = rw4.step_b_rust_sweep(*args)
+                    else:
+                        results, _ = rw4.step_b_rust_sweep(*args, resweep_truncated=True)
+                call.assert_called_once()
+                self.assertEqual(results["1536_dense"][page_id]["text"], text)
+                if interrupted:
+                    self.assertFalse((root / "resweep-pending.json").exists())
 
     def test_refresh_records_crop_and_prune_on_tiers_and_labels(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -109,8 +97,8 @@ class TestV52CpuAgnostic(unittest.TestCase):
             labels = root / "labels.jsonl"
             args = ([page], {"p": fc}, pathlib.Path(sys.executable), root, root, labels,
                     8192, "1", 0.01, 0.01, True, False, 1)
-            def decode(cmd, check):
-                out = pathlib.Path(cmd[cmd.index("--output") + 1])
+            def decode(cmd, check, stdout):
+                out = pathlib.Path(cmd[cmd.index("--records") + 1])
                 path = pathlib.Path(cmd[cmd.index("--list") + 1]).read_text().strip()
                 with out.open("a") as f:
                     f.write(json.dumps({"path": path, "finish_reason": "eos", "text": "fresh"}) + "\n")

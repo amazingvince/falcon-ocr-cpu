@@ -1,10 +1,19 @@
-//! Fused prefill QKV pass: split, per-head RMS norm, RoPE and the compact
-//! cache append in one row kernel.
+//! The prefill passes of a layer that run beside attention: the fused QKV
+//! pass (split, per-head RMS norm, RoPE and the compact cache append in one
+//! row kernel) and the panel-GEMM projections of a quantized body.
 use rayon::prelude::*;
 
-use crate::{config::ModelConfig, kernels};
+use crate::{
+    config::ModelConfig,
+    kernels::{self, PrefillProjection as Projection},
+};
 
-use super::cache::LayerCache;
+use super::{
+    Layer, Weight,
+    cache::{LayerCache, Workspace},
+    profile::PhaseClock,
+    rope::row_scales,
+};
 
 /// Prefill rows of `qkv` straight into `q` and a compact cache: per row, the
 /// query heads and the GQA-expanded key heads are copied, RMS-normalized per
@@ -267,6 +276,74 @@ unsafe fn norm_rope_head<S: crate::simd::Simd>(x: *const f32, rope: *const f32, 
             S::store(out.add(8 * j), rotated);
         }
     }
+}
+
+/// Borrow a body matrix's [`crate::quant::linear::QuantLinear`].
+fn quantized(w: &Weight) -> &crate::quant::linear::QuantLinear {
+    w.quantized.as_deref().expect("body_bits checked every body matrix")
+}
+
+/// Panel-GEMM QKV projection of a quantized body: the RMS norm folds into
+/// the row scales, with the same per-element operations as the separate
+/// passes.
+pub(super) fn panel_qkv(
+    c: &ModelConfig,
+    layer: &Layer,
+    h: &[f32],
+    rows: usize,
+    work: &mut Workspace,
+    kernel: Projection,
+) {
+    row_scales(h, c.dim, &mut work.row_scale);
+    quantized(&layer.qkv).prefill(
+        h,
+        rows,
+        Some(&work.row_scale),
+        kernels::panel_gemm::Epilogue::Store(&mut work.qkv),
+        &mut work.quant_scratch,
+        kernel,
+    );
+}
+
+/// Panel-GEMM output projection and gated FFN of a quantized body: the
+/// residual adds fold into the epilogues.
+pub(super) fn panel_out_ffn(
+    c: &ModelConfig,
+    layer: &Layer,
+    h: &mut [f32],
+    rows: usize,
+    work: &mut Workspace,
+    kernel: Projection,
+    clock: &mut PhaseClock,
+) {
+    quantized(&layer.wo).prefill(
+        &work.attn,
+        rows,
+        None,
+        kernels::panel_gemm::Epilogue::Add(h),
+        &mut work.quant_scratch,
+        kernel,
+    );
+    clock.mark(5);
+    row_scales(h, c.dim, &mut work.row_scale);
+    quantized(&layer.w13).prefill(
+        h,
+        rows,
+        Some(&work.row_scale),
+        kernels::panel_gemm::Epilogue::Glu(&mut work.gated),
+        &mut work.quant_scratch,
+        kernel,
+    );
+    clock.mark(6);
+    quantized(&layer.w2).prefill(
+        &work.gated,
+        rows,
+        None,
+        kernels::panel_gemm::Epilogue::Add(h),
+        &mut work.quant_scratch,
+        kernel,
+    );
+    clock.mark(7);
 }
 
 #[cfg(test)]

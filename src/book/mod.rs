@@ -1,8 +1,9 @@
-//! Long runs of `falcon-ocr run`, such as the few hundred pages of a book:
-//! the input list, the input check before the model loads, the per-page
-//! JSON record, the output file that `--resume` continues, the pages an
+//! Long runs of `focr run`, such as the few hundred pages of a book: the
+//! input list, the input check before the model loads, the per-page JSON
+//! record, the records file that `--resume` continues, the pages an
 //! escalating run holds back beside it, and the summary printed at the end.
 
+mod fingerprint;
 mod held;
 mod resume;
 
@@ -12,13 +13,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{GenerationOptions, OcrResult};
-pub use held::{Held, Taken, held_path};
+pub use held::{Held, Taken, held_candidates, held_path};
+pub(crate) use resume::open_batch_records;
 pub use resume::{
-    Existing, Kernels, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
+    Existing, Kernels, Pages, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
     read_output, resume_warning, scan_output, this_run,
 };
 
@@ -29,21 +31,47 @@ pub use resume::{
 /// directory, not the list's folder.
 pub fn parse_list(text: &str) -> Vec<PathBuf> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(PathBuf::from)
-        .collect()
+    text.lines().filter_map(list_path).collect()
+}
+
+/// The input path on a nonempty, noncomment line.
+fn list_path(line: &str) -> Option<PathBuf> {
+    let line = line.trim();
+    (!line.is_empty() && !line.starts_with('#')).then(|| PathBuf::from(line))
 }
 
 /// [`parse_list`] of the file at `path`.
 pub fn read_list(path: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading the input list {}", path.display()))?;
-    Ok(parse_list(&text))
+    read_list_checked(path, |_| Ok(()))
+}
+
+/// Read a list, checking its identifiable paths before reporting an
+/// encoding error. An error must not be written to one of those paths.
+pub(crate) fn read_list_checked(path: &Path, check: impl FnOnce(&[PathBuf]) -> Result<()>) -> Result<Vec<PathBuf>> {
+    let context = || format!("reading the input list {}", path.display());
+    let bytes = std::fs::read(path).with_context(context)?;
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let paths = parse_list(text);
+            check(&paths)?;
+            Ok(paths)
+        }
+        Err(error) => {
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            let known: Vec<_> = bytes
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok().and_then(list_path))
+                .collect();
+            check(&known)?;
+            Err(error)
+                .context("stream did not contain valid UTF-8")
+                .with_context(context)
+        }
+    }
 }
 
 /// Check an input before the model loads: a readable regular file that
-/// starts with a PNG or JPEG signature. A file that passes can still fail to
+/// starts with a supported image signature. A file that passes can still fail to
 /// decode (a truncated or corrupt image); that page then fails when it runs.
 /// The file type is checked before the file is opened: Windows cannot open a
 /// directory as a file, and opening a named pipe would wait for a writer.
@@ -57,10 +85,8 @@ pub fn check_input(path: &Path) -> Result<()> {
     let file = File::open(path).with_context(context)?;
     let mut head = Vec::with_capacity(16);
     file.take(16).read_to_end(&mut head).with_context(context)?;
-    match image::guess_format(&head) {
-        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) => Ok(()),
-        _ => bail!("{}: only PNG and JPEG files are supported", path.display()),
-    }
+    crate::preprocess::image_format(&head).with_context(context)?;
+    Ok(())
 }
 
 /// One page's line of output: the input as given (`path`), its 0-based
@@ -104,80 +130,8 @@ pub fn record_line(
     })
 }
 
-/// Where `falcon-ocr run` puts each page: the JSON record goes to the
-/// `--output` file (appended and flushed per page) or else to `stdout`; with
-/// `text`, `stdout` gets the page's text instead of its record.
-pub struct Sink<W: Write> {
-    stdout: W,
-    file: Option<File>,
-    text: bool,
-    /// The generation options every record carries.
-    options: Option<GenerationOptions>,
-    /// `stdout` failed while it only showed the text beside the file's
-    /// records; the file gets the rest of the run alone.
-    closed: bool,
-}
-
-impl<W: Write> Sink<W> {
-    /// A sink writing to `file` when there is one, else to `stdout`;
-    /// `options` are added to every successful record.
-    pub fn new(stdout: W, file: Option<File>, text: bool, options: Option<GenerationOptions>) -> Self {
-        Self {
-            stdout,
-            file,
-            text,
-            options,
-            closed: false,
-        }
-    }
-
-    /// A finished page: an error when its record could not be written. With
-    /// a file, `stdout` only shows the text, so a failure there (a closed
-    /// pipe) is a warning, and later pages are written to the file alone.
-    pub fn page(&mut self, path: &Path, page: usize, result: &OcrResult) -> Result<()> {
-        if result.finish_reason == crate::FinishReason::Repetition {
-            crate::note!(
-                "warning: page {page} ({}): the repetition stop ended the page after {} tokens; use --stop-repetition=false to read through repeated or templated content",
-                path.display(),
-                result.output_tokens
-            );
-        }
-        let line = record_line(path, page, Ok(result), self.options.as_ref())?;
-        let Some(file) = &mut self.file else {
-            let shown = if self.text { &result.text } else { &line };
-            writeln!(self.stdout, "{shown}")?;
-            self.stdout.flush()?;
-            return Ok(());
-        };
-        append(file, &line)?;
-        if self.text && !self.closed {
-            let shown = writeln!(self.stdout, "{}", result.text).and_then(|()| self.stdout.flush());
-            if let Err(error) = shown {
-                crate::note!("warning: stdout: {error}; the records still go to the output file");
-                self.closed = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// A page that failed (`--keep-going`): its error record, where records
-    /// go (nowhere with `text` and no file; the error is on stderr).
-    pub fn error(&mut self, path: &Path, page: usize, error: &anyhow::Error) -> Result<()> {
-        let line = record_line(path, page, Err(error), None)?;
-        match (&mut self.file, self.text) {
-            (Some(file), _) => append(file, &line),
-            (None, false) => {
-                writeln!(self.stdout, "{line}")?;
-                self.stdout.flush()?;
-                Ok(())
-            }
-            (None, true) => Ok(()),
-        }
-    }
-}
-
 /// Append one line in a single write and flush it.
-fn append(file: &mut File, line: &str) -> Result<()> {
+pub(crate) fn append(file: &mut File, line: &str) -> Result<()> {
     let mut bytes = Vec::with_capacity(line.len() + 1);
     bytes.extend_from_slice(line.as_bytes());
     bytes.push(b'\n');
@@ -186,16 +140,19 @@ fn append(file: &mut File, line: &str) -> Result<()> {
     Ok(())
 }
 
-/// The line `falcon-ocr run` prints on stderr at the end.
+/// The line `focr run` prints on stderr at the end.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Summary {
     /// Pages whose record was written.
     pub done: usize,
-    /// Pages that failed, or ran but whose record could not be written.
+    /// Pages whose recognition failed, with or without their record.
     pub failed: usize,
     /// Pages the output already held (`--resume`).
     pub skipped: usize,
-    /// Pages never run because the run stopped at an error.
+    /// Pages recognized whose record was not written: the run stopped
+    /// before their turn, or their write failed.
+    pub unwritten: usize,
+    /// Pages never recognized because the run stopped at an error.
     pub not_run: usize,
     /// Wall time of the recognition, model loading excluded.
     pub seconds: f64,
@@ -209,6 +166,9 @@ impl std::fmt::Display for Summary {
             "pages: {} done, {} failed, {} skipped",
             self.done, self.failed, self.skipped
         )?;
+        if self.unwritten > 0 {
+            write!(f, ", {} not written", self.unwritten)?;
+        }
         if self.not_run > 0 {
             write!(f, ", {} not run", self.not_run)?;
         }
@@ -223,7 +183,7 @@ impl std::fmt::Display for Summary {
 
 /// A near-exact result with `text`, for the tests.
 #[cfg(test)]
-fn test_result(text: &str) -> OcrResult {
+pub(crate) fn test_result(text: &str) -> OcrResult {
     serde_json::from_value(serde_json::json!({
         "text": text, "token_ids": [5, 11], "finish_reason": "eos", "width": 64, "height": 32,
         "input_tokens": 20, "output_tokens": 2, "precision": "w16-body-kv-q16", "backend": "avx2",
@@ -240,7 +200,6 @@ mod tests {
     use crate::FinishReason;
     use serde::Deserialize;
     use serde_json::Value;
-    use std::collections::HashSet;
     use test_result as result;
 
     #[test]
@@ -269,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_must_be_readable_png_or_jpeg_files() {
+    fn inputs_must_be_readable_files_with_a_supported_image_signature() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, bytes: &[u8]| {
             let path = dir.path().join(name);
@@ -278,16 +237,17 @@ mod tests {
         };
         let png = write("page.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
         let jpeg = write("page.jpg", b"\xff\xd8\xff\xe0\0\x10JFIF\0");
+        let webp = write("page.webp", b"RIFF\x24\0\0\0WEBPVP8L");
         // Only the signature is checked: a truncated PNG fails when it runs.
         let truncated = write("cut.png", b"\x89PNG\r\n\x1a\n");
-        for path in [&png, &jpeg, &truncated] {
+        for path in [&png, &jpeg, &webp, &truncated] {
             check_input(path).unwrap();
         }
         let error = |path: &Path| format!("{:#}", check_input(path).unwrap_err());
         assert!(error(&dir.path().join("missing.png")).contains("reading image"));
         assert!(error(dir.path()).contains("not a regular file"));
-        assert!(error(&write("page.gif", b"GIF89a")).contains("only PNG and JPEG"));
-        assert!(error(&write("empty.png", b"")).contains("only PNG and JPEG"));
+        assert!(error(&write("page.svg", b"<svg/>")).contains("unsupported image format"));
+        assert!(error(&write("empty.png", b"")).contains("unsupported image format"));
     }
 
     /// A named pipe is refused by its type: opening it would wait for a
@@ -350,51 +310,22 @@ mod tests {
     }
 
     #[test]
-    fn the_sink_puts_records_or_text_where_the_flags_say() {
-        let page = result("Page text");
-        let failed = anyhow::anyhow!("corrupt");
-        let lines = |sink: Sink<Vec<u8>>| String::from_utf8(sink.stdout).unwrap();
-        // No file: records on stdout, errors too.
-        let mut sink = Sink::new(Vec::new(), None, false, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        let out = lines(sink);
-        assert!(out.starts_with(r#"{"path":"a.png","page":0,"#) && out.ends_with("\"error\":\"corrupt\"}\n"));
-        // Text only: stdout gets the text, errors stay on stderr.
-        let mut sink = Sink::new(Vec::new(), None, true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        assert_eq!(lines(sink), "Page text\n");
-        // A file: records there; with text, stdout still gets the text.
+    fn batch_records_append_after_the_last_complete_record() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("out.jsonl");
-        let mut sink = Sink::new(Vec::new(), Some(open_output(&path).unwrap().0), true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.error(Path::new("b.png"), 1, &failed).unwrap();
-        assert_eq!(lines(sink), "Page text\n");
-        let existing = scan_output(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(existing.done, HashSet::from(["a.png".to_owned()]));
-        assert_eq!(existing.keep, std::fs::metadata(&path).unwrap().len() as usize);
-        // A closed stdout beside a file only loses the text: every page is
-        // done once its record is in the file.
-        struct Closed;
-        impl Write for Closed {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+        let path = dir.path().join("records.jsonl");
+        let first = r#"{"path":"one.png","page":0,"error":"bad image"}"#;
+        let next = r#"{"path":"two.png","page":1,"error":"bad image"}"#;
+        for suffix in [b"".as_slice(), b"\n", b"\n{\"path\":\"half\xc3"] {
+            std::fs::write(&path, [first.as_bytes(), suffix].concat()).unwrap();
+            let mut file = open_batch_records(&path).unwrap();
+            append(&mut file, next).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{first}\n{next}\n"));
         }
-        let path = dir.path().join("closed.jsonl");
-        let mut sink = Sink::new(Closed, Some(open_output(&path).unwrap().0), true, None);
-        sink.page(Path::new("a.png"), 0, &page).unwrap();
-        sink.page(Path::new("b.png"), 1, &page).unwrap();
-        let existing = scan_output(&std::fs::read_to_string(&path).unwrap());
-        assert_eq!(existing.done, HashSet::from(["a.png".to_owned(), "b.png".to_owned()]));
-        // Without a file, stdout holds the records: its failure is the page's.
-        let mut sink = Sink::new(Closed, None, true, None);
-        assert!(sink.page(Path::new("a.png"), 0, &page).is_err());
+        let unrelated = format!("{first}\nSome personal notes\n");
+        std::fs::write(&path, &unrelated).unwrap();
+        let error = open_batch_records(&path).unwrap_err().to_string();
+        assert!(error.contains("its line 2 is not a record"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unrelated);
     }
 
     #[test]
@@ -403,6 +334,7 @@ mod tests {
             done: 297,
             failed: 1,
             skipped: 2,
+            unwritten: 0,
             not_run: 0,
             seconds: 3600.0,
         };
@@ -413,13 +345,14 @@ mod tests {
         let stopped = Summary {
             done: 3,
             failed: 1,
-            not_run: 296,
+            unwritten: 2,
+            not_run: 294,
             seconds: 36.0,
             ..Summary::default()
         };
         assert_eq!(
             stopped.to_string(),
-            "pages: 3 done, 1 failed, 0 skipped, 296 not run in 36.0 s (300.0 pages/hour)"
+            "pages: 3 done, 1 failed, 0 skipped, 2 not written, 294 not run in 36.0 s (300.0 pages/hour)"
         );
         assert!(Summary::default().to_string().ends_with("(0.0 pages/hour)"));
     }

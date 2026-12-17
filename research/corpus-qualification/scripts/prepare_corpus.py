@@ -22,21 +22,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))  # froz
 
 from fetch_reference import sha256
 from prepare_corpus_smoke import ground_truth
+from prepare_corpus_v2 import difference_hash
 
 
 def stable_hash(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
-
-
-def difference_hash(image):
-    gray = image.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-    pixels = list(gray.getdata())
-    value = 0
-    for row in range(8):
-        for column in range(8):
-            value = (value << 1) | int(pixels[row * 9 + column] > pixels[row * 9 + column + 1])
-    return f"{value:016x}"
 
 
 def freeze(path, value):

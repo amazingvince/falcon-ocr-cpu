@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """One offline three-branch decomposition; no model invocation or policy changes."""
-import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 from contract import (ROOT, RUNTIME, STAGES, CONTROL_STAGES, PINS,
                       require, sha, resolve, read_bound, write_new, validate_plan)
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from crossover_cli import comparison_parser
 
 
 def saved_name(keys, name):
@@ -164,18 +166,5 @@ def compare(args):
     print(json.dumps({"status": report["status"], "report_sha256": sha(output)}))
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--plan", type=Path, required=True)
-    p.add_argument("--plan-sha256", required=True)
-    p.add_argument("--cpu-execution", type=Path, required=True)
-    p.add_argument("--cpu-execution-sha256", required=True)
-    p.add_argument("--gpu-report", type=Path, required=True)
-    p.add_argument("--gpu-report-sha256", required=True)
-    p.add_argument("--output", type=Path, required=True)
-    p.add_argument("--execute-reviewed-plan", action="store_true")
-    compare(p.parse_args())
-
-
 if __name__ == "__main__":
-    main()
+    compare(comparison_parser(__doc__, cpu_execution=True).parse_args())

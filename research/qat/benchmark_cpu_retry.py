@@ -24,6 +24,8 @@ def main():
     args.out.parent.mkdir(parents=True, exist_ok=True)
     first = json.loads(args.first.read_text(encoding="utf8"))
     cmd = first["command"].copy()
+    if "--no-config" not in cmd:
+        cmd.insert(1, "--no-config")
     pages = [Path(p) for p in Path(cmd[cmd.index("--list") + 1]).read_text(encoding="utf-8-sig").splitlines() if p]
     records = [json.loads(s) for s in args.first.with_suffix(".jsonl").read_text(encoding="utf-8-sig").splitlines()]
     if [Path(r["path"]) for r in records] != pages:
@@ -45,7 +47,7 @@ def main():
             cmd[cmd.index("--max-dimension") + 1] = str(args.crop_at)
             if "--crop-margins" not in cmd:
                 cmd += ["--crop-margins"]
-        for flag, value in (("--list", manifest), ("--output", raw)):
+        for flag, value in (("--list", manifest), ("--records", raw)):
             cmd[cmd.index(flag) + 1] = str(value)
         with args.out.with_suffix(".log").open("w", encoding="utf8") as stream:
             start = time.perf_counter()

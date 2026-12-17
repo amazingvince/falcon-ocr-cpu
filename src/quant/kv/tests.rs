@@ -1,5 +1,6 @@
 //! Bitwise tests of the split cache against the compact kernel over its
 //! decoded values, and of its codes, chunking and verification rows.
+use super::BatchRows::{Single, Trees};
 use super::{decode::RecordStore, *};
 
 #[test]
@@ -809,7 +810,7 @@ fn batched_decode_matches_single_row_bitwise() {
         let cache_refs: Vec<&SplitPrefix> = caches.iter().collect();
         for backend in backends() {
             let mut batched = vec![f32::NAN; shapes.len() * qdim];
-            SplitPrefix::attention_decode_batch(&cache_refs, &queries, &lens, &sinks, &mut batched, backend);
+            SplitPrefix::attention_decode_batch(&cache_refs, &queries, Single(&lens), &sinks, &mut batched, backend);
             for (row, cache) in caches.iter().enumerate() {
                 let mut single = vec![f32::NAN; qdim];
                 cache.attention_decode(
@@ -996,11 +997,10 @@ fn batched_tree_decode_matches_single_row_bitwise() {
         let cache_refs: Vec<&SplitPrefix> = caches.iter().collect();
         for backend in backends() {
             let mut batched = vec![f32::NAN; total_rows * qdim];
-            SplitPrefix::attention_decode_batch_trees(
+            SplitPrefix::attention_decode_batch(
                 &cache_refs,
                 &qs,
-                &row_counts,
-                &masks,
+                Trees(&row_counts, &masks),
                 &sinks,
                 &mut batched,
                 backend,
@@ -1230,7 +1230,7 @@ fn fast_exp_agrees_bitwise_across_vector_isas_and_self_consistent_on_all_backend
                     cache.attention_decode(&batch_q[qdim..], lens[1], &sinks, &mut single_b, isa);
                     let expected_b: Vec<u32> = single_a.iter().chain(&single_b).map(|x| x.to_bits()).collect();
                     let mut got_b = vec![f32::NAN; 2 * qdim];
-                    SplitPrefix::attention_decode_batch(&cache_refs, &batch_q, &lens, &sinks, &mut got_b, isa);
+                    SplitPrefix::attention_decode_batch(&cache_refs, &batch_q, Single(&lens), &sinks, &mut got_b, isa);
                     let got_b_bits: Vec<u32> = got_b.iter().map(|x| x.to_bits()).collect();
                     assert_eq!(
                         got_b_bits, expected_b,
@@ -1257,11 +1257,10 @@ fn fast_exp_agrees_bitwise_across_vector_isas_and_self_consistent_on_all_backend
                     );
                     let expected_bt: Vec<u32> = tree_a.iter().chain(&tree_b).map(|x| x.to_bits()).collect();
                     let mut got_bt = vec![f32::NAN; 5 * qdim];
-                    SplitPrefix::attention_decode_batch_trees(
+                    SplitPrefix::attention_decode_batch(
                         &cache_refs,
                         &batch_tree_q,
-                        &tree_counts,
-                        &tree_masks,
+                        Trees(&tree_counts, &tree_masks),
                         &sinks,
                         &mut got_bt,
                         isa,
@@ -1396,11 +1395,10 @@ fn batched_tree_decode_twelve_rows_matches_single_row_bitwise() {
         let cache_refs: Vec<&SplitPrefix> = caches.iter().collect();
         for backend in backends() {
             let mut batched = vec![f32::NAN; total_rows * qdim];
-            SplitPrefix::attention_decode_batch_trees(
+            SplitPrefix::attention_decode_batch(
                 &cache_refs,
                 &qs,
-                &row_counts,
-                &masks,
+                Trees(&row_counts, &masks),
                 &sinks,
                 &mut batched,
                 backend,
@@ -1798,7 +1796,7 @@ fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() 
                     SplitPrefix::attention_decode_batch(
                         &[&empty, &empty],
                         &q2,
-                        &[0, 0],
+                        Single(&[0, 0]),
                         &sinks,
                         &mut out_batch,
                         backend,
@@ -1815,22 +1813,21 @@ fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() 
                     }
 
                     out_batch.fill(f32::NAN);
-                    SplitPrefix::attention_decode_batch_trees(
+                    SplitPrefix::attention_decode_batch(
                         &[&empty, &empty],
                         &q2,
-                        &[1, 1],
-                        &[0b1, 0b1],
+                        Trees(&[1, 1], &[0b1, 0b1]),
                         &sinks,
                         &mut out_batch,
                         backend,
                     );
                     assert!(
                         out_batch.iter().all(|x| *x == 0.0),
-                        "attention_decode_batch_trees empty {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
+                        "attention_decode_batch trees empty {storage:?} chunks={chunks} fast_exp={fast_exp} {backend:?}"
                     );
                     let bits: Vec<u32> = out_batch.iter().map(|x| x.to_bits()).collect();
                     if let Some(exp) = &ref_batch_trees {
-                        assert_eq!(&bits, exp, "attention_decode_batch_trees bits {storage:?} {backend:?}");
+                        assert_eq!(&bits, exp, "attention_decode_batch trees bits {storage:?} {backend:?}");
                     } else {
                         ref_batch_trees = Some(bits);
                     }
@@ -1838,11 +1835,10 @@ fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() 
                     // Mixed batch combining an empty (`0 + 0`) page and a live tree page (`3` rows).
                     let mut out_mixed = vec![f32::NAN; 4 * qdim];
                     let tree_masks = [0b1_u8, 0b001, 0b011, 0b101];
-                    SplitPrefix::attention_decode_batch_trees(
+                    SplitPrefix::attention_decode_batch(
                         &[&empty, &live],
                         &q4,
-                        &[1, 3],
-                        &tree_masks,
+                        Trees(&[1, 3], &tree_masks),
                         &sinks,
                         &mut out_mixed,
                         backend,

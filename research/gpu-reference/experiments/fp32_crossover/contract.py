@@ -1,9 +1,12 @@
 """Fixed crossover contract. Importing this module performs no I/O or execution."""
-import hashlib
-import json
 from pathlib import Path
+import sys
 
-ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from crossover_sources import (ROOT, SHARED_SOURCES, PRODUCTION_MODEL_SHA, PRODUCTION_KERNELS_SHA,
+                               require, sha, resolve, read_bound, write_new,
+                               check_source_inventory, check_bound_files)
+
 KIND = "fp32-frozen-state-crossover-v1"
 PINS = {
     "gpu_trace": ("artifacts/reference/smoke-fp32/trace.safetensors", "30dca24da26b6a42b5f6e65c0f0a3efd02f845c54710ddb626e624b32c4395d4"),
@@ -18,8 +21,6 @@ METADATA = {
 }
 MODEL_REVISION = "fe757d59ecd79d4d68760162306a70a015761ad9"
 WEIGHTS_SHA = "3df91e403dc48794bf1c48511e75c3508b1cc52df599dcc15f1080d46101ab16"
-PRODUCTION_MODEL_SHA = "a048d6d618fc800c8331cb1d8eae51ced65d813d93784391b65c77c02cfd2fe6"
-PRODUCTION_KERNELS_SHA = "19f1f18e164fffcab63dd1d747aae76f3a4a75dfcc15edebacd46b5dc32f7f16"
 RUNTIME = {
     "precision": "fp32", "rows": 144, "dim": 768, "heads": 16,
     "kv_heads": 8, "head_dim": 64, "ffn_dim": 2304,
@@ -41,46 +42,16 @@ STAGES = {
 CONTROL_STAGES = ["layer.8.q", "layer.8.k", "layer.8.v", "layer.8.attention",
                   "layer.8.hidden", "layer.9.v"]
 REQUIRED_SOURCES = {
+    *SHARED_SOURCES,
     "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "src/lib.rs", "src/model.rs",
     "src/kernels.rs", "src/config.rs", "src/trace.rs", "src/numerical_diagnostics.rs",
     "src/model_diagnostics.rs", "tools/build_windows.ps1", "scripts/export_reference.py",
-    "scripts/reference_preflight.py", "scripts/fetch_reference.py", "requirements/reference-lock.txt",
+    "scripts/reference_preflight.py", "requirements/reference-lock.txt",
     "reference/manifest.json",
     *{"experiments/fp32_crossover/" + name for name in (
         "contract.py", "adapter.py", "rust_arm.rs", "capture.py", "compare.py", "export_gpu.py",
         "test_source.py", "README.md", "SOURCE_REVIEW_NOTES.md")},
 }
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
-
-
-def sha(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for part in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(part)
-    return digest.hexdigest()
-
-
-def read_bound(path, digest):
-    raw = Path(path).read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == digest, "Changed JSON: " + str(path))
-    return json.loads(raw)
-
-
-def resolve(relative):
-    path = (ROOT / relative).resolve()
-    require(not Path(relative).is_absolute() and path.is_relative_to(ROOT), "Expected project-relative path")
-    return path
-
-
-def write_new(path, value):
-    with Path(path).open("x", encoding="utf-8", newline="\n") as stream:
-        json.dump(value, stream, indent=2, allow_nan=False)
-        stream.write("\n")
 
 
 def validate_plan(plan, *, check_files=True):
@@ -96,15 +67,10 @@ def validate_plan(plan, *, check_files=True):
         require(plan["inputs"][role] == {"path": path, "sha256": digest}, "Wrong fixed input: " + role)
     for role, path in METADATA.items():
         require(plan["inputs"][role]["path"] == path, "Wrong metadata path: " + role)
-    require(REQUIRED_SOURCES <= set(plan["source_sha256"]), "Incomplete source closure")
-    require(plan["source_sha256"].get("src/model.rs") == PRODUCTION_MODEL_SHA, "Production model changed")
-    require(plan["source_sha256"].get("src/kernels.rs") == PRODUCTION_KERNELS_SHA, "Production kernels changed")
+    check_source_inventory(plan, REQUIRED_SOURCES)
     if not check_files:
         return
-    for entry in plan["inputs"].values():
-        require(sha(resolve(entry["path"])) == entry["sha256"], "Changed input: " + entry["path"])
-    for name, digest in plan["source_sha256"].items():
-        require(sha(resolve(name)) == digest, "Changed source: " + name)
+    check_bound_files(plan)
     metadata = {role: read_bound(resolve(entry["path"]), entry["sha256"])
                 for role, entry in plan["inputs"].items() if role in METADATA}
     gpu, cpu, baseline, manifest = (metadata[k] for k in ("gpu_metadata", "cpu_metadata", "baseline_comparison", "model_manifest"))

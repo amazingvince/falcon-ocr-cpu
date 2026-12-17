@@ -53,10 +53,22 @@ JPEG fixtures include grayscale, CMYK, progressive encoding, qualities
 All final FP32 patch buffers are compared exactly. The 12 JPEG files additionally
 have exact decoded RGB comparisons against their `.jpg.rgb` reference bytes.
 
+Four more JPEG files cover bitstream classes the others lack: `rgb-411.jpg`
+(4:1:1), `rgb-440.jpg` (4:4:0), `rgb-restart.jpg` (restart markers, 4:2:0)
+and `ycck.jpg` (a CMYK file with Adobe transform 2, so YCCK). They are 33 x 49
+with `.jpg.rgb` references like the others, but are not in `decode.json`, so no
+patch hash pins them: `generate_jpeg_variant_fixtures.py` (see its docstring
+for how the 4:1:1 and 4:4:0 inputs were made) writes them and the references,
+here with Pillow 11.3.0 and not the pinned 12.3.0. The unit tests compare the
+decoders with the references, and with each other on every JPEG here.
+
 The default image crate JPEG decoder differed from Pillow by up to three levels
 on these RGB fixtures. The runner therefore uses vendored libjpeg-turbo 3.1.0
 (through turbojpeg 1.5.1 / turbojpeg-sys 1.2.0) with accurate IDCT and fancy chroma
 upsampling. It matches the pinned Pillow libjpeg-turbo 3.1.4.1 fixtures exactly.
+A build without the `turbojpeg` feature uses zune-jpeg 0.5.17 in strict mode,
+which matches the same fixtures and libjpeg-turbo byte for byte (0.5.15, the
+version behind the image crate, did not).
 Source modes are retained until after the first resize: palette/one-bit images
 use Pillow's nearest sampling, alpha images use premultiplication, 16-bit grayscale is
 resampled at 16-bit precision then clipped during RGB conversion, and CMYK JPEG

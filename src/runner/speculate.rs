@@ -233,16 +233,47 @@ impl Runner {
             d.next_margin = predicted_margins[accepted];
         }
         if self.config.tuning.phases {
-            let (singles, single_ms, verifies, verify_ms, drafted, accepted) = stats;
-            crate::note!(
-                "speculation: {} tokens; {singles} single steps ({:.2} ms), {verifies} verify steps ({:.2} ms), \
-                 drafted {drafted}, accepted {accepted} ({:.0}%)",
-                d.generation.len(),
-                single_ms / singles.max(1) as f64,
-                verify_ms / verifies.max(1) as f64,
-                100.0 * accepted as f64 / drafted.max(1) as f64,
-            );
+            crate::note!("{}", speculation_line(d.generation.len(), stats));
         }
         Ok(())
+    }
+}
+
+/// The telemetry line a page prints under `--tune phases=1`: its tokens, then
+/// the single steps and the verify steps with their mean milliseconds, and
+/// the drafted and accepted tokens. `stats` is the count and total
+/// milliseconds of the single steps, the same for the verify steps, then the
+/// drafted and accepted tokens. `research/draft-head/cpu_ab.py` parses this
+/// format.
+fn speculation_line(tokens: usize, stats: (usize, f64, usize, f64, usize, usize)) -> String {
+    let (singles, single_ms, verifies, verify_ms, drafted, accepted) = stats;
+    format!(
+        "speculation: {tokens} tokens; {singles} single steps ({:.2} ms), {verifies} verify steps ({:.2} ms), \
+         drafted {drafted}, accepted {accepted} ({:.0}%)",
+        single_ms / singles.max(1) as f64,
+        verify_ms / verifies.max(1) as f64,
+        100.0 * accepted as f64 / drafted.max(1) as f64,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speculation_line;
+
+    /// `research/draft-head/cpu_ab.py` reads this line with a regular
+    /// expression (`SPEC`) over the stderr of a run, so its words and
+    /// numbers are pinned here: changing them breaks that script.
+    #[test]
+    fn the_speculation_line_is_the_one_cpu_ab_parses() {
+        assert_eq!(
+            speculation_line(1295, (40, 1000.0, 25, 1250.0, 100, 75)),
+            "speculation: 1295 tokens; 40 single steps (25.00 ms), 25 verify steps (50.00 ms), \
+             drafted 100, accepted 75 (75%)"
+        );
+        // No step of a kind and no draft: the means and the rate are zero.
+        assert_eq!(
+            speculation_line(1, (0, 0.0, 0, 0.0, 0, 0)),
+            "speculation: 1 tokens; 0 single steps (0.00 ms), 0 verify steps (0.00 ms), drafted 0, accepted 0 (0%)"
+        );
     }
 }

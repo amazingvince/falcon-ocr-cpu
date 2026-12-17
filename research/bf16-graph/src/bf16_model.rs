@@ -330,6 +330,7 @@ impl Bf16Model {
                 &mut work.raw,
                 &mut work.lse,
                 backend,
+                bf16_kernels::dot,
             );
             if trace.enabled() {
                 capture(

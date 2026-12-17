@@ -11,7 +11,10 @@ import subprocess
 import sys
 import traceback
 import zipfile
-from patch import ROOT, KERNELS_SHA, make_patch, BASELINE_BUILD_SHA, BASELINE_ARCHIVE_SHA, TEST_NAMES, INPUT_PINS
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from research.benchmarks.experiments.gemv_pair.patch import (
+    ROOT, KERNELS_SHA, make_patch, BASELINE_BUILD_SHA, BASELINE_ARCHIVE_SHA, TEST_NAMES, INPUT_PINS,
+)
 
 HERE=Path(__file__).resolve().parent
 CONTROL=ROOT/'artifacts/diagnostics/attention64-compact-v1/benchmark-build'
