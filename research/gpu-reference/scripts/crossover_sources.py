@@ -2,27 +2,24 @@
 import hashlib
 import json
 from pathlib import Path
+import sys
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
+from fetch_reference import sha256 as sha
+
 PRODUCTION_MODEL_SHA = "a048d6d618fc800c8331cb1d8eae51ced65d813d93784391b65c77c02cfd2fe6"
 PRODUCTION_KERNELS_SHA = "19f1f18e164fffcab63dd1d747aae76f3a4a75dfcc15edebacd46b5dc32f7f16"
 SHARED_SOURCES = (
     "research/gpu-reference/scripts/crossover_sources.py",
     "research/gpu-reference/scripts/crossover_cli.py",
+    "scripts/fetch_reference.py",
 )
 
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
-
-
-def sha(path):
-    digest = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for part in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(part)
-    return digest.hexdigest()
 
 
 def read_bound(path, digest):

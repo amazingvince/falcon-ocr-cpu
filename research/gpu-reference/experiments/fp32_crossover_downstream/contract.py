@@ -59,7 +59,7 @@ SOURCE_FILES = ["experiments/fp32_crossover_downstream/" + n for n in (
     "contract.py", "evidence.py", "native_segment.py", "source_guard.py", "prepare.py",
     "export_gpu.py", "compare.py", "test_source.py", "README.md")]
 SOURCE_FILES += [*SHARED_SOURCES, OLD_EXPORT, "scripts/export_reference.py", "scripts/reference_preflight.py",
-                 "scripts/fetch_reference.py", "requirements/reference-lock.txt", "reference/manifest.json",
+                 "requirements/reference-lock.txt", "reference/manifest.json",
                  "reference/fp32-crossover-downstream-next-v1.md"]
 
 

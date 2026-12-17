@@ -26,7 +26,7 @@ TEST = "model::fp32_crossover_block0::capture_cpu_state_crossover"
 EXPERIMENT_SOURCES = ["contract.py", "adapter.py", "rust_arm.rs", "capture.py",
                       "compare.py", "test_source.py", "export_gpu.py", "source_guard.py", "README.md", "SOURCE_REVIEW_NOTES.md"]
 GPU_SOURCES = ["scripts/export_reference.py", "scripts/reference_preflight.py",
-               "scripts/fetch_reference.py", "requirements/reference-lock.txt", "reference/manifest.json",
+               "requirements/reference-lock.txt", "reference/manifest.json",
                "artifacts/model/artifact-manifest.json", "artifacts/model/modeling_falcon_ocr.py",
                "artifacts/model/configuration_falcon_ocr.py", "artifacts/model/attention.py",
                "artifacts/model/rope.py", "artifacts/model/processing_falcon_ocr.py",

@@ -55,7 +55,7 @@ REQUIRED_SOURCES = {
     "Cargo.toml", "Cargo.lock", FROZEN_TOOLCHAIN, "src/lib.rs", "src/model.rs",
     "src/kernels.rs", "src/config.rs", "src/trace.rs", "src/numerical_diagnostics.rs",
     "src/model_diagnostics.rs", "tools/build_windows.ps1", "scripts/export_reference.py",
-    "scripts/reference_preflight.py", "scripts/fetch_reference.py", "requirements/reference-lock.txt",
+    "scripts/reference_preflight.py", "requirements/reference-lock.txt",
     "reference/manifest.json",
     *{"experiments/fp32_crossover_block0/" + name for name in (
         "contract.py", "adapter.py", "rust_arm.rs", "capture.py", "compare.py", "export_gpu.py",
