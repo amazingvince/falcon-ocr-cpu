@@ -307,7 +307,15 @@ fn an_output_dir_through_a_link_to_nothing_is_refused() {
     symlink("nowhere/x", path("dangling")).unwrap();
     symlink("real/missing", path("inside")).unwrap();
     symlink("real", path("to-real")).unwrap();
+    fs::write(path("blocker"), b"notes").unwrap();
+    symlink("blocker/../real", path("blocked")).unwrap();
+    symlink("missing/../real", path("unreachable")).unwrap();
     let out_dir = |dir: &Path| target(&["--output-dir", arg(dir)], &[&page], Format::Text);
+    for link in ["blocked", "unreachable"] {
+        assert!(fs::create_dir_all(path(link)).is_err());
+        assert!(out_dir(&path(link)).is_err());
+        assert!(out_dir(&path("new/..").join(link).join("sub")).is_err());
+    }
     for (link, under) in [
         (path("dangling"), path("dangling/sub")),
         (path("inside"), path("inside")),

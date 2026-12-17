@@ -88,16 +88,22 @@ pub(super) fn destination(path: &Path) -> io::Result<Option<fs::Metadata>> {
     Ok(None)
 }
 
+/// Where the last entry of `path` sits once its parent folders are made.
+/// A link at that name is left to the operation on the entry itself.
+pub(super) fn entry(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) => resolved(folder).join(name),
+        _ => resolved(path),
+    }
+}
+
 /// Whether the name `path` is taken once the run has made the folders it
 /// lacks ([`metadata`]): by a file, a folder or a link, a link to nothing
 /// included, which `create_new` and `create_dir` refuse as they refuse a
 /// file. This is the check before a command writes an output that must not
 /// exist yet; the file at the end of a link is not asked about.
 pub(super) fn exists(path: &Path) -> bool {
-    match (path.parent(), path.file_name()) {
-        (Some(folder), Some(name)) => fs::symlink_metadata(resolved(folder).join(name)).is_ok(),
-        _ => metadata(path).is_ok(),
-    }
+    fs::symlink_metadata(entry(path)).is_ok()
 }
 
 /// A path walked one name at a time.

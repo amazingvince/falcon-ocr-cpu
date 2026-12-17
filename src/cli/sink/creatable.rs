@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{
     folder,
-    resolve::{self, exists, metadata, resolved},
+    resolve::{self, exists, resolved},
 };
 
 /// Why `create_dir_all` cannot make a folder ([`unmakeable`]).
@@ -39,14 +39,16 @@ impl fmt::Display for Unmakeable<'_> {
                 f,
                 "{} is a link to {}, which does not exist, and no folder is made through a link",
                 folder.display(),
-                resolved(folder).display()
+                fs::read_link(resolve::entry(folder))
+                    .unwrap_or_else(|_| resolved(folder))
+                    .display()
             ),
         }
     }
 }
 
 /// Why `create_dir_all(dir)` would fail. Check each name where it lands
-/// once the missing folders are made ([`metadata`]), but stop only at a
+/// once its parent folders are made ([`resolve::entry`]), but stop only at a
 /// directory reachable as written. In `file/../out`, `out` can already be
 /// a directory even though the path through `file` cannot reach it.
 pub(crate) fn unmakeable(dir: &Path) -> Option<Unmakeable<'_>> {
@@ -56,11 +58,17 @@ pub(crate) fn unmakeable(dir: &Path) -> Option<Unmakeable<'_>> {
         } else {
             folder
         };
-        match metadata(folder) {
+        // mkdir never creates a missing component inside a link target.
+        // Let the system traverse the link, including any `..` in it.
+        let entry = resolve::entry(folder);
+        match fs::metadata(&entry) {
             Ok(metadata) if metadata.is_dir() => folder.is_dir().then_some(None),
             Ok(_) => Some(Some(Unmakeable::NotDirectory(folder))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && exists(folder) => {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && entry.is_symlink() => {
                 Some(Some(Unmakeable::LinkToNothing(folder)))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotADirectory && entry.is_symlink() => {
+                Some(Some(Unmakeable::NotDirectory(folder)))
             }
             Err(_) => None,
         }
