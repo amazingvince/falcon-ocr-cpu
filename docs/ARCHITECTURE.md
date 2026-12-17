@@ -281,11 +281,12 @@ stderr file that collides with a command file is sealed, also exiting 1
 without writing to it ([the command's own files](#the-commands-own-files)).
 
 After loading, stderr shows the mode, kernel ISA, prefill threads, drafter
-and load time, followed by the input-to-stdout flow and the page's result
-line. The load time covers the weights, tokenizer and draft head; it
-excludes the earlier input decoding and model download. On a terminal the
-status line shows download, load, prefill and decode
-progress. `-q` leaves errors and warnings; `-v` adds the plan and tuning.
+and load time, followed by the input and output format. The load time
+covers the weights, tokenizer and draft head. It excludes the earlier
+input decoding and model download. On a terminal the status line shows
+download, load, prefill and decode progress. Streamed and buffered pages
+clear it before writing to stdout. Both use the final `OcrResult` for the
+[summary on stderr](CLI.md#diagnostics-and-exit-status).
 Every diagnostic goes through `diag::emit`, with a level stated by its
 call site; the installed UI writer adds prefixes, colour and status-line
 suspension. While page text streams, other diagnostics wait.

@@ -17,8 +17,8 @@
 # Unset: text, except `focr eval doctor`, which prints JSON.
 # output = "json"
 
-# "auto" | "always" | "never". When the error, warning, note and tip prefixes on stderr are coloured.
-# "auto" colours them when stderr is a terminal and NO_COLOR is unset.
+# "auto" | "always" | "never". Colour the banner, summary and diagnostic prefixes on stderr.
+# "auto" uses colour on a terminal unless NO_COLOR is set. Help reads --color but skips this file.
 color = "auto"
 
 # bool. Print only warnings and errors on stderr: no banner, status line, page lines or summary.

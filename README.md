@@ -11,7 +11,7 @@ model on an ordinary x86-64 or Arm CPU: one program, no GPU and no Python.
 </p>
 <p align="center">
   <img src="docs/assets/focr-terminal.png" width="780"
-       alt="A terminal session of three commands. focr note.png prints the note's four lines between a banner and a summary of 47 tokens in 0.8 s. focr -q note.png piped into grep prints the line about the train. focr -q --json note.png piped into jq prints the mode, the 47 output tokens and the finish reason.">
+       alt="A terminal session of three commands. focr note.png prints the note between a banner and a summary of 22 words, 135 characters and 7 lines including blanks. focr -q note.png piped into grep prints the line about the train. focr -q --json note.png piped into jq prints the mode, the 47 output tokens and the finish reason.">
 </p>
 
 The note above, read on a Ryzen 7 7700X. The text goes to stdout and the
@@ -104,8 +104,8 @@ What to expect:
 
 - **stdout** gets the page's text, and nothing else, or one `OcrResult`
   object with `--json`.
-- **stderr** gets a banner, a status line on a terminal and the page's
-  result line. `-q` leaves only warnings and errors.
+- **stderr** shows the model, progress on a terminal, and a summary with
+  words, characters, lines and timings. `-q` leaves only warnings and errors.
 - **The plan** of a run (its model, kernels and threads) is printed by `-v`
   and is part of every `--json` record.
 - **Exit status:** 0 is success, 1 a failure with one `error:` line, and 2

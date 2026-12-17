@@ -78,8 +78,23 @@ invalid paths during file operations; see the
 
 ## Diagnostics and exit status
 
-stderr gets a banner once the model has loaded, a status line on a terminal
-and the page's result line. `-q`, `-v` and `--color` set how much it says.
+On stderr, `focr` shows the model and load time, then the input and output
+format (`text` or `json`). A live status line appears on a terminal.
+After writing the page, `done` gives the word, character and line counts.
+If recognition ended early, `stop` gives the reason alongside the counts.
+Token counts and timings follow on a separate line.
+
+The counts describe the recognized text, even with `--json` or when
+redirecting stdout. Words follow Unicode word boundaries, so a heading
+marker like `##` adds no words. Each grapheme cluster counts as one
+character, including a letter with a combining accent. Spaces, line
+breaks and blank lines count. The newline that `focr` adds to stdout
+is excluded.
+
+`-q` keeps only warnings and errors. `-v` adds the plan and automatic
+choices. `--color` styles help and diagnostics, leaving the page text and
+JSON untouched. By default each stream uses colour on a terminal unless
+`NO_COLOR` is set. Help honours `--color` without reading the config file.
 
 | Exit | Meaning |
 |---:|---|
@@ -310,7 +325,7 @@ that need a persistent model and multi-page scheduling can use the
 | `run --max-dimension auto\|adaptive` | `auto` picks 768, 1024 or 1536 per page ([MODES.md](MODES.md#resolution-routing)); `adaptive` (experimental) picks `{768, 1024, 1280, 1536}` plus per-page patch pruning ([MODES.md](MODES.md#adaptive-routing-experimental)); both change the output |
 | `run --crop-margins[=PAD]` | Trim blank margins, keeping PAD pixels (default 24): fewer image tokens at the same text size; changes the output, so off by default ([MODES.md](MODES.md#margin-cropping)) |
 | `run --prune-patches safe\|scan-safe\|aggressive` | Experimental: drop uniform blank or flat-scan 16×16 patches while keeping 2D coordinates; changes model input and output ([MODES.md](MODES.md#blank-patch-pruning-experimental)) |
-| `--color auto\|always\|never`, `-q`, `-v`, `--no-quiet` | stderr: colour the prefixes (default `auto`); only warnings and errors; the plan and automatic choices too; the notes again over `quiet = true` in the config file |
+| `--color auto\|always\|never`, `-q`, `-v`, `--no-quiet` | Set [colour and verbosity](#diagnostics-and-exit-status). `--no-quiet` overrides `quiet = true` in the config file |
 | `--config F`, `--no-config` | Read the config file F (it must exist) instead of the default one, or none |
 | `pack --output F`, `inspect`, `trace`, `doctor [--json] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the host, model files and plan |
 | `eval` | [Research commands](#research-commands) |
