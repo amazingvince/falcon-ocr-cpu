@@ -1,10 +1,10 @@
 # Falcon-OCR CPU Speed & Mixed-Precision QAT Experiment Log (`feat/qat-w4-q4r`)
 
-Complete record of every quantization, distillation, speculative-decoding, and CPU-kernel experiment conducted on branch `feat/qat-w4-q4r` (stacked cleanly off PR #19 `perf/soundness-and-speedups` at `cf8c6d2`), including **measured outcomes**, **reverted negative results**, **exact idle-CPU benchmarks**, **artifact paths**, and **next-step recipes**.
+Quantization, distillation, speculative-decoding and CPU-kernel experiments on `feat/qat-w4-q4r`, based on PR #19 `perf/soundness-and-speedups` at `cf8c6d2`. Sections follow the experiment history, including measured outcomes, rejected approaches, idle-CPU benchmarks and artifact paths.
 
 ---
 
-## 1. Current Branch State (`feat/w4-qat-sparse-eagle3`)
+## 1. W4 model and branch snapshot (`feat/w4-qat-sparse-eagle3`)
 
 - **Experimental `--mode w4` Target Model (Mixed W4/W8 + Q4Rot):**
   - Layers `5, 6, 7, 8` (visual-to-language bridge): `W8G64` symmetric int8.
@@ -145,7 +145,7 @@ All 14 trials finished on November 29 at 10:46 p.m. Eastern, covering 1,036 page
 | QAT 12,500 + original drafter | 1,137.5 | 16.72% | 0.664 | 5 | 36 / 46 / 36 |
 | QAT 12,500 + retrained drafter | 1,192.3 | 16.72% | 0.788 | 5 | 36 / 46 / 36 |
 
-At cropped 1280, changing only the drafter preserved every output token, transcription and finish reason on all 148 pages for each target. With V2, the retrained drafter gained 2.2% throughput on stress and 3.6% on English. With either drafter, the new target improved 8 stress pages, worsened 15 and tied 7. Its three largest English regressions added 2,645, 2,642 and 1,863 edits on `65dc5abe144665ee`, `117d3ee20f5e258f` and `9a3e3580dd0428be`. The 95% paired page-bootstrap intervals for the QAT target’s CER change were −0.85 to +26.46 points on stress and −1.88 to +5.39 points on English.
+At cropped 1280, changing only the drafter preserved every output token, transcription and finish reason on all 148 pages for each target. With V2, the retrained drafter gained 2.2% throughput on stress and 3.6% on English. With either drafter, the new target improved 8 stress pages, worsened 15 and tied 7. Its three largest English regressions added 2,645, 2,642 and 1,863 edits on `65dc5abe144665ee`, `117d3ee20f5e258f` and `9a3e3580dd0428be`. The 95% paired page-bootstrap intervals for the QAT target's CER change were −0.85 to +26.46 points on stress and −1.88 to +5.39 points on English.
 
 | Uncropped view | Model | Pages/hour | Corpus CER | Matched children per active page-step | Repetition stops | Improved / worse / tied |
 |---|---|---:|---:|---:|---:|---|
@@ -291,7 +291,7 @@ Stock `artifacts/model/model.safetensors` is full **FP32** (`1,029.8 MB`; `vocab
 
 ---
 
-## 7. Remaining Work When Resuming
+## 7. Open work before the standalone exports
 
 1. **Standalone `falcon-ocr pack` / `load_packed`** for mixed `W4G32-Asym`/`W8G64` + BF16 (or verified INT8) embeddings/`lm_head` + pre-quantized `W4G32` draft head (`~328 MB` or `~243 MB` single-file download).
 2. **Clean up & PR** `feat/qat-w4-q4r`.

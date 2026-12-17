@@ -134,7 +134,10 @@ fn help_groups_the_options_under_pinned_headings() {
     let eval_help = help(&["eval", "--help"]);
     assert_eq!(headings(&eval_help), eval);
     let words = eval_help.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains("The flags under Mode are refused here."), "{eval_help}");
+    assert!(
+        words.contains("The flags under Mode apply only to batch"),
+        "{eval_help}"
+    );
     assert_eq!(
         headings(&help(&["run", "-h"])),
         [

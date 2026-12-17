@@ -713,11 +713,12 @@ pub(crate) enum Command {
     /// Research commands, not qualified for OCR quality.
     ///
     /// Any weights x KV profile, timed benchmarks, teacher-forced agreement,
-    /// traces and GPTQ calibration. The runner flags start from the
+    /// traces and GPTQ calibration. Profile-based runner flags start from the
     /// reference configuration (16 threads, full head, exact exp, a
     /// pool-sized decode team, no speculation and no repetition stop), and
     /// --model-file keeps the file's weights with the KV cache of --profile.
-    /// The flags under Mode are refused here.
+    /// The flags under Mode apply only to batch, which uses product defaults,
+    /// continuous batching and optional pipelined prefill with --model DIR.
     Eval(EvalArgs),
 }
 

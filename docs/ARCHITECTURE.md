@@ -558,9 +558,11 @@ prefill count against the pool. The layouts come first, so that a request
 gets one message on every host. The product commands check `--drafter
 head` or `both` without `--draft-head` as n-gram until the lookup has
 chosen a folder, because they draft from the published head beside it
-(`check_product_request`); `focr eval` has no such head and refuses the
-request there, before it looks for a model. `Runner::new` keeps its own
-checks as the library's guard.
+(`check_product_request`). Profile-based `eval` commands require a named
+head and refuse the request before looking for a model. `eval batch`
+selects the head from its explicit model directory before applying product
+request checks; it does not search for a model folder. `Runner::new` keeps
+its own checks as the library's guard.
 
 ## Decode machinery
 

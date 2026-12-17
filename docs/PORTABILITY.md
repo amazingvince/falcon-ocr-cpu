@@ -202,10 +202,9 @@ On this host fast mode runs near-exact's FP32 prefill path, since its INT16
 projections and BF16 attention are x86-only. The plan row and the records
 name the FP32 projection kernel `panel-neon` here, as in
 `plan: … projections panel-neon, attention neon`: the 8-lane FP32 panel
-kernel in its NEON instantiation. Library book resume matching compares projections by kind,
-and `panel-neon` is the same FP32 kind as `panel-avx2` and `panel-avx512`,
-so records that earlier builds wrote here with `panel-avx2` resume without
-a warning.
+kernel in its NEON instantiation. The library's book-resume API compares
+projections by kind: `panel-neon` is the same FP32 kind as `panel-avx2`
+and `panel-avx512`, so old records match without a warning.
 
 Not run on aarch64: the weight-backed ignored gates (`tests/modes.rs` and
 the others), `focr eval`, w4 mode, Apple Silicon and Windows on Arm. No

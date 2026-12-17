@@ -2,8 +2,8 @@
 
 Status: current as of 2026-12-17.
 
-`focr` reads one image and writes its text to stdout. See the
-[README](../README.md#get-started) for installation and first steps.
+`focr` reads one image and writes its text to stdout. See the README for
+[installation](../README.md#install) and [first steps](../README.md#get-started).
 `focr -h` prints examples with the everyday options, and `focr --help`
 every option.
 
@@ -19,7 +19,7 @@ every option.
 | `inspect` | Load and verify the model, then print its config, digest, source and profile |
 | `pack --output F` | Write a packed file |
 | `trace` | Capture tensors |
-| `eval` | Research commands: any weights × KV profile, timed benchmarks with telemetry, token agreement against the FP32 anchor, tensor traces of quantized profiles, GPTQ Gram capture |
+| `eval` | [Research commands](#research-commands): profile benchmarks and diagnostics, or product-mode batch experiments |
 
 A flag may be repeated and an option's later value wins, so an alias that
 adds `-q` still accepts a `-q`.
@@ -302,7 +302,7 @@ that need a persistent model and multi-page scheduling can use the
 | `--backend auto\|avx2\|scalar\|neon` | `avx2` selects 8-lane FP32 attention and AVX2 panels. `scalar` is for debugging. |
 | `--threads N`, `--decode-threads auto\|pool\|N` | Prefill pool (default: `RAYON_NUM_THREADS` when it is a positive integer, else all logical CPUs; an explicit `--threads N` wins); decode team (default auto; a number above the pool is a usage error) |
 | `--speculate N` | Drafts per step, 0 = off (default 4); `--speculate-min-match M` (default 2) |
-| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. An `F` that is not a file, or not a draft head, fails before the model is looked up. `focr eval` does not look for the published head, so its `head` and `both` need `--draft-head F`. |
+| `--draft-head F`, `--drafter ngram\|head\|both` | Select a [trained draft head](../research/draft-head/README.md). The default uses `head` when present, otherwise `ngram`. Explicit `head` or `both` without `--draft-head F` requires the mode's published head. Automatic lookup skips folders missing it. An `F` that is not a file, or not a draft head, fails before the model is looked up. Profile-based `eval` commands require `--draft-head F` for `head` or `both`; `eval batch` follows product head selection in its explicit model directory. |
 | `--draft-confidence P` | Minimum draft-head confidence (default 0.35; 0.45 in `w4` mode) |
 | `--stop-repetition=false`, `--head screened\|full` | Let loops run to the cap; both heads select the same token |
 | `run --min-dimension 64 --max-dimension 1536 --max-new-tokens 8192` | Image size bounds, output cap |
@@ -313,15 +313,24 @@ that need a persistent model and multi-page scheduling can use the
 | `--color auto\|always\|never`, `-q`, `-v`, `--no-quiet` | stderr: colour the prefixes (default `auto`); only warnings and errors; the plan and automatic choices too; the notes again over `quiet = true` in the config file |
 | `--config F`, `--no-config` | Read the config file F (it must exist) instead of the default one, or none |
 | `pack --output F`, `inspect`, `trace`, `doctor [--json] [--load] [--probe]` | Write a packed file; load and verify the model, then print its config, digest, source and profile; capture tensors; show the host, model files and plan |
-| `eval` | Research commands: any weights × KV profile, timed benchmarks with telemetry, token agreement against the FP32 anchor, tensor traces of quantized profiles, GPTQ Gram capture |
+| `eval` | [Research commands](#research-commands) |
+
+## Research commands
+
+`eval doctor`, `route`, `bench`, `trace`, `capture-gram` and `agree` provide
+[research-profile experiments](MODES.md#research-profiles). Their model
+loading starts from reference defaults; `route` needs no model. They never
+download and reject product `--mode` and `--kv-cache` overrides. `bench`
+times fixed cohorts; `agree` compares teacher-forced token choices against
+FP32.
 
 `eval` additionally accepts `--batch-size N|auto` and
 `--document-drafts=false` for research runs. Product recognition always
 runs one image with batch size 1.
 
-For the active QAT and router experiments, `eval batch` keeps the
-product-mode loader and recognition defaults with one model load, continuous
-batching, and optional overlapped prefill:
+`eval batch` uses product-mode loading and recognition defaults for the
+QAT and router experiments, with one model load, continuous batching and
+optional overlapped prefill:
 
 ```sh
 focr --no-config eval batch --model artifacts/packed --mode w4 \

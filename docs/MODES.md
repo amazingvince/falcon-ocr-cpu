@@ -1,6 +1,6 @@
 # Modes
 
-Status: current as of 2026-12-16. Measurements: Ryzen 9 7950X (16 cores,
+Status: current as of 2026-12-17. Measurements: Ryzen 9 7950X (16 cores,
 32 threads, DDR5), Windows 11, the journal benchmark page (6,544 input tokens),
 unless a section names the Ryzen 7 7700X (8 cores, 16 threads), Linux.
 
@@ -1096,8 +1096,9 @@ near-exact mode.
 
 `focr pack --output F` writes a kernel-ready SafeTensors file.
 Select `--mode exact` for FP32, `--mode near-exact` (default) for INT16, or
-`--mode fast` for GPTQ INT8. The published filenames identify body weight
-storage, independently of the mode names and KV cache choices above:
+`--mode fast` for GPTQ INT8. Packing experimental `w4` requires the FP32
+checkpoint and a named `--w4-artifact` QAT overlay. The published filenames
+identify body weight storage, independently of mode names and KV caches:
 
 | File | Mode | Size |
 |---|---|---:|
@@ -1146,14 +1147,20 @@ after refreshing the model directory.
 `split-f32`, `kv-q16`, `kv-q8`, `kv-q8r`, `kv-q4r`, `w16-body-compact`,
 `w16-body`, `w16-body-kv-q16`, `w16-body-kv-q8`, `w16-body-kv-q8r`,
 `w16-body-kv-q4r`, `w8-body`, `w8-body-split-f32`, `w8-body-kv-q16`,
-`w8-body-kv-q8`, `w8-body-kv-q8r`, `w8-body-kv-q4r`. Only the three above are
-modes of the CLI.
+`w8-body-kv-q8`, `w8-body-kv-q8r`, `w8-body-kv-q4r`, `w4-body`,
+`w4-body-split-f32`, `w4-body-kv-q16`, `w4-body-kv-q8`,
+`w4-body-kv-q8r`, `w4-body-kv-q4r`. Profiles are separate from the
+[product modes](#the-three-gated-modes).
 
 The CLI's hidden `--kv-cache compact|f32-split|q16|q8|q8r|q4r`
-(run and doctor only; `eval` refuses it, as it does `--mode`) replaces the
-KV half of whatever profile the other flags resolve to, packed files
-included: `--mode fast --kv-cache q8r` runs `w8-body-kv-q8r`, and the
+(run, doctor and `eval batch`; profile-based `eval` commands refuse it,
+as they do `--mode`) replaces the KV half of whatever profile the other
+flags resolve to, packed files included: `--mode fast --kv-cache q8r`
+runs `w8-body-kv-q8r`, and the
 result's `mode` (null), `precision` and `plan` name that profile.
+
+The [batch research command](CLI.md#research-commands) uses product modes
+instead of these profiles.
 
 With `--model-file`, `focr eval --profile` likewise picks the cache for the
 file's weights (it must name them), and its reports record the profile that
@@ -1161,8 +1168,10 @@ ran and the file. The checkpoint loader's `--w8-artifact`, `--keep-fp32` and
 `--weights-bf16` are refused beside `--model-file`, as is `capture-gram`,
 which needs the FP32 reference profile.
 
-Without `--model-file`, a profile loads from the FP32 checkpoint and
-quantizes its body at load. An 8-bit body takes the GPTQ overlay that
+Four-bit profiles require `--model-file <packed-w4>`; they do not quantize
+the checkpoint to four bits. Other profiles without `--model-file` load
+the FP32 checkpoint and quantize their body at load. An 8-bit body takes
+the GPTQ overlay that
 `--w8-artifact` names; without the flag it is quantized round-to-nearest,
 with a warning, even when the model folder holds `w8-gptq.safetensors`,
 which only `--mode fast` reads by default. `eval doctor` reports the same
@@ -1229,8 +1238,8 @@ platform exp and need no `decode-exp` pin. `Runner::new` refuses the knob
 unless the cache is Q16 or `q4r` and the layers exist. The plan labels it
 `kv q16 (q8 layers 0,3)` (or `kv q4r (q8 layers 0,3)`),
 `bytes.kv_per_position` adjusts by the per-layer difference (−1,280 bytes/pos
-for Q16 → Q8, +640 bytes/pos for `q4r` → Q8), resume records carry it, and
-`focr eval agree` reports record `tuning`.
+for Q16 → Q8, +640 bytes/pos for `q4r` → Q8), library book-resume records
+carry it, and `focr eval agree` reports record `tuning`.
 
 The qualified set is `0,2,3,5,6,7,8,9,10`, the nine layers with the lowest
 sum of single-kind KL in the

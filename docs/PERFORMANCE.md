@@ -14,7 +14,9 @@ Multi-page throughput measurements below used the former multi-page CLI.
 Their `--pipeline`, product `--batch-size` and related flag spellings are
 historical. The library retains these execution paths; the current product
 CLI recognizes one image per invocation, so a shell loop also pays model
-loading for each page.
+loading for each page. Use [`eval batch`](CLI.md#research-commands) for
+current continuous-batch experiments; those runs do not reproduce these
+historical measurements by themselves.
 
 ## The roofline
 

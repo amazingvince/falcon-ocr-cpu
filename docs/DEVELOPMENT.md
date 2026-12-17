@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-12-16.
+Status: current as of 2026-12-17.
 
 ## Toolchain
 
@@ -574,6 +574,10 @@ probe: 512 MB x5 on 16 threads: 51.3 GB/s median; decode floor 7.83 ms/token
 The page needs the restored corpus. Choose a new `OUT` for another run;
 `bench` refuses an existing report.
 
+`eval bench` uses profile defaults and fixed cohorts. For product-mode
+continuous batching and overlapped prefill, use
+[`eval batch`](CLI.md#research-commands).
+
 `--tune phases=1` prints the forward phase split, with a `seal` phase, and
 on Linux memory samples, `memory <label>: rss=<MB> hwm=<MB> anon=<MB>
 file=<MB>`, at load, preprocess, embed, layers 5, 10, 15 and 20, forward,
@@ -592,7 +596,7 @@ Other measurement entry points:
 | Tool | What it measures |
 |---|---|
 | `python research/phase4-hillclimb/attempt3/ab.py --help` | Interleaved fresh-process A/B of two binaries on the same pages |
-| `python research/draft-head/cpu_ab.py --help` | Interleaved drafter settings, page totals and token identity against no speculation; an arm's first flag `@<exe>` selects its binary |
+| `python research/draft-head/cpu_ab.py --help` | Interleaved drafter settings and token identity, fast mode by default; each image runs in a fresh process, so wall time includes model loading. `@<exe>` selects a current binary, `@@<exe>` the legacy multi-image protocol |
 | `cargo test --release --locked --lib panels::panel::tests::prefill_throughput_probe -- --ignored --nocapture` | Panel GEMM versus the `gemm` crate at prefill shapes; the recorded 7950X result was 1.7-1.8 TFLOP/s |
 | `PROBE_OUTPUTS=a.jsonl:b.jsonl cargo test --release --locked --lib repetition::probe::recorded_outputs_probe -- --ignored --nocapture` | Replays the `token_ids` of every JSON line in the listed files (`run --json` output or library book records) through the repetition stop without loading model weights: where the exact and the counting rule would end each output, its most counting cycles, the text around each counting cut, and the time both rules take per token |
 | `cargo run --release --locked --example ocr_bench -- --help` | Warm canonical-RGB recognition, with input and model hashes in its reports; provide images, CPU/environment labels and an output path |
