@@ -1075,7 +1075,7 @@ def print_tables(r: dict) -> None:
     print("\nLocality:", json.dumps(r["locality"]))
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run", help="GPU: reference, statistics and policy passes per page")
@@ -1095,11 +1095,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     s.add_argument("dirs", nargs="+", type=Path)
     s.add_argument("--output", type=Path, required=True, help="new summary JSON")
     s.add_argument("--cpu-reference", type=Path, help="a focr eval bench FP32 report to compare tokens with")
-    return parser.parse_args(argv)
+    return parser.parse_args()
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def main() -> int:
+    args = parse_args()
     return run(args) if args.command == "run" else summarize(args)
 
 
