@@ -43,20 +43,20 @@ pub(super) const PARTIAL_SUFFIX: &str = ".partial";
 /// rename, whose process id this one now has).
 const PARTIAL_TRIES: usize = 8;
 
-/// Follow links at the page's name so a rename keeps the links. The output
+/// Follow links at a new page's name so a rename keeps the links. The output
 /// folder has already been made. Leave every other component to the file
 /// system: predicting missing folders with [`resolve::resolved`] could turn
 /// an unreachable `missing/../notes` or `notes/` into a different file.
-fn page_target(file: &Path) -> io::Result<PathBuf> {
+fn new_page_target(file: &Path) -> io::Result<PathBuf> {
     let mut target = file.to_owned();
-    for _ in 0..resolve::LINKS {
+    for _ in 0..=resolve::LINKS {
         match fs::symlink_metadata(&target) {
             Ok(entry) if entry.is_symlink() => target = folder(&target).join(fs::read_link(&target)?),
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => return Ok(target),
         }
     }
-    // At the limit let the system reject a loop. Never rename over a link.
+    // Never rename over a link if the chain changed during the walk.
     fs::canonicalize(file)
 }
 
@@ -87,7 +87,7 @@ fn page_target(file: &Path) -> io::Result<PathBuf> {
 /// than losing a page that has been read. No new record is written after
 /// such a failure.
 ///
-/// The destination is the one [`page_target`] finds: a page file that is
+/// The destination is the one the system resolves: a page file that is
 /// a link keeps the link and gets its target replaced, the file the output
 /// checks compared with the inputs and the other outputs. A regular file
 /// this process cannot open for writing is not replaced, as [`Target::new`]
@@ -95,14 +95,15 @@ fn page_target(file: &Path) -> io::Result<PathBuf> {
 /// Another hard link to the old file keeps the old text, since the rename
 /// puts a new file at the name.
 pub(super) fn write_page_file(file: &Path, text: &str) -> io::Result<()> {
-    let target = page_target(file)?;
-    let permissions = match fs::metadata(&target) {
-        Ok(metadata) if !metadata.is_file() => return fs::write(&target, text),
+    // Ask about the complete path first. Following each link separately
+    // would reset the system's link limit at every step.
+    let (target, permissions) = match fs::metadata(file) {
+        Ok(metadata) if !metadata.is_file() => return fs::write(file, text),
         Ok(metadata) => {
-            OpenOptions::new().write(true).open(&target)?;
-            Some(metadata.permissions())
+            OpenOptions::new().write(true).open(file)?;
+            (fs::canonicalize(file)?, Some(metadata.permissions()))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (new_page_target(file)?, None),
         Err(error) => return Err(error),
     };
     let Some(mut out) = Partial::create(&target) else {

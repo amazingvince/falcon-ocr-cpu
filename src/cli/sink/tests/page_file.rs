@@ -223,3 +223,22 @@ fn an_unreachable_page_link_neither_overwrites_nor_removes_a_file() {
         assert_eq!(fs::read_to_string(&notes).unwrap(), "keep\n");
     }
 }
+
+/// Linux follows 40 links across the entire path, including the folders.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_page_link_counts_toward_the_paths_link_limit() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = |n: usize| dir.path().join(n.to_string());
+    fs::create_dir(folder(40)).unwrap();
+    for n in 0..40 {
+        symlink(folder(n + 1), folder(n)).unwrap();
+    }
+    let notes = dir.path().join("notes");
+    fs::write(&notes, "keep").unwrap();
+    symlink(&notes, folder(40).join("p.txt")).unwrap();
+    assert!(write_page_file(&folder(0).join("p.txt"), "page").is_err());
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "keep");
+}
