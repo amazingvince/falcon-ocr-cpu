@@ -603,6 +603,7 @@ dependencies = [
  "toml",
  "turbojpeg",
  "ureq",
+ "winapi-util",
  "zune-jpeg",
 ]
 

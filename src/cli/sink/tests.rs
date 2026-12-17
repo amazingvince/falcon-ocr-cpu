@@ -53,21 +53,36 @@ fn identifying_an_unreadable_file_does_not_require_opening_it() {
     fs::set_permissions(&page, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[test]
 fn a_stream_is_a_file_only_when_it_is_a_regular_file() {
     let mut file = tempfile::tempfile().unwrap();
     use std::io::{Read, Seek, Write};
     file.write_all(b"page").unwrap();
     file.rewind().unwrap();
-    assert!(super::stream_file(&file).is_some());
+    #[cfg(unix)]
+    let identity = super::stream_file(&file);
+    #[cfg(windows)]
+    let identity = super::stream_file(same_file::Handle::from_file(file.try_clone().unwrap()));
+    assert!(identity.is_some());
+    #[cfg(unix)]
     assert!(super::stream_metadata(&file).unwrap().is_file());
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).unwrap();
     assert_eq!(bytes, b"page", "identity checks leave the stream unread");
     let (reader, writer) = io::pipe().unwrap();
-    assert!(super::stream_file(reader).is_none());
-    assert!(super::stream_file(writer).is_none());
+    #[cfg(unix)]
+    {
+        assert!(super::stream_file(reader).is_none());
+        assert!(super::stream_file(writer).is_none());
+    }
+    #[cfg(windows)]
+    for handle in [
+        std::os::windows::io::OwnedHandle::from(reader),
+        std::os::windows::io::OwnedHandle::from(writer),
+    ] {
+        assert!(super::stream_file(same_file::Handle::from_file(fs::File::from(handle))).is_none());
+    }
 }
 
 #[test]

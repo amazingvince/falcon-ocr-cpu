@@ -106,6 +106,12 @@ pub(crate) fn stream_metadata(stream: &impl std::os::fd::AsFd) -> Option<std::fs
 #[cfg(not(unix))]
 fn stream_file(handle: io::Result<same_file::Handle>) -> Option<FileId> {
     let handle = handle.ok()?;
+    // Windows pipe metadata can look like a regular file. File attributes
+    // alone do not distinguish a pipe from a disk-backed stream.
+    #[cfg(windows)]
+    if !winapi_util::file::typ(handle.as_file()).is_ok_and(|kind| kind.is_disk()) {
+        return None;
+    }
     let regular = handle.as_file().metadata().is_ok_and(|metadata| metadata.is_file());
     regular.then_some(handle)
 }

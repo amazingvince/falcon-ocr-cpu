@@ -73,6 +73,10 @@ libc = "0.2"
 # cannot be opened.
 same-file = "1.0.6"
 
+[target.'cfg(windows)'.dependencies]
+# Distinguish disk-backed standard streams from pipes and consoles.
+winapi-util = "0.1.11"
+
 [features]
 default = ["turbojpeg", "clipboard", "download"]
 # `focr run --clipboard`: the files or the image on the system clipboard
