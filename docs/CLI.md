@@ -26,8 +26,14 @@ adds `-q` still accepts a `-q`.
 
 ## Inputs
 
-`focr` recognizes PNG, JPEG and WebP by their contents. For animated WebP,
-it reads the first frame. Choose one input.
+`focr` recognizes PNG, JPEG, WebP, TIFF, BMP, GIF, ICO and Netpbm
+(PBM, PGM, PPM and PAM) by their contents. It reads **one image** per
+input. For a multipage TIFF it reads the first page. For animated GIF
+or WebP it reads the first frame. For ICO it selects the entry with the
+highest bit depth, breaking ties by pixel count. PNG entries in ICO must be
+8-bit RGBA.
+
+Choose one input.
 
 - One image path, such as `focr page.webp`.
 - `-` for image bytes on stdin, such as `cat page.png | focr -`.
@@ -297,7 +303,7 @@ it); the text report prints it as `warning:`.
 
 ## Books and PDFs
 
-`focr` reads PNG, JPEG and WebP. `tools/pdf_to_pages.py` turns a PDF into one PNG
+`focr` reads [images](#inputs). `tools/pdf_to_pages.py` turns a PDF into one PNG
 per page, `pages.txt` containing absolute page paths in order, and
 `manifest.json` describing the conversion. A page that is just a scan is
 extracted at its native resolution; other pages are rendered at 1536 pixels
