@@ -40,18 +40,16 @@ pub(crate) use stream::{Stream, Tokens};
 #[derive(Args)]
 #[command(next_help_heading = "Display")]
 pub(crate) struct DisplayArgs {
-    /// Colour the messages on stderr [default: auto].
+    /// Colour help and diagnostics (auto, always or never).
     ///
-    /// Colour styles the error, warning, note and tip prefixes, the
-    /// banner's program name and how recognition ended (done or stopped),
-    /// and dims the timing line after streamed text on the terminal.
-    /// `auto` colours when stderr is a terminal and NO_COLOR is unset. The
-    /// text on stdout is never coloured.
-    #[arg(long, value_enum, value_name = "WHEN", global = true)]
+    /// By default, auto uses colour on a terminal unless NO_COLOR is set.
+    /// Help honours --color without reading the config file. Recognized
+    /// text and JSON never receive colour.
+    #[arg(long, value_enum, value_name = "WHEN", global = true, hide_possible_values = true)]
     pub(crate) color: Option<ColorChoice>,
     /// Print only warnings and errors on stderr.
     ///
-    /// No banner, status line or timing line.
+    /// Omit the banner, live status and summary.
     #[arg(short, long, global = true, overrides_with_all = ["verbose", "no_quiet"])]
     pub(crate) quiet: bool,
     /// Print the notes too, overriding `quiet = true` in the config file

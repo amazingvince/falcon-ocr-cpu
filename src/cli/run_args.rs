@@ -11,16 +11,23 @@ use crate::{GenerationOptions, MaxDimension, preprocess::BlankPatchPrune};
 /// the subcommand. Only Input shows under `-h`.
 #[derive(Args)]
 pub(crate) struct RunArgs {
-    /// One PNG or JPEG image; `-` reads its bytes from stdin.
+    /// One PNG or JPEG file, or - for stdin.
     ///
     /// Without a path or --clipboard, piped or redirected stdin supplies
     /// the image (`focr < page.png`).
+    #[arg(help_heading = "Input", display_order = 0)]
     pub(crate) image: Option<PathBuf>,
     /// Read one image or copied image file from the clipboard.
     ///
     /// Stdin is not read. Needs a graphical session; on Linux the clipboard
     /// is reached through X11 (XWayland on Wayland).
-    #[arg(short = 'c', long, conflicts_with = "image", help_heading = "Input")]
+    #[arg(
+        short = 'c',
+        long,
+        conflicts_with = "image",
+        help_heading = "Input",
+        display_order = 1
+    )]
     pub(crate) clipboard: bool,
     /// Output token cap [default: 8192, lowered with a warning when the
     /// page's input tokens leave less room in the 16384-token context; an

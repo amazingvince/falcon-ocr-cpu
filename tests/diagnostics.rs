@@ -21,6 +21,38 @@ const ERROR: &str = "error: reading image doctr: ";
 const TIP: &str = "tip: no file named 'doctr'; a similar subcommand exists: 'doctor'\n";
 
 #[test]
+fn help_styles_commands_flags_and_examples_only_when_requested_in_a_pipe() {
+    let help = |args: &[&str], env: &[(&str, &str)]| {
+        let output = cli_run::colorless(cli_run::cli(None, None, None))
+            .args(args)
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && output.stderr.is_empty(),
+            "{}",
+            stderr(&output)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for args in [&["-h"][..], &["--help"], &["run", "-h"], &["eval", "batch", "--help"]] {
+        let plain = help(args, &[]);
+        assert!(!plain.contains('\x1b'));
+        assert_eq!(help(args, &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")]), plain);
+        let never = [&["--color=always"], args, &["--color=never"]].concat();
+        assert_eq!(help(&never, &[("CLICOLOR_FORCE", "1")]), plain);
+        let styled = help(&[&["--color", "always"], args].concat(), &[]);
+        assert!(styled.contains("\x1b[36mUsage:"));
+        assert!(styled.contains("\x1b[32m--color"));
+        if args.len() == 1 {
+            assert!(styled.contains("\x1b[32mdoctor"));
+            assert!(styled.contains("\x1b[36mExamples:"));
+            assert!(styled.contains("\x1b[32mfocr page.png > page.txt"));
+        }
+    }
+}
+
+#[test]
 fn an_error_is_coloured_only_when_colour_is_asked_for() {
     let directory = tempfile::tempdir().unwrap();
     let run = |flags: &[&str], env: &[(&str, &str)]| {

@@ -9,8 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use anstyle::AnsiColor;
 use clap::{
     ArgMatches, Args, CommandFactory, FromArgMatches, Parser, Subcommand,
+    builder::Styles,
     error::{ContextKind, ContextValue, ErrorKind},
 };
 
@@ -39,6 +41,13 @@ use super::{
 };
 use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
 
+/// Shared by the commands, their usage errors and the examples.
+const STYLES: Styles = Styles::styled()
+    .header(AnsiColor::Cyan.on_default().bold())
+    .usage(AnsiColor::Cyan.on_default().bold())
+    .literal(AnsiColor::Green.on_default().bold())
+    .placeholder(AnsiColor::Cyan.on_default());
+
 /// Top-level `focr` command-line interface. Help and usage say `focr` under
 /// either executable name. An image without a subcommand runs `run`.
 ///
@@ -61,8 +70,9 @@ use crate::{CacheLayout, GenerationOptions, Mode, WeightLayout, quant::Kv};
     name = "focr",
     bin_name = "focr",
     version,
-    about = "Read the text of PNG and JPEG pages with Falcon-OCR v1.5, on the CPU",
+    about = "Falcon-OCR v1.5 · Extract text from PNG or JPEG on the CPU",
     long_about = None,
+    styles = STYLES,
     args_override_self = true,
     subcommand_negates_reqs = true,
     override_usage = "focr [OPTIONS] [IMAGE]\n       focr [OPTIONS] <COMMAND>",
@@ -100,21 +110,23 @@ pub(crate) struct Cli {
 /// The examples at the end of `focr -h` and `focr --help`, as `(command,
 /// what it does)`: commands that work as written (the unit tests parse
 /// each one).
-pub(crate) const EXAMPLES: [(&str, &str); 5] = [
-    ("focr page.png", "Print the text of a page"),
-    ("focr < page.png", "Read the page from stdin"),
-    ("focr -c", "Read one image from the clipboard"),
-    ("focr page.png --json", "Print the page's JSON record instead"),
-    ("focr doctor", "Check the host, model files and plan"),
+pub(crate) const EXAMPLES: [(&str, &str); 6] = [
+    ("focr page.png", "Print the text"),
+    ("focr page.png > page.txt", "Save just the text"),
+    ("focr page.png --json", "Show tokens, timings and plan"),
+    ("focr < page.png", "Read an image from stdin"),
+    ("focr -c", "Read the clipboard"),
+    ("focr doctor", "Check the host and model files"),
 ];
 
 /// [`EXAMPLES`] under a heading styled as clap styles its own.
 fn examples_help() -> String {
-    let header = clap::builder::Styles::default().get_header().to_owned();
+    let header = STYLES.get_header();
+    let literal = STYLES.get_literal();
     let width = EXAMPLES.iter().map(|(command, _)| command.len()).max().unwrap_or(0);
     let mut text = format!("{header}Examples:{header:#}");
     for (command, what) in EXAMPLES {
-        text.push_str(&format!("\n  {command:width$}  {what}"));
+        text.push_str(&format!("\n  {literal}{command:width$}{literal:#}  {what}"));
     }
     text
 }
@@ -222,35 +234,27 @@ where
 /// Print `error`, which [`parse`] returned for the command line `args`
 /// (the program name first), and return its status: help and version as
 /// clap prints them on stdout, with status 0, and a usage error on stderr
-/// with status 2, coloured as [`error_color`] says ([`print_usage`]).
+/// with status 2. Both honour --color. Only errors read the config file.
 pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> std::process::ExitCode {
-    if !error.use_stderr() {
-        // Help and version have no diagnostics or command files. Release
-        // the empty gate so exit never opens a config for them.
-        crate::diag::release();
-        let _ = error.print();
-        return std::process::ExitCode::SUCCESS;
-    }
-    print_usage(&error.format(&mut Cli::command()), error_color(args))
-}
-
-/// The colour of a usage error in the command line `args`: --color, else
-/// the `color` of the config file that --config and --no-config choose
-/// (the default file when neither is given), else `auto`. The arguments
-/// are read as clap reads them ([`walk`]), also those after the one it
-/// refused; a --color value it refuses counts as none, and a broken or
-/// absent file colours nothing, so the usage error stands as it is.
-fn error_color(args: &[OsString]) -> clap::ColorChoice {
+    // Help and errors stop parsing early. Read --color on either side
+    // of the argument that stopped it, just as for other global flags.
     let mut command = Cli::command();
     command.build();
-    let last = |colors: Vec<clap::ColorChoice>| colors.last().copied();
-    if let Some(color) = given_values(&command, args, "color").ok().and_then(last) {
-        return color;
+    let color = given_values::<clap::ColorChoice>(&command, args, "color")
+        .ok()
+        .and_then(|mut colors| colors.pop());
+    if !error.use_stderr() {
+        crate::diag::release();
+        let _ = error.with_cmd(&command.color(color.unwrap_or_default())).print();
+        return std::process::ExitCode::SUCCESS;
     }
-    let loaded = super::config::load(&ConfigArgs::of_arguments(&command, args));
-    let color = loaded.values.color.unwrap_or_default();
-    super::streams::usage_config(loaded);
-    color
+    let color = color.unwrap_or_else(|| {
+        let loaded = super::config::load(&ConfigArgs::of_arguments(&command, args));
+        let color = loaded.values.color.unwrap_or_default();
+        super::streams::usage_config(loaded);
+        color
+    });
+    print_usage(&error.format(&mut command), color)
 }
 
 /// [`parse`], with `stdin` saying what the process's stdin is. It is asked
@@ -487,7 +491,7 @@ pub(crate) fn subcommand_tip(run: &RunArgs) -> Option<String> {
 #[derive(Args)]
 #[command(next_help_heading = "Model")]
 pub(crate) struct ModelArgs {
-    /// The model folder, or `auto` [default: auto].
+    /// Load from DIR or find a model automatically (default).
     ///
     /// A folder is used as it is: it holds the published kernel-ready files (fp32, int16-g64,
     /// int8-gptq-g64 or experimental int4-qat-g32) and/or the FP32
@@ -582,14 +586,19 @@ impl ModelArgs {
 #[derive(Args)]
 #[command(next_help_heading = "Mode")]
 pub(crate) struct ProductArgs {
-    /// Fidelity against speed [default: near-exact].
+    /// Use exact, near-exact (default), fast or experimental w4.
+    ///
+    /// Exact uses FP32. Near-exact uses 16-bit weights and caches.
+    /// Fast uses 8 bits for speed. Prefer near-exact for handwriting
+    /// and degraded scans. The retrained w4 model can produce different
+    /// text and has no held-out quality gate (docs/MODES.md).
     ///
     /// Loads the mode's kernel-ready file from the model folder when it is
     /// there, otherwise the FP32 checkpoint: near-exact and fast quantize it
     /// at load (fast needs the GPTQ overlay). Experimental `w4` requires the
     /// packed QAT file (`falcon-ocr-v1.5-int4-qat-g32.safetensors`). `pack`
     /// writes near-exact by default, and `trace` runs in exact mode.
-    #[arg(long, value_enum, global = true)]
+    #[arg(long, value_enum, global = true, hide_possible_values = true)]
     pub(crate) mode: Option<Mode>,
     /// Let `--mode fast` quantize round-to-nearest at load when no GPTQ
     /// overlay exists (about three times the changed tokens of GPTQ).
@@ -645,7 +654,7 @@ impl ProductArgs {
 #[derive(Args)]
 #[command(next_help_heading = "Output")]
 pub(crate) struct UiArgs {
-    /// Print pages and doctor reports as text.
+    /// Print plain text (default for recognition and doctor).
     ///
     /// Each page's text, and the doctor's report as rows. Recognition and
     /// `doctor` print text unless the config file's `output` says
@@ -653,7 +662,7 @@ pub(crate) struct UiArgs {
     /// commands print the same whatever --text and --json say.
     #[arg(long, global = true, overrides_with = "json")]
     pub(crate) text: bool,
-    /// Print pages and doctor reports as JSON.
+    /// Print the page or doctor report as JSON.
     ///
     /// Each page's record is one line holding its text, token ids, stop
     /// reason, timings and plan; the doctor's report is one JSON object.
@@ -726,18 +735,18 @@ pub(crate) enum Command {
 /// and handle the model files. `run` comes first in the list of commands.
 #[derive(Subcommand)]
 pub(crate) enum ProductCommand {
-    /// Recognize one image (`focr page.png` runs it too).
+    /// Read one image (the default command).
     ///
     /// Prints its text, or the full OcrResult with --json, on stdout.
     Run(RunArgs),
-    /// Show the host, the model files, the plan and the config file.
+    /// Check the host, model files, plan and configuration.
     ///
     /// Reports what `auto` does here: the host, where the model was looked
     /// for and the files found, the plan the other flags produce, and the
     /// config file with each setting's source. Prints rows, or JSON with
     /// --json. Reads no tensors unless --load, and never downloads.
     Doctor(DoctorArgs),
-    /// Load and verify the model the flags select, then print what it is.
+    /// Verify the model and print its details as JSON.
     ///
     /// Verifies the checkpoint's pinned hash, or every tensor digest of a
     /// kernel-ready file, and prints the model config, weights digest, source,

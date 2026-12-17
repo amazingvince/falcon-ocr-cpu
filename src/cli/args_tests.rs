@@ -94,7 +94,6 @@ fn listed(help: &str) -> Vec<&str> {
 fn help_groups_the_options_under_pinned_headings() {
     let short = [
         "Commands:",
-        "Arguments:",
         "Options:",
         "Input:",
         "Output:",
@@ -106,7 +105,6 @@ fn help_groups_the_options_under_pinned_headings() {
     assert_eq!(headings(&help(&["-h"])), short);
     let long = [
         "Commands:",
-        "Arguments:",
         "Options:",
         "Input:",
         "Recognition:",
@@ -140,15 +138,7 @@ fn help_groups_the_options_under_pinned_headings() {
     );
     assert_eq!(
         headings(&help(&["run", "-h"])),
-        [
-            "Arguments:",
-            "Options:",
-            "Input:",
-            "Output:",
-            "Model:",
-            "Mode:",
-            "Display:"
-        ]
+        ["Options:", "Input:", "Output:", "Model:", "Mode:", "Display:"]
     );
 }
 
@@ -196,12 +186,13 @@ fn short_help_leaves_the_tuning_options_to_long_help() {
 #[test]
 fn every_example_in_the_help_parses_and_is_shown() {
     for (example, _) in EXAMPLES {
-        // `< FILE` is the shell's: stdin then holds data.
+        // The shell handles both redirects. Only `< FILE` supplies stdin.
         let mut words: Vec<&str> = example.split_whitespace().collect();
-        let stdin = match words.iter().position(|word| *word == "<") {
+        let stdin = match words.iter().position(|word| matches!(*word, "<" | ">")) {
             Some(at) => {
+                let input = words[at] == "<";
                 words.drain(at..at + 2);
-                StdinKind::Data
+                if input { StdinKind::Data } else { StdinKind::Terminal }
             }
             None => StdinKind::Terminal,
         };
@@ -783,7 +774,7 @@ fn research_batch_accepts_product_modes_and_refuses_reference_loader_flags() {
 fn the_help_says_how_the_single_image_is_read() {
     let help = help(&["--help"]).split_whitespace().collect::<Vec<_>>().join(" ");
     for sentence in [
-        "One PNG or JPEG image; `-` reads its bytes from stdin",
+        "One PNG or JPEG file, or - for stdin",
         "Without a path or --clipboard, piped or redirected stdin supplies the image",
         "Read one image or copied image file from the clipboard",
     ] {
