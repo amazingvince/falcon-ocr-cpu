@@ -145,7 +145,7 @@ pub(super) fn run(session: &Session<'_>, bench: &BenchArgs) -> Result<()> {
         "speculate":config.speculation.map_or(0, |s| s.max_draft),"speculate_min_match":config.speculation.map_or(2, |s| s.min_match),
         "schedule":"fixed cohorts; layer-major decode; opt-in completed-cache retirement; no refill",
         "options":options,"inputs":inputs,"warmup":warmup,"load_and_import_ms":load_ms,
-        "memory_policy":memory,"process_memory":telemetry::process_memory(),"samples":records,
+        "memory_policy":memory,"process_memory":crate::telemetry::process_memory(),"samples":records,
         "timing_scope":"warm model, original encoded files to all returned text; load/import excluded; report serialization excluded",
         "limits":"KV counters are persistent-allocation snapshots, not OS RSS or transient conversion peaks. Source F32 mapping remains."});
     write_new(report, &report_value).with_context(|| format!("write {}", report.display()))?;

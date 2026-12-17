@@ -82,6 +82,8 @@ pub mod router;
 pub mod runner;
 mod simd;
 mod team;
+/// Process-memory sampling for diagnostics and benchmark reports.
+pub mod telemetry;
 /// Pinned tokenizer loading, prompt construction and output decoding.
 pub mod tokenizer;
 /// Optional execution callbacks and named tensor capture.

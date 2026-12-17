@@ -64,62 +64,6 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn memory() -> serde_json::Value {
-    #[cfg(target_os = "linux")]
-    {
-        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let bytes = |key: &str| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix(key))
-                .and_then(|s| s.split_whitespace().next()?.parse::<u64>().ok())
-                .map(|kb| kb * 1024)
-        };
-        json!({"resident_bytes":bytes("VmRSS:"),"peak_resident_bytes":bytes("VmHWM:")})
-    }
-    #[cfg(target_os = "windows")]
-    {
-        #[repr(C)]
-        struct Counters {
-            cb: u32,
-            faults: u32,
-            sizes: [usize; 8],
-        }
-        #[link(name = "psapi")]
-        unsafe extern "system" {
-            fn GetProcessMemoryInfo(process: *mut std::ffi::c_void, counters: *mut Counters, cb: u32) -> i32;
-        }
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        }
-        let mut counters = Counters {
-            cb: std::mem::size_of::<Counters>() as u32,
-            faults: 0,
-            sizes: [0; 8],
-        };
-        // SAFETY: ABI matches PROCESS_MEMORY_COUNTERS; this process handle is a
-        // valid pseudo-handle and the writable struct has the advertised size.
-        let ok = unsafe {
-            GetProcessMemoryInfo(
-                GetCurrentProcess(),
-                &mut counters,
-                std::mem::size_of::<Counters>() as u32,
-            )
-        };
-        if ok == 0 {
-            json!({"unavailable":true})
-        } else {
-            json!({"resident_bytes":counters.sizes[1],"peak_resident_bytes":counters.sizes[0],
-            "private_commit_bytes":counters.sizes[6],"peak_private_commit_bytes":counters.sizes[7]})
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    {
-        json!({"unavailable":true})
-    }
-}
-
 fn main() -> Result<()> {
     let args = Args::parse();
     ensure!(args.repetitions >= 3, "at least three samples required");
@@ -158,7 +102,7 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let model = Arc::new(Model::load(&args.model)?);
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
-    let loaded_memory = memory();
+    let loaded_memory = falcon_ocr::telemetry::process_memory();
     let mut cases = Vec::new();
     for &batch in &args.batches {
         let active_batch = match args.execution {
@@ -239,7 +183,7 @@ fn main() -> Result<()> {
         let median_ms = median(&times);
         cases.push(json!({"batch_size":batch,"active_batch_size":active_batch,"image_indices":(0..batch).map(|i|i%images.len()).collect::<Vec<_>>(),
             "execution":match args.execution {Execution::Sequential=>"independent_sequential",Execution::Joint=>"independent_prefill_joint_decode"},"median_ms":median_ms,
-            "median_pages_per_second":batch as f64*1000./median_ms,"samples":samples,"token_ids":expected,"memory_after":memory()}));
+            "median_pages_per_second":batch as f64*1000./median_ms,"samples":samples,"token_ids":expected,"memory_after":falcon_ocr::telemetry::process_memory()}));
     }
     let report = json!({"schema_version":2,"time_unix":SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         "cpu_label":args.cpu_label,"environment_label":args.environment_label,"os":std::env::consts::OS,
