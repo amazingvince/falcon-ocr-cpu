@@ -12,10 +12,9 @@
 //! from at most one byte past it, and turns an unfinished character at the
 //! end into one trailing U+FFFD. So when the raw decoding of IDs `a` does not
 //! end in U+FFFD, the raw decoding of `a ++ b` is that of `a` followed by
-//! that of `b`. The stream keeps a window of IDs, decodes it after each push
-//! and releases its text once that text does not end in U+FFFD. A genuine
-//! trailing U+FFFD (an invalid byte or the character itself) only holds the
-//! window until the next character.
+//! that of `b`. The stream keeps a window of IDs while its text ends in
+//! U+FFFD. It tries the full window again when it doubles in size or when
+//! a new burst decodes to nonempty text that does not end in U+FFFD.
 //!
 //! Released text then passes the clean-up of [`OcrTokenizer::decode`] in its
 //! order: one removal per stop-token spelling, each working on the output of
@@ -37,6 +36,8 @@ use anyhow::Result;
 pub struct TextStream {
     /// IDs whose raw text ends in U+FFFD, which later bytes may change.
     window: Vec<u32>,
+    /// Next window length to try if a new burst also ends in U+FFFD.
+    retry_at: usize,
     /// One removal per entry of [`STOP_SPELLINGS`], in that order.
     stops: [Removal; STOP_SPELLINGS.len()],
     /// The page's leading and trailing whitespace trim.
@@ -65,18 +66,24 @@ impl TextStream {
     }
 
     /// [`TextStream::push`] over any raw decoding.
-    fn push_with(
-        &mut self,
-        decode: impl FnOnce(&[u32]) -> Result<String>,
-        ids: &[u32],
-        out: &mut String,
-    ) -> Result<()> {
+    fn push_with(&mut self, decode: impl Fn(&[u32]) -> Result<String>, ids: &[u32], out: &mut String) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
+        let pending = self.window.len();
         self.window.extend_from_slice(ids);
+        if pending != 0 && self.window.len() < self.retry_at {
+            let new = decode(ids)?;
+            if new.is_empty() || new.ends_with(char::REPLACEMENT_CHARACTER) {
+                return Ok(());
+            }
+        }
         let raw = decode(&self.window)?;
-        if !raw.ends_with(char::REPLACEMENT_CHARACTER) {
+        if raw.ends_with(char::REPLACEMENT_CHARACTER) {
+            // Looking only at each new burst between retries keeps decoding
+            // work linear even if the output keeps ending in invalid bytes.
+            self.retry_at = self.window.len().saturating_mul(2);
+        } else {
             self.window.clear();
             self.filter(&raw, false, out);
         }
@@ -266,6 +273,29 @@ mod tests {
         (0..=0x3000)
             .filter_map(char::from_u32)
             .filter(|&c| python_whitespace(c))
+    }
+
+    #[test]
+    fn consecutive_invalid_bytes_do_not_redecode_the_window_at_every_push() {
+        let mut vocab = Vocab::default();
+        let invalid = vocab.id(b"\xff");
+        let end = vocab.id(b"x");
+        let mut stream = TextStream::new();
+        let mut out = String::new();
+        let decoded = std::cell::Cell::new(0);
+        let decode = |ids: &[u32]| {
+            decoded.set(decoded.get() + ids.len());
+            vocab.decode(ids)
+        };
+        let count = 1024;
+        for _ in 0..count {
+            stream.push_with(decode, &[invalid], &mut out).unwrap();
+        }
+        assert!(decoded.get() < 3 * count, "decoded {} IDs", decoded.get());
+        stream.push_with(decode, &[end], &mut out).unwrap();
+        assert_eq!(out, format!("{}x", "\u{fffd}".repeat(count)));
+        stream.finish_with(decode, &mut out).unwrap();
+        assert_eq!(out.chars().count(), count + 1);
     }
 
     #[test]
