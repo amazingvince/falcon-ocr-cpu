@@ -142,8 +142,9 @@ fn command(args: &[std::ffi::OsString]) -> ExitCode {
     }
 }
 
-/// Print the doctor report for `request` and `config` in `format`; `load`
-/// and `probe` as in [`auto::doctor`]. The product command adds its
+/// Print the doctor report for `request` and `config` in `format`, with
+/// `doctor`'s load and probe flags. The product command adds its
+/// `automatic` batch size when the report has a plan, and its
 /// `lookup`, where it looked for the model, the folders it passed over and
 /// what the cache folder holds (rows, or the JSON field `model_lookup`).
 /// `standing` says where the request stands ([`Standing`]): the plan is none,
@@ -158,12 +159,13 @@ pub(crate) fn print_doctor(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
     format: Format,
-    load: bool,
-    probe: bool,
+    doctor: &args::DoctorArgs,
+    automatic: Option<usize>,
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
     standing: Standing,
 ) -> Result<()> {
+    let args::DoctorArgs { load, probe } = *doctor;
     let mut report = match &standing {
         Standing::Refused(refusal) => auto::doctor_refused(request, config, refusal, probe)?,
         // A file of the lookup's folder that does not load says so, as in a
@@ -179,6 +181,12 @@ pub(crate) fn print_doctor(
     };
     if let Standing::Warned(warning) = &standing {
         report.error = Some(format!("{warning:#}"));
+    }
+    // The resolved profile or overlay can still have refused the request.
+    if report.plan.is_some()
+        && let Some(size) = automatic
+    {
+        product::note_doctor_batch_size(size);
     }
     let model_lookup = lookup.map(lookup::Lookup::report);
     match format {

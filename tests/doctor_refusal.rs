@@ -152,6 +152,19 @@ fn a_refused_request_says_nothing_of_a_batch_size() {
     assert_eq!(report["plan"], Value::Null, "{report}");
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(!stderr.contains("automatic size"), "{stderr}");
+
+    // A model file supplies its profile after the initial request check.
+    // Only then can the doctor refuse kv-layers on an FP32 cache.
+    packed_fixture::fabricate_packed(&sandbox.path("work/model/exact.st"), "reference");
+    let base = ["--offline", "--model-file", "model/exact.st", "--batch-size", "auto"];
+    let control = sandbox.focr(&[&base[..], &["doctor", "--json"]].concat());
+    assert!(record(&control)["plan"].is_object());
+    assert!(String::from_utf8_lossy(&control.stderr).contains("automatic size"));
+    let refused = sandbox.focr(&[&base[..], &["--tune", "kv-layers=0", "doctor", "--json"]].concat());
+    let report = record(&refused);
+    assert_eq!(report["plan"], Value::Null, "{report}");
+    assert!(report["error"].as_str().unwrap().contains("kv-layers"));
+    assert!(!String::from_utf8_lossy(&refused.stderr).contains("automatic size"));
 }
 
 /// A 4-bit overlay of the stand-in checkpoint that keeps layers 2 and 11 at

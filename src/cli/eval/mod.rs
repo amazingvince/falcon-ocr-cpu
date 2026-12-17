@@ -218,8 +218,8 @@ pub(super) fn execute(
                 &loader,
                 &config,
                 format,
-                doctor.load,
-                doctor.probe,
+                doctor,
+                None,
                 None,
                 Some(&settings.report(format)),
                 Refusals {

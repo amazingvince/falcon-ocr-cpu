@@ -252,12 +252,14 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             .standing(lookup.names_its_weights());
             // The batch size is a plan's: a refused request has none, and
             // `doctor` has no run of pages to cap it with.
-            if !standing.refused() {
+            let automatic = if standing.refused() {
+                None
+            } else {
                 let doc_mode = resolve_weights(&request).ok().and_then(|plan| plan.mode);
-                if let Some(size) = auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None) {
-                    config.batch_size = size;
-                    note_doctor_batch_size(size);
-                }
+                auto_batch_size(&config, cli.runner.batch_size, false, doc_mode, None)
+            };
+            if let Some(size) = automatic {
+                config.batch_size = size;
             }
             let format = settings.format(Format::Text);
             let report = settings.report(format);
@@ -265,8 +267,8 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 &request,
                 &config,
                 format,
-                doctor.load,
-                doctor.probe,
+                doctor,
+                automatic,
                 Some(&lookup),
                 Some(&report),
                 standing,
@@ -435,7 +437,7 @@ fn required_heads(cli: &Cli, draft_mode: Option<Mode>, escalate: bool) -> Option
 /// Say, for `doctor --batch-size auto`, that the automatic batch `size` it
 /// plans is a run's of many pages: a run decodes at most as many pages
 /// together as it reads, so a run of fewer pages plans fewer.
-fn note_doctor_batch_size(size: usize) {
+pub(super) fn note_doctor_batch_size(size: usize) {
     note!(
         "batch_size={size} is the automatic size for a run of at least {} pages; a run of fewer pages decodes at \
          most that many together",
