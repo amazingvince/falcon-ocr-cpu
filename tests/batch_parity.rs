@@ -178,6 +178,9 @@ fn a_reread_page_counts_its_decoding_before_its_first_token() {
         let inference_ms = began.elapsed().as_secs_f64() * 1000.0;
         let route = result.route.as_ref().unwrap();
         assert_eq!(route.safety_net.is_some(), rerun, "{label}: {route:?}");
+        if let Some(attempt) = &route.safety_net {
+            assert!(attempt.total_ms >= decode_ms, "{label}: {attempt:?}");
+        }
         let timings = &result.timings;
         assert_eq!(timings.image_decode_ms, decode_ms, "{label}");
         assert!(timings.time_to_first_token_ms >= decode_ms, "{label}: {timings:?}");
@@ -194,6 +197,16 @@ fn a_reread_page_counts_its_decoding_before_its_first_token() {
             "{label}: {timings:?}"
         );
     }
+    // External decode time need not fit behind an Instant on this host.
+    // This is a valid Duration but exceeds signed monotonic-clock ranges.
+    let (source, _) = decode_bytes(&bytes).unwrap();
+    let external_ms = 1e22;
+    let result = runner.recognize_source(source, external_ms, &reread(1)).unwrap();
+    assert_eq!(result.timings.image_decode_ms, external_ms);
+    assert!(result.timings.preprocessing_ms >= 0.);
+    assert!(result.timings.total_ms >= external_ms);
+    assert!(result.timings.time_to_first_token_ms >= external_ms);
+    assert!(result.route.unwrap().safety_net.unwrap().total_ms >= external_ms);
     let pages = [note.clone(), note.clone(), note];
     // The pipeline prefills on a second pool beside a one-thread team.
     let overlap = Pipeline {

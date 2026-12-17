@@ -58,12 +58,15 @@ impl Runner {
         options: &GenerationOptions,
     ) -> Result<OcrResult> {
         options.validate()?;
-        let decode = Duration::try_from_secs_f64(decode_ms / 1000.).context("decode_ms must be finite and >= 0")?;
-        // The page's clock starts where its decode did, as recognize_file's.
-        let start = Instant::now()
-            .checked_sub(decode)
-            .context("decode_ms reaches back before the monotonic clock began")?;
-        self.recognize_decoded(source, decode_ms, options, &mut NoTrace, start)
+        Duration::try_from_secs_f64(decode_ms / 1000.).context("decode_ms must be finite and >= 0")?;
+        // An external decode has no Instant on this process's clock. Count
+        // it after recognition, as the batch and pipeline paths do.
+        let mut result = self.recognize_decoded(source, 0., options, &mut NoTrace, Instant::now())?;
+        result.timings.count_from_page_start(decode_ms, decode_ms);
+        if let Some(attempt) = result.route.as_mut().and_then(|route| route.safety_net.as_mut()) {
+            attempt.total_ms += decode_ms;
+        }
+        Ok(result)
     }
     /// The route (or the first resize at `max_dimension`), the crop, prefill
     /// and decode of a decoded page whose decode began at `start` and took
