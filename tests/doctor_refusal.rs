@@ -116,6 +116,9 @@ fn eval_doctor_reports_a_refused_request_without_a_plan() {
 /// A refused request recommends no download: the lookup is reported (the
 /// folders looked in, the cache folder), but not what recognition would fetch
 /// for a run that is refused before it looks for a model.
+// Cache isolation uses XDG_CACHE_HOME (HOME on macOS); Windows uses a
+// known-folder lookup that these environment variables cannot redirect.
+#[cfg(unix)]
 #[test]
 fn a_refused_request_recommends_no_download() {
     let sandbox = Sandbox::new();
