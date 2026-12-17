@@ -5,14 +5,12 @@ import json
 from pathlib import Path
 import re
 import shutil
-import subprocess
-import time
 
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 import torch
 
-from ocr_scores import score
+from benchmark_cpu_decode import run_trial
 
 
 PROJECTIONS = ("attention.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2")
@@ -74,7 +72,7 @@ def make_overlay(arm, baseline, master, dest):
     save_file(tensors, str(dest), metadata=meta)
 
 
-def main():
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "model", "master", "baseline", "draft", "fast-draft", "pages", "out"):
         parser.add_argument(f"--{arg}", type=Path, required=True)
@@ -111,12 +109,8 @@ def main():
         if args.pipeline:
             cmd += ["--pipeline"]
         print(f"Starting {label}", flush=True)
-        with (args.out / f"{label}.log").open("w", encoding="utf8") as log:
-            start = time.perf_counter()
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, check=True)
-            wall = time.perf_counter() - start
-        records = list(map(json.loads, raw.read_text(encoding="utf-8-sig").splitlines()))
-        result = dict(arm=arm, wall_s=wall, pages_per_hour=3600*len(pages)/wall, **score(records, pages),
+        wall, records, scores = run_trial(cmd, raw, args.out / f"{label}.log", pages)
+        result = dict(arm=arm, wall_s=wall, pages_per_hour=3600*len(pages)/wall, **scores,
                       overlay_sha256=records[0]["plan"]["overlay_sha256"], command=list(map(str, cmd)))
         logged = (args.out / f"{label}.log").read_text(encoding="utf8")
         proc = re.search(r"pages: \d+ done, 0 failed, 0 skipped in ([\d.]+) s \(([\d.]+) pages/hour\)", logged)
@@ -125,7 +119,3 @@ def main():
         summary["runs"].append(result)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf8")
         print(label, result["pages_per_hour"], result["cer"], result["finishes"], flush=True)
-
-
-if __name__ == "__main__":
-    main()
