@@ -201,56 +201,86 @@ fn coefficients(input: u32, output: u32, filter: Filter) -> Vec<Coefficients> {
 
 /// Pillow's bicubic resize of a 16-bit gray (I;16) image.
 pub(super) fn resize_gray16(input: &[u16], input_width: u32, input_height: u32, width: u32, height: u32) -> Vec<u16> {
-    // Pillow's I;16 kernel accumulates FP64 and rounds to 16-bit after each
-    // separable pass, in the order `resize_bicubic` describes. Conversion to
-    // RGB subsequently clips to 255, not /257.
+    // I;16 clips both bytes together after each pass, as Pillow has done since 12.3.
+    resize_high_depth_gray(input, input_width, input_height, width, height, |value| {
+        rounded_sample(value).clamp(0, 65_535) as u16
+    })
+}
+
+/// Pillow's bicubic resize of a high-depth PGM, which opens in signed mode I.
+pub(super) fn resize_gray32(input: &[u16], input_width: u32, input_height: u32, width: u32, height: u32) -> Vec<i32> {
+    // Keep bicubic overshoots between passes. The RGB conversion clips later.
+    resize_high_depth_gray(input, input_width, input_height, width, height, rounded_sample)
+}
+
+fn resize_high_depth_gray<Input, Sample>(
+    input: &[Input],
+    input_width: u32,
+    input_height: u32,
+    width: u32,
+    height: u32,
+    quantize: fn(f64) -> Sample,
+) -> Vec<Sample>
+where
+    Input: Copy + Into<f64> + Into<Sample>,
+    Sample: Copy + Default + Into<f64>,
+{
     if tall_first(input_width, input_height, height) {
-        let vertical = gray16_vertical(input, input_width, input_height, height);
+        let vertical = high_depth_vertical(input, input_width, input_height, height, quantize);
         return if width == input_width {
             vertical
         } else {
-            gray16_horizontal(&vertical, input_width, height, width)
+            high_depth_horizontal(&vertical, input_width, height, width, quantize)
         };
     }
-    let horizontal = if width == input_width {
-        input.to_vec()
-    } else {
-        gray16_horizontal(input, input_width, input_height, width)
-    };
-    if height == input_height {
-        horizontal
-    } else {
-        gray16_vertical(&horizontal, width, input_height, height)
+    match (width == input_width, height == input_height) {
+        (true, true) => input.iter().copied().map(Into::into).collect(),
+        (false, true) => high_depth_horizontal(input, input_width, input_height, width, quantize),
+        (true, false) => high_depth_vertical(input, width, input_height, height, quantize),
+        (false, false) => {
+            let horizontal = high_depth_horizontal(input, input_width, input_height, width, quantize);
+            high_depth_vertical(&horizontal, width, input_height, height, quantize)
+        }
     }
 }
 
-/// The pinned Pillow 12.3.0's rounding of an FP64 I;16 resampling sum to 16
-/// bits, `CLIP16(ROUND_UP(ss))` (clamping each byte instead, as Pillow 11
-/// did, differs when a sum overshoots 65535).
-fn quantize16(value: f64) -> u16 {
-    ((value + if value < 0.0 { -0.5 } else { 0.5 }) as i64).clamp(0, 65535) as u16
+/// Pillow's ROUND_UP for an FP64 resampling sum in modes I and I;16.
+fn rounded_sample(value: f64) -> i32 {
+    (value + if value < 0.0 { -0.5 } else { 0.5 }) as i32
 }
 
-/// The horizontal I;16 bicubic pass to `width` columns.
-fn gray16_horizontal(input: &[u16], input_width: u32, input_height: u32, width: u32) -> Vec<u16> {
+/// The horizontal bicubic pass to `width` columns for high-depth grayscale.
+fn high_depth_horizontal<Input: Copy + Into<f64>, Sample: Copy + Default>(
+    input: &[Input],
+    input_width: u32,
+    input_height: u32,
+    width: u32,
+    quantize: fn(f64) -> Sample,
+) -> Vec<Sample> {
     let coeff = coefficients_f64(input_width, width, Filter::Bicubic);
-    let mut output = vec![0u16; width as usize * input_height as usize];
+    let mut output = vec![Sample::default(); width as usize * input_height as usize];
     for y in 0..input_height as usize {
         for (x, (start, weights)) in coeff.iter().enumerate() {
             let value: f64 = weights
                 .iter()
                 .enumerate()
-                .map(|(offset, &weight)| input[y * input_width as usize + start + offset] as f64 * weight)
+                .map(|(offset, &weight)| input[y * input_width as usize + start + offset].into() * weight)
                 .sum();
-            output[y * width as usize + x] = quantize16(value);
+            output[y * width as usize + x] = quantize(value);
         }
     }
     output
 }
 
-/// The vertical I;16 bicubic pass of a `width`-column image to `height` rows.
-fn gray16_vertical(input: &[u16], width: u32, input_height: u32, height: u32) -> Vec<u16> {
-    let mut output = vec![0u16; width as usize * height as usize];
+/// The vertical bicubic pass to `height` rows for high-depth grayscale.
+fn high_depth_vertical<Input: Copy + Into<f64>, Sample: Copy + Default>(
+    input: &[Input],
+    width: u32,
+    input_height: u32,
+    height: u32,
+    quantize: fn(f64) -> Sample,
+) -> Vec<Sample> {
+    let mut output = vec![Sample::default(); width as usize * height as usize];
     for (y, (start, weights)) in coefficients_f64(input_height, height, Filter::Bicubic)
         .iter()
         .enumerate()
@@ -259,9 +289,9 @@ fn gray16_vertical(input: &[u16], width: u32, input_height: u32, height: u32) ->
             let value: f64 = weights
                 .iter()
                 .enumerate()
-                .map(|(offset, &weight)| input[(start + offset) * width as usize + x] as f64 * weight)
+                .map(|(offset, &weight)| input[(start + offset) * width as usize + x].into() * weight)
                 .sum();
-            output[y * width as usize + x] = quantize16(value);
+            output[y * width as usize + x] = quantize(value);
         }
     }
     output

@@ -7,6 +7,7 @@
 //! The Pillow resampling port is in `resample`, the opt-in margin crop in
 //! `crop`.
 mod crop;
+mod decode;
 /// Adaptive sub-page gutter and horizontal-band tiler for ultra-dense pages.
 pub mod gutter;
 mod resample;
@@ -17,12 +18,15 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 pub use crop::{Crop, margin_crop, margin_crop_adaptive, prepare_first_cropped};
+use decode::check_decode_size;
+pub(crate) use decode::{IMAGE_FORMATS, image_format};
+pub use decode::{decode_bytes, decode_file};
 pub use gutter::{
     GutterSplitConfig, PlannedTile, ZoneKind, crop_tiles, expected_min_non_ws_chars, plan_gutter_tiles,
     plan_gutter_zones, should_tile_multicol_page,
 };
 pub(crate) use resample::{Filter, resize_gray};
-use resample::{resize_bicubic, resize_gray16, resize_nearest, resize_premultiplied};
+use resample::{resize_bicubic, resize_gray16, resize_gray32, resize_nearest, resize_premultiplied};
 
 /// Opt-in pruning of uniform blank-background 16x16 patches while preserving
 /// every kept patch's exact original 2D spatial RoPE coordinate.
@@ -158,8 +162,26 @@ pub fn prepare_file_timed(path: &Path, min_dimension: u32, max_dimension: u32) -
 pub struct SourceImage {
     /// Decoded source pixels in their pre-resize color mode.
     pixels: SourcePixels,
-    /// PNG bit depth and colour type from IHDR.
-    png: Option<(u8, u8)>,
+    /// How the first resize samples and converts the source pixels.
+    resize_mode: ResizeMode,
+}
+
+/// How the decoded samples should enter the processor's first resize.
+enum ResizeMode {
+    /// Bicubic RGB, ignoring any transparency metadata.
+    Rgb,
+    /// Truncate truecolor samples to their high bytes before bicubic RGB.
+    Rgb16,
+    /// Palette and bilevel pixels use nearest-neighbour sampling.
+    Nearest,
+    /// Bicubic 16-bit gray followed by clipping to 8-bit gray.
+    Gray16,
+    /// Bicubic gray with a signed working buffer for high-depth PGM.
+    Gray32,
+    /// Bicubic with premultiplied alpha.
+    Alpha,
+    /// Truncate samples to their high bytes before premultiplication.
+    Alpha16,
 }
 
 /// Source pixel buffer preserved prior to Pillow-compatible first resize.
@@ -168,59 +190,6 @@ enum SourcePixels {
     Dynamic(DynamicImage),
     /// The inverted CMYK samples of a four-component JPEG.
     Cmyk(RgbaImage),
-}
-
-/// Read and decode one image as [`decode_bytes`] does and return the milliseconds spent.
-pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
-    let decode_started = std::time::Instant::now();
-    let bytes = std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
-    let source = decode(&bytes)?;
-    let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    Ok((source, decode_ms))
-}
-
-/// Decode PNG, JPEG, WebP, TIFF, BMP, GIF, ICO or PNM bytes in memory.
-/// A TIFF supplies its first page and an animation its first frame.
-/// Also returns the time spent decoding in milliseconds.
-pub fn decode_bytes(bytes: &[u8]) -> Result<(SourceImage, f64)> {
-    let decode_started = std::time::Instant::now();
-    let source = decode(bytes)?;
-    let decode_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    Ok((source, decode_ms))
-}
-
-/// The formats listed in help and in an unsupported input's diagnostic.
-pub(crate) const IMAGE_FORMATS: &str = "PNG, JPEG, WebP, TIFF, BMP, GIF, ICO or PNM";
-
-/// Identify a supported image by its signature for both input checks and decoding.
-pub(crate) fn image_format(bytes: &[u8]) -> Result<ImageFormat> {
-    use ImageFormat::{Bmp, Gif, Ico, Jpeg, Png, Pnm, Tiff, WebP};
-    match image::guess_format(bytes) {
-        Ok(format @ (Png | Jpeg | WebP | Tiff | Bmp | Gif | Ico | Pnm)) => Ok(format),
-        _ => anyhow::bail!("unsupported image format: expected {IMAGE_FORMATS}"),
-    }
-}
-
-/// Keep PNG's source mode for the first resize. Other formats with alpha
-/// follow the same premultiplied resize path as clipboard images.
-fn decode(bytes: &[u8]) -> Result<SourceImage> {
-    let format = image_format(bytes)?;
-    let pixels = if format == ImageFormat::Jpeg {
-        decode_jpeg(bytes)?
-    } else {
-        let decoded = image::load_from_memory_with_format(bytes, format)?;
-        if format != ImageFormat::Png && decoded.color().has_alpha() {
-            return Ok(SourceImage::from_rgba8(decoded.into_rgba8()));
-        }
-        SourcePixels::Dynamic(decoded)
-    };
-    let png = if format == ImageFormat::Png {
-        ensure!(bytes.len() >= 29 && &bytes[12..16] == b"IHDR", "missing PNG IHDR");
-        Some((bytes[24], bytes[25]))
-    } else {
-        None
-    };
-    Ok(SourceImage { pixels, png })
 }
 
 impl SourceImage {
@@ -232,7 +201,7 @@ impl SourceImage {
     pub fn from_rgba8(image: RgbaImage) -> Self {
         Self {
             pixels: SourcePixels::Dynamic(DynamicImage::ImageRgba8(image)),
-            png: Some((8, 6)),
+            resize_mode: ResizeMode::Alpha,
         }
     }
 
@@ -244,7 +213,7 @@ impl SourceImage {
         }
     }
 
-    /// The processor's first resize in the source mode, then RGB (Pillow-exact).
+    /// Apply the processor's first resize using the source mode, then convert to RGB.
     pub fn first_resize(&self, min_dimension: u32, max_dimension: u32) -> Result<RgbImage> {
         let (width, height) = self.dimensions();
         ensure!(
@@ -263,6 +232,7 @@ impl SourceImage {
         );
         let resize = (w, h) != (width, height);
         Ok(match &self.pixels {
+            SourcePixels::Cmyk(cmyk) if !resize => cmyk_to_rgb(cmyk),
             SourcePixels::Cmyk(cmyk) => {
                 let colors = RgbImage::from_fn(width, height, |x, y| {
                     let p = cmyk.get_pixel(x, y);
@@ -277,34 +247,53 @@ impl SourceImage {
                 });
                 cmyk_to_rgb(&resized)
             }
-            SourcePixels::Dynamic(decoded) => {
-                if let Some((depth, color)) = self.png {
-                    if color == 0 && depth == 16 {
-                        let values = decoded.to_luma16();
-                        let values = resize_gray16(values.as_raw(), width, height, w, h);
-                        RgbImage::from_fn(w, h, |x, y| {
-                            image::Rgb([values[(y * w + x) as usize].min(255) as u8; 3])
-                        })
-                    } else if color == 3 || (color == 0 && depth == 1) {
-                        let rgb = decoded.to_rgb8();
-                        // Pillow always uses nearest for modes P and 1 on this first call.
-                        resize_nearest(&rgb, w, h)?
-                    } else if matches!(color, 4 | 6) && resize {
-                        let rgba = pillow_rgba8(decoded, depth);
-                        resize_premultiplied(&rgba, w, h)
+            SourcePixels::Dynamic(decoded) => match self.resize_mode {
+                ResizeMode::Gray16 | ResizeMode::Gray32 => {
+                    let converted;
+                    let gray = if let Some(gray) = decoded.as_luma16() {
+                        gray
                     } else {
-                        // tRNS metadata on RGB/L is ignored by PIL.convert("RGB"); do not
-                        // mistakenly treat expanded tRNS pixels as an original RGBA mode.
-                        let rgba = pillow_rgba8(decoded, depth);
-                        let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
-                        resize_bicubic(&rgb, w, h)
+                        // A grayscale PNG with tRNS can decode to luma and alpha.
+                        converted = decoded.to_luma16();
+                        &converted
+                    };
+                    let samples = gray.as_raw();
+                    if !resize {
+                        clipped_gray_rgb(samples, w, h)
+                    } else if matches!(self.resize_mode, ResizeMode::Gray32) {
+                        clipped_gray_rgb(&resize_gray32(samples, width, height, w, h), w, h)
+                    } else {
+                        clipped_gray_rgb(&resize_gray16(samples, width, height, w, h), w, h)
                     }
-                } else {
-                    resize_bicubic(&decoded.to_rgb8(), w, h)
                 }
-            }
+                ResizeMode::Nearest if resize => resize_nearest(&decoded.to_rgb8(), w, h)?,
+                ResizeMode::Alpha if resize => resize_premultiplied(&decoded.to_rgba8(), w, h),
+                ResizeMode::Alpha16 if resize => {
+                    let source = decoded.to_rgba16();
+                    let rgba = RgbaImage::from_fn(width, height, |x, y| {
+                        image::Rgba(source.get_pixel(x, y).0.map(high_byte))
+                    });
+                    resize_premultiplied(&rgba, w, h)
+                }
+                ResizeMode::Rgb16 | ResizeMode::Alpha16 => {
+                    let source = decoded.to_rgb16();
+                    let rgb = RgbImage::from_fn(width, height, |x, y| {
+                        image::Rgb(source.get_pixel(x, y).0.map(high_byte))
+                    });
+                    if resize { resize_bicubic(&rgb, w, h) } else { rgb }
+                }
+                _ if resize => resize_bicubic(&decoded.to_rgb8(), w, h),
+                _ => decoded.to_rgb8(),
+            },
         })
     }
+}
+
+/// Converting a high-depth gray Pillow image to RGB clips its sample to 8 bits.
+fn clipped_gray_rgb<T: Copy + Into<i32>>(samples: &[T], width: u32, height: u32) -> RgbImage {
+    RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([samples[(y * width + x) as usize].into().clamp(0, 255) as u8; 3])
+    })
 }
 
 /// What decodes JPEG in this build, as the plan reports it: libjpeg-turbo.
@@ -365,6 +354,8 @@ fn decode_jpeg_zune(bytes: &[u8]) -> Result<SourcePixels> {
     };
     let options = DecoderOptions::default()
         .set_strict_mode(true)
+        .set_max_width(info.width as usize)
+        .set_max_height(info.height as usize)
         .jpeg_set_out_colorspace(colorspace);
     let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), options);
     let mut pixels = decoder.decode().map_err(|error| {
@@ -415,21 +406,19 @@ fn cmyk_to_rgb(source: &RgbaImage) -> RgbImage {
     })
 }
 
-/// Convert decoded PNG pixels to RGBA8, truncating 16-bit samples to high bytes like Pillow.
-fn pillow_rgba8(decoded: &DynamicImage, depth: u8) -> RgbaImage {
-    if depth != 16 {
-        return decoded.to_rgba8();
-    }
-    // Pillow truncates the low byte of truecolor/alpha 16-bit PNG samples.
-    // image::to_rgba8 instead rescales, which differs for some channel values.
-    let source = decoded.to_rgba16();
-    RgbaImage::from_fn(source.width(), source.height(), |x, y| {
-        image::Rgba(source.get_pixel(x, y).0.map(|value| (value >> 8) as u8))
-    })
+/// Pillow truncates these 16-bit samples. Scaling to 8 bits rounds differently.
+fn high_byte(value: u16) -> u8 {
+    (value >> 8) as u8
 }
 
 /// Parsed JPEG SOF frame header metadata.
 struct JpegInfo {
+    /// Width from the checked JPEG frame header.
+    #[cfg(any(test, not(feature = "turbojpeg")))]
+    width: u32,
+    /// Height from the checked JPEG frame header.
+    #[cfg(any(test, not(feature = "turbojpeg")))]
+    height: u32,
     /// Number of color components declared in the JPEG frame header.
     components: u8,
     /// True for an arithmetic-coded sequential or progressive frame (SOF9 or
@@ -444,13 +433,14 @@ struct JpegInfo {
 /// instead of failing the page.
 fn check_jpeg_size(bytes: &[u8]) -> Result<JpegInfo> {
     let frame = jpeg_frame(bytes)?;
-    let dimension = |at: usize| u16::from_be_bytes([bytes[frame + at], bytes[frame + at + 1]]) as u64;
+    let dimension = |at: usize| u32::from(u16::from_be_bytes([bytes[frame + at], bytes[frame + at + 1]]));
     let (height, width) = (dimension(3), dimension(5));
-    ensure!(
-        width * height <= PILLOW_MAX_PIXELS,
-        "the JPEG is {width} x {height} pixels, more than the {PILLOW_MAX_PIXELS} Pillow opens"
-    );
+    check_decode_size(ImageFormat::Jpeg, width, height)?;
     Ok(JpegInfo {
+        #[cfg(any(test, not(feature = "turbojpeg")))]
+        width,
+        #[cfg(any(test, not(feature = "turbojpeg")))]
+        height,
         components: bytes[frame + 7],
         // The marker byte just before the frame's length field.
         #[cfg(any(test, not(feature = "turbojpeg")))]

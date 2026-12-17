@@ -3,6 +3,8 @@ use super::resample::{nearest_positions, tall_first};
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod formats;
+
 fn pattern(width: u32, height: u32) -> RgbImage {
     RgbImage::from_fn(width, height, |x, y| {
         image::Rgb(std::array::from_fn(|c| {
@@ -328,7 +330,7 @@ fn jpeg_source_modes_match_pillow() {
         for (decoder, decode) in jpeg_decoders() {
             let source = SourceImage {
                 pixels: decode(&bytes).unwrap(),
-                png: None,
+                resize_mode: ResizeMode::Rgb,
             };
             let first = source.first_resize(minimum, maximum).unwrap();
             assert_eq!(
