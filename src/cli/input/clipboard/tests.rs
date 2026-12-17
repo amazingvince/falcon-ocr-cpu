@@ -80,15 +80,17 @@ fn refusal(clipboard: &mut Fake) -> String {
 #[test]
 fn one_copied_file_comes_first_and_is_decoded() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("page.png");
-    picture().save(&path).unwrap();
-    let mut clipboard = Fake::new(Reply::Holds(vec![path.clone()]), Reply::Holds(picture()));
-    let input = collect_from(&mut clipboard).unwrap();
-    assert_eq!(input.path, path);
-    assert_eq!(input.source.dimensions(), (16, 8));
-    assert!(input.decode_ms >= 0.0);
-    // The image is never even asked for.
-    assert_eq!(clipboard.asked, ["files"]);
+    for name in ["page.png", "page.webp"] {
+        let path = dir.path().join(name);
+        picture().save(&path).unwrap();
+        let mut clipboard = Fake::new(Reply::Holds(vec![path.clone()]), Reply::Holds(picture()));
+        let input = collect_from(&mut clipboard).unwrap();
+        assert_eq!(input.path, path);
+        assert_eq!(input.source.dimensions(), (16, 8));
+        assert!(input.decode_ms >= 0.0);
+        // The image is never even asked for.
+        assert_eq!(clipboard.asked, ["files"]);
+    }
 }
 
 #[test]
@@ -99,7 +101,7 @@ fn several_copied_files_are_refused_without_trying_the_image() {
     );
     assert_eq!(
         refusal(&mut clipboard),
-        "the clipboard holds 2 files; copy one PNG or JPEG image file"
+        "the clipboard holds 2 files; copy one PNG, JPEG or WebP image file"
     );
     assert_eq!(clipboard.asked, ["files"]);
 }

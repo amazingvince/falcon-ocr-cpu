@@ -11,7 +11,7 @@ use crate::{GenerationOptions, MaxDimension, preprocess::BlankPatchPrune};
 /// the subcommand. Only Input shows under `-h`.
 #[derive(Args)]
 pub(crate) struct RunArgs {
-    /// One PNG or JPEG file, or - for stdin.
+    /// One PNG, JPEG or WebP file, or - for stdin.
     ///
     /// Without a path or --clipboard, piped or redirected stdin supplies
     /// the image (`focr < page.png`).

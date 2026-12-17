@@ -1,4 +1,4 @@
-//! Single-page recognition: a PNG or JPEG file, the same bytes held in
+//! Single-page recognition: a PNG, JPEG or WebP file, the same bytes held in
 //! memory, a page decoded beforehand or an RGB buffer. Every source takes
 //! the same route, crop, prefill and decode.
 use std::{
@@ -17,7 +17,7 @@ use crate::{
 };
 
 impl Runner {
-    /// Recognize one PNG or JPEG, including file decode in its timings.
+    /// Recognize one PNG, JPEG or WebP, including file decode in its timings.
     /// Returns image, option-validation or inference failures to the caller.
     pub fn recognize_file(&self, path: impl AsRef<Path>, options: &GenerationOptions) -> Result<OcrResult> {
         self.recognize_file_with_trace(path, options, &mut NoTrace)
@@ -35,7 +35,7 @@ impl Runner {
         let (source, decode_ms) = decode_file(path.as_ref())?;
         self.recognize_decoded(source, decode_ms, options, trace, start)
     }
-    /// Recognize a PNG or JPEG held in memory (standard input, a download)
+    /// Recognize a PNG, JPEG or WebP held in memory (standard input, a download)
     /// as [`Self::recognize_file`] recognizes a file holding these bytes,
     /// including the decode in its timings.
     pub fn recognize_bytes(&self, bytes: &[u8], options: &GenerationOptions) -> Result<OcrResult> {

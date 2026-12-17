@@ -42,7 +42,7 @@ clap_lex = "1.1.1"
 dirs = "7.0"
 gemm = "=0.19.0"
 half = { version = "2.7", features = ["bytemuck"] }
-image = { version = "=0.25.10", default-features = false, features = ["png"] }
+image = { version = "=0.25.10", default-features = false, features = ["png", "webp"] }
 indicatif = { version = "0.18", default-features = false, features = ["unicode-width"] }
 memmap2 = "0.9"
 rayon = "1.12"

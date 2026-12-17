@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 
 use crate::{GenerationOptions, OcrResult};
@@ -44,7 +44,7 @@ pub fn read_list(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Check an input before the model loads: a readable regular file that
-/// starts with a PNG or JPEG signature. A file that passes can still fail to
+/// starts with a PNG, JPEG or WebP signature. A file that passes can still fail to
 /// decode (a truncated or corrupt image); that page then fails when it runs.
 /// The file type is checked before the file is opened: Windows cannot open a
 /// directory as a file, and opening a named pipe would wait for a writer.
@@ -58,10 +58,8 @@ pub fn check_input(path: &Path) -> Result<()> {
     let file = File::open(path).with_context(context)?;
     let mut head = Vec::with_capacity(16);
     file.take(16).read_to_end(&mut head).with_context(context)?;
-    match image::guess_format(&head) {
-        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg) => Ok(()),
-        _ => bail!("{}: only PNG and JPEG files are supported", path.display()),
-    }
+    crate::preprocess::image_format(&head).with_context(context)?;
+    Ok(())
 }
 
 /// One page's line of output: the input as given (`path`), its 0-based
@@ -203,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_must_be_readable_png_or_jpeg_files() {
+    fn inputs_must_be_readable_png_jpeg_or_webp_files() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, bytes: &[u8]| {
             let path = dir.path().join(name);
@@ -212,16 +210,17 @@ mod tests {
         };
         let png = write("page.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
         let jpeg = write("page.jpg", b"\xff\xd8\xff\xe0\0\x10JFIF\0");
+        let webp = write("page.webp", b"RIFF\x24\0\0\0WEBPVP8L");
         // Only the signature is checked: a truncated PNG fails when it runs.
         let truncated = write("cut.png", b"\x89PNG\r\n\x1a\n");
-        for path in [&png, &jpeg, &truncated] {
+        for path in [&png, &jpeg, &webp, &truncated] {
             check_input(path).unwrap();
         }
         let error = |path: &Path| format!("{:#}", check_input(path).unwrap_err());
         assert!(error(&dir.path().join("missing.png")).contains("reading image"));
         assert!(error(dir.path()).contains("not a regular file"));
-        assert!(error(&write("page.gif", b"GIF89a")).contains("only PNG and JPEG"));
-        assert!(error(&write("empty.png", b"")).contains("only PNG and JPEG"));
+        assert!(error(&write("page.gif", b"GIF89a")).contains("expected PNG, JPEG or WebP"));
+        assert!(error(&write("empty.png", b"")).contains("expected PNG, JPEG or WebP"));
     }
 
     /// A named pipe is refused by its type: opening it would wait for a

@@ -18,11 +18,11 @@ fn run_args(arguments: &[&str]) -> RunArgs {
     }
 }
 
-/// A small white PNG.
-fn png() -> Vec<u8> {
+/// A small white image encoded in the requested format.
+fn white_image(format: image::ImageFormat) -> Vec<u8> {
     let mut bytes = Vec::new();
     image::RgbImage::from_pixel(16, 8, image::Rgb([255; 3]))
-        .write_to(&mut io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .write_to(&mut io::Cursor::new(&mut bytes), format)
         .unwrap();
     bytes
 }
@@ -39,10 +39,15 @@ fn refusal(bytes: &[u8], cap: u64) -> String {
 }
 
 #[test]
-fn stdin_holds_one_png_or_jpeg_decoded_before_model_loading() {
-    let png = png();
+fn stdin_holds_one_image_decoded_before_model_loading() {
+    let png = white_image(image::ImageFormat::Png);
+    let webp = white_image(image::ImageFormat::WebP);
     let jpeg = include_bytes!("../../../tests/fixtures/images/rgb-q75-s0.jpg");
-    for (bytes, dimensions) in [(png.as_slice(), (16, 8)), (jpeg.as_slice(), (33, 49))] {
+    for (bytes, dimensions) in [
+        (png.as_slice(), (16, 8)),
+        (jpeg.as_slice(), (33, 49)),
+        (webp.as_slice(), (16, 8)),
+    ] {
         let input = piped(bytes, CAP).unwrap();
         assert_eq!(input.path, Path::new(STDIN_PAGE));
         assert_eq!(input.source.dimensions(), dimensions);
@@ -50,14 +55,16 @@ fn stdin_holds_one_png_or_jpeg_decoded_before_model_loading() {
     }
     let error = refusal(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", CAP);
     assert!(error.starts_with("decoding the image on stdin"), "{error}");
+    let error = refusal(&webp[..16], CAP);
+    assert!(error.starts_with("decoding the image on stdin"), "{error}");
 }
 
 #[test]
 fn stdin_refuses_empty_data_path_lists_and_images_over_the_cap() {
-    assert_eq!(refusal(b"", CAP), "stdin is empty; pipe a PNG or JPEG image");
+    assert_eq!(refusal(b"", CAP), "stdin is empty; pipe a PNG, JPEG or WebP image");
     let error = refusal(b"a.png\nb.jpg\n", CAP);
     assert!(error.starts_with("decoding the image on stdin"), "{error}");
-    let png = png();
+    let png = white_image(image::ImageFormat::Png);
     assert!(refusal(&png, png.len() as u64 - 1).contains("stdin holds more than"));
     assert!(piped(&png, png.len() as u64).is_ok());
 }
@@ -66,7 +73,8 @@ fn stdin_refuses_empty_data_path_lists_and_images_over_the_cap() {
 fn a_file_is_decoded_without_reading_stdin() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("page.png");
-    std::fs::write(&path, png()).unwrap();
+    // The signature decides the format even if the extension says otherwise.
+    std::fs::write(&path, white_image(image::ImageFormat::WebP)).unwrap();
     let run = run_args(&[path.to_str().unwrap()]);
     let input = collect_with(&run, |_| panic!("stdin was read"), CAP).unwrap();
     assert_eq!(input.path, path);

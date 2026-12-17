@@ -142,7 +142,7 @@ impl FileCases {
             invalid: vec![
                 ("missing", missing, "reading image"),
                 ("empty", empty, ""),
-                ("unsupported", unsupported, "only PNG and JPEG"),
+                ("unsupported", unsupported, "expected PNG, JPEG or WebP"),
                 ("truncated PNG header", truncated_png, ""),
                 ("truncated JPEG header", truncated_jpeg, ""),
             ],

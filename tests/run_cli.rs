@@ -73,7 +73,7 @@ fn bad_images_fail_before_the_model_loads() {
     for (image, expected) in [
         (&missing, "reading image"),
         (&empty, "format"),
-        (&gif, "only PNG and JPEG"),
+        (&gif, "expected PNG, JPEG or WebP"),
         (&directory, "reading image"),
     ] {
         failure(&case.run(&[], &[arg(image)]), 1, Some(expected));

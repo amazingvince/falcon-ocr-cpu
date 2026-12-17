@@ -299,7 +299,7 @@ pub struct Resolved {
     pub kv_cache: String,
     /// Per-token and per-position memory-bandwidth byte budget.
     pub bytes: ByteBudget,
-    /// Active JPEG/PNG decoder implementation label.
+    /// Active JPEG decoder implementation label.
     pub image_decoder: String,
     /// Fine-grained tuning and diagnostic knobs.
     pub tuning: Tuning,

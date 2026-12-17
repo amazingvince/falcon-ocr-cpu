@@ -385,14 +385,40 @@ fn png_bytes(raw: &[u8], width: u32, height: u32, color: image::ExtendedColorTyp
     png
 }
 
-#[test]
-fn rgba8_pixels_are_the_source_of_their_rgba_png() {
-    // Partial alpha everywhere, with fully transparent and opaque pixels.
+/// Partial alpha across the pattern, including fully transparent and opaque pixels.
+fn translucent_pattern() -> RgbaImage {
     let rgb = pattern(97, 61);
-    let rgba = RgbaImage::from_fn(97, 61, |x, y| {
+    RgbaImage::from_fn(97, 61, |x, y| {
         let [r, g, b] = rgb.get_pixel(x, y).0;
         image::Rgba([r, g, b, ((x * 37 + y * 11) % 256) as u8])
-    });
+    })
+}
+
+#[test]
+fn lossless_webp_matches_png_with_and_without_alpha() {
+    for source in [
+        DynamicImage::ImageRgb8(pattern(97, 61)),
+        DynamicImage::ImageRgba8(translucent_pattern()),
+    ] {
+        let from = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            source.write_to(&mut bytes, format).unwrap();
+            decode_bytes(bytes.get_ref()).unwrap().0
+        };
+        let png = from(ImageFormat::Png);
+        let webp = from(ImageFormat::WebP);
+        for (min, max) in FIRST_RESIZE_BOUNDS {
+            assert_eq!(
+                webp.first_resize(min, max).unwrap(),
+                png.first_resize(min, max).unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn rgba8_pixels_are_the_source_of_their_rgba_png() {
+    let rgba = translucent_pattern();
     let png = png_bytes(rgba.as_raw(), 97, 61, image::ExtendedColorType::Rgba8);
     assert_eq!(png[24..26], [8, 6], "an 8-bit RGBA PNG");
     let (decoded, _) = decode_bytes(&png).unwrap();

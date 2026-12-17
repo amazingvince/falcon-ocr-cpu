@@ -774,7 +774,7 @@ fn research_batch_accepts_product_modes_and_refuses_reference_loader_flags() {
 fn the_help_says_how_the_single_image_is_read() {
     let help = help(&["--help"]).split_whitespace().collect::<Vec<_>>().join(" ");
     for sentence in [
-        "One PNG or JPEG file, or - for stdin",
+        "One PNG, JPEG or WebP file, or - for stdin",
         "Without a path or --clipboard, piped or redirected stdin supplies the image",
         "Read one image or copied image file from the clipboard",
     ] {

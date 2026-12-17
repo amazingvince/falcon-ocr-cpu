@@ -85,7 +85,7 @@ impl Runner {
         Ok(results)
     }
 
-    /// Batch PNG/JPEG files without losing source-mode resize semantics.
+    /// Batch PNG, JPEG or WebP files without losing source-mode resize semantics.
     pub fn recognize_files<P: AsRef<Path>>(&self, paths: &[P], options: &GenerationOptions) -> Result<Vec<OcrResult>> {
         self.recognize_files_with_trace(paths, options, &mut NoTrace)
     }
