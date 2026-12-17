@@ -1189,7 +1189,7 @@ impl Model {
                 crate::quant::kv::SplitPrefix::attention_decode_batch(
                     &caches[..rows],
                     &work.q[..rows * qdim],
-                    &lens[..rows],
+                    crate::quant::kv::BatchRows::Single(&lens[..rows]),
                     self.w(&layer.sinks),
                     &mut work.attn[..rows * qdim],
                     simd,
@@ -1436,11 +1436,10 @@ impl Model {
                 };
                 caches[p] = cache;
             }
-            crate::quant::kv::SplitPrefix::attention_decode_batch_trees(
+            crate::quant::kv::SplitPrefix::attention_decode_batch(
                 &caches[..pages],
                 &work.q[..total_rows * qdim],
-                row_counts,
-                masks,
+                crate::quant::kv::BatchRows::Trees(row_counts, masks),
                 self.w(&layer.sinks),
                 &mut work.attn[..total_rows * qdim],
                 simd,

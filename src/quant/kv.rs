@@ -328,6 +328,14 @@ fn unpack_mask(mut mask: u8) -> ([u8; MAX_ROWS], usize) {
     (anc, count)
 }
 
+/// Query layout for independent pages in a split-KV decode batch.
+pub(crate) enum BatchRows<'a> {
+    /// One query per page, with the expected total cached length of each page.
+    Single(&'a [usize]),
+    /// A draft tree per page, with per-page row counts and concatenated ancestor masks.
+    Trees(&'a [usize], &'a [u8]),
+}
+
 impl SplitPrefix {
     /// Seals a compact prefix into `mode`'s record format; `chunks` overrides
     /// the position chunking of decode attention (`Tuning::split_chunks`).
@@ -1138,124 +1146,28 @@ impl SplitPrefix {
         }
     }
 
-    /// Decodes one query per active page across `1..=MAX_ROWS` independent
-    /// split caches in a single `team::for_each` dispatch.
+    /// Decode independent pages in one dispatch when each page's rows share
+    /// a chunk plan. A page with mixed partitions is verified separately.
+    #[allow(clippy::needless_range_loop)]
     pub fn attention_decode_batch(
         caches: &[&SplitPrefix],
         q: &[f32],
-        total_lens: &[usize],
-        sinks: &[f32],
-        output: &mut [f32],
-        simd: Simd,
-    ) {
-        let rows = caches.len();
-        assert!((1..=MAX_ROWS).contains(&rows) && total_lens.len() == rows);
-        let first = caches[0];
-        let width = first.heads * 64;
-        assert_eq!(q.len(), rows * width);
-        assert_eq!(output.len(), q.len());
-        assert_eq!(sinks.len(), first.heads);
-        let uniform = caches
-            .iter()
-            .all(|c| c.heads == first.heads && c.kv_heads == first.kv_heads && c.rotated == first.rotated);
-        let _ = simd.resolved();
-        let vector = KvIsa::has_native_vector(simd);
-        if rows == 1 || !uniform || !vector {
-            for r in 0..rows {
-                caches[r].attention_decode(
-                    &q[r * width..(r + 1) * width],
-                    total_lens[r],
-                    sinks,
-                    &mut output[r * width..(r + 1) * width],
-                    simd,
-                );
-            }
-            return;
-        }
-        for r in 0..rows {
-            assert_eq!(total_lens[r], caches[r].prefix_len + caches[r].tail_len);
-        }
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            #[cfg(target_arch = "x86_64")]
-            let wide = kernels::wide_rows(simd);
-            #[cfg(not(target_arch = "x86_64"))]
-            let wide = false;
-            first.in_storage_basis::<{ MAX_ROWS * MAX_GROUPS * 128 }>(q, output, |q, output| {
-                let groups = first.kv_heads;
-                let mut row_chunks = [0_usize; MAX_ROWS];
-                let mut row_tpc = [0_usize; MAX_ROWS];
-                let mut row_offsets = [0_usize; MAX_ROWS];
-                let mut total_tasks = 0_usize;
-                for r in 0..rows {
-                    let (chunks, per_chunk) = chunk_plan(total_lens[r], caches[r].chunks);
-                    row_chunks[r] = chunks;
-                    row_tpc[r] = per_chunk;
-                    row_offsets[r] = total_tasks;
-                    total_tasks += groups * chunks;
-                }
-                with_verify_parts(total_tasks, |parts_buf| {
-                    let parts = &mut parts_buf[..total_tasks];
-                    let shared = crate::team::SharedMut::new(parts);
-                    crate::team::for_each(total_tasks, |task| {
-                        let mut r = 0;
-                        while r + 1 < rows && task >= row_offsets[r + 1] {
-                            r += 1;
-                        }
-                        let local = task - row_offsets[r];
-                        let chunks = row_chunks[r];
-                        let (g, chunk) = (local / chunks, local % chunks);
-                        let cache = caches[r];
-                        let total_len = total_lens[r];
-                        let tpc = row_tpc[r];
-                        let start = (chunk * tpc * TILE).min(total_len);
-                        let end = ((chunk + 1) * tpc * TILE).min(total_len);
-                        let q_base = r * width;
-                        let span = Span {
-                            prefix_len: cache.prefix_len,
-                            group: g,
-                            tail_base: g * cache.tail_capacity,
-                            start,
-                            end,
-                            q0: &q[q_base + 2 * g * 64..q_base + (2 * g + 1) * 64],
-                            q1: &q[q_base + (2 * g + 1) * 64..q_base + (2 * g + 2) * 64],
-                        };
-                        // SAFETY: each `task` in `0..total_tasks` owns one disjoint element of `parts`.
-                        let part = unsafe { &mut shared.slice(task, 1)[0] };
-                        // SAFETY: `vector` and `wide` were checked above, and `total_lens[r]`
-                        // equals `cache.prefix_len + cache.tail_len`.
-                        unsafe { cache.dispatch_single(&span, part, wide) };
-                    });
-                    for r in 0..rows {
-                        let start = row_offsets[r];
-                        let chunks = row_chunks[r];
-                        caches[r].merge(
-                            &parts[start..start + groups * chunks],
-                            chunks,
-                            sinks,
-                            &mut output[r * width..(r + 1) * width],
-                        );
-                    }
-                });
-            });
-        }
-    }
-
-    /// Decodes speculative draft trees across `1..=MAX_ROWS` independent split
-    /// caches (`row_counts[p]` rows for `caches[p]`, total rows `<= MAX_ROWS`)
-    /// in a single `team::for_each` barrier per layer.
-    #[allow(clippy::needless_range_loop)]
-    pub fn attention_decode_batch_trees(
-        caches: &[&SplitPrefix],
-        q: &[f32],
-        row_counts: &[usize],
-        masks: &[u8],
+        batch: BatchRows<'_>,
         sinks: &[f32],
         output: &mut [f32],
         simd: Simd,
     ) {
         let pages = caches.len();
-        assert!((1..=MAX_ROWS).contains(&pages) && row_counts.len() == pages);
+        assert!((1..=MAX_ROWS).contains(&pages));
+        let (row_counts, masks) = match batch {
+            BatchRows::Single(lens) => {
+                assert_eq!(lens.len(), pages);
+                // Each page has a single self-attending row.
+                (&[1; MAX_ROWS][..pages], &[1; MAX_ROWS][..pages])
+            }
+            BatchRows::Trees(counts, masks) => (counts, masks),
+        };
+        assert_eq!(row_counts.len(), pages);
         let first = caches[0];
         let width = first.heads * 64;
         let total_rows: usize = row_counts.iter().sum();
@@ -1274,14 +1186,12 @@ impl SplitPrefix {
             let mut off = 0;
             for (p, &cache) in caches.iter().enumerate() {
                 let n = row_counts[p];
-                cache.attention_decode_tree(
-                    &q[off * width..(off + n) * width],
-                    n,
-                    &masks[off..off + n],
-                    sinks,
-                    &mut output[off * width..(off + n) * width],
-                    simd,
-                );
+                let q = &q[off * width..(off + n) * width];
+                let out = &mut output[off * width..(off + n) * width];
+                match batch {
+                    BatchRows::Single(lens) => cache.attention_decode(q, lens[p], sinks, out, simd),
+                    BatchRows::Trees(..) => cache.attention_decode_tree(q, n, &masks[off..off + n], sinks, out, simd),
+                }
                 off += n;
             }
             return;
@@ -1314,7 +1224,10 @@ impl SplitPrefix {
                 assert!((1..=crate::draft_head::MAX_TREE).contains(&n));
                 row_off[p] = off;
                 let last = cache.prefix_len + cache.tail_len;
-                page_linear[p] = validate_tree_masks(n, &masks[off..off + n]);
+                match batch {
+                    BatchRows::Single(lens) => assert_eq!(lens[p], last),
+                    BatchRows::Trees(..) => page_linear[p] = validate_tree_masks(n, &masks[off..off + n]),
+                }
                 if n == 1 {
                     page_base[p] = last;
                     row_totals[off] = last;
