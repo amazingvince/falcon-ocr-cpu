@@ -224,7 +224,7 @@ pub(crate) fn print_doctor(
                 model_lookup: model_lookup.as_ref(),
                 config: settings,
             };
-            sink::print_line(serde_json::to_string_pretty(&record)?)
+            sink::print(format_args!("{}\n", serde_json::to_string_pretty(&record)?))
         }
     }
 }

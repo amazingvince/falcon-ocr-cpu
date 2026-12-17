@@ -143,8 +143,8 @@ impl RunJob {
         match stream {
             Some(stream) => stream.finish(&result.text).map_err(sink::stdout_error)?,
             None => match self.format {
-                Format::Text => sink::print_line(&result.text)?,
-                Format::Json => sink::print_line(serde_json::to_string(&result)?)?,
+                Format::Text => sink::print(format_args!("{}\n", &result.text))?,
+                Format::Json => sink::print(format_args!("{}\n", serde_json::to_string(&result)?))?,
             },
         }
         drop(status);

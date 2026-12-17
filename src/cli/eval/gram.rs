@@ -82,10 +82,11 @@ pub(super) fn run(session: &Session<'_>, gram: &CaptureGramArgs) -> Result<()> {
         );
     }
     let written = capture.save(&gram.output)?;
-    sink::print_line(
+    sink::print(format_args!(
+        "{}\n",
         serde_json::json!({"output":gram.output,"pages":gram.images.len(),"matrices":written.len(),
-            "rows_per_matrix":written.first().map(|w| w.1)}),
-    )
+            "rows_per_matrix":written.first().map(|w| w.1)})
+    ))
 }
 
 /// Accumulates `XᵀX` of every projection input over free-running pages (GPTQ

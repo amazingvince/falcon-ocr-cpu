@@ -334,7 +334,7 @@ fn route_pages(route: &RouteArgs) -> Result<()> {
             let statistics: crate::router::Statistics = crate::router::statistics(&capped);
             line["statistics"] = statistics.to_vec().into();
         }
-        sink::print_line(line)?;
+        sink::print(format_args!("{}\n", line))?;
     }
     Ok(())
 }

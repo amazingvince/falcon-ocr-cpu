@@ -149,5 +149,8 @@ pub(super) fn run(session: &Session<'_>, bench: &BenchArgs) -> Result<()> {
         "timing_scope":"warm model, original encoded files to all returned text; load/import excluded; report serialization excluded",
         "limits":"KV counters are persistent-allocation snapshots, not OS RSS or transient conversion peaks. Source F32 mapping remains."});
     write_new(report, &report_value).with_context(|| format!("write {}", report.display()))?;
-    sink::print_line(serde_json::json!({"report":report,"profile":profile,"samples":samples}))
+    sink::print(format_args!(
+        "{}\n",
+        serde_json::json!({"report":report,"profile":profile,"samples":samples})
+    ))
 }

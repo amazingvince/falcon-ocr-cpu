@@ -48,7 +48,7 @@ impl StderrIsOutput {
     /// stdout may be a file that the command writes as well.
     pub(crate) fn exit(&self) -> ExitCode {
         if io::stdout().is_terminal() {
-            let _ = sink::print_line(format_args!("error: {self}"));
+            let _ = sink::print(format_args!("{}\n", format_args!("error: {self}")));
         }
         ExitCode::FAILURE
     }

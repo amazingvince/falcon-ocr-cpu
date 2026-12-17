@@ -36,17 +36,10 @@ impl StdoutClosed {
 
 /// Write `text` to stdout and flush, reporting a closed pipe as an error
 /// rather than panicking like `print!`.
-pub(crate) fn print(text: impl std::fmt::Display) -> Result<()> {
+pub(crate) fn print(text: std::fmt::Arguments<'_>) -> Result<()> {
     let mut stdout = io::stdout().lock();
-    write!(stdout, "{text}")
-        .and_then(|()| stdout.flush())
-        .map_err(stdout_error)
-}
-
-/// Write `line` and a newline to stdout, then flush.
-pub(crate) fn print_line(line: impl std::fmt::Display) -> Result<()> {
-    let mut stdout = io::stdout().lock();
-    writeln!(stdout, "{line}")
+    stdout
+        .write_fmt(text)
         .and_then(|()| stdout.flush())
         .map_err(stdout_error)
 }

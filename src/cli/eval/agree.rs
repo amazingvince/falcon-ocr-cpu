@@ -372,10 +372,11 @@ pub(super) fn run(session: &Session<'_>, agree: &AgreeArgs, checked: Vec<Page>) 
         "weights_bf16":opts.weights_bf16,
         "wall_ms":started.elapsed().as_secs_f64() * 1000.0,"pages":pages});
     write_new(report, &report_value).with_context(|| format!("write {}", report.display()))?;
-    sink::print_line(
+    sink::print(format_args!(
+        "{}\n",
         serde_json::json!({"report":report,"profile":profile,"steps":total_steps,
-        "flips":total_flips,"flips_per_1000":per_thousand,"kl_mean":kl_mean}),
-    )
+        "flips":total_flips,"flips_per_1000":per_thousand,"kl_mean":kl_mean})
+    ))
 }
 
 #[cfg(test)]

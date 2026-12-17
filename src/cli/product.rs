@@ -371,11 +371,12 @@ fn pack(model: &Model, output: &Path) -> Result<()> {
 
 /// `inspect`: print what loaded from `plan`, and how long it took.
 fn inspect(model: &Model, plan: &WeightsPlan, load_ms: f64) -> Result<()> {
-    sink::print_line(serde_json::to_string_pretty(
-        &serde_json::json!({"config":model.config(),
+    sink::print(format_args!(
+        "{}\n",
+        serde_json::to_string_pretty(&serde_json::json!({"config":model.config(),
         "weights_sha256":model.weights_sha256(),"load_ms":load_ms,"weights":plan.source,
-        "profile":plan.profile,"mode":plan.mode}),
-    )?)
+        "profile":plan.profile,"mode":plan.mode}),)?
+    ))
 }
 
 /// `trace`: capture the tensors of the fixture, save them and the result,
@@ -388,7 +389,7 @@ fn trace_reference(runner: &Runner, trace: &TraceArgs) -> Result<()> {
     // Compare actual files before the JSON writer can replace the trace.
     check_trace(&trace.fixture, &trace.output)?;
     std::fs::write(trace_result(&trace.output), serde_json::to_vec_pretty(&result)?)?;
-    sink::print_line(serde_json::to_string(&result)?)
+    sink::print(format_args!("{}\n", serde_json::to_string(&result)?))
 }
 
 /// The runner configuration the flags of `cli` ask for `command`. Traces stay
