@@ -1,9 +1,10 @@
 """Prospective fixed contract. Importing performs no I/O or numerical work."""
-import hashlib
-import json
 from pathlib import Path
+import sys
 
-ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from crossover_sources import ROOT, SHARED_SOURCES, require, sha, read_bound, write_new
+
 KIND = "fp32-crossover-downstream-v1"
 UUID = "GPU-2efafa74-a255-add8-9c6c-ad80b6b8cb58"
 OLD_EXPORT = "research/gpu-reference/experiments/fp32_crossover/export_gpu.py"
@@ -57,22 +58,9 @@ ENDPOINT = {"stage": "layer.9.v", "coordinate": [112, 14, 2],
 SOURCE_FILES = ["experiments/fp32_crossover_downstream/" + n for n in (
     "contract.py", "evidence.py", "native_segment.py", "source_guard.py", "prepare.py",
     "export_gpu.py", "compare.py", "test_source.py", "README.md")]
-SOURCE_FILES += [OLD_EXPORT, "scripts/export_reference.py", "scripts/reference_preflight.py",
+SOURCE_FILES += [*SHARED_SOURCES, OLD_EXPORT, "scripts/export_reference.py", "scripts/reference_preflight.py",
                  "scripts/fetch_reference.py", "requirements/reference-lock.txt", "reference/manifest.json",
                  "reference/fp32-crossover-downstream-next-v1.md"]
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def sha(path):
-    h = hashlib.sha256()
-    with Path(path).open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def resolve(name):
@@ -81,18 +69,6 @@ def resolve(name):
     p = (ROOT / p).resolve()
     require(p.is_relative_to(ROOT), "Path escaped project")
     return p
-
-
-def read_bound(path, expected):
-    raw = Path(path).read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == expected, "Changed JSON: " + str(path))
-    return json.loads(raw)
-
-
-def write_new(path, value):
-    with Path(path).open("x", encoding="utf-8", newline="\n") as f:
-        json.dump(value, f, indent=2, allow_nan=False)
-        f.write("\n")
 
 
 def validate_shape_contract(plan):

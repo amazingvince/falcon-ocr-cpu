@@ -19,7 +19,7 @@ import zipfile
 from adapter import make_adapter
 from contract import (ROOT, KIND, PINS, METADATA, RUNTIME, STAGES, CONTROL_STAGES, BUDGET,
                       FAILURE_CONTEXT, FROZEN_TOOLCHAIN,
-                      require, sha, read_bound, resolve, write_new, validate_plan)
+                      require, sha, read_bound, resolve, write_new, validate_plan, SHARED_SOURCES)
 from source_guard import check_sources
 
 TEST = "model::fp32_crossover_block0::capture_cpu_state_crossover"
@@ -47,6 +47,7 @@ def source_paths():
     extras = [ROOT / "tools/build_windows.ps1"]
     extras += [ROOT / "experiments/fp32_crossover_block0" / n for n in EXPERIMENT_SOURCES]
     extras += [ROOT / n for n in GPU_SOURCES]
+    extras += [ROOT / n for n in SHARED_SOURCES]
     extras += [ROOT / "experiments/fp32_crossover_layer7" / n for n in ("adapter.py", "export_gpu.py")]
     return copied, sorted(set(copied + extras))
 

@@ -50,11 +50,18 @@ class SourceTests(unittest.TestCase):
                        lambda p: p["runtime"].update(gpu_cache_capacity=144),
                        lambda p: p["endpoint"].update(coordinate=[112, 249]),
                        lambda p: p["endpoint"].update(original_absolute_bound=1.0),
-                       lambda p: p["inputs"]["layer7_gpu_tensors"].update(sha256="0" * 64),
-                       lambda p: p["source_sha256"].pop("experiments/fp32_crossover_downstream/native_segment.py")]:
+                       lambda p: p["inputs"]["layer7_gpu_tensors"].update(sha256="0" * 64)]:
             other = copy.deepcopy(base)
             change(other)
             with self.assertRaises(ValueError):
+                validate_shape_contract(other)
+
+        for name in ("experiments/fp32_crossover_downstream/native_segment.py",
+                     "research/gpu-reference/scripts/crossover_cli.py",
+                     "research/gpu-reference/scripts/crossover_sources.py"):
+            other = copy.deepcopy(base)
+            del other["source_sha256"][name]
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Missing source closure"):
                 validate_shape_contract(other)
 
     def test_environment_checked_without_importing_torch(self):
