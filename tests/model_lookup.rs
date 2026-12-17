@@ -22,7 +22,8 @@ mod packed_fixture;
 use packed_fixture::fabricate_packed;
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
-use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox, failure, no_head};
+use lookup_sandbox::cli_run::failure;
+use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox, no_head};
 #[path = "support/downloader.rs"]
 mod downloader;
 use downloader::{DOWNLOADER, rules_out};
@@ -44,7 +45,7 @@ fn offline_with_no_model_anywhere_fails_naming_the_files_and_the_command() {
     let sandbox = Sandbox::new();
     let cache = sandbox.cache();
     for arguments in [&["--offline", "page.png"][..], &["--offline", "run", "page.png"]] {
-        let stderr = failure(&sandbox.focr(arguments));
+        let stderr = failure(&sandbox.focr(arguments), 1, None);
         assert!(
             stderr.contains(&format!(
                 "error: no near-exact model in artifacts/model or {}, and {}; fetch them with: {}",
@@ -73,7 +74,7 @@ fn offline_with_no_model_anywhere_fails_naming_the_files_and_the_command() {
             "falcon-ocr-v1.5-draft-head-w4.safetensors",
         ),
     ] {
-        let stderr = failure(&sandbox.focr(&["--offline", "--mode", mode, "page.png"]));
+        let stderr = failure(&sandbox.focr(&["--offline", "--mode", mode, "page.png"]), 1, None);
         assert!(
             stderr.contains(&manual(&[weights, head, "tokenizer.json", "tokenizer_config.json"])),
             "{stderr}"
@@ -89,7 +90,11 @@ fn an_explicit_model_folder_fails_with_the_manual_command_and_never_downloads() 
     let empty = sandbox.path("empty");
     fs::create_dir(&empty).unwrap();
     let cache = sandbox.cache();
-    let stderr = failure(&sandbox.focr(&["--model", empty.to_str().unwrap(), "page.png"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", empty.to_str().unwrap(), "page.png"]),
+        1,
+        None,
+    );
     assert!(
         stderr.contains(&format!(
             "error: no near-exact model in {}: pass --model-file, or download the packed files: {}",
@@ -122,7 +127,11 @@ fn the_checkpoint_is_advised_only_where_it_would_serve_the_run() {
     fs::create_dir(&empty).unwrap();
     let empty = empty.to_str().unwrap();
     let advised = |flags: &[&str]| {
-        let stderr = failure(&sandbox.focr(&[&["--model", empty], flags, &["page.png"]].concat()));
+        let stderr = failure(
+            &sandbox.focr(&[&["--model", empty], flags, &["page.png"]].concat()),
+            1,
+            None,
+        );
         assert!(
             stderr.contains("download the packed files: hf download"),
             "{flags:?}: {stderr}"
@@ -141,7 +150,7 @@ fn the_checkpoint_is_advised_only_where_it_would_serve_the_run() {
     }
     // A head named by file is not required beside the weights.
     let head = sandbox.path("work/head.safetensors");
-    packed_fixture::fabricate_draft_head(&head);
+    packed_fixture::fabricate_draft_head_with(&head, packed_fixture::DRAFT_HEAD_HEADER);
     assert!(advised(&["--drafter", "head", "--draft-head", head.to_str().unwrap()]));
 }
 
@@ -176,9 +185,9 @@ fn nothing_is_downloaded_for_a_run_that_fails_its_checks() {
         assert!(!stderr.contains("downloading"), "{stderr}");
         assert!(!cache.exists(), "a refused run created {}", cache.display());
     }
-    let stderr = failure(&sandbox.piped(&["--offline"], &png));
+    let stderr = failure(&sandbox.piped(&["--offline"], &png), 1, None);
     assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png", "--drafter", "head"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png", "--drafter", "head"]), 1, None);
     assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     assert!(!cache.exists());
 }
@@ -271,7 +280,7 @@ fn cache_files_of_the_right_names_and_wrong_sizes_count_as_missing() {
             .all(|file| file["present"] == false),
         "{lookup}"
     );
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     assert!(stderr.contains(&rules_out("--offline", NEAR_EXACT_COUNT)), "{stderr}");
     // Nothing in the cache folder was touched.
     for name in NEAR_EXACT {
@@ -292,7 +301,7 @@ fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
     let cache = sandbox.cache();
     fs::create_dir_all(sandbox.path("work/artifacts/model")).unwrap();
     fs::write(sandbox.path("work/artifacts/model/model.safetensors"), b"junk").unwrap();
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     assert!(
         stderr.contains(&format!(
             "error: no near-exact model in artifacts/model or {}, and {}",
@@ -331,7 +340,7 @@ fn a_stray_checkpoint_file_does_not_hide_the_cache_or_the_download() {
     ] {
         assert!(text.contains(&row), "{row:?} not in {text}");
     }
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     let packed = cache.join(NEAR_EXACT[0]);
     assert!(stderr.starts_with(&format!("warning: {STRAY}\n")), "{stderr}");
     assert!(
@@ -359,7 +368,7 @@ fn cache_files_that_do_not_load_are_named_with_the_way_out() {
         cache.display(),
         cache.join(NEAR_EXACT[0]).display()
     );
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     assert!(stderr.starts_with(&format!("error: {start}")), "{stderr}");
     assert!(
         stderr.contains("); delete that file and fetch it again with: hf download "),
@@ -436,7 +445,7 @@ fn damaged_cached_file_names_the_way_out(damaged: &str, cause: fn(&str) -> Strin
     assert_eq!(record["model_lookup"]["found"], "cache", "{record}");
     let cause = cause(&cache.join(damaged).display().to_string());
     for arguments in [&["--offline", "page.png"][..], &["--offline", "doctor", "--load"]] {
-        let stderr = failure(&sandbox.focr(arguments));
+        let stderr = failure(&sandbox.focr(arguments), 1, None);
         assert!(
             stderr.starts_with(&format!(
                 "error: loading the model from {}, focr's download folder: {cause}",
@@ -459,7 +468,7 @@ fn a_packed_file_without_the_tokenizer_is_passed_over() {
         &sandbox.path("work/artifacts/model/falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
         "w8-body-kv-q8",
     );
-    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "page.png"]), 1, None);
     assert!(
         stderr.trim_end().ends_with(
             "; passed over artifacts/model: artifacts/model lacks tokenizer.json and tokenizer_config.json, which \
@@ -471,7 +480,7 @@ fn a_packed_file_without_the_tokenizer_is_passed_over() {
     assert_eq!(record["model_lookup"]["passed_over"][0]["dir"], "artifacts/model");
     // inspect reads no tokenizer: the folder serves it, and its file that
     // does not load names the folder, the file and the way out.
-    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "inspect"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "--mode", "fast", "inspect"]), 1, None);
     assert!(
         stderr.starts_with(
             "error: loading the model from artifacts/model, the folder the automatic lookup chose: loading \
@@ -564,7 +573,7 @@ fn each_command_says_what_it_needs() {
         if command == "trace" {
             arguments.extend(["--fixture", "f", "--output", "o"]);
         }
-        let stderr = failure(&sandbox.focr(&arguments));
+        let stderr = failure(&sandbox.focr(&arguments), 1, None);
         assert!(
             stderr.contains(&format!(", and {command} does not download"))
                 && stderr.contains(&format!("; fetch {fetches} with: {}", manual(reads)))
@@ -575,7 +584,7 @@ fn each_command_says_what_it_needs() {
     }
     // Where recognition downloads, the error says that it does so on first
     // use; in a build without the downloader it ends with the command.
-    let stderr = failure(&sandbox.focr(&["inspect"]));
+    let stderr = failure(&sandbox.focr(&["inspect"]), 1, None);
     assert!(
         stderr.trim_end().ends_with(&format!("--local-dir {}", cache.display())),
         "{stderr}"
@@ -588,7 +597,11 @@ fn each_command_says_what_it_needs() {
     let packed = sandbox.path("packed");
     fs::create_dir(&packed).unwrap();
     fabricate_packed(&packed.join(NEAR_EXACT[0]), "w16-body-kv-q16");
-    let stderr = failure(&sandbox.focr(&["--model", packed.to_str().unwrap(), "pack", "--output", "x"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", packed.to_str().unwrap(), "pack", "--output", "x"]),
+        1,
+        None,
+    );
     assert_eq!(
         stderr.trim_end(),
         format!(
@@ -598,13 +611,17 @@ fn each_command_says_what_it_needs() {
             packed.display()
         )
     );
-    let stderr = failure(&sandbox.focr(&["--model", packed.to_str().unwrap(), "--mode", "w4", "page.png"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", packed.to_str().unwrap(), "--mode", "w4", "page.png"]),
+        1,
+        None,
+    );
     assert!(
         stderr.contains("no w4 model in") && !stderr.contains("fetch_reference"),
         "{stderr}"
     );
     let page = sandbox.path("work/page.png");
-    let stderr = failure(&sandbox.focr(&["--model", page.to_str().unwrap(), "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--model", page.to_str().unwrap(), "page.png"]), 1, None);
     assert_eq!(
         stderr.trim_end(),
         format!(
@@ -622,7 +639,11 @@ fn an_explicit_folder_names_the_file_that_does_not_load() {
     let folder = sandbox.path("junk");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("model.safetensors"), b"junk").unwrap();
-    let stderr = failure(&sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]),
+        1,
+        None,
+    );
     assert!(
         stderr.contains(&format!(
             "{} holds model.safetensors but not its config.json",
@@ -631,7 +652,11 @@ fn an_explicit_folder_names_the_file_that_does_not_load() {
         "{stderr}"
     );
     fs::write(folder.join("config.json"), b"{}").unwrap();
-    let stderr = failure(&sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", folder.to_str().unwrap(), "inspect"]),
+        1,
+        None,
+    );
     assert!(
         stderr.contains(&format!("{} SHA-256 mismatch", folder.join("config.json").display())),
         "{stderr}"
@@ -645,7 +670,7 @@ fn an_explicit_folder_names_the_file_that_does_not_load() {
 fn the_manual_command_quotes_the_cache_folder_for_the_shell() {
     let sandbox = Sandbox::with_cache_home(Path::new("a b$HOME`id`'q"));
     let cache = sandbox.cache();
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     let quoted = format!("'{}'", cache.display().to_string().replace('\'', r"'\''"));
     assert!(quoted.contains(r"`id`'\''q/"), "{quoted}");
     assert!(

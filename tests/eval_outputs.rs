@@ -4,9 +4,13 @@
 //! create new files, leaving traversal errors to the operating system.
 use std::{fs, process::Command};
 
+#[path = "support/cli_run.rs"]
+mod cli_run;
 #[path = "support/output_case.rs"]
 mod output_case;
-use output_case::{Case, arg, fails, output};
+use cli_run::failure;
+use output_case::files::write_file;
+use output_case::{Case, arg, output};
 
 /// The research commands make the folder of their reports, traces and Grams
 /// and never replace one that exists. Existing parent aliases resolve
@@ -14,11 +18,11 @@ use output_case::{Case, arg, fails, output};
 #[test]
 fn existing_eval_outputs_are_never_replaced() {
     let case = Case::new();
-    let fixture = case.write("fixture.safetensors", b"fixture\n");
+    let fixture = write_file(case.directory.path(), "fixture.safetensors", b"fixture\n");
     let fixture = arg(&fixture);
-    let reference = case.write("reference.json", b"{}\n");
+    let reference = write_file(case.directory.path(), "reference.json", b"{}\n");
     let reference = arg(&reference);
-    let earlier = |name: &str| case.write(name, b"earlier\n");
+    let earlier = |name: &str| write_file(case.directory.path(), name, b"earlier\n");
     let (report, dump, trace, sidecar) = (
         earlier("report.json"),
         earlier("dump.json"),
@@ -61,7 +65,7 @@ fn existing_eval_outputs_are_never_replaced() {
         let through = format!("parent/../{name}");
         for spelling in [name, through.as_str()] {
             let refused = output(&mut build(command, spelling));
-            fails(&refused, refusal);
+            failure(&refused, 1, Some(refusal));
             assert!(!case.path("missing").exists(), "{command} {spelling}");
         }
         // A name that is free: past the checks, to what comes next.
@@ -89,9 +93,9 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
     symlink("nowhere/deeper", case.path("dangling.json")).unwrap();
     symlink("nowhere/deeper", case.path("dangling-grams")).unwrap();
     let refused = output(&mut case.run(&["eval", "bench", "--report", "dangling.json", "valid.png"]));
-    fails(&refused, "report already exists");
+    failure(&refused, 1, Some("report already exists"));
     let refused = output(&mut case.run(&["eval", "capture-gram", "--output", "dangling-grams", "valid.png"]));
-    fails(&refused, "output directory already exists");
+    failure(&refused, 1, Some("output directory already exists"));
     assert!(!case.path("missing").exists());
     assert!(!case.path("nowhere").exists());
 }
@@ -100,9 +104,9 @@ fn a_link_at_the_name_of_an_eval_output_is_taken_even_when_it_leads_nowhere() {
 #[test]
 fn research_batch_diagnostics_never_append_to_a_listed_image() {
     let case = Case::new();
-    case.write("pages.txt", b"valid.png\n");
-    case.write("invalid.txt", b"valid.png\n\xff\n");
-    case.write("broken.toml", b"not valid [toml\n");
+    write_file(case.directory.path(), "pages.txt", b"valid.png\n");
+    write_file(case.directory.path(), "invalid.txt", b"valid.png\n\xff\n");
+    write_file(case.directory.path(), "broken.toml", b"not valid [toml\n");
     let before = fs::read(case.path("valid.png")).unwrap();
     for (list, config, tail) in [
         ("pages.txt", None, vec![]),
@@ -111,8 +115,7 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
         ("invalid.txt", None, vec!["--model", "missing"]),
         ("invalid.txt", None, vec!["--bogus"]),
     ] {
-        let result = case
-            .focr(config)
+        let result = cli_run::cli(Some(case.directory.path()), config, None)
             .args(["eval", "batch", "--list", list, "--records", "out.jsonl"])
             .args(tail)
             .stderr(case.append("valid.png"))
@@ -122,8 +125,7 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
         assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
         assert!(!case.path("out.jsonl").exists());
     }
-    let error = case
-        .focr(None)
+    let error = cli_run::cli(Some(case.directory.path()), None, None)
         .args([
             "eval",
             "batch",
@@ -136,13 +138,12 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
         ])
         .output()
         .unwrap();
-    fails(&error, "stream did not contain valid UTF-8");
+    failure(&error, 1, Some("stream did not contain valid UTF-8"));
     #[cfg(unix)]
     if std::path::Path::new("/dev/stdin").exists() {
         use std::{io::Write, process::Stdio};
         for extra in [b"".as_slice(), b"\xff\n"] {
-            let mut child = case
-                .focr(None)
+            let mut child = cli_run::cli(Some(case.directory.path()), None, None)
                 .args([
                     "eval",
                     "batch",
@@ -165,8 +166,7 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
             assert!(!child.wait_with_output().unwrap().status.success());
             assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
         }
-        let error = case
-            .focr(None)
+        let error = cli_run::cli(Some(case.directory.path()), None, None)
             .args([
                 "eval",
                 "batch",
@@ -188,13 +188,12 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
 #[test]
 fn research_batch_records_cannot_replace_its_inputs_or_config() {
     let case = Case::new();
-    case.write("pages.txt", b"valid.png\n");
-    case.write("empty.toml", b"");
+    write_file(case.directory.path(), "pages.txt", b"valid.png\n");
+    write_file(case.directory.path(), "empty.toml", b"");
     let model = case.stub();
     for name in ["pages.txt", "valid.png", "empty.toml", "stub/model.safetensors"] {
         let before = fs::read(case.path(name)).unwrap();
-        let result = case
-            .focr(Some("empty.toml"))
+        let result = cli_run::cli(Some(case.directory.path()), Some("empty.toml"), None)
             .args([
                 "eval",
                 "batch",
@@ -209,7 +208,7 @@ fn research_batch_records_cannot_replace_its_inputs_or_config() {
             ])
             .output()
             .unwrap();
-        fails(&result, "would write");
+        failure(&result, 1, Some("would write"));
         assert_eq!(fs::read(case.path(name)).unwrap(), before);
     }
 }

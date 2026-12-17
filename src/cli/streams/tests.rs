@@ -8,6 +8,10 @@ use std::{
 
 use super::*;
 
+#[path = "../../../tests/support/files.rs"]
+mod files;
+use files::write_file;
+
 /// What a command knows of its files, with stdout, stderr and stdin the
 /// files given (`None`: a pipe or a terminal).
 fn own(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Own {
@@ -26,21 +30,13 @@ fn own(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Ow
     }
 }
 
-/// A temporary folder with `name` written in it, `bytes` its content.
-fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
-    let path = dir.join(name);
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, bytes).unwrap();
-    path
-}
-
 #[test]
 fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
     let dir = tempfile::tempdir().unwrap();
     let (book, config, log) = (
-        write(dir.path(), "book.jsonl", b""),
-        write(dir.path(), "config.toml", b""),
-        write(dir.path(), "log.txt", b""),
+        write_file(dir.path(), "book.jsonl", b""),
+        write_file(dir.path(), "config.toml", b""),
+        write_file(dir.path(), "log.txt", b""),
     );
     let hard = dir.path().join("hard.toml");
     fs::hard_link(&config, &hard).unwrap();
@@ -112,7 +108,7 @@ fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
 #[test]
 fn the_file_stdin_reads_is_one_of_the_commands_files_only_when_it_reads_stdin() {
     let dir = tempfile::tempdir().unwrap();
-    let page = write(dir.path(), "page.png", b"");
+    let page = write_file(dir.path(), "page.png", b"");
     let files = |stdin| Files {
         stdin,
         ..Files::default()
@@ -133,7 +129,10 @@ fn the_file_stdin_reads_is_one_of_the_commands_files_only_when_it_reads_stdin() 
 #[test]
 fn stdout_is_refused_when_it_is_a_file_of_the_command() {
     let dir = tempfile::tempdir().unwrap();
-    let (book, log) = (write(dir.path(), "book.jsonl", b""), write(dir.path(), "log.txt", b""));
+    let (book, log) = (
+        write_file(dir.path(), "book.jsonl", b""),
+        write_file(dir.path(), "log.txt", b""),
+    );
     let mut printing = own(Some(&book), None, None);
     printing.add(&log).unwrap();
     printing.check_stdout().unwrap();
@@ -155,17 +154,17 @@ fn stdout_is_refused_when_it_is_a_file_of_the_command() {
 #[test]
 fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
     let dir = tempfile::tempdir().unwrap();
-    let page = write(dir.path(), "p.png", b"page");
-    let model = write(dir.path(), "m/tokenizer.json", b"{}");
-    let config = write(
+    let page = write_file(dir.path(), "p.png", b"page");
+    let model = write_file(dir.path(), "m/tokenizer.json", b"{}");
+    let config = write_file(
         dir.path(),
         "c.toml",
         format!("model = {:?}\n", dir.path().join("m")).as_bytes(),
     );
-    let weights = write(dir.path(), "m/weights.safetensors", b"");
-    let sidecar = write(dir.path(), "T.json", b"");
+    let weights = write_file(dir.path(), "m/weights.safetensors", b"");
+    let sidecar = write_file(dir.path(), "T.json", b"");
     // Beside the page, and named by nothing.
-    let log = write(dir.path(), "log.txt", b"");
+    let log = write_file(dir.path(), "log.txt", b"");
     let args = |extra: &[&OsStr]| -> Vec<OsString> {
         let mut args = vec![OsString::from("focr"), OsString::from("--no-such-flag")];
         args.extend(extra.iter().map(|word| word.to_os_string()));
@@ -214,12 +213,12 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         let files = raw::files(&args(&[&word(flag), &word(value)]), None);
         assert!(!files.paths.iter().any(|(path, _)| path == Path::new(value)), "{flag}");
     }
-    let two = write(dir.path(), "2", b"log");
+    let two = write_file(dir.path(), "2", b"log");
     assert!(settled(args(&[&word("--threads"), two.as_os_str()]), &two).is_ok());
     // The reserved value auto asks for the normal lookup. An explicit
     // path to a file named auto still counts as a given model path.
     let files = raw::files(&args(&[&word("--model"), &word("auto")]), None);
     assert!(!files.paths.iter().any(|(path, _)| path == Path::new("auto")));
-    let auto = write(dir.path(), "auto", b"log");
+    let auto = write_file(dir.path(), "auto", b"log");
     assert!(settled(args(&[&word("--model"), auto.as_os_str()]), &auto).is_err());
 }

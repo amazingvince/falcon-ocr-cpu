@@ -2,7 +2,8 @@
 //! `run_cli` test executable, which the weight gate invokes explicitly.
 use std::{fs, io::Write, path::Path, process::Stdio};
 
-use super::run_case::{Case, arg, focr};
+use super::cli_run::cli;
+use super::run_case::{Case, arg};
 
 #[test]
 #[ignore = "requires the published near-exact, fast and W4 packed models"]
@@ -14,7 +15,7 @@ fn research_batch_preserves_tokens_order_append_and_failure_records() {
     let manifest = case.path("pages.txt");
     fs::write(&manifest, format!("{}\n", page.display()).repeat(5)).unwrap();
     for mode in ["near-exact", "fast", "w4"] {
-        let expected = focr()
+        let expected = cli(None, None, None)
             .arg("--model")
             .arg(&packed)
             .args(["--mode", mode, "--json", "--max-new-tokens", "8"])
@@ -29,7 +30,7 @@ fn research_batch_preserves_tokens_order_append_and_failure_records() {
         let expected: serde_json::Value = serde_json::from_slice(&expected.stdout).unwrap();
         for pipeline in [false, true] {
             let records = case.path(&format!("{mode}-{pipeline}.jsonl"));
-            let mut command = focr();
+            let mut command = cli(None, None, None);
             command
                 .arg("--model")
                 .arg(&packed)
@@ -77,7 +78,7 @@ fn research_batch_preserves_tokens_order_append_and_failure_records() {
     .unwrap();
     let records = case.path("failures.jsonl");
     let command = || {
-        let mut command = focr();
+        let mut command = cli(None, None, None);
         command
             .current_dir(case.directory.path())
             .arg("--model")
@@ -121,7 +122,7 @@ fn research_batch_preserves_tokens_order_append_and_failure_records() {
     }
     #[cfg(unix)]
     if Path::new("/dev/full").exists() {
-        let result = focr()
+        let result = cli(None, None, None)
             .arg("--model")
             .arg(&packed)
             .args(["eval", "batch", "--batch-size", "4", "--max-new-tokens", "8", "--list"])
@@ -184,7 +185,7 @@ fn piped_image_tokens_match_a_named_image_with_a_standalone_model_file() {
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
     let file = packed.join(falcon_ocr::Mode::NearExact.packed_file_name().unwrap());
     let command = || {
-        let mut command = focr();
+        let mut command = cli(None, None, None);
         command
             .current_dir(case.directory.path())
             .arg("--model")
@@ -224,7 +225,7 @@ fn piped_image_tokens_match_a_named_image_with_a_standalone_model_file() {
 fn a_closed_stderr_does_not_stop_the_run() {
     let case = Case::new();
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
-    let mut child = focr()
+    let mut child = cli(None, None, None)
         .current_dir(case.directory.path())
         .arg("--model")
         .arg(&packed)
@@ -248,7 +249,7 @@ fn a_closed_stdout_stops_recognition_quietly() {
     let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/packed");
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    let output = focr()
+    let output = cli(None, None, None)
         .current_dir(case.directory.path())
         .arg("--model")
         .arg(&packed)
@@ -274,7 +275,7 @@ fn eval_reads_tokenizers_beside_each_packed_variant() {
     ] {
         let file = packed.join(mode.packed_file_name().unwrap());
         let command = || {
-            let mut command = focr();
+            let mut command = cli(None, None, None);
             command
                 .args(["eval", "--model"])
                 .arg(case.path("no-checkpoint"))

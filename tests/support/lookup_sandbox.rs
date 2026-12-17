@@ -9,13 +9,17 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
-use image::{ImageFormat, Rgb, RgbImage};
+#[path = "images.rs"]
+mod images;
 use serde_json::Value;
 
 use super::packed_fixture::fabricate_packed;
+
+#[path = "cli_run.rs"]
+pub(crate) mod cli_run;
 
 /// The published near-exact files, in the order `focr` names them.
 pub(crate) const NEAR_EXACT: [&str; 4] = [
@@ -33,8 +37,7 @@ pub(crate) const NEAR_EXACT_SIZES: [u64; 4] = [806_440_736, 94_438_476, 5_063_16
 pub(crate) struct Sandbox {
     /// Holds everything.
     root: tempfile::TempDir,
-    /// `XDG_CACHE_HOME`, inside `root`.
-    xdg_cache: PathBuf,
+    isolation: cli_run::Isolation,
 }
 
 impl Sandbox {
@@ -50,10 +53,13 @@ impl Sandbox {
         }
         let xdg_cache = root.path().join(name);
         fs::create_dir(&xdg_cache).unwrap();
-        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-            .save_with_format(root.path().join("work/page.png"), ImageFormat::Png)
-            .unwrap();
-        Self { root, xdg_cache }
+        images::white_png(&root.path().join("work/page.png"));
+        let isolation = cli_run::Isolation {
+            cache: name.to_owned(),
+            config: None,
+            removals: &["RAYON_NUM_THREADS", "RAYON_RS_NUM_CPUS"],
+        };
+        Self { root, isolation }
     }
 
     pub(crate) fn path(&self, name: &str) -> PathBuf {
@@ -78,13 +84,19 @@ impl Sandbox {
     /// `focr` run from the working directory with the sandbox's cache
     /// folder and the refusing proxy, no config file, stdin `/dev/null`.
     pub(crate) fn focr(&self, arguments: &[&str]) -> Output {
-        self.command(arguments).output().unwrap()
+        self.isolation
+            .command(self.root.path(), &["--no-config"])
+            .args(arguments)
+            .output()
+            .unwrap()
     }
 
     /// [`Sandbox::focr`] with each `(name, value)` of `environment` set
     /// after the sandbox's own variables.
     pub(crate) fn focr_with(&self, environment: &[(&str, &str)], arguments: &[&str]) -> Output {
-        self.command(arguments)
+        self.isolation
+            .command(self.root.path(), &["--no-config"])
+            .args(arguments)
             .envs(environment.iter().copied())
             .output()
             .unwrap()
@@ -93,7 +105,9 @@ impl Sandbox {
     /// [`Sandbox::focr`] with `stdin` written to its stdin pipe.
     pub(crate) fn piped(&self, arguments: &[&str], stdin: &[u8]) -> Output {
         let mut child = self
-            .command(arguments)
+            .isolation
+            .command(self.root.path(), &["--no-config"])
+            .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -102,31 +116,6 @@ impl Sandbox {
         // A write focr no longer reads fails, which is fine.
         let _ = child.stdin.take().unwrap().write_all(stdin);
         child.wait_with_output().unwrap()
-    }
-
-    /// The command of [`Sandbox::focr`].
-    fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-        command
-            .current_dir(self.path("work"))
-            .env("HOME", self.path("home"))
-            .env("XDG_CACHE_HOME", &self.xdg_cache)
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .env_remove("RAYON_NUM_THREADS")
-            .env_remove("RAYON_RS_NUM_CPUS");
-        for proxy in [
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ] {
-            command.env(proxy, "http://127.0.0.1:9");
-        }
-        command.arg("--no-config").args(arguments);
-        command
     }
 
     /// `doctor --json`'s record for `arguments` before `doctor`.
@@ -144,19 +133,11 @@ impl Sandbox {
         let base = if cfg!(target_os = "macos") {
             self.path("home/Library/Caches")
         } else {
-            self.xdg_cache.clone()
+            self.root.path().join(&self.isolation.cache)
         };
         assert!(cache.starts_with(&base), "{}", cache.display());
         cache
     }
-}
-
-/// A failure with exit code 1 and nothing on stdout; its stderr.
-pub(crate) fn failure(output: &Output) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
-    stderr
 }
 
 /// The error of `--drafter DRAFTER` without a head at `missing`: it names

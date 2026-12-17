@@ -15,9 +15,10 @@ use falcon_ocr::{
 
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
+use lookup_sandbox::cli_run::failure;
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
-use lookup_sandbox::{Sandbox, failure};
+use lookup_sandbox::Sandbox;
 
 /// The start of the error of a run that reached the lookup, which finds
 /// no model.
@@ -46,7 +47,7 @@ fn refused(sandbox: &Sandbox, output: &Output, exit: i32, names: &[&str]) -> Str
 
 /// The error of a run that reached the lookup.
 fn reached_lookup(output: &Output) {
-    let stderr = failure(output);
+    let stderr = failure(output, 1, None);
     assert!(stderr.contains(NO_MODEL), "{stderr}");
 }
 
@@ -136,7 +137,7 @@ fn a_named_draft_head_that_is_not_a_file_is_refused_before_the_lookup() {
     // A head that is there, with a header the loader reads, is not refused
     // here.
     let head = sandbox.path("work/head.safetensors");
-    packed_fixture::fabricate_draft_head(&head);
+    packed_fixture::fabricate_draft_head_with(&head, packed_fixture::DRAFT_HEAD_HEADER);
     reached_lookup(&recognize(&sandbox, &["--draft-head", head.to_str().unwrap()]));
 }
 
@@ -188,7 +189,7 @@ fn a_named_draft_head_the_loader_cannot_read_is_refused_before_the_lookup() {
         "{report}"
     );
     // The control.
-    packed_fixture::fabricate_draft_head(&head);
+    packed_fixture::fabricate_draft_head_with(&head, packed_fixture::DRAFT_HEAD_HEADER);
     reached_lookup(&recognize(&sandbox, &["--draft-head", named]));
 }
 
@@ -248,7 +249,7 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
         &["--mode", "w4", "--tune", "kv-layers=0"],
         &["--mode", "fast", "--kv-cache", "q16", "--tune", "kv-layers=0"],
     ] {
-        let stderr = failure(&recognize(&sandbox, flags));
+        let stderr = failure(&recognize(&sandbox, flags), 1, None);
         assert!(stderr.contains("model in"), "{flags:?}: {stderr}");
     }
     // Packed weights need AVX2, which the runner's own check asks of the
@@ -256,16 +257,20 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
     #[cfg(target_arch = "x86_64")]
     {
         let flags = &["--mode", "exact", "--weight-layout", "phase-packed"];
-        let stderr = failure(&recognize(&sandbox, flags));
+        let stderr = failure(&recognize(&sandbox, flags), 1, None);
         assert!(stderr.contains("model in"), "{flags:?}: {stderr}");
     }
     // With a --model-file the file's recorded profile decides the mode, so
     // only the runner can say; the lookup finds the file missing first.
     let file = sandbox.path("work/none.safetensors");
-    let stderr = failure(&recognize(
-        &sandbox,
-        &["--model-file", file.to_str().unwrap(), "--cache-layout", "expanded"],
-    ));
+    let stderr = failure(
+        &recognize(
+            &sandbox,
+            &["--model-file", file.to_str().unwrap(), "--cache-layout", "expanded"],
+        ),
+        1,
+        None,
+    );
     assert!(!stderr.contains(cache), "{stderr}");
     assert!(stderr.contains("none.safetensors"), "{stderr}");
 }
@@ -279,7 +284,7 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
 fn a_socks_proxy_is_refused_with_the_command_to_fetch_the_files() {
     let sandbox = Sandbox::new();
     let output = sandbox.focr_with(&[("ALL_PROXY", "socks5h://127.0.0.1:9")], &["page.png"]);
-    let stderr = failure(&output);
+    let stderr = failure(&output, 1, None);
     assert!(stderr.contains("ALL_PROXY names a socks5h proxy"), "{stderr}");
     assert!(
         stderr.contains("; to fetch the files yourself, run: hf download "),

@@ -14,9 +14,10 @@ use falcon_ocr::{
 
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
+use lookup_sandbox::cli_run::failure;
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
-use lookup_sandbox::{Sandbox, failure};
+use lookup_sandbox::Sandbox;
 
 /// The checkpoint's weights, a stub.
 const WEIGHTS: &str = "model.safetensors";
@@ -225,7 +226,7 @@ fn a_folder_that_cannot_serve_a_mode_is_told_what_to_fetch_for_that_mode() {
         folder(&sandbox, &name, case.files);
         let context = format!("{:?} with {:?}", case.files, case.flags);
         let output = sandbox.focr(&[&["--offline", "--model", &name], case.flags, &["page.png"]].concat());
-        let stderr = failure(&output);
+        let stderr = failure(&output, 1, None);
         for needle in case.says {
             assert!(stderr.contains(needle), "{context}: {needle:?} not in {stderr}");
         }
@@ -262,7 +263,7 @@ fn pack_asks_for_the_checkpoint_in_every_mode() {
                 "--output",
                 "out.safetensors",
             ];
-            failure(&sandbox.focr(&flags))
+            failure(&sandbox.focr(&flags), 1, None)
         };
         let stderr = pack("weights");
         assert!(stderr.contains(FETCHES_BOTH), "{mode}: {stderr}");
@@ -293,7 +294,7 @@ fn a_folder_without_its_tokenizer_files_is_told_how_to_fetch_them() {
             .unwrap()
             .to_owned();
         assert!(report.starts_with("plan: none ("), "{report}");
-        let run = failure(&sandbox.focr(&["--offline", "--model", "model", "page.png"]));
+        let run = failure(&sandbox.focr(&["--offline", "--model", "model", "page.png"]), 1, None);
         (report, run)
     };
     let (report, run) = reasons(&sandbox);

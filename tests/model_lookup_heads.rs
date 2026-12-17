@@ -19,7 +19,8 @@ mod packed_fixture;
 use packed_fixture::fabricate_packed;
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
-use lookup_sandbox::{NEAR_EXACT, Sandbox, failure, no_head};
+use lookup_sandbox::cli_run::failure;
+use lookup_sandbox::{NEAR_EXACT, Sandbox, no_head};
 #[path = "support/downloader.rs"]
 mod downloader;
 use downloader::downloads;
@@ -49,7 +50,7 @@ fn an_explicit_head_drafter_drafts_from_the_published_head() {
         ];
         sandbox.focr(&arguments)
     };
-    let stderr = failure(&with("head", "near-exact", "page.png"));
+    let stderr = failure(&with("head", "near-exact", "page.png"), 1, None);
     assert_eq!(stderr, format!("error: {}\n", no_head("head", &head)));
     for (drafter, mode, missing) in [
         ("head", "near-exact", &head),
@@ -132,7 +133,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
             serde_json::json!(cache.join(NEAR_EXACT[1]))
         );
         // The sparse weights fail at load, after the run chose the same folder.
-        let stderr = failure(&sandbox.focr(&["--offline", "--drafter", drafter, "page.png"]));
+        let stderr = failure(&sandbox.focr(&["--offline", "--drafter", drafter, "page.png"]), 1, None);
         assert!(
             stderr.starts_with(&format!(
                 "warning: passed over artifacts/model: {}\n",
@@ -147,7 +148,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
     }
     // A head that a flag names is looked for where the flag says, and a
     // run refuses one that is not a file before it looks for a model.
-    packed_fixture::fabricate_draft_head(&sandbox.path("work/mine"));
+    packed_fixture::fabricate_draft_head_with(&sandbox.path("work/mine"), packed_fixture::DRAFT_HEAD_HEADER);
     for args in [
         &[][..],
         &["--drafter", "ngram"],
@@ -219,7 +220,7 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     assert_eq!(record["model_lookup"]["found"], "explicit", "{record}");
     // The head named by --draft-head is not looked for beside the weights.
     let stub = sandbox.path("stub-head.safetensors");
-    packed_fixture::fabricate_draft_head(&stub);
+    packed_fixture::fabricate_draft_head_with(&stub, packed_fixture::DRAFT_HEAD_HEADER);
     let record = sandbox.doctor(&[
         "--model",
         folder,
@@ -231,7 +232,11 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     assert!(record["plan"].is_object(), "{record}");
     assert_eq!(record["error"], Value::Null, "{record}");
     // A run fails there, with the same message.
-    let stderr = failure(&sandbox.focr(&["--model", folder, "--drafter", "head", "page.png"]));
+    let stderr = failure(
+        &sandbox.focr(&["--model", folder, "--drafter", "head", "page.png"]),
+        1,
+        None,
+    );
     assert_eq!(stderr, format!("error: {message}\n"));
 }
 
@@ -326,7 +331,7 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
     ] {
         let mut arguments: Vec<&str> = mode.iter().flat_map(|mode| ["--mode", *mode]).collect();
         arguments.push("inspect");
-        let stderr = failure(&sandbox.focr(&arguments));
+        let stderr = failure(&sandbox.focr(&arguments), 1, None);
         assert!(
             stderr.contains(&format!(
                 "(recognition, {recognition}, downloads the model files on first use); fetch "

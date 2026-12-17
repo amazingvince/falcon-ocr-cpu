@@ -5,7 +5,7 @@ use std::fs;
 
 #[path = "support/cli_run.rs"]
 mod cli_run;
-use cli_run::{assert_cli_error, cli};
+use cli_run::{cli, failure};
 
 #[test]
 fn eval_profile_picks_the_kv_cache_of_a_model_file() {
@@ -27,7 +27,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         fs::write(temporary.path().join(name), b"{}").unwrap();
     }
     let doctor = |profile: &str| -> serde_json::Value {
-        let output = cli()
+        let output = cli(None, None, Some("-1"))
             .args(["eval", "--model"])
             .arg(temporary.path())
             .arg("--model-file")
@@ -61,7 +61,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         &["--weights-bf16"],
     ] {
         let eval = |command: &[&str]| {
-            cli()
+            cli(None, None, Some("-1"))
                 .args(["eval", "--model"])
                 .arg(temporary.path())
                 .arg("--model-file")
@@ -72,7 +72,11 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
                 .unwrap()
         };
         let message = "apply to the checkpoint loader, not to --model-file";
-        assert_cli_error(eval(&["bench", "page.png", "--report", "report.json"]), message);
+        failure(
+            &eval(&["bench", "page.png", "--report", "report.json"]),
+            1,
+            Some(message),
+        );
         // `doctor` ends only for a usage error: this is the reason there is no plan.
         let output = eval(&["doctor"]);
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -101,7 +105,7 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
         &w4_file,
     )
     .unwrap();
-    let w4_doc_out = cli()
+    let w4_doc_out = cli(None, None, Some("-1"))
         .args(["eval", "--model"])
         .arg(temporary.path())
         .arg("--model-file")
@@ -120,15 +124,19 @@ fn eval_profile_picks_the_kv_cache_of_a_model_file() {
     assert_eq!(w4_doc["plan"]["mode"], "w4");
     assert_eq!(w4_doc["plan"]["experimental"], true);
 
-    let w4_bench_err = cli()
+    let w4_bench_err = cli(None, None, Some("-1"))
         .args(["eval", "--model"])
         .arg(temporary.path())
         .args(["--profile", "w4-body-kv-q4r", "bench", "page.png", "--report", "r.json"])
         .output()
         .unwrap();
-    assert_cli_error(w4_bench_err, "4-bit profile w4-body-kv-q4r requires QAT weights");
+    failure(
+        &w4_bench_err,
+        1,
+        Some("4-bit profile w4-body-kv-q4r requires QAT weights"),
+    );
 
-    let w4_rtn_doc_out = cli()
+    let w4_rtn_doc_out = cli(None, None, Some("-1"))
         .args(["eval", "--model"])
         .arg(temporary.path())
         .args(["--profile", "w4-body-kv-q4r", "doctor", "--json"])
@@ -160,7 +168,7 @@ fn eval_doctor_reports_an_8_bit_profile_s_overlay_as_the_runs_load_it() {
         fs::write(model.join(name), b"{}").unwrap();
     }
     let doctor = |flags: &[&str], format: &str| -> String {
-        let output = cli()
+        let output = cli(None, None, Some("-1"))
             .args(["eval", "--model"])
             .arg(model)
             .args(["--profile", "w8-body-kv-q8"])
@@ -208,8 +216,13 @@ fn eval_refuses_the_product_weight_flags() {
         (&["eval", "--kv-cache", "q16", "doctor"], "--kv-cache"),
         (&["eval", "doctor", "--kv-cache", "q8r"], "--kv-cache"),
     ] {
-        let output = cli().arg("--model").arg(temporary.path()).args(flags).output().unwrap();
+        let output = cli(None, None, Some("-1"))
+            .arg("--model")
+            .arg(temporary.path())
+            .args(flags)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2), "{flags:?}");
-        assert_cli_error(output, &format!("{flag} applies to the product commands"));
+        failure(&output, 2, Some(&format!("{flag} applies to the product commands")));
     }
 }

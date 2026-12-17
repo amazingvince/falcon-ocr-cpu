@@ -23,14 +23,10 @@ pub(crate) fn fabricate_draft_head_with(path: &Path, header: &str) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// [`fabricate_draft_head_with`] the header of a v1 head.
+/// A valid v1 draft-head header for tests.
 #[allow(dead_code)]
-pub(crate) fn fabricate_draft_head(path: &Path) {
-    fabricate_draft_head_with(
-        path,
-        r#"{"__metadata__":{"format":"falcon-ocr-draft-head-v1","image":"false","layers":"0,1,2"}}"#,
-    );
-}
+pub(crate) const DRAFT_HEAD_HEADER: &str =
+    r#"{"__metadata__":{"format":"falcon-ocr-draft-head-v1","image":"false","layers":"0,1,2"}}"#;
 
 /// A kernel-ready header of `profile` for tests that do not load model tensors.
 pub(crate) fn fabricate_packed(path: &Path, profile: &str) {

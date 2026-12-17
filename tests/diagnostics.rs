@@ -2,21 +2,9 @@
 //! environment and the stream), -q and -v, `focr eval`'s output, and the
 //! format `doctor` prints by default. All without a model: a missing page
 //! image fails before any model loads.
-use std::process::{Command, Output};
-
-/// The command-line program under test, run from an empty directory with
-/// no colour preference in its environment and no config file; it never
-/// downloads the model.
-fn focr(directory: &tempfile::TempDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command
-        .args(["--no-config", "--offline"])
-        .current_dir(directory.path())
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR")
-        .env_remove("CLICOLOR_FORCE");
-    command
-}
+use std::process::Output;
+#[path = "support/cli_run.rs"]
+mod cli_run;
 
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
@@ -36,7 +24,7 @@ const TIP: &str = "tip: no file named 'doctr'; a similar subcommand exists: 'doc
 fn an_error_is_coloured_only_when_colour_is_asked_for() {
     let directory = tempfile::tempdir().unwrap();
     let run = |flags: &[&str], env: &[(&str, &str)]| {
-        let output = focr(&directory)
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
             .args(flags)
             .arg(TYPO)
             .envs(env.iter().copied())
@@ -85,7 +73,7 @@ fn a_usage_error_takes_the_colour_of_the_config_file() {
     let always = file("always.toml", "color = \"always\"\n");
     let broken = file("broken.toml", "colour = \"always\"\n");
     let run = |config: &std::path::Path, flags: &[&str]| {
-        let output = focr(&directory)
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
             .arg("--config")
             .arg(config)
             .args(flags)
@@ -120,7 +108,10 @@ fn a_usage_error_takes_the_colour_of_the_config_file() {
     // Help and version: on stdout, plain into a pipe, exit 0, as before.
     for flag in ["--help", "--version"] {
         let (code, errors, stdout) = run(&always, &[flag]);
-        let plain = focr(&directory).arg(flag).output().unwrap();
+        let plain = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .arg(flag)
+            .output()
+            .unwrap();
         assert_eq!((code, errors.as_str()), (Some(0), ""), "{flag}");
         assert_eq!(stdout, plain.stdout, "{flag}");
     }
@@ -130,7 +121,10 @@ fn a_usage_error_takes_the_colour_of_the_config_file() {
 fn quiet_still_prints_the_error() {
     let directory = tempfile::tempdir().unwrap();
     for quiet in ["-q", "--quiet"] {
-        let output = focr(&directory).args([quiet, TYPO]).output().unwrap();
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .args([quiet, TYPO])
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1));
         let stderr = stderr(&output);
         // The error, and not the tip, which is a note.
@@ -143,7 +137,10 @@ fn quiet_still_prints_the_error() {
 fn quiet_and_verbose_parse_in_either_order_and_the_later_wins() {
     let directory = tempfile::tempdir().unwrap();
     let run = |flags: &[&str]| {
-        let output = focr(&directory).args(flags).output().unwrap();
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .args(flags)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
         stderr(&output)
     };
@@ -157,7 +154,7 @@ fn quiet_and_verbose_parse_in_either_order_and_the_later_wins() {
 fn eval_doctor_prints_the_same_whatever_the_display_flags() {
     let directory = tempfile::tempdir().unwrap();
     let doctor = |flags: &[&str]| {
-        let output = focr(&directory)
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
             .args(["--model", "absent", "eval", "doctor", "--text"])
             .args(flags)
             .output()
@@ -207,7 +204,7 @@ fn eval_doctor_prints_the_same_whatever_the_display_flags() {
 fn doctor_prints_text_and_eval_doctor_json_by_default() {
     let directory = tempfile::tempdir().unwrap();
     let doctor = |arguments: &[&str]| {
-        let output = focr(&directory)
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
             .arg("--model")
             .arg(directory.path().join("no-model"))
             .args(arguments)
@@ -227,21 +224,6 @@ fn doctor_prints_text_and_eval_doctor_json_by_default() {
     }
 }
 
-/// The program with neither --no-config nor --config, run with a config
-/// folder that holds no file.
-fn with_default_config(directory: &tempfile::TempDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command
-        .arg("--offline")
-        .current_dir(directory.path())
-        .env("HOME", directory.path())
-        .env("XDG_CONFIG_HOME", directory.path())
-        .env_remove("NO_COLOR")
-        .env_remove("CLICOLOR")
-        .env_remove("CLICOLOR_FORCE");
-    command
-}
-
 /// A usage error that clap's own check gives: a batch size out of range.
 const BATCH: [&str; 4] = ["eval", "doctor", "--batch-size", "13"];
 
@@ -254,16 +236,28 @@ fn a_usage_error_does_not_trip_the_probe_that_reads_its_colour() {
     let directory = tempfile::tempdir().unwrap();
     let file = directory.path().join("never.toml");
     std::fs::write(&file, "color = \"never\"\n").unwrap();
+    let default_config = || {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_focr"));
+        command
+            .arg("--offline")
+            .current_dir(directory.path())
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path());
+        cli_run::colorless(command)
+    };
     let outputs = [
-        with_default_config(&directory).args(BATCH).output().unwrap(),
-        focr(&directory).args(BATCH).output().unwrap(),
-        focr(&directory)
+        default_config().args(BATCH).output().unwrap(),
+        cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .args(BATCH)
+            .output()
+            .unwrap(),
+        cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
             .arg("--config")
             .arg(&file)
             .args(BATCH)
             .output()
             .unwrap(),
-        with_default_config(&directory)
+        default_config()
             .args(["--no-config", "--config"])
             .arg(&file)
             .args(BATCH)
@@ -290,7 +284,11 @@ fn the_last_colour_or_config_file_colours_a_usage_error() {
     };
     let (always, never) = (file("always.toml", "always"), file("never.toml", "never"));
     let coloured = |flags: &[&std::ffi::OsStr]| {
-        let output = focr(&directory).args(flags).args(BATCH).output().unwrap();
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .args(flags)
+            .args(BATCH)
+            .output()
+            .unwrap();
         assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
         stderr(&output).contains("\u{1b}[")
     };
@@ -327,7 +325,11 @@ fn a_removed_output_flag_is_refused_and_leaves_the_file_alone() {
         &["--output=book.jsonl"],
         &["-o", "book.jsonl"],
     ] {
-        let output = focr(&directory).arg("page.png").args(form).output().unwrap();
+        let output = cli_run::colorless(cli_run::cli(Some(directory.path()), None, None))
+            .arg("page.png")
+            .args(form)
+            .output()
+            .unwrap();
         let errors = stderr(&output);
         assert_eq!(output.status.code(), Some(2), "{errors}");
         assert!(errors.contains("unexpected argument"), "{errors}");

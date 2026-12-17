@@ -6,19 +6,15 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Output,
 };
 
 /// The published w4 file: small enough to copy, and a mode of its own.
 const W4_FILE: &str = "falcon-ocr-v1.5-int4-qat-g32.safetensors";
 
-fn cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command
-        .env("CUDA_VISIBLE_DEVICES", "-1")
-        .args(["--no-config", "--offline"]);
-    command
-}
+#[path = "support/cli_run.rs"]
+mod cli_run;
+use cli_run::cli;
 
 /// A folder holding `file`, the tokenizer and the config of
 /// `artifacts/packed`, with the last byte of the file (a tensor byte) flipped
@@ -40,7 +36,7 @@ fn packed_copy(folder: &Path, corrupt: bool) -> PathBuf {
 
 /// `focr` with `args`, which must start with its global flags.
 fn run(args: &[&str]) -> Output {
-    cli().args(args).output().unwrap()
+    cli(None, None, Some("-1")).args(args).output().unwrap()
 }
 
 #[test]

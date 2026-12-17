@@ -7,7 +7,8 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/images.rs"]
+mod images;
 
 /// `focr` with `args` and no config file, run from `directory`, whose
 /// stdout is a pipe that nobody reads any more: every write to it fails.
@@ -29,9 +30,7 @@ fn closed_stdout(directory: &Path, args: &[&str]) -> Output {
 fn a_closed_stdout_ends_a_report_quietly() {
     let directory = tempfile::tempdir().unwrap();
     let page = directory.path().join("page.png");
-    RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-        .save_with_format(&page, ImageFormat::Png)
-        .unwrap();
+    images::white_png(&page);
     for args in [
         &["--model", "absent", "doctor"][..],
         &["--model", "absent", "--json", "doctor"],

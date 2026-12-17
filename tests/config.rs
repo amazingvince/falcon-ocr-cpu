@@ -5,14 +5,14 @@
 //! Every run names its config file with --config, except where the default
 //! location is the subject (Unix only: Windows names that folder through a
 //! known-folder lookup that no variable redirects).
-use std::{
-    fs,
-    path::PathBuf,
-    process::{Command, Output, Stdio},
-};
+use std::{fs, path::PathBuf, process::Output};
 
-use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/images.rs"]
+mod images;
 use serde_json::Value;
+#[path = "support/cli_run.rs"]
+mod cli_run;
+use cli_run::failure;
 
 // Only the Unix-only test of the download rules reads these.
 #[cfg(unix)]
@@ -26,6 +26,7 @@ use downloader::{DOWNLOADER, rules_out};
 struct Case {
     /// Holds everything.
     root: tempfile::TempDir,
+    isolation: cli_run::Isolation,
 }
 
 impl Case {
@@ -35,11 +36,14 @@ impl Case {
         for dir in ["work", "conf", "home", "xdg-config", "xdg-cache"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
-        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-            .save_with_format(root.path().join("work/page.png"), ImageFormat::Png)
-            .unwrap();
+        images::white_png(&root.path().join("work/page.png"));
         fs::write(root.path().join("conf/config.toml"), text).unwrap();
-        Self { root }
+        let isolation = cli_run::Isolation {
+            cache: "xdg-cache".into(),
+            config: Some("xdg-config"),
+            removals: &["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE"],
+        };
+        Self { root, isolation }
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -54,37 +58,9 @@ impl Case {
     /// `focr --config <config file> <arguments>`.
     fn focr(&self, arguments: &[&str]) -> Output {
         let config = self.config();
-        let mut command = self.command();
+        let mut command = self.isolation.command(self.root.path(), &[]);
         command.arg("--config").arg(&config).args(arguments);
         command.output().unwrap()
-    }
-
-    /// `focr`, run from the working directory with the case's home, config
-    /// and cache folders and the refusing proxy, stdin `/dev/null`.
-    fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-        command
-            .current_dir(self.path("work"))
-            .stdin(Stdio::null())
-            .env("HOME", self.path("home"))
-            .env("XDG_CONFIG_HOME", self.path("xdg-config"))
-            .env("XDG_CACHE_HOME", self.path("xdg-cache"))
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR")
-            .env_remove("CLICOLOR_FORCE");
-        for proxy in [
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ] {
-            command.env(proxy, "http://127.0.0.1:9");
-        }
-        command
     }
 }
 
@@ -100,13 +76,6 @@ fn stderr(output: &Output) -> String {
 fn success(output: &Output) -> String {
     assert!(output.status.success(), "{}", stderr(output));
     stdout(output)
-}
-
-/// A failure with exit code 1 and nothing on stdout; its stderr.
-fn failure(output: &Output) -> String {
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(output));
-    assert!(output.stdout.is_empty(), "{}", stdout(output));
-    stderr(output)
 }
 
 /// The `config` field of `doctor --json`'s record.
@@ -146,11 +115,11 @@ fn a_configured_quiet_hides_the_tip_and_v_or_no_quiet_bring_it_back() {
     let case = Case::new("quiet = true\n");
     let error = "error: reading image doctr: ";
     let tip = "tip: no file named 'doctr'; a similar subcommand exists: 'doctor'\n";
-    let quiet = failure(&case.focr(&["doctr"]));
+    let quiet = failure(&case.focr(&["doctr"]), 1, None);
     assert!(quiet.starts_with(error) && !quiet.contains(tip), "{quiet}");
     for flag in ["-v", "--no-quiet"] {
         for arguments in [&[flag, "doctr"][..], &["doctr", flag]] {
-            let shown = failure(&case.focr(arguments));
+            let shown = failure(&case.focr(arguments), 1, None);
             assert!(
                 shown.starts_with(error) && shown.ends_with(tip),
                 "{arguments:?}: {shown}"
@@ -163,7 +132,7 @@ fn a_configured_quiet_hides_the_tip_and_v_or_no_quiet_bring_it_back() {
 #[test]
 fn a_configured_offline_stops_a_download_and_no_offline_allows_it() {
     let case = Case::new("offline = true\n");
-    let stderr = failure(&case.focr(&["page.png"]));
+    let stderr = failure(&case.focr(&["page.png"]), 1, None);
     let configured = format!(
         "offline = true in {} (--no-offline overrides it)",
         case.config().display()
@@ -185,7 +154,7 @@ fn a_configured_offline_stops_a_download_and_no_offline_allows_it() {
         serde_json::json!({"value": true, "source": "config"})
     );
     // --offline on the command line is named as itself.
-    let stderr = failure(&case.focr(&["--offline", "page.png"]));
+    let stderr = failure(&case.focr(&["--offline", "page.png"]), 1, None);
     assert!(
         stderr.contains(&format!(", and {}", rules_out("--offline", "4 files"))),
         "{stderr}"
@@ -230,7 +199,7 @@ fn a_relative_model_folder_is_read_from_the_config_file_s_folder() {
         "{text}"
     );
     // Recognition reads it too, and fails naming it, without a download.
-    let stderr = failure(&case.focr(&["page.png"]));
+    let stderr = failure(&case.focr(&["page.png"]), 1, None);
     assert!(
         stderr.starts_with(&format!("error: no near-exact model in {}: ", folder.display())),
         "{stderr}"
@@ -245,7 +214,7 @@ fn a_relative_model_folder_is_read_from_the_config_file_s_folder() {
 fn an_unknown_key_fails_naming_the_file_the_line_and_the_keys() {
     let case = Case::new("quiet = false\ncolour = \"never\"\n");
     for arguments in [&["page.png"][..], &["inspect"], &["eval", "route", "page.png"]] {
-        let stderr = failure(&case.focr(arguments));
+        let stderr = failure(&case.focr(arguments), 1, None);
         assert_eq!(
             stderr,
             format!(
@@ -274,7 +243,7 @@ fn doctor_reports_a_broken_file_and_runs_on_the_defaults() {
     assert_eq!(config["state"], "error");
     assert_eq!(config["error"], why);
     // Every other command stops on it.
-    let stderr = failure(&case.focr(&["--offline", "page.png"]));
+    let stderr = failure(&case.focr(&["--offline", "page.png"]), 1, None);
     assert_eq!(
         stderr,
         format!("error: config file {}: {why}\n", case.config().display())
@@ -322,14 +291,14 @@ fn eval_doctor_reports_the_config_file_and_the_settings_it_reads() {
 fn a_named_config_file_must_exist() {
     let case = Case::new("");
     let missing = case.path("conf/missing.toml");
-    let mut command = case.command();
+    let mut command = case.isolation.command(case.root.path(), &[]);
     let output = command
         .arg("--config")
         .arg(&missing)
         .args(["--offline", "page.png"])
         .output()
         .unwrap();
-    let stderr = failure(&output);
+    let stderr = failure(&output, 1, None);
     assert!(
         stderr.starts_with(&format!("error: config file {}: ", missing.display())),
         "{stderr}"
@@ -354,7 +323,7 @@ fn no_config_ignores_a_broken_file() {
         );
     }
     // A run fails over its input, not over the file.
-    let stderr = failure(&case.focr(&["--offline", "--no-config", "absent.png"]));
+    let stderr = failure(&case.focr(&["--offline", "--no-config", "absent.png"]), 1, None);
     assert!(stderr.starts_with("error: reading image absent.png: "), "{stderr}");
 }
 
@@ -372,7 +341,8 @@ fn the_default_location_is_read_and_may_be_absent() {
     let default = base.join("falcon-ocr/config.toml");
     let doctor = |arguments: &[&str]| {
         let output = case
-            .command()
+            .isolation
+            .command(case.root.path(), &[])
             .args(arguments)
             .args(["--offline", "--json", "doctor"])
             .output()
@@ -390,8 +360,13 @@ fn the_default_location_is_read_and_may_be_absent() {
     assert_eq!(loaded["state"], "loaded");
     assert_eq!(loaded["settings"]["quiet"]["source"], "config");
     fs::write(&default, "quiet = 1\n").unwrap();
-    let output = case.command().args(["--offline", "page.png"]).output().unwrap();
-    let stderr = failure(&output);
+    let output = case
+        .isolation
+        .command(case.root.path(), &[])
+        .args(["--offline", "page.png"])
+        .output()
+        .unwrap();
+    let stderr = failure(&output, 1, None);
     assert!(
         stderr.starts_with(&format!(
             "error: config file {}: line 1, key quiet: ",

@@ -19,9 +19,10 @@ use falcon_ocr::{
 
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
+use lookup_sandbox::cli_run::failure;
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
-use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox, failure};
+use lookup_sandbox::{NEAR_EXACT, NEAR_EXACT_SIZES, Sandbox};
 #[path = "support/downloader.rs"]
 mod downloader;
 
@@ -59,7 +60,7 @@ fn run(sandbox: &Sandbox, command: &str) -> String {
     if command == "trace" {
         arguments.extend(["--fixture", "fixture.json", "--output", "t.safetensors"]);
     }
-    failure(&sandbox.focr(&arguments))
+    failure(&sandbox.focr(&arguments), 1, None)
 }
 
 /// A cache folder without the draft head serves `inspect` and `trace`, which
@@ -75,14 +76,14 @@ fn the_cache_serves_a_command_the_files_it_reads() {
     let near_exact: Vec<(&str, u64)> = NEAR_EXACT.into_iter().zip(NEAR_EXACT_SIZES).collect();
     // The control: with the head and the tokenizer, recognition is served too.
     fill(&cache, &near_exact);
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     assert!(!no_model(&stderr), "{stderr}");
     // `inspect`: the weights alone.
     fs::remove_file(cache.join(NEAR_EXACT[1])).unwrap();
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]));
+    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
     assert!(no_model(&stderr) && stderr.contains(NEAR_EXACT[1]), "{stderr}");
     assert!(!no_model(&run(&sandbox, "inspect")));
-    let named = failure(&sandbox.focr(&["--model", cache.to_str().unwrap(), "inspect"]));
+    let named = failure(&sandbox.focr(&["--model", cache.to_str().unwrap(), "inspect"]), 1, None);
     assert!(!no_model(&named), "{named}");
     for tokenizer in &NEAR_EXACT[2..] {
         fs::remove_file(cache.join(tokenizer)).unwrap();
@@ -116,16 +117,20 @@ fn the_cache_serves_a_command_the_files_it_reads() {
         .set_len(EXACT.1)
         .unwrap();
     for drafter in ["head", "both"] {
-        let stderr = failure(&sandbox.focr(&[
-            "--offline",
-            "--drafter",
-            drafter,
-            "trace",
-            "--fixture",
-            "fixture.json",
-            "--output",
-            "t.safetensors",
-        ]));
+        let stderr = failure(
+            &sandbox.focr(&[
+                "--offline",
+                "--drafter",
+                drafter,
+                "trace",
+                "--fixture",
+                "fixture.json",
+                "--output",
+                "t.safetensors",
+            ]),
+            1,
+            None,
+        );
         assert!(stderr.contains("lacks 1 of the 4 exact files"), "{stderr}");
         assert!(stderr.contains(NEAR_EXACT[1]) && !stderr.contains("delete"), "{stderr}");
         assert!(!stderr.contains(EXACT.0) && !stderr.contains(NEAR_EXACT[2]), "{stderr}");

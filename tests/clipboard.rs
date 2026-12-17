@@ -8,6 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/cli_run.rs"]
+mod cli_run;
+use cli_run::failure;
+
 /// `focr --model <absent dir> <arguments>`, run from `directory`, with no
 /// display in its environment, no config file and a stdin that never ends:
 /// a run that read stdin would never finish. Killed (and the test failed)
@@ -38,19 +42,6 @@ fn focr(directory: &Path, arguments: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// The standard error of a run that failed with exit code `code` and wrote
-/// nothing to stdout.
-fn failure(output: &Output, code: i32) -> String {
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    assert_eq!(output.status.code(), Some(code), "{stderr}");
-    assert!(
-        output.stdout.is_empty(),
-        "stdout: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    stderr
-}
-
 /// The clipboard is the only input: beside a file or stdin it is a
 /// usage error, which exits 2.
 #[test]
@@ -61,7 +52,7 @@ fn the_clipboard_cannot_be_combined_with_other_inputs() {
         &["-c", "page.png"],
         &["run", "--clipboard", "-"],
     ] {
-        let stderr = failure(&focr(directory.path(), arguments), 2);
+        let stderr = failure(&focr(directory.path(), arguments), 2, None);
         assert!(stderr.contains("--clipboard"), "{arguments:?}: {stderr}");
         assert!(stderr.contains("cannot be used with"), "{arguments:?}: {stderr}");
     }
@@ -74,7 +65,7 @@ fn the_clipboard_cannot_be_combined_with_other_inputs() {
 fn without_a_graphical_session_the_clipboard_is_not_read() {
     let directory = tempfile::tempdir().unwrap();
     for arguments in [&["--clipboard"][..], &["run", "-c"]] {
-        let stderr = failure(&focr(directory.path(), arguments), 1);
+        let stderr = failure(&focr(directory.path(), arguments), 1, None);
         assert!(
             stderr.starts_with("error: there is no graphical session to read the clipboard from"),
             "{arguments:?}: {stderr}"
@@ -88,7 +79,7 @@ fn without_a_graphical_session_the_clipboard_is_not_read() {
 #[test]
 fn a_build_without_clipboard_support_says_so() {
     let directory = tempfile::tempdir().unwrap();
-    let stderr = failure(&focr(directory.path(), &["--clipboard"]), 1);
+    let stderr = failure(&focr(directory.path(), &["--clipboard"]), 1, None);
     assert!(
         stderr.contains("this build has no clipboard support; pipe the file in instead (`focr < page.png`)"),
         "{stderr}"

@@ -9,6 +9,8 @@ use falcon_ocr::{
     trace::Trace,
 };
 use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/images.rs"]
+mod images;
 use std::{
     fs,
     io::Write,
@@ -19,7 +21,7 @@ use std::{
 
 #[path = "support/cli_run.rs"]
 mod cli_run;
-use cli_run::{assert_cli_error, cli};
+use cli_run::{cli, failure};
 
 fn error_contains<T>(result: Result<T>, expected: &str) {
     match result {
@@ -111,8 +113,7 @@ impl FileCases {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let valid = path.join("valid.png");
-        let image = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
-        image.save_with_format(&valid, ImageFormat::Png).unwrap();
+        images::white_png(&valid);
         // The `image` crate is built without its JPEG codec, so the JPEG is a fixture.
         let jpeg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/gray.jpg");
         let missing = path.join("missing.png");
@@ -192,23 +193,26 @@ fn file_preparation_returns_errors_for_missing_empty_unsupported_and_truncated_f
 #[test]
 fn cli_requires_one_image_before_attempting_model_load() {
     let temporary = tempfile::tempdir().unwrap();
-    let output = cli()
+    let output = cli(None, None, Some("-1"))
         .arg("--model")
         .arg(temporary.path().join("no-model"))
         .arg("run")
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(2));
-    assert_cli_error(output, "no input:");
+    failure(&output, 2, Some("no input:"));
 }
 
 #[test]
 fn cli_reports_missing_empty_and_unsupported_images_before_model_lookup() {
     let cases = FileCases::new();
     for (_, image, expected) in &cases.invalid[..3] {
-        let output = cli().arg("--model").arg("no-model").arg(image).output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_cli_error(output, if expected.is_empty() { "format" } else { expected });
+        let output = cli(None, None, Some("-1"))
+            .arg("--model")
+            .arg("no-model")
+            .arg(image)
+            .output()
+            .unwrap();
+        failure(&output, 1, Some(if expected.is_empty() { "format" } else { expected }));
     }
 }
 
@@ -221,7 +225,7 @@ fn stdin_content_errors_are_runtime_errors() {
         (&png[..40], "decoding the image on stdin"),
         (&b"valid.png\n"[..], "decoding the image on stdin"),
     ] {
-        let mut child = cli()
+        let mut child = cli(None, None, Some("-1"))
             .args(["--model", "no-model", "run", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -230,8 +234,7 @@ fn stdin_content_errors_are_runtime_errors() {
             .unwrap();
         let _ = child.stdin.take().unwrap().write_all(bytes);
         let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        assert_cli_error(output, expected);
+        failure(&output, 1, Some(expected));
     }
 }
 
@@ -249,15 +252,14 @@ fn invalid_size_combinations_fail_before_the_model_loads() {
         ),
         (&["--decode-threads", "2", "--threads", "1"], "--decode-threads must be"),
     ] {
-        let output = cli()
+        let output = cli(None, None, Some("-1"))
             .arg("--model")
             .arg("no-model")
             .arg(&cases.valid)
             .args(flags)
             .output()
             .unwrap();
-        assert_eq!(output.status.code(), Some(2));
-        assert_cli_error(output, expected);
+        failure(&output, 2, Some(expected));
     }
 }
 
@@ -265,7 +267,7 @@ fn invalid_size_combinations_fail_before_the_model_loads() {
 fn cli_crop_margins_takes_an_optional_pixel_padding() {
     let temporary = tempfile::tempdir().unwrap();
     let run = |flag: &str| {
-        cli()
+        cli(None, None, Some("-1"))
             .arg("--model")
             .arg(temporary.path().join("no-model"))
             .args(["run", flag, "page.png"])
@@ -275,11 +277,10 @@ fn cli_crop_margins_takes_an_optional_pixel_padding() {
     for flag in ["--crop-margins", "--crop-margins=40"] {
         let output = run(flag);
         assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
-        assert_cli_error(output, "reading image");
+        failure(&output, 1, Some("reading image"));
     }
     let output = run("--crop-margins=wide");
-    assert_eq!(output.status.code(), Some(2));
-    assert_cli_error(output, "--crop-margins");
+    failure(&output, 2, Some("--crop-margins"));
 }
 
 #[test]
@@ -293,7 +294,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
         &["inspect"],
     ] {
         for kv_cache in ["q16", "q8r"] {
-            let output = cli()
+            let output = cli(None, None, Some("-1"))
                 .arg("--model")
                 .arg(model)
                 .args(["--kv-cache", kv_cache])
@@ -301,7 +302,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(2), "{command:?}");
-            assert_cli_error(output, "--kv-cache applies to run and doctor");
+            failure(&output, 2, Some("--kv-cache applies to run and doctor"));
         }
     }
     // The doctor's plan names the profile that would run.
@@ -310,7 +311,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     for name in ["tokenizer.json", "tokenizer_config.json"] {
         fs::write(model.join(name), b"{}").unwrap();
     }
-    let output = cli()
+    let output = cli(None, None, Some("-1"))
         .arg("--model")
         .arg(model)
         .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q16", "doctor", "--json"])
@@ -321,7 +322,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     assert_eq!(report["plan"]["profile"], "w8-body-kv-q16");
     assert_eq!(report["plan"]["kv_cache"], "q16");
     assert!(report["plan"]["mode"].is_null());
-    let output = cli()
+    let output = cli(None, None, Some("-1"))
         .arg("--model")
         .arg(model)
         .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q8r", "doctor", "--json"])
@@ -334,7 +335,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     assert!(report["plan"]["mode"].is_null());
 
     for (mode, layers) in [("fast", "0"), ("near-exact", "22")] {
-        let output = cli()
+        let output = cli(None, None, Some("-1"))
             .arg("--model")
             .arg(model)
             .args([

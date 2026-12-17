@@ -18,7 +18,14 @@ use falcon_ocr::{
     model::{PACKED_FORMAT, PACKED_FORMAT_FP32},
     quant::Profile,
 };
-use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/cli_run.rs"]
+mod cli_run;
+#[path = "support/files.rs"]
+mod files;
+#[path = "support/images.rs"]
+mod images;
+use files::write_file;
+use images::white_png;
 
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
@@ -28,6 +35,7 @@ use packed_fixture::fabricate_packed;
 /// cache and config folder of its own.
 struct Case {
     root: tempfile::TempDir,
+    isolation: cli_run::Isolation,
 }
 
 impl Case {
@@ -36,8 +44,13 @@ impl Case {
         for dir in ["work", "home", "cache", "config"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
-        let case = Self { root };
-        case.page("p.png");
+        let isolation = cli_run::Isolation {
+            cache: "cache".into(),
+            config: Some("config"),
+            removals: &["NO_COLOR", "CLICOLOR_FORCE", "RAYON_NUM_THREADS", "RAYON_RS_NUM_CPUS"],
+        };
+        let case = Self { root, isolation };
+        white_png(&case.path("p.png"));
         case
     }
 
@@ -46,62 +59,15 @@ impl Case {
         self.root.path().join("work").join(name)
     }
 
-    fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
-        let path = self.path(name);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    /// A small white PNG page at `name`.
-    fn page(&self, name: &str) -> PathBuf {
-        let path = self.path(name);
-        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-            .save_with_format(&path, ImageFormat::Png)
-            .unwrap();
-        path
-    }
-
     /// A folder `w` with a near-exact kernel-ready header as
     /// `w/near.safetensors` and the files a model file has beside it.
     fn model_file(&self) -> &'static str {
         fs::create_dir_all(self.path("w")).unwrap();
         fabricate_packed(&self.path("w/near.safetensors"), "w16-body-kv-q16");
-        self.write("w/tokenizer.json", b"{\"tokenizer\":1}\n");
-        self.write("w/config.json", b"{\"config\":1}\n");
-        self.write("w/falcon-ocr-v1.5-draft-head.safetensors", b"head");
+        write_file(&self.path(""), "w/tokenizer.json", b"{\"tokenizer\":1}\n");
+        write_file(&self.path(""), "w/config.json", b"{\"config\":1}\n");
+        write_file(&self.path(""), "w/falcon-ocr-v1.5-draft-head.safetensors", b"head");
         "w/near.safetensors"
-    }
-
-    /// `focr ARGS` from the working directory, with the case's home, cache
-    /// and config folders, a proxy that refuses every connection and stdin
-    /// `/dev/null`.
-    fn focr(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-        command
-            .current_dir(self.path(""))
-            .env("HOME", self.root.path().join("home"))
-            .env("XDG_CACHE_HOME", self.root.path().join("cache"))
-            .env("XDG_CONFIG_HOME", self.root.path().join("config"))
-            .env_remove("NO_PROXY")
-            .env_remove("no_proxy")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .env_remove("RAYON_NUM_THREADS")
-            .env_remove("RAYON_RS_NUM_CPUS")
-            .stdin(Stdio::null())
-            .args(args);
-        for proxy in [
-            "ALL_PROXY",
-            "all_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-        ] {
-            command.env(proxy, "http://127.0.0.1:9");
-        }
-        command
     }
 
     /// The file `name` opened for appending, for a redirected stream.
@@ -143,9 +109,10 @@ fn a_parser_error_uses_the_same_config_for_colour_and_model_files() {
     use std::io::Write;
 
     let case = Case::new();
-    let tokenizer = case.write("m/tokenizer.json", b"{}\n");
+    let tokenizer = write_file(&case.path(""), "m/tokenizer.json", b"{}\n");
     let mut child = case
-        .focr(&["--config", "/dev/stdin", "--offline", "--bad-flag"])
+        .isolation
+        .command(case.root.path(), &["--config", "/dev/stdin", "--offline", "--bad-flag"])
         .stdin(Stdio::piped())
         .stderr(case.append("m/tokenizer.json"))
         .spawn()
@@ -161,10 +128,11 @@ const TOO_SMALL: [&str; 4] = ["--min-dimension", "200", "--max-dimension", "128"
 #[test]
 fn help_and_version_do_not_use_command_files() {
     let case = Case::new();
-    let log = case.write("artifacts/model/log", b"earlier\n");
+    let log = write_file(&case.path(""), "artifacts/model/log", b"earlier\n");
     for flag in ["--help", "--version"] {
         let ran = case
-            .focr(&["--no-config", "--offline", flag])
+            .isolation
+            .command(case.root.path(), &["--no-config", "--offline", flag])
             .stderr(case.append("artifacts/model/log"))
             .output()
             .unwrap();
@@ -178,18 +146,24 @@ fn help_and_version_do_not_use_command_files() {
 fn the_named_image_gets_no_line_before_option_validation() {
     let case = Case::new();
     case.spared("p.png", 2, "--min-dimension 200 must be at most", || {
-        case.focr(&[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat())
+        case.isolation.command(
+            case.root.path(),
+            &[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat(),
+        )
     });
     case.spared("p.png", 2, "--decode-threads must be", || {
-        case.focr(&[
-            "--no-config",
-            "--offline",
-            "p.png",
-            "--threads",
-            "2",
-            "--decode-threads",
-            "8",
-        ])
+        case.isolation.command(
+            case.root.path(),
+            &[
+                "--no-config",
+                "--offline",
+                "p.png",
+                "--threads",
+                "2",
+                "--decode-threads",
+                "8",
+            ],
+        )
     });
 }
 
@@ -197,16 +171,16 @@ fn the_named_image_gets_no_line_before_option_validation() {
 fn the_file_stdin_reads_gets_no_line() {
     let case = Case::new();
     let stdin = |flags: &[&str], file: &str| {
-        let mut command = case.focr(&["--no-config", "--offline"]);
+        let mut command = case.isolation.command(case.root.path(), &["--no-config", "--offline"]);
         command.args(flags).stdin(case.read(file));
         command
     };
     case.spared("p.png", 2, "unexpected argument", || stdin(&["-", "-"], "p.png"));
     let page = fs::read(case.path("p.png")).unwrap();
-    case.write("cut.png", &page[..page.len() / 2]);
+    write_file(&case.path(""), "cut.png", &page[..page.len() / 2]);
     case.spared("cut.png", 1, "decoding the image on stdin", || stdin(&["-"], "cut.png"));
     for file in ["comments.txt", "bytes.bin"] {
-        case.write(file, b"not an image\n");
+        write_file(&case.path(""), file, b"not an image\n");
         case.spared(file, 1, "decoding the image on stdin", || stdin(&["-"], file));
     }
 }
@@ -217,13 +191,16 @@ fn a_searchable_model_folder_need_not_allow_listing() {
     use std::os::unix::fs::PermissionsExt;
 
     let case = Case::new();
-    let file = case.write("m/tokenizer.json", b"{}\n");
+    let file = write_file(&case.path(""), "m/tokenizer.json", b"{}\n");
     fs::hard_link(file, case.path("log")).unwrap();
     let dir = case.path("m");
     let permissions = fs::metadata(&dir).unwrap().permissions();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o311)).unwrap();
     case.spared("log", 2, "unexpected argument '--bad-flag'", || {
-        case.focr(&["--no-config", "--offline", "--model", "m", "--bad-flag"])
+        case.isolation.command(
+            case.root.path(),
+            &["--no-config", "--offline", "--model", "m", "--bad-flag"],
+        )
     });
     fs::set_permissions(dir, permissions).unwrap();
 }
@@ -232,8 +209,8 @@ fn a_searchable_model_folder_need_not_allow_listing() {
 fn an_unrelated_log_in_the_model_folder_receives_diagnostics() {
     let case = Case::new();
     let model_file = case.model_file();
-    case.write("m/tokenizer.json", b"{}\n");
-    case.write("exists.json", b"{}\n");
+    write_file(&case.path(""), "m/tokenizer.json", b"{}\n");
+    write_file(&case.path(""), "exists.json", b"{}\n");
     for (log, arguments) in [
         ("m/ocr.log", &["--no-config", "--offline", "--model", "m", "p.png"][..]),
         (
@@ -266,11 +243,16 @@ fn an_unrelated_log_in_the_model_folder_receives_diagnostics() {
             ],
         ),
     ] {
-        let control = case.focr(arguments).output().unwrap();
+        let control = case.isolation.command(case.root.path(), arguments).output().unwrap();
         assert!(!control.status.success());
         assert!(!control.stderr.is_empty());
-        case.write(log, b"earlier\n");
-        let logged = case.focr(arguments).stderr(case.append(log)).output().unwrap();
+        write_file(&case.path(""), log, b"earlier\n");
+        let logged = case
+            .isolation
+            .command(case.root.path(), arguments)
+            .stderr(case.append(log))
+            .output()
+            .unwrap();
         assert_eq!(logged.status.code(), control.status.code(), "{arguments:?}");
         assert_eq!(logged.stdout, control.stdout);
         let mut expected = b"earlier\n".to_vec();
@@ -284,7 +266,10 @@ fn the_files_beside_a_model_file_get_no_line() {
     let case = Case::new();
     let model_file = case.model_file();
     let focr = |flags: &[&str]| {
-        let mut command = case.focr(&["--no-config", "--offline", "--model-file", model_file]);
+        let mut command = case.isolation.command(
+            case.root.path(),
+            &["--no-config", "--offline", "--model-file", model_file],
+        );
         command.args(flags);
         command
     };
@@ -297,7 +282,7 @@ fn the_files_beside_a_model_file_get_no_line() {
             focr(&["--mode", "fast", "p.png"])
         });
     }
-    case.write("exists.json", b"{}\n");
+    write_file(&case.path(""), "exists.json", b"{}\n");
     case.spared("w/tokenizer.json", 1, "report already exists", || {
         focr(&["eval", "bench", "--report", "exists.json", "p.png"])
     });
@@ -319,14 +304,16 @@ fn a_parser_error_spares_named_image_config_and_model_files() {
     let case = Case::new();
     let unknown = "unexpected argument '--no-such-flag'";
     case.spared("p.png", 2, unknown, || {
-        case.focr(&["--no-config", "p.png", "--no-such-flag"])
+        case.isolation
+            .command(case.root.path(), &["--no-config", "p.png", "--no-such-flag"])
     });
-    case.write("c.toml", b"model = \"m\"\noffline = true\n");
-    case.write("m/tokenizer.json", b"{}\n");
+    write_file(&case.path(""), "c.toml", b"model = \"m\"\noffline = true\n");
+    write_file(&case.path(""), "m/tokenizer.json", b"{}\n");
     for config in [&["--config", "c.toml"][..], &["--config=c.toml"]] {
         for file in ["c.toml", "m/tokenizer.json"] {
             case.spared(file, 2, unknown, || {
-                case.focr(&[config, &["--no-such-flag", "p.png"]].concat())
+                case.isolation
+                    .command(case.root.path(), &[config, &["--no-such-flag", "p.png"]].concat())
             });
         }
     }
@@ -337,24 +324,29 @@ fn parser_error_file_names_follow_claps_argument_boundaries() {
     let case = Case::new();
     let unknown = "unexpected argument '--no-such-flag'";
     for name in ["doctor", "eval", "run", "pack", "inspect", "trace"] {
-        case.write(name, b"earlier\n");
+        write_file(&case.path(""), name, b"earlier\n");
         case.spared(name, 2, unknown, || {
-            case.focr(&["--no-config", "--no-such-flag", "--", name])
+            case.isolation
+                .command(case.root.path(), &["--no-config", "--no-such-flag", "--", name])
         });
     }
-    case.write("head.safetensors", b"earlier\n");
+    write_file(&case.path(""), "head.safetensors", b"earlier\n");
     case.spared("head.safetensors", 2, unknown, || {
-        case.focr(&[
-            "--no-config",
-            "--draft-head=head.safetensors",
-            "--no-such-flag",
-            "p.png",
-        ])
+        case.isolation.command(
+            case.root.path(),
+            &[
+                "--no-config",
+                "--draft-head=head.safetensors",
+                "--no-such-flag",
+                "p.png",
+            ],
+        )
     });
     // A subcommand word without `--` names no file.
-    case.write("doctor", b"earlier\n");
+    write_file(&case.path(""), "doctor", b"earlier\n");
     let output = case
-        .focr(&["--no-config", "--no-such-flag", "doctor"])
+        .isolation
+        .command(case.root.path(), &["--no-config", "--no-such-flag", "doctor"])
         .stderr(case.append("doctor"))
         .output()
         .unwrap();
@@ -365,26 +357,33 @@ fn parser_error_file_names_follow_claps_argument_boundaries() {
 #[test]
 fn a_file_named_where_a_folder_is_expected_gets_no_line() {
     let case = Case::new();
-    case.write("m/tokenizer.json", b"{}\n");
+    write_file(&case.path(""), "m/tokenizer.json", b"{}\n");
     let not_a_folder = "is not a folder";
     case.spared("m/tokenizer.json", 1, not_a_folder, || {
-        case.focr(&["--no-config", "--model", "m/tokenizer.json", "p.png"])
+        case.isolation.command(
+            case.root.path(),
+            &["--no-config", "--model", "m/tokenizer.json", "p.png"],
+        )
     });
     case.spared("m/tokenizer.json", 1, not_a_folder, || {
-        case.focr(&[
-            "--no-config",
-            "eval",
-            "--model",
-            "m/tokenizer.json",
-            "bench",
-            "--report",
-            "r.json",
-            "p.png",
-        ])
+        case.isolation.command(
+            case.root.path(),
+            &[
+                "--no-config",
+                "eval",
+                "--model",
+                "m/tokenizer.json",
+                "bench",
+                "--report",
+                "r.json",
+                "p.png",
+            ],
+        )
     });
-    case.write("c.toml", b"model = \"m/tokenizer.json\"\n");
+    write_file(&case.path(""), "c.toml", b"model = \"m/tokenizer.json\"\n");
     case.spared("m/tokenizer.json", 1, not_a_folder, || {
-        case.focr(&["--config", "c.toml", "p.png"])
+        case.isolation
+            .command(case.root.path(), &["--config", "c.toml", "p.png"])
     });
 }
 
@@ -393,26 +392,33 @@ fn a_usage_error_of_the_parser_gets_no_file_a_flag_makes_the_commands() {
     let case = Case::new();
     let unknown = "unexpected argument '--bogus'";
     let model_file = case.model_file();
-    case.write("T.json", b"{\"old\":1}\n");
+    write_file(&case.path(""), "T.json", b"{\"old\":1}\n");
     case.spared("T.json", 2, unknown, || {
-        case.focr(&[
-            "--no-config",
-            "trace",
-            "--fixture",
-            "fx.json",
-            "--output",
-            "T.st",
-            "--bogus",
-        ])
+        case.isolation.command(
+            case.root.path(),
+            &[
+                "--no-config",
+                "trace",
+                "--fixture",
+                "fx.json",
+                "--output",
+                "T.st",
+                "--bogus",
+            ],
+        )
     });
     case.spared("w/tokenizer.json", 2, unknown, || {
-        case.focr(&["--no-config", "--model-file", model_file, "--bogus", "p.png"])
+        case.isolation.command(
+            case.root.path(),
+            &["--no-config", "--model-file", model_file, "--bogus", "p.png"],
+        )
     });
     // A file beside a page is none of the command's: the usage error is
     // written there.
-    case.write("run.log", b"");
+    write_file(&case.path(""), "run.log", b"");
     let logged = case
-        .focr(&["--no-config", "--bogus", "p.png"])
+        .isolation
+        .command(case.root.path(), &["--no-config", "--bogus", "p.png"])
         .stderr(case.append("run.log"))
         .output()
         .unwrap();
@@ -425,8 +431,8 @@ fn a_usage_error_of_the_parser_gets_no_file_a_flag_makes_the_commands() {
 fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
     let case = Case::new();
     let model_file = case.model_file();
-    case.write("conf.toml", b"quiet = false\n");
-    case.write("w/head.safetensors", b"head");
+    write_file(&case.path(""), "conf.toml", b"quiet = false\n");
+    write_file(&case.path(""), "w/head.safetensors", b"head");
     // What the refusal says the file is: one the command reads, or one in
     // a model folder it may use, which is to be left.
     let reads = "a file this command reads or writes, where its output would be written; redirect stdout elsewhere";
@@ -434,7 +440,12 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
                 to a file outside that folder";
     let printed = |file: &str, why: &str, args: &[&str]| {
         let before = fs::read(case.path(file)).unwrap();
-        let refused = case.focr(args).stdout(case.append(file)).output().unwrap();
+        let refused = case
+            .isolation
+            .command(case.root.path(), args)
+            .stdout(case.append(file))
+            .output()
+            .unwrap();
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert_eq!(refused.status.code(), Some(1), "{file}: {stderr}");
         let expected = format!("error: stdout is {file}, {why}");
@@ -474,9 +485,10 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
         &["--no-config", "--offline", "--model-file", model_file, "inspect"],
     );
     // Any other file gets the report.
-    case.write("route.json", b"");
+    write_file(&case.path(""), "route.json", b"");
     let routed = case
-        .focr(&["--no-config", "eval", "route", "p.png"])
+        .isolation
+        .command(case.root.path(), &["--no-config", "eval", "route", "p.png"])
         .stdout(case.append("route.json"))
         .output()
         .unwrap();
@@ -490,7 +502,7 @@ fn a_report_on_stdout_is_not_written_into_a_file_the_command_reads() {
 
 fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
     let piped = make().output().unwrap();
-    case.write("log.txt", b"");
+    write_file(&case.path(""), "log.txt", b"");
     let logged = make().stderr(case.append("log.txt")).output().unwrap();
     let log = fs::read_to_string(case.path("log.txt")).unwrap();
     assert_eq!(log, String::from_utf8_lossy(&piped.stderr));
@@ -502,17 +514,26 @@ fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
 #[test]
 fn held_diagnostics_reach_an_unrelated_file_whole_and_in_order() {
     let case = Case::new();
-    let (output, log) = same_lines(&case, || case.focr(&["--no-config", "--no-such-flag"]));
+    let (output, log) = same_lines(&case, || {
+        case.isolation
+            .command(case.root.path(), &["--no-config", "--no-such-flag"])
+    });
     assert_eq!(output.status.code(), Some(2));
     assert!(log.starts_with("error: unexpected argument '--no-such-flag'"), "{log}");
     assert!(log.ends_with("For more information, try '--help'.\n"), "{log}");
     let (output, log) = same_lines(&case, || {
-        case.focr(&[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat())
+        case.isolation.command(
+            case.root.path(),
+            &[&["--no-config", "--offline", "p.png"][..], &TOO_SMALL].concat(),
+        )
     });
     assert_eq!(output.status.code(), Some(2));
     assert!(log.starts_with("error: --min-dimension 200"), "{log}");
     let (output, log) = same_lines(&case, || {
-        case.focr(&["--no-config", "--offline", "--model", "absent", "p.png"])
+        case.isolation.command(
+            case.root.path(),
+            &["--no-config", "--offline", "--model", "absent", "p.png"],
+        )
     });
     assert_eq!(output.status.code(), Some(1));
     assert!(log.contains("error: no near-exact model in"), "{log}");
@@ -521,7 +542,8 @@ fn held_diagnostics_reach_an_unrelated_file_whole_and_in_order() {
 #[cfg(unix)]
 fn cache(case: &Case) -> PathBuf {
     let output = case
-        .focr(&["--no-config", "--offline", "doctor", "--json"])
+        .isolation
+        .command(case.root.path(), &["--no-config", "--offline", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -543,11 +565,11 @@ fn a_partial_download_and_the_download_lock_get_no_line() {
         std::os::unix::fs::symlink(&file, case.path(&link)).unwrap();
         // Without --offline the refused run would download.
         case.spared(&link, 1, "no near-exact model in", || {
-            let mut command = case.focr(&["--no-config", "p.png"]);
+            let mut command = case.isolation.command(case.root.path(), &["--no-config", "p.png"]);
             command.arg("--offline");
             command
         });
-        let mut command = case.focr(&["--no-config", "p.png"]);
+        let mut command = case.isolation.command(case.root.path(), &["--no-config", "p.png"]);
         let refused = command.stderr(case.append(&link)).output().unwrap();
         assert_eq!(refused.status.code(), Some(1));
         assert_eq!(fs::read(&file).unwrap(), b"partial");
@@ -560,9 +582,10 @@ fn the_download_is_announced_while_it_runs() {
     use std::time::{Duration, Instant};
 
     let case = Case::new();
-    case.write("log.txt", b"");
+    write_file(&case.path(""), "log.txt", b"");
     let mut child = case
-        .focr(&["--no-config", "p.png"])
+        .isolation
+        .command(case.root.path(), &["--no-config", "p.png"])
         .stdout(Stdio::null())
         .stderr(case.append("log.txt"))
         .spawn()

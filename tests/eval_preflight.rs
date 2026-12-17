@@ -3,7 +3,7 @@
 //! Each run is in the sandbox of `tests/model_lookup.rs`, whose working
 //! directory has no `./artifacts/model`, so a request that is not refused
 //! first fails with the missing-model error.
-use std::{fs, process::Output};
+use std::fs;
 
 // The sandbox's helper reads these through `super`.
 use falcon_ocr::{
@@ -13,21 +13,13 @@ use falcon_ocr::{
 
 #[path = "support/lookup_sandbox.rs"]
 mod lookup_sandbox;
+use lookup_sandbox::cli_run::failure;
 #[path = "support/packed_fixture.rs"]
 mod packed_fixture;
 use lookup_sandbox::Sandbox;
 
 /// What the missing model of `eval` says, which a refusal comes before.
 const NO_MODEL: &str = "artifacts/model";
-
-/// `output` is a failure (exit 1) with `message` on stderr, and not the
-/// missing model.
-fn failure(output: &Output, message: &str) {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{message}: {stderr}");
-    assert!(stderr.contains(message), "{message}: {stderr}");
-    assert!(!stderr.contains(NO_MODEL), "{message}: {stderr}");
-}
 
 /// A reference report without a page, a `--reference-topk` file that is not
 /// there, two pages with one ID and options no page can run with are
@@ -59,20 +51,28 @@ fn eval_agree_and_capture_gram_refuse_bad_requests_before_the_load() {
             .concat(),
         )
     };
-    failure(&agree(&[], &["d1/p.png", "d2/p.png", "d3/p.png"]), "page d3");
-    failure(
-        &agree(&["--reference-topk", "absent-topk.json"], &["d1/p.png"]),
-        "absent-topk.json",
-    );
-    failure(&agree(&[], &["d1/p.png", "other/d1/p.png"]), "are both page \"d1\"");
-    failure(
-        &agree(&["--max-dimension", "1000"], &["d1/p.png"]),
-        "max_dimension must be a multiple of 16",
-    );
-    failure(
-        &agree(&["--max-steps", "0"], &["d1/p.png"]),
-        "page d1 has no reference tokens to force",
-    );
+    for (flags, pages, message) in [
+        (&[][..], &["d1/p.png", "d2/p.png", "d3/p.png"][..], "page d3"),
+        (
+            &["--reference-topk", "absent-topk.json"],
+            &["d1/p.png"],
+            "absent-topk.json",
+        ),
+        (&[], &["d1/p.png", "other/d1/p.png"], "are both page \"d1\""),
+        (
+            &["--max-dimension", "1000"],
+            &["d1/p.png"],
+            "max_dimension must be a multiple of 16",
+        ),
+        (
+            &["--max-steps", "0"],
+            &["d1/p.png"],
+            "page d1 has no reference tokens to force",
+        ),
+    ] {
+        let stderr = failure(&agree(flags, pages), 1, Some(message));
+        assert!(!stderr.contains(NO_MODEL), "{message}: {stderr}");
+    }
     // The options of capture-gram.
     for (flags, message) in [
         (
@@ -83,7 +83,8 @@ fn eval_agree_and_capture_gram_refuse_bad_requests_before_the_load() {
         (&["--max-new-tokens", "20000"], "max_new_tokens must be in 1..=16383"),
     ] {
         let output = sandbox.focr(&[&["eval", "capture-gram", "--output", "grams"], flags, &["d1/p.png"]].concat());
-        failure(&output, message);
+        let stderr = failure(&output, 1, Some(message));
+        assert!(!stderr.contains(NO_MODEL), "{message}: {stderr}");
     }
     // Nothing was created by the refused runs.
     assert!(!sandbox.path("work/r.json").exists());

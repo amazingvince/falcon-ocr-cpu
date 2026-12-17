@@ -20,14 +20,17 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::process::ExitStatusExt,
     },
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::PathBuf,
+    process::Child,
     ptr,
     time::{Duration, Instant},
 };
 
-use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/images.rs"]
+mod images;
 use serde_json::Value;
+#[path = "support/cli_run.rs"]
+mod cli_run;
 
 /// How long the run may take to reach the wait, and to end once signalled.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -95,10 +98,16 @@ impl Waiting {
         for dir in ["work", "home", "cache"] {
             fs::create_dir(root.path().join(dir)).unwrap();
         }
-        RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]))
-            .save_with_format(root.path().join("work/page.png"), ImageFormat::Png)
+        images::white_png(&root.path().join("work/page.png"));
+        let isolation = cli_run::Isolation {
+            cache: "cache".into(),
+            config: None,
+            removals: &[],
+        };
+        let output = isolation
+            .command(root.path(), &["--no-config", "--offline", "doctor", "--json"])
+            .output()
             .unwrap();
-        let output = focr(root.path(), &["--offline", "doctor", "--json"]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         let record: Value = serde_json::from_slice(&output.stdout).unwrap();
         let cache = PathBuf::from(record["model_lookup"]["cache"]["dir"].as_str().unwrap());
@@ -108,9 +117,9 @@ impl Waiting {
         lock.lock().unwrap();
 
         let (master, slave) = pty();
-        let child = focr(root.path(), &["page.png"])
+        let child = isolation
+            .command(root.path(), &["--no-config", "page.png"])
             .env("TERM", "xterm-256color")
-            .stdin(Stdio::null())
             .stdout(slave.try_clone().unwrap())
             .stderr(slave.try_clone().unwrap())
             .spawn()
@@ -174,31 +183,6 @@ impl Waiting {
             }
         }
     }
-}
-
-/// `focr` run from `root`'s working directory with no config file, its
-/// home and cache folder in `root`, and a proxy that refuses every
-/// connection.
-fn focr(root: &Path, arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_focr"));
-    command
-        .current_dir(root.join("work"))
-        .env("HOME", root.join("home"))
-        .env("XDG_CACHE_HOME", root.join("cache"))
-        .env_remove("NO_PROXY")
-        .env_remove("no_proxy");
-    for proxy in [
-        "ALL_PROXY",
-        "all_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-    ] {
-        command.env(proxy, "http://127.0.0.1:9");
-    }
-    command.arg("--no-config").args(arguments);
-    command
 }
 
 #[test]
