@@ -231,9 +231,35 @@ fn shell_word(path: &Path) -> String {
 #[cfg(not(unix))]
 fn shell_word(path: &Path) -> String {
     let text = path.display().to_string();
+    windows_word(&text)
+}
+
+/// Quote one Windows command-line argument, doubling backslashes before
+/// quotes and the closing quote so that they survive argument decoding.
+#[cfg(any(not(unix), test))]
+fn windows_word(text: &str) -> String {
     let plain = !text.is_empty()
         && text
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "/\\:._-+,@=".contains(c));
-    if plain { text } else { format!("\"{text}\"") }
+    if plain {
+        return text.to_owned();
+    }
+    let mut quoted = String::from("\"");
+    let mut slashes = 0;
+    for character in text.chars() {
+        if character == '\\' {
+            slashes += 1;
+            continue;
+        }
+        quoted.extend(std::iter::repeat_n(
+            '\\',
+            if character == '"' { slashes * 2 + 1 } else { slashes },
+        ));
+        slashes = 0;
+        quoted.push(character);
+    }
+    quoted.extend(std::iter::repeat_n('\\', slashes * 2));
+    quoted.push('"');
+    quoted
 }

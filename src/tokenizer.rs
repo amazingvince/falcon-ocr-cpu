@@ -51,16 +51,13 @@ impl OcrTokenizer {
         }
         let [tokenizer_file, config_file] = Self::FILES;
         let path = model_dir.join(tokenizer_file);
-        let tokenizer_bytes = pinned_file(
-            &path,
-            "4a9892af2b1ef021a421f140c7e3c064f5b255f7d75ba18c883996d86e1cf15a",
-        )?;
+        let tokenizer_bytes = pinned_file(&path, crate::published::published(tokenizer_file).unwrap().sha256)?;
         let tokenizer =
             Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| anyhow!("loading {}: {error}", path.display()))?;
         let config_path = model_dir.join(config_file);
         let config: serde_json::Value = serde_json::from_slice(&pinned_file(
             &config_path,
-            "074e03d3fd56d190dac763ec5dfe75a728e15783fc5d919d4b5cbe72bcd24d26",
+            crate::published::published(config_file).unwrap().sha256,
         )?)?;
 
         for (token, expected) in [

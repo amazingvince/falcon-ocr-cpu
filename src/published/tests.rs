@@ -7,6 +7,19 @@ use crate::{
     auto::{MissingModel, ModelRequest, resolve_weights},
 };
 
+#[test]
+fn windows_arguments_preserve_quotes_and_trailing_backslashes() {
+    for (input, expected) in [
+        (r"C:\models", r"C:\models"),
+        (r"C:\my models\", "\"C:\\my models\\\\\""),
+        ("a\"b", "\"a\\\"b\""),
+        ("a\\\"b", "\"a\\\\\\\"b\""),
+        ("", "\"\""),
+    ] {
+        assert_eq!(windows_word(input), expected, "{input:?}");
+    }
+}
+
 /// Every error message about a missing model file that the library gives
 /// without a model, for the folder `dir` (which holds nothing at first):
 /// each mode's missing model, the checkpoint's missing config, the overlays
