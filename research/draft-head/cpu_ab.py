@@ -4,8 +4,10 @@
 The mode defaults to fast; each mode loads its encoding-specific packed file.
 
 Arms: no speculation, the n-gram drafter, the trained draft head, and both.
-Each (arm, round) is one `falcon-ocr run` over all pages; rounds alternate
-the arm order. Reports per arm the median over rounds of total and decode
+Each (arm, round) invokes `falcon-ocr run` once per image; rounds alternate
+the arm order. Wall time includes each model load; reported inference times
+come from the image results. An `@@` legacy arm keeps its multi-image call.
+Reports per arm the median over rounds of total and decode
 time, decode ms per token, drafted/accepted counts, and whether every page's
 tokens equal the no-speculation arm's (speculation must never change output).
 
@@ -96,15 +98,21 @@ def main(argv: list[str] | None = None) -> int:
                 binary, flags, records = str(Path(flags[0][2:]).resolve()), flags[1:], []
             elif flags and flags[0].startswith("@"):
                 binary, flags = str(Path(flags[0][1:]).resolve()), flags[1:]
-            base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads, *records,
-                    "--document-drafts=false", "--tune", "phases=1"]
-            cmd = base + flags + ["run", *pages, "--max-new-tokens", a.max_new_tokens]
+            base = [binary, "--mode", a.mode, "--model", "artifacts/packed", *threads, *records]
+            if not records:
+                base.append("--document-drafts=false")
+            base += ["--tune", "phases=1"]
+            groups = [pages] if not records else [[page] for page in pages]
             out, err = a.out / f"{name}-r{r}.jsonl", a.out / f"{name}-r{r}.stderr"
             t0 = time.time()
             with out.open("w", encoding="utf-8") as fo, err.open("w", encoding="utf-8") as fe:
-                code = subprocess.call(cmd, stdout=fo, stderr=fe)
+                for group in groups:
+                    cmd = base + flags + ["run", *group, "--max-new-tokens", a.max_new_tokens]
+                    code = subprocess.call(cmd, stdout=fo, stderr=fe)
+                    if code:
+                        break
             wall = time.time() - t0
-            results = [json.loads(l) for l in out.read_text(encoding="utf-8").splitlines() if l.strip()]
+            results = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines() if line.strip()]
             if code != 0 or len(results) != len(pages):
                 print(f"error: round {r} {name}: exit {code}, {len(results)} of {len(pages)} pages; "
                       f"see {out} and {err}", file=sys.stderr)
@@ -127,7 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         ok = [x for x in rs if x["code"] == 0 and len(x["results"]) == len(pages)]
         if not ok:
             continue
-        identical = all(res["token_ids"] == ref["token_ids"] for x in ok for res, ref in zip(x["results"], reference))
+        identical = all(res["token_ids"] == ref["token_ids"]
+                        for x in ok for res, ref in zip(x["results"], reference, strict=True))
         decode = statistics.median(sum(p["timings"]["decode_ms"] for p in x["results"]) for x in ok) / 1e3
         total = statistics.median(sum(p["timings"]["total_ms"] for p in x["results"]) for x in ok) / 1e3
         tokens = sum(p["output_tokens"] for p in ok[0]["results"])

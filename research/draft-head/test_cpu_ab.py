@@ -72,6 +72,32 @@ class CpuAb(unittest.TestCase):
         self.assertTrue(all(row["tokens_identical_to_nospec"] for row in summary.values()))
         self.assertTrue(all(row["tokens"] == 2 for row in summary.values()))
 
+    def test_current_cli_runs_one_image_per_process(self) -> None:
+        self.assertEqual(self._run(), 0)
+        self.assertEqual(len(self.commands), 4)
+        for command in self.commands:
+            self.assertNotIn("--document-drafts=false", command)
+            self.assertIn("--no-config", command)
+            self.assertIn("--json", command)
+            inputs = command[command.index("run") + 1:command.index("--max-new-tokens")]
+            self.assertEqual(len(inputs), 1)
+
+    def test_legacy_binary_keeps_its_multi_image_command(self) -> None:
+        legacy = str(self.root / "legacy")
+        self.assertEqual(self._run(extra=("--arm", f"alternative=@@{legacy} --speculate 0")), 0)
+        commands = [command for command in self.commands if command[0] == legacy]
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        self.assertIn("--document-drafts=false", command)
+        self.assertNotIn("--no-config", command)
+        self.assertNotIn("--json", command)
+        inputs = command[command.index("run") + 1:command.index("--max-new-tokens")]
+        self.assertEqual(inputs, ["first.png", "second.png"])
+
+    def test_current_arm_stops_at_its_first_failed_image(self) -> None:
+        self.assertEqual(self._run(arm_code=1), 1)
+        self.assertEqual(len(self.commands), 3)
+
     def test_zero_rounds_are_a_usage_error(self) -> None:
         with self.assertRaises(SystemExit) as error:
             self._run(extra=("--rounds", "0"))
