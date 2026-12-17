@@ -27,6 +27,7 @@ class Bf16Rounding(unittest.TestCase):
             for column, direction in enumerate((None, True, False), 1):
                 with self.subTest(layout=layout, up=direction):
                     result = bf16_outward(source, direction)
+                    self.assertEqual(result.dtype, torch.float32)
                     expected = [row[column] if row[column] < 0x80000000 else row[column] - 0x100000000
                                 for row in cases for _ in range(repeats)]
                     self.assertEqual(result.view(torch.int32).reshape(-1).tolist(), expected)
