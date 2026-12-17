@@ -16,42 +16,12 @@ use std::{
 
 use anyhow::Result;
 
-use super::{Ui, status::interrupt};
+use super::Ui;
 use crate::{
     diag::{self, Level},
     runner::Progress,
     tokenizer::{OcrTokenizer, TextStream},
 };
-
-/// Turns a page's token IDs into text as they come.
-pub(crate) trait Decode: Send {
-    /// Add `ids` to the page and append the text they made final to `out`.
-    fn push(&mut self, ids: &[u32], out: &mut String) -> Result<()>;
-}
-
-/// The pinned tokenizer's incremental decoding ([`TextStream`]).
-pub(crate) struct Tokens {
-    /// The runner's tokenizer.
-    tokenizer: OcrTokenizer,
-    /// The page's decoding so far.
-    stream: TextStream,
-}
-
-impl Tokens {
-    /// Decode with `tokenizer`, the runner's.
-    pub(crate) fn new(tokenizer: OcrTokenizer) -> Self {
-        Self {
-            tokenizer,
-            stream: TextStream::new(),
-        }
-    }
-}
-
-impl Decode for Tokens {
-    fn push(&mut self, ids: &[u32], out: &mut String) -> Result<()> {
-        self.stream.push(&self.tokenizer, ids, out)
-    }
-}
 
 /// The text of the image a run reads, streamed to the
 /// terminal from the tokens a streaming [`Progress`] handle keeps.
@@ -60,17 +30,23 @@ pub(crate) struct Stream {
     progress: Arc<Progress>,
     /// Tokens drained and not yet written.
     ids: Vec<u32>,
+    /// The runner's tokenizer.
+    tokenizer: OcrTokenizer,
+    /// The page's incremental decoding state.
+    decode: TextStream,
     /// What writes them.
-    writer: Writer<Tokens>,
+    writer: Writer,
 }
 
 impl Stream {
-    /// Stream the tokens `progress` keeps, decoded by `tokens`, to stdout.
-    pub(crate) fn new(progress: Arc<Progress>, tokens: Tokens) -> Self {
+    /// Stream the tokens `progress` keeps, decoded by `tokenizer`, to stdout.
+    pub(crate) fn new(progress: Arc<Progress>, tokenizer: OcrTokenizer) -> Self {
         Self {
             progress,
             ids: Vec::new(),
-            writer: Writer::new(tokens, Box::new(io::stdout()), super::installed()),
+            tokenizer,
+            decode: TextStream::new(),
+            writer: Writer::new(Box::new(io::stdout()), super::installed()),
         }
     }
 
@@ -78,31 +54,32 @@ impl Stream {
     /// is going out, so the status line must not be drawn.
     pub(crate) fn pending(&mut self) -> bool {
         self.progress.drain(&mut self.ids);
-        if self.writer.broken {
+        if self.writer.failed.is_some() {
             // Nothing streams any more: the status line takes over.
             self.ids.clear();
         }
         self.writer.open || !self.ids.is_empty()
     }
 
-    /// Write the text the tokens taken make final, opening the page first.
-    pub(crate) fn pump(&mut self) {
-        self.writer.push(&self.ids);
+    /// Write the text the tokens were able to finalize. Return whether
+    /// streaming can continue.
+    pub(crate) fn pump(&mut self) -> bool {
+        if !self.ids.is_empty() {
+            self.writer
+                .push(|out| self.decode.push(&self.tokenizer, &self.ids, out));
+        }
         self.ids.clear();
+        self.writer.failed.is_none()
     }
 
     /// End the page whose text is `text` ([`Writer::finish`]); its tokens
     /// not yet written are dropped, as `text` holds their text.
     pub(crate) fn finish(&mut self, text: &str) -> io::Result<()> {
-        self.progress.drain(&mut self.ids);
-        self.ids.clear();
         self.writer.finish(text)
     }
 
     /// End a page that failed ([`Writer::abort`]).
     pub(crate) fn abort(&mut self) -> io::Result<()> {
-        self.progress.drain(&mut self.ids);
-        self.ids.clear();
         self.writer.abort()
     }
 
@@ -116,9 +93,7 @@ impl Stream {
 }
 
 /// Writes the image's text as it decodes.
-pub(crate) struct Writer<D> {
-    /// The decoding.
-    decode: D,
+struct Writer {
     /// Stdout, or a test's buffer.
     out: Box<dyn Write + Send>,
     /// The diagnostics writer, held while a page is open.
@@ -131,55 +106,48 @@ pub(crate) struct Writer<D> {
     decodes: bool,
     /// A write to `out` that failed, reported when the page ends.
     failed: Option<io::Error>,
-    /// Whether a write to `out` failed: nothing streams from then on.
-    broken: bool,
     /// The page's text written so far.
     streamed: String,
     /// The text of the latest tokens.
     chunk: String,
 }
 
-impl<D: Decode> Writer<D> {
-    /// Write the image decoded by `decode` to `out`, holding `ui` while
-    /// its text streams.
-    pub(crate) fn new(decode: D, out: Box<dyn Write + Send>, ui: Option<&'static Ui>) -> Self {
+impl Writer {
+    /// Write the image's text to `out`, holding `ui` while it streams.
+    fn new(out: Box<dyn Write + Send>, ui: Option<&'static Ui>) -> Self {
         Self {
-            decode,
             out,
             ui,
             open: false,
             decodes: true,
             failed: None,
-            broken: false,
             streamed: String::new(),
             chunk: String::new(),
         }
     }
 
-    /// Add `ids`, the page's next tokens: open the page if it was not, and
-    /// write the text they make final.
-    pub(crate) fn push(&mut self, ids: &[u32]) {
-        if self.broken {
+    /// Open the page if it was not, and write what `decode` makes final.
+    fn push(&mut self, decode: impl FnOnce(&mut String) -> Result<()>) {
+        if self.failed.is_some() || !self.decodes {
             return;
         }
         if !self.open {
             self.begin();
         }
-        if ids.is_empty() || !self.decodes {
-            return;
-        }
         self.chunk.clear();
-        if self.decode.push(ids, &mut self.chunk).is_err() {
+        if decode(&mut self.chunk).is_err() {
             self.decodes = false;
             return;
         }
         let chunk = std::mem::take(&mut self.chunk);
         match self.write(&chunk) {
             Ok(()) => self.streamed.push_str(&chunk),
-            Err(error) => self.failed = Some(error),
+            Err(error) => {
+                self.failed = Some(error);
+                self.end();
+            }
         }
         self.chunk = chunk;
-        interrupt::mid_line(self.mid_line());
     }
 
     /// End the page whose text is `text`: write what `text` has past the
@@ -187,13 +155,12 @@ impl<D: Decode> Writer<D> {
     /// write is the error. Should the streamed text not be the start of
     /// `text`, which [`TextStream`] rules out, a warning says so and the
     /// whole text follows.
-    pub(crate) fn finish(&mut self, text: &str) -> io::Result<()> {
+    fn finish(&mut self, text: &str) -> io::Result<()> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
         if !self.open {
             self.begin();
-        }
-        if let Some(error) = self.failed.take() {
-            self.end();
-            return Err(error);
         }
         if let Some(rest) = text.strip_prefix(self.streamed.as_str()) {
             let written = self.write(rest).and_then(|()| self.write("\n"));
@@ -215,7 +182,7 @@ impl<D: Decode> Writer<D> {
 
     /// End a page that failed: a line it left open is ended, and the
     /// diagnostics held are written.
-    pub(crate) fn abort(&mut self) -> io::Result<()> {
+    fn abort(&mut self) -> io::Result<()> {
         let written = match (self.failed.take(), self.mid_line()) {
             (Some(error), _) => Err(error),
             (None, true) => self.write("\n"),
@@ -237,7 +204,6 @@ impl<D: Decode> Writer<D> {
     fn end(&mut self) {
         self.streamed.clear();
         self.open = false;
-        interrupt::mid_line(false);
         if let Some(ui) = self.ui {
             ui.release();
         }
@@ -249,15 +215,8 @@ impl<D: Decode> Writer<D> {
         !self.streamed.is_empty() && !self.streamed.ends_with('\n')
     }
 
-    /// Write `text` to `out` and flush it; a failure breaks the stream.
-    fn write(&mut self, text: &str) -> io::Result<()> {
-        let written = self.write_flushed(text);
-        self.broken |= written.is_err();
-        written
-    }
-
     /// Write `text` to `out` and flush it.
-    fn write_flushed(&mut self, text: &str) -> io::Result<()> {
+    fn write(&mut self, text: &str) -> io::Result<()> {
         self.out.write_all(text.as_bytes())?;
         self.out.flush()
     }
@@ -265,10 +224,7 @@ impl<D: Decode> Writer<D> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
-    };
+    use std::sync::{Arc, Mutex};
 
     use anyhow::bail;
 
@@ -295,40 +251,37 @@ mod tests {
         }
     }
 
-    /// A decoding that spells each ID as a fixed piece of text, and fails on
-    /// ID 0.
-    struct Script(HashMap<u32, &'static str>);
-
-    impl Decode for Script {
-        fn push(&mut self, ids: &[u32], out: &mut String) -> Result<()> {
+    /// Decode each test ID as a fixed piece of text, failing on ID 0.
+    fn push(writer: &mut Writer, ids: &[u32]) {
+        writer.push(|out| {
+            let pieces = ["Hel", "lo", ", wor", "ld", "\n12", "345"];
             for id in ids {
-                match self.0.get(id) {
-                    Some(piece) => out.push_str(piece),
-                    None => bail!("no piece for {id}"),
-                }
+                let Some(piece) = id.checked_sub(1).and_then(|i| pieces.get(i as usize)) else {
+                    bail!("no piece for {id}");
+                };
+                out.push_str(piece);
             }
             Ok(())
-        }
+        });
     }
 
     /// A writer onto a fresh screen, with diagnostics on the same screen.
-    fn writer() -> (Writer<Script>, &'static Ui, Screen) {
+    fn writer() -> (Writer, &'static Ui, Screen) {
         let screen = Screen::default();
         let ui: &'static Ui = Box::leak(Box::new(Ui::new(false, Level::Note, Box::new(screen.clone()))));
-        let pieces = HashMap::from([(1, "Hel"), (2, "lo"), (3, ", wor"), (4, "ld"), (5, "\n12"), (6, "345")]);
-        let writer = Writer::new(Script(pieces), Box::new(screen.clone()), Some(ui));
+        let writer = Writer::new(Box::new(screen.clone()), Some(ui));
         (writer, ui, screen)
     }
 
     #[test]
     fn bursts_stream_the_page_and_its_end_writes_the_rest() {
         let (mut writer, ui, screen) = writer();
-        writer.push(&[1, 2]);
+        push(&mut writer, &[1, 2]);
         assert_eq!(screen.text(), "Hello");
         // Diagnostics wait for the page's end.
         diag::Writer::write(ui, Level::Note, "note: while the page streams");
-        writer.push(&[3]);
-        writer.push(&[]);
+        push(&mut writer, &[3]);
+        push(&mut writer, &[]);
         assert_eq!(screen.text(), "Hello, wor");
         // The page ends mid-burst: tokens 4 to 6 were never pushed, and its
         // text gives the rest.
@@ -348,7 +301,7 @@ mod tests {
     #[test]
     fn a_text_that_does_not_start_with_the_streamed_text_follows_whole() {
         let (mut writer, _, screen) = writer();
-        writer.push(&[1, 2]);
+        push(&mut writer, &[1, 2]);
         writer.finish("Goodbye").unwrap();
         assert_eq!(
             screen.text(),
@@ -361,9 +314,9 @@ mod tests {
     #[test]
     fn a_decoding_error_stops_the_stream_and_the_page_end_writes_the_rest() {
         let (mut writer, _, screen) = writer();
-        writer.push(&[1]);
-        writer.push(&[0, 2]);
-        writer.push(&[3]);
+        push(&mut writer, &[1]);
+        push(&mut writer, &[0, 2]);
+        push(&mut writer, &[3]);
         assert_eq!(screen.text(), "Hel");
         writer.finish("Hello, world").unwrap();
         assert_eq!(screen.text(), "Hello, world\n");
@@ -372,7 +325,7 @@ mod tests {
     #[test]
     fn a_failed_page_ends_its_line_and_releases_the_diagnostics() {
         let (mut writer, ui, screen) = writer();
-        writer.push(&[1, 2]);
+        push(&mut writer, &[1, 2]);
         diag::Writer::write(ui, Level::Error, "out of memory");
         writer.abort().unwrap();
         assert_eq!(screen.text(), "Hello\nerror: out of memory\n");
@@ -380,21 +333,25 @@ mod tests {
 
     #[test]
     fn a_failed_write_is_the_error_of_the_page_end() {
-        struct Closed;
+        struct Closed(&'static Ui);
         impl Write for Closed {
             fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                diag::Writer::write(self.0, Level::Note, "while the write was in progress");
                 Err(io::ErrorKind::BrokenPipe.into())
             }
             fn flush(&mut self) -> io::Result<()> {
                 Ok(())
             }
         }
-        let mut writer = Writer::new(Script(HashMap::from([(1, "x")])), Box::new(Closed), None);
-        writer.push(&[1]);
+        let screen = Screen::default();
+        let ui: &'static Ui = Box::leak(Box::new(Ui::new(false, Level::Note, Box::new(screen.clone()))));
+        let mut writer = Writer::new(Box::new(Closed(ui)), Some(ui));
+        push(&mut writer, &[1]);
+        // Diagnostics are released immediately so the status can take over.
+        assert!(!writer.open);
+        assert_eq!(screen.text(), "while the write was in progress\n");
+        writer.push(|_| panic!("a failed stream must stop decoding"));
         let error = writer.finish("x").unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
-        // Nothing streams after: no page opens to hold the diagnostics.
-        writer.push(&[1]);
-        assert!(writer.broken && !writer.open);
     }
 }

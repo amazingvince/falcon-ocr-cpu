@@ -16,14 +16,12 @@ use crate::{
         ui,
     },
     preprocess::BlankPatchPrune,
+    quant::Weights,
 };
 
 /// A batch research trial, with product-mode defaults and explicit model files.
 #[derive(Args)]
 pub(crate) struct BatchArgs {
-    /// Paths read once after parsing, before diagnostics can be released.
-    #[arg(skip)]
-    pub(crate) paths: Option<Vec<PathBuf>>,
     /// Image paths, one per line, relative to the working directory.
     #[arg(long, value_name = "FILE")]
     pub(crate) list: PathBuf,
@@ -64,7 +62,10 @@ pub(super) fn run(
         .model
         .explicit_dir()
         .expect("the parser requires --model DIR for batch");
-    let paths = args.paths.as_deref().expect("batch inputs are read before execution");
+    let paths = crate::cli::streams::read_batch_list(&args.list)?;
+    if let Some(error) = settings.error() {
+        return Err(error);
+    }
     ensure!(!paths.is_empty(), "the input list contains no images");
     let generation = RunArgs {
         image: None,
@@ -80,7 +81,7 @@ pub(super) fn run(
     let recognition = ProductCommand::Run(generation);
     let request = product::model_request(cli, &recognition, cli.product.mode, dir);
     let plan = auto::resolve_runner_weights(&request)?;
-    let mode = if auto::request_uses_w4(&request) {
+    let mode = if plan.profile.weights == Weights::Int4 {
         Some(Mode::W4)
     } else {
         plan.mode
@@ -95,13 +96,19 @@ pub(super) fn run(
     let explicit = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
     config = auto::with_default_draft_head(config, &auto::model_files_dir(&request), mode, explicit);
     product::apply_mode_defaults(&mut config, mode, cli.runner.draft_confidence.is_none());
-    crate::cli::preflight::check_product_request(&config, Some(plan.profile))?;
+    crate::cli::preflight::check_runner_request(&config, Some(plan.profile))?;
     let mut read = plan.files(dir);
     read.extend(paths.iter().cloned());
     read.push(args.list.clone());
     read.extend(config.draft_head.clone());
     read.extend(settings.read_path().map(std::path::Path::to_owned));
     product::check_written("eval batch", &args.records, &read)?;
+    let output = match std::fs::metadata(&args.records) {
+        // A named pipe can wait for its reader. Report a failed model
+        // load before waiting to open a streaming destination.
+        Ok(meta) if !meta.is_file() && !meta.is_dir() => None,
+        _ => Some(book::open_batch_records(&args.records)?),
+    };
     product::warn_of_looser_weights(&plan);
     let load = Instant::now();
     let model = Arc::new(auto::load_requested(&request, &plan)?);
@@ -110,7 +117,10 @@ pub(super) fn run(
     for line in ui::plan_lines(runner.resolved()) {
         detail!("{line}");
     }
-    let (mut output, _) = book::open_output(&args.records)?;
+    let mut output = match output {
+        Some(file) => file,
+        None => book::open_batch_records(&args.records)?,
+    };
     let start = Instant::now();
     let mut summary = book::Summary::default();
     let mut write_error = None;
@@ -133,7 +143,7 @@ pub(super) fn run(
         }
     };
     let pipeline = args.pipeline.then(Pipeline::default);
-    runner.recognize_files_saving_waiting(paths, &options, pipeline.as_ref(), &mut emit, |index, result| {
+    runner.recognize_files_saving_waiting(&paths, &options, pipeline.as_ref(), &mut emit, |index, result| {
         seen[index].set(Some(result.is_ok()));
     })?;
     summary.seconds = start.elapsed().as_secs_f64();

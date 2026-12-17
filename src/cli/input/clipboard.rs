@@ -59,7 +59,7 @@ fn collect_from(clipboard: &mut dyn Clipboard) -> Result<Input> {
     match clipboard.files() {
         Ok(Some(paths)) if !paths.is_empty() => {
             // A refusal must not append diagnostics to a copied image.
-            super::super::streams::add_inputs(&paths)?;
+            super::super::streams::check_inputs(&paths, true)?;
             ensure!(
                 paths.len() == 1,
                 "the clipboard holds {} files; copy one image file",

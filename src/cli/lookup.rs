@@ -26,9 +26,8 @@ use super::{
 };
 use crate::{
     auto::{
-        FolderFile, MissingModel, MissingTokenizer, MissingTokenizerAdvice, Mode, ModelRequest, WeightsPlan,
-        check_model_folder, check_tokenizer, checkpoint_serves, model_files_dir, request_mode, resolve_runner_weights,
-        resolve_weights,
+        FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan, check_model_folder,
+        check_tokenizer, checkpoint_serves, model_files_dir, request_mode, resolve_weights,
     },
     diag,
     model::Model,
@@ -158,10 +157,11 @@ pub(crate) struct Lookup {
     /// (only for a `valid` request, and not a folder that holds no model
     /// at all).
     passed: Vec<Passed>,
-    /// When no folder serves the command: why the first one looked in
-    /// does not; with `--model-file`, the first that fails for another
-    /// reason than lacking the tokenizer, if one does.
-    failure: Option<anyhow::Error>,
+    /// The request error, or why the first folder probed did not serve it.
+    failure: Option<ProbeError>,
+    /// The selected folder's already resolved weights, or the named
+    /// weights when no folder could supply their tokenizer.
+    weights: Option<WeightsPlan>,
     /// What named the folder with [`Found::Explicit`], as the report says
     /// it: `--model`, or the config file's key.
     named_by: String,
@@ -184,15 +184,15 @@ pub(crate) struct Lookup {
 /// published files only once it holds every one of `files` at its
 /// published size); else no folder, and the command reads `local`. A
 /// folder that exists and fails `check` for another reason than holding no
-/// model at all is passed over, with the error, when the request is
-/// `valid`.
-pub(crate) fn find(
+/// model at all is passed over when `eligible` is true. An error in
+/// `eligible` rules out probing any candidate.
+fn find(
     folders: Folders<'_>,
     mode: Mode,
     files: Vec<&'static Published>,
     reads: Reads,
-    valid: bool,
-    check: impl Fn(&Path) -> Result<()>,
+    eligible: Result<bool>,
+    check: impl Fn(&Path) -> Probe,
 ) -> Lookup {
     let Folders {
         explicit,
@@ -201,6 +201,10 @@ pub(crate) fn find(
         cache,
     } = folders;
     let missing = cache.map_or_else(|| files.clone(), |cache| fetch::missing(cache, &files));
+    let (valid, failure) = match eligible {
+        Ok(valid) => (valid, None),
+        Err(error) => (false, Some(ProbeError::Broken(error))),
+    };
     let mut lookup = Lookup {
         dir: local.to_path_buf(),
         found: Found::None,
@@ -213,7 +217,8 @@ pub(crate) fn find(
         reads,
         valid,
         passed: Vec::new(),
-        failure: None,
+        failure,
+        weights: None,
         named_by: "--model".to_owned(),
         offline: None,
         command: Command::Recognize,
@@ -224,6 +229,10 @@ pub(crate) fn find(
         lookup.dir = dir.to_path_buf();
         lookup.found = Found::Explicit;
         lookup.looked_in.push(dir.to_path_buf());
+        return lookup;
+    }
+    // An invalid request cannot be fixed by another model folder.
+    if lookup.failure.is_some() {
         return lookup;
     }
     let candidates = [
@@ -240,35 +249,27 @@ pub(crate) fn find(
             continue;
         }
         match check(dir) {
-            Ok(()) => {
+            Ok(plan) => {
                 lookup.dir = dir.to_path_buf();
                 lookup.found = found;
+                lookup.weights = Some(plan);
                 return lookup;
             }
             Err(error) => {
-                let empty = error
-                    .downcast_ref::<MissingModel>()
-                    .is_some_and(|missing| missing.mode == Some(mode));
+                let empty = match &error {
+                    ProbeError::Model(missing) => missing.mode == Some(mode),
+                    ProbeError::Tokenizer(missing) => {
+                        reads == Reads::ModelFile && missing.files.len() == OcrTokenizer::FILES.len()
+                    }
+                    ProbeError::Broken(_) => false,
+                };
                 if valid && found != Found::ModelFile && dir.is_dir() && !empty {
                     lookup.passed.push(Passed {
                         dir: dir.to_path_buf(),
-                        reason: format!("{error:#}"),
+                        reason: error.message(),
                     });
                 }
-                // With --model-file, a folder that holds the tokenizer but
-                // fails for another reason says
-                // more than one that lacks it.
-                let more = reads == Reads::ModelFile
-                    && !error.is::<MissingTokenizer>()
-                    && lookup
-                        .failure
-                        .as_ref()
-                        .is_some_and(|first| first.is::<MissingTokenizer>());
-                if more {
-                    lookup.failure = Some(error);
-                } else {
-                    lookup.failure.get_or_insert(error);
-                }
+                lookup.failure.get_or_insert(error);
             }
         }
     }
@@ -278,20 +279,51 @@ pub(crate) fn find(
 /// A check of what a folder holds, which fails over what it lacks.
 pub(crate) type FolderCheck<'a> = &'a dyn Fn(&Path) -> Result<()>;
 
+type Probe = std::result::Result<WeightsPlan, ProbeError>;
+
+/// Why a folder cannot serve a request, before adding CLI fetch advice.
+#[derive(Debug)]
+enum ProbeError {
+    Model(MissingModel),
+    Tokenizer(MissingTokenizer),
+    Broken(anyhow::Error),
+}
+
+impl ProbeError {
+    fn weights(error: anyhow::Error) -> Self {
+        match error.downcast::<MissingModel>() {
+            Ok(missing) => Self::Model(missing),
+            Err(error) => Self::Broken(error),
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Model(error) => error.to_string(),
+            Self::Tokenizer(error) => error.to_string(),
+            Self::Broken(error) => format!("{error:#}"),
+        }
+    }
+}
+
 /// Check a folder's actual weights, tokenizer, and required draft heads.
-pub(crate) fn serves(
+fn serves(
     dir: &Path,
     request: &ModelRequest<'_>,
+    file_plan: Option<&WeightsPlan>,
     runner: bool,
     heads: Option<FolderCheck<'_>>,
-) -> Result<()> {
-    let request = ModelRequest {
-        model_dir: dir,
-        ..request.clone()
+) -> Probe {
+    let plan = match file_plan {
+        Some(plan) => plan.clone(),
+        None => resolve_weights(&ModelRequest {
+            model_dir: dir,
+            ..request.clone()
+        })
+        .map_err(ProbeError::weights)?,
     };
-    let plan = resolve_weights(&request)?;
     if runner {
-        check_tokenizer(&plan.source, dir)?;
+        check_tokenizer(&plan.source, dir).map_err(ProbeError::Tokenizer)?;
     }
     // `heads` checks that a required head is there, not that it opens: a
     // head the run drafts from by default, there but unreadable, leaves the
@@ -301,9 +333,9 @@ pub(crate) fn serves(
     // default head drafts at all is decided only after the lookup, from the
     // folder it chose (`with_default_draft_head`).
     if let Some(heads) = heads {
-        heads(dir)?;
+        heads(dir).map_err(ProbeError::Broken)?;
     }
-    Ok(())
+    Ok(plan)
 }
 
 impl Lookup {
@@ -317,6 +349,7 @@ impl Lookup {
     pub(crate) fn of(
         settings: &Settings,
         request: &ModelRequest<'_>,
+        file_plan: Option<Result<WeightsPlan>>,
         command: &ProductCommand,
         refused: bool,
         check_heads: Option<FolderCheck<'_>>,
@@ -324,7 +357,6 @@ impl Lookup {
         // The file names the weights whatever the folder, and its weights
         // the mode whose files the lookup counts: --kv-cache changes the
         // profile that runs, not the files.
-        let file_plan = request.model_file.map(|_| resolve_weights(request));
         let file_mode = file_plan
             .as_ref()
             .and_then(|plan| plan.as_ref().ok())
@@ -352,13 +384,18 @@ impl Lookup {
         // With --model-file the head stays beside the named weights. Trying
         // another tokenizer folder cannot supply it.
         let heads = check_heads.filter(|_| runner && reads != Reads::ModelFile);
-        let check = |dir: &Path| serves(dir, request, runner, heads);
-        let valid = !refused
-            && match reads {
-                Reads::Published => request_mode(request).is_ok(),
-                Reads::ModelFile => file_plan.is_some_and(|plan| plan.is_ok()),
-                Reads::Checkpoint => false,
-            };
+        let (file_plan, eligible) = match file_plan.transpose() {
+            Err(error) => (None, Err(error)),
+            Ok(file_plan) => {
+                let eligible = match reads {
+                    Reads::Published => request_mode(request).map(|_| !refused),
+                    Reads::ModelFile => Ok(!refused),
+                    Reads::Checkpoint => Ok(false),
+                };
+                (file_plan, eligible)
+            }
+        };
+        let check = |dir: &Path| serves(dir, request, file_plan.as_ref(), runner, heads);
         let cache = fetch::cache_dir();
         let beside = request.model_file.map(|_| model_files_dir(request));
         let explicit = match &settings.model.value {
@@ -390,7 +427,7 @@ impl Lookup {
             _ => fetch::files_for(mode),
         };
         let offline = &settings.offline;
-        Self {
+        let mut lookup = Self {
             checkpoint,
             named_by: settings.origin(&settings.model, "--model", "model"),
             offline: offline.value.then(|| match offline.source {
@@ -401,8 +438,27 @@ impl Lookup {
                 Source::Default | Source::CommandLine => "--offline".to_owned(),
             }),
             command,
-            ..find(folders, mode, files, reads, valid, check)
+            ..find(folders, mode, files, reads, eligible, check)
+        };
+        if lookup.found == Found::Explicit {
+            let dir = &lookup.dir;
+            let result = check_model_folder(dir, Some(&lookup.named_by))
+                .map_err(ProbeError::Broken)
+                .and_then(|()| match lookup.failure.take() {
+                    Some(error) => Err(error),
+                    // As for the other candidates, required heads are
+                    // checked separately for an explicit folder.
+                    None => serves(dir, request, file_plan.as_ref(), runner, None),
+                });
+            match result {
+                Ok(plan) => lookup.weights = Some(plan),
+                Err(error) => lookup.failure = Some(error),
+            }
         }
+        if lookup.weights.is_none() {
+            lookup.weights = file_plan;
+        }
+        lookup
     }
 
     /// Whether a run could download a missing file: this build downloads
@@ -452,7 +508,7 @@ impl Lookup {
         let Some(cache) = self.cache.clone().filter(|_| self.downloads()) else {
             return Ok(());
         };
-        fetch::check_source(&cache, &self.missing)?;
+        let mut source = fetch::check_source(&cache, &self.missing)?;
         let mut notes = Notes::new(NOTE_EVERY, status.drawn());
         let mut show = |event: &Event| {
             if let Some((level, line)) = notes.line(event, Instant::now()) {
@@ -472,7 +528,7 @@ impl Lookup {
                 &REVISION[..12],
                 cache.display()
             );
-            fetch::fetch(&lock, &self.missing, &mut show)?;
+            fetch::fetch(&lock, &self.missing, &mut source, &mut show)?;
             self.missing.clear();
         }
         self.dir = cache;
@@ -488,24 +544,30 @@ impl Lookup {
         if self.found == Found::None {
             return Err(self.unserved());
         }
-        if self.found == Found::Explicit {
-            check_model_folder(&self.dir, Some(&self.named_by))?;
+        if self.found == Found::Explicit
+            && let Some(failure) = &self.failure
+        {
+            return Err(self.explain(failure));
         }
-        // A command that builds a runner also needs the tokenizer files in
-        // the folder before any weights load, however the folder was chosen
-        // (`serves` asks it of the folders the lookup picks between).
-        let weights = if self.command.builds_runner() {
-            resolve_runner_weights(request)
-        } else {
-            resolve_weights(request)
-        };
-        weights.map_err(|error| self.explain(&error).unwrap_or(error))
+        // A downloaded folder gets its first probe here. All other folders
+        // have already been checked, so the plan that chose them is reused.
+        match &self.weights {
+            Some(plan) => Ok(plan.clone()),
+            None => serves(&self.dir, request, None, self.command.builds_runner(), None)
+                .map_err(|error| self.explain(&error)),
+        }
     }
 
-    /// Whether the weights are a `--model-file` that resolves, so that a
-    /// folder serves only the files beside the weights (the tokenizer).
-    pub(crate) fn names_its_weights(&self) -> bool {
-        self.reads == Reads::ModelFile && self.valid
+    /// The plan for named weights, even when the tokenizer is absent.
+    pub(crate) fn named_weights(&self) -> Option<&WeightsPlan> {
+        (self.reads == Reads::ModelFile)
+            .then_some(self.weights.as_ref())
+            .flatten()
+    }
+
+    /// Whether missing tokenizer files can be reported alongside a plan.
+    pub(crate) fn warn_about_tokenizer(&self) -> bool {
+        self.named_weights().is_some() && matches!(self.failure, Some(ProbeError::Tokenizer(_)))
     }
 
     /// `error`, from loading the model (its weights, its tokenizer, its
@@ -556,30 +618,32 @@ impl Lookup {
         }
     }
 
-    /// `error` with what to do about it, when it is a missing model: `pack`
-    /// needs the FP32 checkpoint; the published files, with the command
-    /// that fetches them into the folder that lacks them. `None` for any
-    /// other error, which stays as it is.
-    fn explain(&self, error: &anyhow::Error) -> Option<anyhow::Error> {
-        let missing = error.downcast_ref::<MissingModel>()?;
+    /// Describe what the request needs for a missing model or tokenizer.
+    /// Keep the original error text for anything else.
+    fn explain(&self, error: &ProbeError) -> anyhow::Error {
+        let missing = match error {
+            ProbeError::Tokenizer(missing) => return missing.advice(),
+            ProbeError::Broken(error) => return anyhow!("{error:#}"),
+            ProbeError::Model(missing) => missing,
+        };
         if self.command == Command::Other("pack") {
-            return Some(anyhow!(
+            return anyhow!(
                 "pack reads the FP32 checkpoint ({} and {}), which {} lacks: download it with {}",
                 Model::CHECKPOINT,
                 Model::CHECKPOINT_CONFIG,
                 missing.dir.display(),
                 published::fetch_reference_command(&missing.dir)
-            ));
+            );
         }
         if self.reads != Reads::Published {
-            return None;
+            return anyhow!("{missing}");
         }
         // The published files the run reads that the folder lacks.
         let lacks = fetch::missing(&missing.dir, &self.files);
-        Some(anyhow!(missing.advice(
+        anyhow!(missing.advice(
             if lacks.is_empty() { &self.files } else { &lacks },
             self.checkpoint.contains(&missing.dir)
-        )))
+        ))
     }
 
     /// Why no folder serves the command, and what to do about it. The
@@ -594,25 +658,25 @@ impl Lookup {
             return anyhow!("no folder holds the model");
         };
         if !self.valid {
-            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+            return self.explain(failure);
         }
         if self.reads == Reads::ModelFile {
-            return if failure.is::<MissingTokenizer>() {
+            return if matches!(failure, ProbeError::Tokenizer(_)) {
                 self.no_tokenizer()
             } else {
-                anyhow!("{failure:#}")
+                self.explain(failure)
             };
         }
         if self.reads == Reads::Checkpoint {
-            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+            return self.explain(failure);
         }
         let Some(cache) = &self.cache else {
-            return self.explain(failure).unwrap_or_else(|| anyhow!("{failure:#}"));
+            return self.explain(failure);
         };
         if self.missing.is_empty()
             && let Some(broken) = self.passed.iter().find(|passed| passed.dir == *cache)
         {
-            return anyhow!(
+            let mut message = format!(
                 "the download folder {} holds the {} {} files at their published sizes, but they do not load ({}); {}",
                 cache.display(),
                 self.files.len(),
@@ -620,6 +684,8 @@ impl Lookup {
                 broken.reason,
                 self.refetch()
             );
+            self.append_passed(&mut message, Some(cache));
+            return anyhow!(message);
         }
         let by_hand = fetch::manual_command(cache, &self.missing);
         let them = if self.missing.len() == 1 { "it" } else { "them" };
@@ -665,10 +731,17 @@ impl Lookup {
                 )
             }
         };
-        for passed in &self.passed {
-            message.push_str(&format!("; passed over {}: {}", passed.dir.display(), passed.reason));
-        }
+        self.append_passed(&mut message, None);
         anyhow!(message)
+    }
+
+    /// Keep the diagnosis of any other folder after the cache message.
+    fn append_passed(&self, message: &mut String, except: Option<&Path>) {
+        for passed in &self.passed {
+            if except != Some(passed.dir.as_path()) {
+                message.push_str(&format!("; passed over {}: {}", passed.dir.display(), passed.reason));
+            }
+        }
     }
 
     /// The recognition that downloads the mode's published files: `focr
@@ -688,14 +761,13 @@ impl Lookup {
             .looked_in
             .first()
             .map_or_else(|| PathBuf::from("."), PathBuf::clone);
-        MissingTokenizerAdvice(format!(
+        anyhow!(
             "no folder holds the tokenizer files for the --model-file ({}): looked in {}; pass --model DIR naming a \
              folder that holds them, or fetch them beside the file with: {}",
             OcrTokenizer::FILES.join(" and "),
             places.join(", "),
             published::tokenizer_command(&beside, &OcrTokenizer::FILES)
-        ))
-        .into()
+        )
     }
 
     /// What no folder holds, as the start of a message: `no <mode> model in
@@ -848,6 +920,7 @@ impl fmt::Display for Report {
         let how = match self.found {
             Found::Explicit => self.named_by.clone(),
             Found::ModelFile => "the --model-file's folder".to_owned(),
+            Found::None if looked_in.is_empty() => "no folders checked".to_owned(),
             _ => format!("looked in {}", looked_in.join(", then ")),
         };
         match &self.dir {

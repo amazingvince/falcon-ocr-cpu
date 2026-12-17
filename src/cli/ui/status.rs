@@ -1,8 +1,7 @@
 //! A run's live status line: one line on a terminal's stderr, redrawn in
 //! place, that says what the run is doing. Every diagnostic prints above it
 //! (through [`Ui::set_hook`]); it is never drawn when stderr is not a
-//! terminal or under `-q`, and it is gone when the run ends, by Ctrl-C,
-//! SIGTERM, SIGHUP or SIGQUIT included.
+//! terminal or under `-q`, and it is cleared when the run returns.
 //!
 //! One thread of ours redraws it every 100 ms. It reads the phase the run
 //! is in: `load` (or another fixed word), a transfer of known size (a bytes
@@ -59,9 +58,7 @@ struct Shared {
     ui: Option<&'static Ui>,
     /// Whether the line is drawn at all.
     drawn: bool,
-    /// The text streaming to the terminal, if it does. Locked first: a
-    /// tick holds it throughout, so that a page's end, which clears the
-    /// bar before it writes, never meets a bar being drawn again.
+    /// The text streaming to the terminal, if it does.
     stream: Mutex<Option<Stream>>,
     /// The bar, while it is drawn.
     bar: Mutex<Option<ProgressBar>>,
@@ -129,36 +126,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Shared {
     /// Write the text that streamed in since the last tick, with the line
-    /// cleared; else redraw the line with the current phase's words,
-    /// drawing it again if a page's text cleared it.
+    /// cleared, or redraw the line with the current phase's words.
     fn tick(&self) {
         let mut streaming = lock(&self.stream);
         if let Some(stream) = streaming.as_mut()
             && stream.pending()
         {
             self.clear();
-            stream.pump();
+            if !stream.pump()
+                && self.drawn
+                && let Some(words) = self.words()
+            {
+                self.show(spinner(), words);
+            }
             return;
         }
         if !self.drawn {
             return;
         }
-        let words = match &mut *lock(&self.phase) {
+        let words = self.words();
+        if let Some(bar) = &*lock(&self.bar) {
+            redraw(bar, words);
+        }
+    }
+
+    /// The current words, or none for a transfer bar.
+    fn words(&self) -> Option<Cow<'static, str>> {
+        match &mut *lock(&self.phase) {
             Phase::Fixed(words) => Some(words.clone()),
             Phase::Bytes => None,
             Phase::Page(page) => {
                 let tokens = page.progress.tokens();
                 Some(Cow::Owned(page.words(Instant::now(), tokens)))
             }
-        };
-        let slot = lock(&self.bar);
-        match (&*slot, words) {
-            (Some(bar), words) => redraw(bar, words),
-            (None, Some(words)) => {
-                drop(slot);
-                self.show(spinner(), words);
-            }
-            (None, None) => {}
         }
     }
 
@@ -179,7 +179,6 @@ impl Shared {
             // The closure only writes: it runs under the bar's lock.
             ui.set_hook(Some(Box::new(move |write: &mut dyn FnMut()| above.suspend(write))));
         }
-        interrupt::drawn(true);
         bar.tick();
         *slot = Some(bar.clone());
         bar
@@ -194,7 +193,6 @@ impl Shared {
                 ui.set_hook(None);
             }
             bar.finish_and_clear();
-            interrupt::drawn(false);
         }
     }
 }
@@ -237,7 +235,6 @@ impl Status {
             ticker: None,
         };
         if drawn {
-            interrupt::install();
             status.shared.show(spinner(), Cow::Borrowed("load"));
             status.tick_on();
         }
@@ -267,14 +264,31 @@ impl Status {
         self.shared.drawn
     }
 
-    /// Write the image's text to the terminal as it decodes, through
-    /// `stream`; the run ends it through what this returns, in place of
-    /// writing the image's text to stdout.
-    pub(crate) fn stream(&mut self, stream: Stream) -> Streamed {
+    /// Write the image's text to the terminal as it decodes, through `stream`.
+    pub(crate) fn stream(&mut self, stream: Stream) {
         *lock(&self.shared.stream) = Some(stream);
-        interrupt::install();
         self.tick_on();
-        Streamed(Arc::clone(&self.shared))
+    }
+
+    /// Stop drawing and finish writing the image's final text.
+    pub(crate) fn finish(&mut self, text: &str) -> io::Result<()> {
+        self.end().map_or(Ok(()), |mut stream| stream.finish(text))
+    }
+
+    /// Stop drawing and end a streamed page that failed.
+    pub(crate) fn abort(&mut self) -> io::Result<()> {
+        self.end().map_or(Ok(()), |mut stream| stream.abort())
+    }
+
+    /// Join the ticker before clearing the line or writing final text.
+    fn end(&mut self) -> Option<Stream> {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        if let Some(ticker) = self.ticker.take() {
+            ticker.thread().unpark();
+            let _ = ticker.join();
+        }
+        self.shared.clear();
+        lock(&self.shared.stream).take()
     }
 
     /// Show `words` with the spinner, such as `load`.
@@ -343,287 +357,10 @@ impl Drop for Status {
     /// Stop the drawing thread, end a page's text that an error cut off,
     /// and clear the line.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(ticker) = self.ticker.take() {
-            ticker.thread().unpark();
-            let _ = ticker.join();
-        }
-        if let Some(stream) = lock(&self.shared.stream).as_mut() {
+        if let Some(mut stream) = self.end() {
             stream.close();
         }
-        self.shared.clear();
     }
-}
-
-/// How a run that streams its text ends each page ([`Status::stream`]):
-/// the line is cleared, then the page's text is completed.
-pub(crate) struct Streamed(Arc<Shared>);
-
-impl Streamed {
-    /// End the page whose text is `text` ([`Stream::finish`]).
-    pub(crate) fn finish(&self, text: &str) -> io::Result<()> {
-        self.end(|stream| stream.finish(text))
-    }
-
-    /// End a page that failed ([`Stream::abort`]).
-    pub(crate) fn abort(&self) -> io::Result<()> {
-        self.end(Stream::abort)
-    }
-
-    /// Run `end` on the stream with the line cleared.
-    fn end(&self, end: impl FnOnce(&mut Stream) -> io::Result<()>) -> io::Result<()> {
-        let mut streaming = lock(&self.0.stream);
-        self.0.clear();
-        streaming.as_mut().map_or(Ok(()), end)
-    }
-}
-
-/// What a signal that ends the program leaves on the terminal: SIGINT
-/// (Ctrl-C), SIGTERM (`kill`, `timeout`), SIGHUP (the terminal closing) or
-/// SIGQUIT (Ctrl-\). Killed by one, the program runs no destructor, so a
-/// drawn line would stay with the cursor at its end, and the shell's prompt
-/// would follow it there, as it would follow a page's text cut off in the
-/// middle of a line. A handler clears the line or ends the text's line
-/// first, if the terminal takes the bytes at once (one whose output is held
-/// by Ctrl-S keeps the line), then lets the signal end the program as it
-/// would have (a shell reports 130, 143, 129 or 131, SIGQUIT still dumping
-/// core where cores are enabled); the cursor is never hidden, so nothing
-/// else needs undoing.
-#[cfg(unix)]
-pub(super) mod interrupt {
-    use std::sync::{
-        Once,
-        atomic::{AtomicBool, Ordering},
-    };
-
-    /// The signals whose default action ends the program, sent to stop it.
-    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
-
-    /// Return to the start of the line and erase it: what the handler writes
-    /// over a drawn status line.
-    const CLEAR_LINE: &[u8] = b"\r\x1b[2K";
-
-    /// Whether a status line is drawn now.
-    static DRAWN: AtomicBool = AtomicBool::new(false);
-
-    /// Whether streamed text left stdout in the middle of a line.
-    static MID_LINE: AtomicBool = AtomicBool::new(false);
-
-    /// Record whether a status line is drawn now.
-    pub(in super::super) fn drawn(drawn: bool) {
-        DRAWN.store(drawn, Ordering::Relaxed);
-    }
-
-    /// Record whether streamed text left stdout in the middle of a line.
-    pub(in super::super) fn mid_line(mid_line: bool) {
-        MID_LINE.store(mid_line, Ordering::Relaxed);
-    }
-
-    /// The handler of [`SIGNALS`]: clear a drawn line or end a line of
-    /// text where the descriptor takes the bytes now ([`write_if_ready`]),
-    /// then end the program by `signal`, as its default action would. The
-    /// clearing is best effort, so a terminal whose output is held (Ctrl-S)
-    /// or a full pipe cannot keep the program alive.
-    ///
-    /// `errno` is not saved: the raised signal, blocked while its handler
-    /// runs, ends the program as the handler returns, so the interrupted
-    /// code never runs again to read it.
-    extern "C" fn on_signal(signal: libc::c_int) {
-        if DRAWN.load(Ordering::Relaxed) {
-            write_if_ready(libc::STDERR_FILENO, CLEAR_LINE);
-        }
-        if MID_LINE.load(Ordering::Relaxed) {
-            write_if_ready(libc::STDOUT_FILENO, b"\n");
-        }
-        // SAFETY: signal(2) and raise(3) are async-signal-safe.
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
-        }
-    }
-
-    /// Write `bytes` to `fd` only if `poll(2)`, which does not wait, says
-    /// it takes output now and reports no error, hang-up or closed
-    /// descriptor; whether all of `bytes` was written. A terminal whose
-    /// output is held (Ctrl-S, `tcflow`) and a full pipe are not ready, so
-    /// the write does not block on them, and a pipe whose reader has gone
-    /// reports an error, so the write does not meet `EPIPE` either. It
-    /// changes nothing on the descriptor: `O_NONBLOCK` would change the
-    /// open file description that the shell and other processes share.
-    ///
-    /// Only `poll(2)` and `write(2)`, both async-signal-safe: no
-    /// allocation, lock or formatting. What remains is a narrow race:
-    /// output held between the check and the write still blocks it, as
-    /// does room for fewer than the few bytes written (a ready descriptor
-    /// has room for at least one).
-    fn write_if_ready(fd: libc::c_int, bytes: &[u8]) -> bool {
-        let mut target = libc::pollfd {
-            fd,
-            events: libc::POLLOUT,
-            revents: 0,
-        };
-        // SAFETY: `target` is one valid pollfd for the call to fill in, and
-        // a zero timeout returns at once.
-        let polled = unsafe { libc::poll(&mut target, 1, 0) };
-        let ready = polled == 1
-            && target.revents & libc::POLLOUT != 0
-            && target.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) == 0;
-        // SAFETY: `bytes` is valid for reads of its length during the call.
-        ready && unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) } == bytes.len() as isize
-    }
-
-    /// Install the handler once for each of [`SIGNALS`], except one that
-    /// the program started with ignored, which stays so: SIGINT in a run
-    /// that a shell without job control started in the background, SIGHUP
-    /// under `nohup`. The disposition is read before it is replaced, so an
-    /// ignored signal is never handled, even for an instant.
-    pub(in super::super) fn install() {
-        static ONCE: Once = Once::new();
-        ONCE.call_once(|| {
-            let handler = on_signal as extern "C" fn(libc::c_int);
-            for signal in SIGNALS {
-                // SAFETY: an all-zero sigaction is a valid value for the
-                // query to overwrite, which reads the disposition alone (a
-                // null new action changes nothing); the handler only does
-                // async-signal-safe work.
-                unsafe {
-                    let mut current: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(signal, std::ptr::null(), &mut current) == 0
-                        && current.sa_sigaction != libc::SIG_IGN
-                    {
-                        libc::signal(signal, handler as libc::sighandler_t);
-                    }
-                }
-            }
-        });
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[cfg(target_os = "linux")]
-        use std::os::fd::OwnedFd;
-        use std::{
-            io::{self, Read, Write},
-            os::fd::AsRawFd,
-            sync::mpsc,
-            time::{Duration, Instant},
-        };
-
-        #[cfg(target_os = "linux")]
-        use super::CLEAR_LINE;
-        use super::write_if_ready;
-
-        /// How long a guarded write may take before the test calls it
-        /// blocked: it should return at once.
-        const PATIENCE: Duration = Duration::from_secs(5);
-
-        /// [`write_if_ready`] on a thread of its own: `None` when it has not
-        /// returned within [`PATIENCE`], so a regression fails the test
-        /// instead of hanging the suite.
-        fn bounded(fd: libc::c_int, bytes: &'static [u8]) -> Option<bool> {
-            let (sender, receiver) = mpsc::channel();
-            std::thread::spawn(move || sender.send(write_if_ready(fd, bytes)));
-            receiver.recv_timeout(PATIENCE).ok()
-        }
-
-        /// A new pseudo-terminal: its master and its slave.
-        #[cfg(target_os = "linux")]
-        fn pty() -> (OwnedFd, OwnedFd) {
-            use std::{os::fd::FromRawFd, ptr};
-            let (mut master, mut slave) = (-1, -1);
-            // SAFETY: openpty writes two descriptors through the pointers;
-            // the name, terminal settings and window size may be null.
-            let status = unsafe { libc::openpty(&mut master, &mut slave, ptr::null_mut(), ptr::null(), ptr::null()) };
-            assert_eq!(status, 0, "openpty: {}", io::Error::last_os_error());
-            // SAFETY: both descriptors are open and owned by nothing else.
-            unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) }
-        }
-
-        /// Hold or release the output of the terminal `slave` (`tcflow`).
-        #[cfg(target_os = "linux")]
-        fn flow(slave: &OwnedFd, action: libc::c_int) {
-            // SAFETY: `slave` is an open terminal descriptor.
-            let status = unsafe { libc::tcflow(slave.as_raw_fd(), action) };
-            assert_eq!(status, 0, "tcflow: {}", io::Error::last_os_error());
-        }
-
-        /// What `fd` has to read within `wait`, up to 64 bytes.
-        #[cfg(target_os = "linux")]
-        fn available(fd: &OwnedFd, wait: Duration) -> Vec<u8> {
-            let mut target = libc::pollfd {
-                fd: fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis = wait.as_millis().try_into().unwrap();
-            // SAFETY: `target` is one valid pollfd for the call.
-            if unsafe { libc::poll(&mut target, 1, millis) } != 1 {
-                return Vec::new();
-            }
-            let mut buffer = [0; 64];
-            // SAFETY: `buffer` is valid for writes of its length.
-            let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
-            buffer[..usize::try_from(read).unwrap()].to_vec()
-        }
-
-        #[test]
-        #[cfg(target_os = "linux")]
-        fn a_held_terminal_is_skipped_at_once_and_a_released_one_written() {
-            let (master, slave) = pty();
-            flow(&slave, libc::TCOOFF);
-            let held = bounded(slave.as_raw_fd(), b"held");
-            if held.is_none() {
-                // Let the blocked write finish before failing.
-                flow(&slave, libc::TCOON);
-                panic!("the write blocked on a terminal whose output is held");
-            }
-            assert_eq!(held, Some(false));
-            flow(&slave, libc::TCOON);
-            assert_eq!(available(&master, Duration::from_millis(200)), b"");
-            assert_eq!(bounded(slave.as_raw_fd(), CLEAR_LINE), Some(true));
-            assert_eq!(available(&master, PATIENCE), CLEAR_LINE);
-        }
-
-        #[test]
-        fn a_full_pipe_a_readerless_one_and_a_closed_descriptor_are_skipped() {
-            let (mut reader, mut writer) = io::pipe().unwrap();
-            let fd = writer.as_raw_fd();
-            assert_eq!(bounded(fd, b"\n"), Some(true));
-            let mut byte = [0];
-            reader.read_exact(&mut byte).unwrap();
-            assert_eq!(byte, *b"\n");
-            // Fill the pipe without blocking, then make it blocking again,
-            // so that a write the check let through would block.
-            // SAFETY: fcntl reads and sets the flags of an open descriptor.
-            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-            // SAFETY: as above.
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) }, 0);
-            let began = Instant::now();
-            while writer.write(&[0; 4096]).is_ok() {
-                assert!(began.elapsed() < PATIENCE, "the pipe never filled");
-            }
-            // SAFETY: as above.
-            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, flags) }, 0);
-            assert_eq!(bounded(fd, b"\n"), Some(false));
-            drop(reader);
-            assert_eq!(bounded(fd, b"\n"), Some(false));
-            assert_eq!(bounded(libc::c_int::MAX, b"\n"), Some(false));
-        }
-    }
-}
-
-/// Elsewhere Ctrl-C and the other signals end the program with the line as
-/// it was drawn.
-#[cfg(not(unix))]
-pub(super) mod interrupt {
-    /// Nothing to record.
-    pub(in super::super) fn drawn(_: bool) {}
-
-    /// Nothing to record.
-    pub(in super::super) fn mid_line(_: bool) {}
-
-    /// Nothing to install.
-    pub(in super::super) fn install() {}
 }
 
 #[cfg(test)]
@@ -734,13 +471,13 @@ mod tests {
     /// frame shows the resume point at no rate: the jump there from the
     /// spinner's position is no transfer.
     #[test]
-    fn a_transfer_starts_at_its_resume_point_with_no_rate() {
+    fn a_transfer_starts_at_its_resume_point_with_no_rate_and_the_line_can_end() {
         let screen = Screen::default();
         let bar = ProgressBar::with_draw_target(None, ProgressDrawTarget::term_like(Box::new(screen.clone())))
             .with_style(spinner())
             .with_message("load");
         bar.tick();
-        let status = Status {
+        let mut status = Status {
             shared: Arc::new(Shared {
                 ui: None,
                 drawn: true,
@@ -767,7 +504,10 @@ mod tests {
             indicatif::HumanBytes(total)
         );
         assert!(first.contains(&expected), "{expected:?} not in {frames:?}");
-        drop(status);
+        status.page(Arc::new(Progress::counting()));
+        assert!(status.end().is_none());
+        status.shared.tick();
+        assert!(lock(&status.shared.bar).is_none(), "tick reopened a finished status");
     }
 
     #[test]

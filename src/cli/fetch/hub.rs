@@ -52,7 +52,7 @@ const PROXY_VARIABLES: [&str; 6] = [
 ];
 
 /// HTTPS requests through one agent, which reuses its connections.
-pub(super) struct Hub {
+pub(crate) struct Hub {
     /// The configured agent.
     agent: Agent,
 }
@@ -160,6 +160,12 @@ fn classify(error: ureq::Error, url: &str) -> Failure {
 pub(super) fn content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     let value = headers.get(header::CONTENT_RANGE)?.to_str().ok()?;
     let (range, total) = value.trim().strip_prefix("bytes ")?.split_once('/')?;
-    let (first, _) = range.split_once('-')?;
-    Some((first.trim().parse().ok()?, total.trim().parse().ok()))
+    let (first, last) = range.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last: u64 = last.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        total => Some(total.parse::<u64>().ok()?),
+    };
+    (first <= last && total.is_none_or(|total| last < total)).then_some((first, total))
 }

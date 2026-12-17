@@ -10,8 +10,8 @@
 //! while page text streams to the terminal ([`Ui::hold`], [`Ui::release`])
 //! and print above a status bar ([`Ui::set_hook`]).
 use std::{
-    borrow::Cow,
     ffi::OsString,
+    fmt::Display,
     io::Write,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
@@ -32,7 +32,7 @@ mod status;
 mod stream;
 
 pub(crate) use status::Status;
-pub(crate) use stream::{Stream, Tokens};
+pub(crate) use stream::Stream;
 
 /// The display flags, global to every command. Help heading: Display.
 #[derive(Args)]
@@ -219,7 +219,7 @@ impl diag::Writer for Ui {
         if level > self.shown {
             return;
         }
-        let mut text = styled(&format!("{}{line}", level.label()), self.color).into_owned();
+        let mut text = styled_message(level, line, self.color);
         text.push('\n');
         self.put(text);
     }
@@ -257,50 +257,43 @@ pub(crate) fn installed() -> Option<&'static Ui> {
 const DIVIDER: &str = " │ ";
 
 /// One row of the banner, verbose plan or summary.
-pub(crate) fn row(label: &str, text: impl std::fmt::Display) -> String {
-    format!("{label:4}{DIVIDER}{text}")
+pub(crate) fn row(label: &str, text: impl Display) -> String {
+    styled_row(label, text, installed().is_some_and(|ui| ui.color))
 }
 
-/// Outside the run's rows, style only the diagnostic prefix.
-const PREFIXES: [(&str, Style); 4] = [
-    ("error:", AnsiColor::Red.on_default().bold()),
-    ("warning:", AnsiColor::Yellow.on_default().bold()),
-    ("note:", Style::new().bold()),
-    ("tip:", Style::new().bold()),
-];
-
-/// Give the banner and result distinct labels and keep the model, path,
-/// plan and timings quieter than the recognized text.
-fn styled(line: &str, color: bool) -> Cow<'_, str> {
+/// Style the row from its explicit label, without reading the body.
+fn styled_row(label: &str, text: impl Display, color: bool) -> String {
     if !color {
-        return Cow::Borrowed(line);
+        return format!("{label:4}{DIVIDER}{text}");
     }
-    if let Some((label, text)) = line.split_once(DIVIDER) {
-        let dim = Style::new().dimmed();
-        let (head, body) = match label {
-            "focr" | "text" | "json" => (AnsiColor::Cyan.on_default().bold(), dim),
-            "done" => (AnsiColor::Green.on_default().bold(), AnsiColor::Green.on_default()),
-            "stop" => (AnsiColor::Yellow.on_default().bold(), AnsiColor::Yellow.on_default()),
-            "    " => return Cow::Owned(format!("{dim}{line}{dim:#}")),
-            _ => return styled_prefix(line),
-        };
-        return Cow::Owned(format!("{head}{label}{head:#}{body}{DIVIDER}{text}{body:#}"));
-    }
-    styled_prefix(line)
+    let dim = Style::new().dimmed();
+    let (head, body) = match label {
+        "focr" | "text" | "json" => (AnsiColor::Cyan.on_default().bold(), dim),
+        "done" => (AnsiColor::Green.on_default().bold(), AnsiColor::Green.on_default()),
+        "stop" => (AnsiColor::Yellow.on_default().bold(), AnsiColor::Yellow.on_default()),
+        "" => return format!("{dim}    {DIVIDER}{text}{dim:#}"),
+        _ => return format!("{label:4}{DIVIDER}{text}"),
+    };
+    format!("{head}{label:4}{head:#}{body}{DIVIDER}{text}{body:#}")
 }
 
-/// The first prefix after any indentation, leaving the message untouched.
-fn styled_prefix(line: &str) -> Cow<'_, str> {
-    let body = line.trim_start_matches(' ');
-    let prefix = PREFIXES.iter().find(|(prefix, _)| body.starts_with(prefix));
-    match prefix {
-        Some((prefix, style)) => {
-            let (indent, body) = line.split_at(line.len() - body.len());
-            let rest = &body[prefix.len()..];
-            Cow::Owned(format!("{indent}{style}{prefix}{style:#}{rest}"))
+/// Style a diagnostic's typed prefix, or a tip about the command line.
+fn styled_message(level: Level, line: &str, color: bool) -> String {
+    if color {
+        let style = match level {
+            Level::Error => Some(AnsiColor::Red.on_default().bold()),
+            Level::Warning => Some(AnsiColor::Yellow.on_default().bold()),
+            Level::Note | Level::Detail => None,
+        };
+        if let Some(style) = style {
+            return format!("{style}{}{style:#} {line}", level.label().trim_end());
         }
-        _ => Cow::Borrowed(line),
+        if let Some(rest) = line.strip_prefix("tip: ") {
+            let style = Style::new().bold();
+            return format!("{style}tip:{style:#} {rest}");
+        }
     }
+    format!("{}{line}", level.label())
 }
 
 /// A count with thousands separators: `1,204`.
@@ -488,32 +481,20 @@ mod tests {
 
     #[test]
     fn ordinary_messages_style_only_the_prefix() {
-        let bold_red = "\u{1b}[1m\u{1b}[31m";
+        let (colored, out) = ui(true, Level::Detail);
+        colored.write(Level::Error, "a │ b");
+        colored.write(Level::Warning, "page 3");
+        colored.write(Level::Note, "tip: try doctor");
+        colored.write(Level::Note, "pages: 1 done");
         assert_eq!(
-            styled("error: no model in x", true),
-            format!("{bold_red}error:\u{1b}[0m no model in x")
+            out.text(),
+            concat!(
+                "\x1b[1m\x1b[31merror:\x1b[0m a │ b\n",
+                "\x1b[1m\x1b[33mwarning:\x1b[0m page 3\n",
+                "\x1b[1mtip:\x1b[0m try doctor\n",
+                "pages: 1 done\n",
+            )
         );
-        assert_eq!(
-            styled("warning: page 3", true),
-            "\u{1b}[1m\u{1b}[33mwarning:\u{1b}[0m page 3"
-        );
-        assert_eq!(styled("note: kept", true), "\u{1b}[1mnote:\u{1b}[0m kept");
-        assert_eq!(styled("tip: try doctor", true), "\u{1b}[1mtip:\u{1b}[0m try doctor");
-        assert_eq!(styled("error: a │ b", true), format!("{bold_red}error:\u{1b}[0m a │ b"));
-        // A line with no known prefix, or a prefix later in the line.
-        assert_eq!(styled("pages: 1 done", true), "pages: 1 done");
-        assert_eq!(styled("page 3: error: x", true), "page 3: error: x");
-        // Without colour every line is itself, byte for byte.
-        for line in [
-            "error: no model",
-            "warning: x",
-            "note: y",
-            "tip: z",
-            "focr │ fast",
-            "pages: 1",
-        ] {
-            assert!(matches!(styled(line, false), Cow::Borrowed(same) if same == line));
-        }
     }
 
     #[test]
@@ -556,9 +537,15 @@ mod tests {
         default.write(Level::Note, "warning: spelled out");
         assert_eq!(out.text(), "note: spelled out\nwarning: spelled out\n");
         // The label is styled with the colour of its level.
-        let (colored, out) = ui(true, Level::Note);
+        let (colored, out) = ui(true, Level::Detail);
         colored.write(Level::Warning, "page 1 stopped");
-        assert_eq!(out.text(), "\u{1b}[1m\u{1b}[33mwarning:\u{1b}[0m page 1 stopped\n");
+        colored.write(Level::Note, "warning: spelled out");
+        colored.write(Level::Detail, "error: spelled out");
+        colored.write(Level::Note, "done │ plain text");
+        assert_eq!(
+            out.text(),
+            "\x1b[1m\x1b[33mwarning:\x1b[0m page 1 stopped\nwarning: spelled out\nerror: spelled out\ndone │ plain text\n"
+        );
     }
 
     #[test]
@@ -646,7 +633,7 @@ mod tests {
     fn metadata_rows_keep_their_labels_and_obey_quiet() {
         let (colored, out) = ui(true, Level::Note);
         for label in ["focr", "text", "json"] {
-            colored.write(Level::Note, &row(label, "info"));
+            colored.write(Level::Note, &styled_row(label, "info", true));
             assert!(
                 out.text()
                     .ends_with(&format!("\x1b[1m\x1b[36m{label}\x1b[0m\x1b[2m │ info\x1b[0m\n"))
@@ -690,8 +677,9 @@ mod tests {
         done.text = "## Cafe\u{301}\n\n42 👩‍💻\n".to_owned();
         let [counts, timing] = summary(&done);
         assert_eq!(counts, "done │ 2 words · 14 chars · 3 lines");
-        assert!(styled(&counts, true).starts_with("\x1b[1m\x1b[32mdone"));
-        assert!(styled(&timing, true).starts_with("\x1b[2m     │ 1,204 tokens"));
+        assert!(styled_row("done", "outcome", true).starts_with("\x1b[1m\x1b[32mdone"));
+        assert!(timing.starts_with("     │ 1,204 tokens"));
+        assert!(styled_row("", "timing", true).starts_with("\x1b[2m     │ timing"));
 
         let mut blank = page("eos", 1, 1.0, 1.0, 0.0);
         blank.text.clear();
@@ -713,7 +701,7 @@ mod tests {
         ] {
             let [counts, timing] = summary(&page(reason, 64, 3.0, 1.2, 1.8));
             assert_eq!(counts, format!("stop │ {label} · 1 word · 1 char · 1 line"));
-            assert!(styled(&counts, true).starts_with("\x1b[1m\x1b[33mstop"));
+            assert!(styled_row("stop", "outcome", true).starts_with("\x1b[1m\x1b[33mstop"));
             assert_eq!(timing, "     │ 64 tokens in 3.0 s · first token 1.2 s");
         }
     }

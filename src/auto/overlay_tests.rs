@@ -169,6 +169,16 @@ fn doctor_lists_the_draft_head_the_plan_uses() {
     assert_eq!((ngram.path.as_path(), ngram.present), (default.as_path(), false));
     let none = head_row(Drafter::Ngram, None);
     assert_eq!(none.path, default);
+
+    let conflicting = ModelRequest {
+        mode: Some(Mode::Fast),
+        w4_artifact: Some(&named),
+        ..request
+    };
+    assert!(!w4_requested_by_flags(&conflicting));
+    let report = doctor(&conflicting, &RunnerConfig::default(), false, false).unwrap();
+    assert_eq!(report.files.draft_head.path, default);
+    assert_eq!(report.error.as_deref(), Some("--w4-artifact applies to --mode w4"));
 }
 
 /// `doctor` reports the tokenizer, and the checkpoint, present only when
@@ -196,4 +206,19 @@ fn doctor_reports_a_file_set_present_only_when_whole() {
     assert!(report.files.tokenizer.present && report.files.tokenizer.bytes == Some(4));
     assert_eq!(report.files.checkpoint.lacks, ["config.json"]);
     assert!(!report.files.checkpoint.present);
+
+    let empty = root.join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    let fast = ModelRequest {
+        model_dir: &empty,
+        mode: Some(Mode::Fast),
+        ..request
+    };
+    let report = doctor(&fast, &RunnerConfig::default(), false, false).unwrap();
+    assert!(report.plan.is_none());
+    assert_eq!(report.files.overlay, None);
+    assert_eq!(
+        report.files.packed_fast.path,
+        empty.join(Mode::Fast.packed_file_name().unwrap())
+    );
 }

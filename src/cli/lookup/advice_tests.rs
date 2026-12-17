@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::anyhow;
 
-use super::{Command, Folders, Found, Lookup, Reads, find};
+use super::{Command, Folders, Found, Lookup, ProbeError, Reads, find, tests::stand_in_plan};
 use crate::{
     auto::{FolderFile, MissingModel, Mode, ModelRequest},
     cli::fetch::{self, REVISION},
@@ -36,13 +36,12 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
             mode,
             fetch::files_for(mode),
             Reads::Published,
-            true,
+            Ok(true),
             |dir: &Path| {
-                Err(MissingModel {
+                Err(ProbeError::Model(MissingModel {
                     mode: Some(mode),
                     dir: dir.to_path_buf(),
-                }
-                .into())
+                }))
             },
         );
         lookup.downloader = true;
@@ -90,8 +89,12 @@ fn a_model_file_s_cached_tokenizer_is_fetched_again_by_hand() {
             local: &local,
             cache: Some(&cache),
         };
-        let mut lookup = find(folders, Mode::Fast, Vec::new(), reads, true, |dir: &Path| {
-            if dir == cache { Ok(()) } else { Err(anyhow!("no model")) }
+        let mut lookup = find(folders, Mode::Fast, Vec::new(), reads, Ok(true), |dir: &Path| {
+            if dir == cache {
+                Ok(stand_in_plan(dir))
+            } else {
+                Err(ProbeError::Broken(anyhow!("no model")))
+            }
         });
         lookup.downloader = true;
         lookup

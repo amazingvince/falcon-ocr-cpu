@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::{GenerationOptions, OcrResult};
 pub use held::{Held, Taken, held_candidates, held_path};
+pub(crate) use resume::open_batch_records;
 pub use resume::{
     Existing, Kernels, Pages, Run, Settings, escalation_warning, is_file_or_missing, open_output, open_output_checked,
     read_output, resume_warning, scan_output, this_run,
@@ -30,17 +31,43 @@ pub use resume::{
 /// directory, not the list's folder.
 pub fn parse_list(text: &str) -> Vec<PathBuf> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(PathBuf::from)
-        .collect()
+    text.lines().filter_map(list_path).collect()
+}
+
+/// The input path on a nonempty, noncomment line.
+fn list_path(line: &str) -> Option<PathBuf> {
+    let line = line.trim();
+    (!line.is_empty() && !line.starts_with('#')).then(|| PathBuf::from(line))
 }
 
 /// [`parse_list`] of the file at `path`.
 pub fn read_list(path: &Path) -> Result<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("reading the input list {}", path.display()))?;
-    Ok(parse_list(&text))
+    read_list_checked(path, |_| Ok(()))
+}
+
+/// Read a list, checking its identifiable paths before reporting an
+/// encoding error. An error must not be written to one of those paths.
+pub(crate) fn read_list_checked(path: &Path, check: impl FnOnce(&[PathBuf]) -> Result<()>) -> Result<Vec<PathBuf>> {
+    let context = || format!("reading the input list {}", path.display());
+    let bytes = std::fs::read(path).with_context(context)?;
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let paths = parse_list(text);
+            check(&paths)?;
+            Ok(paths)
+        }
+        Err(error) => {
+            let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+            let known: Vec<_> = bytes
+                .split(|&byte| byte == b'\n')
+                .filter_map(|line| std::str::from_utf8(line).ok().and_then(list_path))
+                .collect();
+            check(&known)?;
+            Err(error)
+                .context("stream did not contain valid UTF-8")
+                .with_context(context)
+        }
+    }
 }
 
 /// Check an input before the model loads: a readable regular file that
@@ -280,6 +307,25 @@ mod tests {
             line,
             r#"{"path":"book/p8.png","page":8,"error":"preparing book/p8.png: decode failed"}"#
         );
+    }
+
+    #[test]
+    fn batch_records_append_after_the_last_complete_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("records.jsonl");
+        let first = r#"{"path":"one.png","page":0,"error":"bad image"}"#;
+        let next = r#"{"path":"two.png","page":1,"error":"bad image"}"#;
+        for suffix in [b"".as_slice(), b"\n", b"\n{\"path\":\"half\xc3"] {
+            std::fs::write(&path, [first.as_bytes(), suffix].concat()).unwrap();
+            let mut file = open_batch_records(&path).unwrap();
+            append(&mut file, next).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("{first}\n{next}\n"));
+        }
+        let unrelated = format!("{first}\nSome personal notes\n");
+        std::fs::write(&path, &unrelated).unwrap();
+        let error = open_batch_records(&path).unwrap_err().to_string();
+        assert!(error.contains("its line 2 is not a record"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), unrelated);
     }
 
     #[test]

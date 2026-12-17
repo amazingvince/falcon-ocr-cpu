@@ -1,6 +1,6 @@
-//! A command whose stderr is a regular file holds its lines until it knows
-//! the file is none of its own, and then writes them all, in order; one
-//! whose stderr is one of its files writes nothing there and exits 1,
+//! A command whose stderr is a regular file checks that it isn't a
+//! destination the command uses before writing diagnostics. One whose
+//! stderr is one of its files writes nothing there and exits 1,
 //! whatever it would have said: a usage error of the parser, a usage error
 //! of the flags, a failure before the inputs are read, an error about the
 //! model. A command whose stdout is one of its files, where it would print,
@@ -514,7 +514,7 @@ fn same_lines(case: &Case, make: impl Fn() -> Command) -> (Output, String) {
 }
 
 #[test]
-fn held_diagnostics_reach_an_unrelated_file_whole_and_in_order() {
+fn diagnostics_reach_an_unrelated_file_whole_and_in_order() {
     let case = Case::new();
     let (output, log) = same_lines(&case, || {
         case.isolation

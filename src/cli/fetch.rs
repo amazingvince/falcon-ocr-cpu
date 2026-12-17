@@ -124,12 +124,11 @@ pub(crate) enum Event {
     },
 }
 
-/// Fail at once, before a download is announced, when the network source
-/// cannot be set up: the proxy it would use is a SOCKS one, or this build
-/// has no downloader. An error ends with the [`manual_command`] for what
-/// `dir` lacks of `files`.
-pub(crate) fn check_source(dir: &Path, files: &[&Published]) -> Result<()> {
-    hub::Hub::new().map(drop).map_err(|error| by_hand(error, dir, files))
+/// Set up the network source once, before taking the lock or announcing a
+/// download. A SOCKS proxy or a build without a downloader fails with the
+/// [`manual_command`] for what `dir` lacks of `files`.
+pub(crate) fn check_source(dir: &Path, files: &[&Published]) -> Result<hub::Hub> {
+    hub::Hub::new().map_err(|error| by_hand(error, dir, files))
 }
 
 /// Create `dir` and take its download [`Lock`], which one process holds at
@@ -146,14 +145,17 @@ pub(crate) fn lock(dir: &Path, files: &[&Published], progress: &mut dyn FnMut(&E
 /// `progress`. An error ends with the [`manual_command`] for what is still
 /// missing; a build without the `download` feature, whose lookup never
 /// calls this, returns one at once, saying it has no downloader.
-pub(crate) fn fetch(lock: &Lock, files: &[&Published], progress: &mut dyn FnMut(&Event)) -> Result<()> {
+pub(crate) fn fetch(
+    lock: &Lock,
+    files: &[&Published],
+    source: &mut hub::Hub,
+    progress: &mut dyn FnMut(&Event),
+) -> Result<()> {
     let dir = lock.dir();
     if missing(dir, files).is_empty() {
         return Ok(());
     }
-    hub::Hub::new()
-        .and_then(|mut hub| store::fetch_all(lock, files, &mut hub, &mut std::thread::sleep, progress))
-        .map_err(|error| by_hand(error, dir, files))
+    store::fetch_all(lock, files, source, &mut std::thread::sleep, progress).map_err(|error| by_hand(error, dir, files))
 }
 
 /// `error`, from fetching `files` into `dir`, ending with the
@@ -176,7 +178,7 @@ mod hub {
 
     /// No network source exists in this build, so no value of this type
     /// does either.
-    pub(super) enum Hub {}
+    pub(crate) enum Hub {}
 
     impl Hub {
         /// Fail: this build cannot download.

@@ -500,6 +500,7 @@ fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
     fs::create_dir(&folder).unwrap();
     let file = folder.join("fast.safetensors");
     fabricate_packed(&file, "w8-body-kv-q8");
+    fs::create_dir_all(sandbox.path("work/artifacts/model")).unwrap();
     let arguments = ["--model-file", file.to_str().unwrap()];
     let record = sandbox.doctor(&arguments);
     let lookup = &record["model_lookup"];
@@ -508,6 +509,7 @@ fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
         lookup["looked_in"],
         serde_json::json!([folder, "artifacts/model", cache])
     );
+    assert_eq!(lookup["passed_over"], serde_json::json!([]));
     // The file's plan stands; the missing tokenizer is the error beside it.
     assert_eq!(record["plan"]["mode"], "fast");
     assert_eq!(lookup["mode"], "fast");
@@ -548,6 +550,18 @@ fn a_model_file_reads_the_tokenizer_from_its_folder_or_the_lookup() {
     assert_eq!(
         (&lookup["found"], &lookup["dir"]),
         (&Value::from("model_file"), &serde_json::json!(folder))
+    );
+    // An unreadable header cannot be repaired by searching more folders.
+    fs::write(&file, b"stub").unwrap();
+    let record = sandbox.doctor(&arguments);
+    assert!(
+        record["error"].as_str().unwrap().contains("fast.safetensors"),
+        "{record}"
+    );
+    assert_eq!(record["model_lookup"]["looked_in"], serde_json::json!([]));
+    assert_eq!(
+        record["files"]["tokenizer"]["path"],
+        serde_json::json!(folder.join("tokenizer.json"))
     );
 }
 

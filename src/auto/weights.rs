@@ -74,15 +74,13 @@ pub fn model_files_dir(request: &ModelRequest<'_>) -> PathBuf {
         .to_path_buf()
 }
 
-/// Whether `request` targets 4-bit QAT weights (`--mode w4`, `--w4-artifact`,
-/// a 4-bit research profile, or a packed W4 model file).
-pub fn request_uses_w4(request: &ModelRequest<'_>) -> bool {
-    request.mode == Some(Mode::W4)
-        || request.w4_artifact.is_some()
-        || request.profile.is_some_and(|p| p.weights == Weights::Int4)
-        || request
-            .model_file
-            .is_some_and(|path| Model::packed_profile(path).is_ok_and(|p| p.weights == Weights::Int4))
+/// Whether the mode or research profile flags select the W4 draft head
+/// when there is no resolved plan. An explicit mode takes precedence.
+pub(crate) fn w4_requested_by_flags(request: &ModelRequest<'_>) -> bool {
+    Mode::selected(request.mode, request.w4_artifact).map_or_else(
+        || request.profile.is_some_and(|p| p.weights == Weights::Int4),
+        |mode| mode == Mode::W4,
+    )
 }
 
 /// Whether `request` reads [`DEFAULT_OVERLAY`] from its model folder when the
@@ -105,20 +103,6 @@ pub fn reads_default_overlay(request: &ModelRequest<'_>) -> bool {
 /// not it is there.
 pub(super) fn packed_path(dir: &Path, mode: Mode) -> PathBuf {
     dir.join(mode.packed_file_name().unwrap_or_default())
-}
-
-/// Whether the folder of `request` holds fast-mode weights, whether or not
-/// they load: the published fast file there or beside the request's
-/// `model_file`, or the FP32 checkpoint ([`Model::CHECKPOINT`]) with the
-/// GPTQ overlay [`DEFAULT_OVERLAY`]. A fast-mode load from such a folder
-/// that fails ([`resolve_weights`]) fails over what these files hold; from
-/// any other, over what the folder lacks.
-pub fn holds_fast_weights(request: &ModelRequest<'_>) -> bool {
-    let dir = request.model_dir;
-    let beside = request.model_file.is_some() && packed_path(&model_files_dir(request), Mode::Fast).is_file();
-    beside
-        || packed_path(dir, Mode::Fast).is_file()
-        || (dir.join(Model::CHECKPOINT).is_file() && dir.join(DEFAULT_OVERLAY).is_file())
 }
 
 /// Where the published draft head lies in `dir`, whether or not it is
@@ -778,19 +762,6 @@ impl std::fmt::Display for MissingTokenizer {
 
 impl std::error::Error for MissingTokenizer {}
 
-/// A missing-tokenizer error with fetch advice. `doctor` can warn about
-/// missing tokenizer files alongside the plan for a named weights file.
-#[derive(Debug)]
-pub(crate) struct MissingTokenizerAdvice(pub(crate) String);
-
-impl std::fmt::Display for MissingTokenizerAdvice {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for MissingTokenizerAdvice {}
-
 impl MissingTokenizer {
     /// The tokenizer files `dir` lacks ([`OcrTokenizer::FILES`]), if any.
     pub(crate) fn lacking(dir: &Path) -> Option<Self> {
@@ -806,12 +777,12 @@ impl MissingTokenizer {
 
     /// The message with the command that fetches the files into the folder,
     /// for a run that reads the tokenizer from it and goes no further.
-    pub(crate) fn advice(&self) -> MissingTokenizerAdvice {
+    pub(crate) fn advice(&self) -> anyhow::Error {
         let them = if self.files.len() == 1 { "it" } else { "them" };
-        MissingTokenizerAdvice(format!(
+        anyhow::anyhow!(
             "{self}; fetch {them} with: {}",
             tokenizer_command(&self.dir, &self.files)
-        ))
+        )
     }
 }
 

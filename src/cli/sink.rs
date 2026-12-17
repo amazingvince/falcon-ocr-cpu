@@ -147,19 +147,32 @@ pub(crate) type FileId = (u64, u64);
 #[cfg(not(unix))]
 pub(crate) type FileId = same_file::Handle;
 
-/// Identify a regular file through the OS. For a new name, canonicalize
-/// its existing parent when possible, without walking missing components.
+/// Identify a regular file through the OS. For a new name, resolve existing
+/// symlinks before reducing `..` in the parents an output will create.
 pub(crate) fn identity(path: &Path) -> Identity {
     if let Some(id) = file_id(path) {
         return Identity::File(id);
     }
-    let absolute = || std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
-    let path =
-        std::fs::canonicalize(path).unwrap_or_else(|_| match (std::fs::canonicalize(folder(path)), path.file_name()) {
-            (Ok(parent), Some(name)) => parent.join(name),
-            _ => absolute(),
-        });
-    Identity::Path(path)
+    if let Ok(path) = std::fs::canonicalize(path) {
+        return Identity::Path(path);
+    }
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            component => {
+                resolved.push(component.as_os_str());
+                if let Ok(existing) = std::fs::canonicalize(&resolved) {
+                    resolved = existing;
+                }
+            }
+        }
+    }
+    file_id(&resolved).map_or_else(|| Identity::Path(resolved), Identity::File)
 }
 
 /// Whether two paths currently name one file, or the same new entry.
@@ -169,7 +182,7 @@ pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
 
 /// A regular file's identity, including files the process cannot read.
 #[cfg(unix)]
-fn file_id(path: &Path) -> Option<FileId> {
+pub(super) fn file_id(path: &Path) -> Option<FileId> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(path).ok().filter(|metadata| metadata.is_file())?;
     Some((metadata.dev(), metadata.ino()))
@@ -177,7 +190,7 @@ fn file_id(path: &Path) -> Option<FileId> {
 
 /// A regular file's identity. Avoid opening a FIFO just to compare it.
 #[cfg(not(unix))]
-fn file_id(path: &Path) -> Option<FileId> {
+pub(super) fn file_id(path: &Path) -> Option<FileId> {
     if !std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return None;
     }

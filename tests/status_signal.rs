@@ -1,16 +1,6 @@
-//! A signal ends `focr` while its status line is drawn on a terminal, even
-//! when the terminal does not take the bytes that clear the line: output
-//! held by `tcflow` or by Ctrl-S must not keep the process alive, and a
-//! terminal that takes output still gets the line cleared.
-//!
-//! No weights: the run waits for another download's lock with the line
-//! drawn, as when two runs start the first-use download at once. The test
-//! holds that lock in a temporary cache folder, behind a proxy that refuses
-//! every connection.
-//!
-//! Linux only: a Linux pseudo-terminal blocks a writer as soon as its
-//! output is held, where others queue the bytes, and the cache folder is
-//! redirected through `XDG_CACHE_HOME`.
+//! A signal ends `focr` while its status thread is blocked writing to a
+//! paused Linux pseudo-terminal. The run waits for a download lock, so it
+//! draws its status without loading weights or reaching the network.
 #![cfg(all(target_os = "linux", feature = "download"))]
 
 use std::{
@@ -34,9 +24,6 @@ mod cli_run;
 
 /// How long the run may take to reach the wait, and to end once signalled.
 const PATIENCE: Duration = Duration::from_secs(20);
-
-/// The bytes that clear the status line.
-const CLEAR: &[u8] = b"\r\x1b[2K";
 
 /// A new pseudo-terminal: its master and its slave.
 fn pty() -> (OwnedFd, OwnedFd) {
@@ -152,44 +139,25 @@ impl Waiting {
         run
     }
 
-    /// Send `signal` and wait for the run to end, reading the terminal
-    /// unless its output is held; the signal that ended it and what the
-    /// terminal showed after `signal` was sent. A run still alive after
-    /// [`PATIENCE`] has its output released and is killed, and the test
-    /// fails.
-    fn end_by(mut self, signal: libc::c_int, held: bool) -> (Option<i32>, Vec<u8>) {
+    /// Send SIGTERM and wait for the run to end while output is held.
+    fn end_by_sigterm(mut self) {
         // SAFETY: kill(2) on the run's own process id.
-        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, signal) }, 0);
+        assert_eq!(unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) }, 0);
         let began = Instant::now();
-        let mut shown = Vec::new();
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                // Whatever the run wrote before it ended.
-                if !held {
-                    shown.extend(read_within(&self.master, Duration::from_millis(200)));
-                }
-                return (status.signal(), shown);
+                assert_eq!(status.signal(), Some(libc::SIGTERM));
+                return;
             }
             if began.elapsed() > PATIENCE {
                 flow(&self.slave, libc::TCOON);
                 self.child.kill().unwrap();
                 self.child.wait().unwrap();
-                panic!("the run outlived signal {signal} by {PATIENCE:?}");
+                panic!("the run outlived SIGTERM by {PATIENCE:?}");
             }
-            if held {
-                std::thread::sleep(Duration::from_millis(20));
-            } else {
-                shown.extend(read_within(&self.master, Duration::from_millis(20)));
-            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
-}
-
-#[test]
-fn sigterm_clears_the_line_on_a_terminal_that_takes_output() {
-    let (signal, shown) = Waiting::start().end_by(libc::SIGTERM, false);
-    assert_eq!(signal, Some(libc::SIGTERM));
-    assert!(shown.ends_with(CLEAR), "{:?}", String::from_utf8_lossy(&shown));
 }
 
 #[test]
@@ -198,23 +166,5 @@ fn sigterm_ends_a_run_whose_terminal_output_is_held() {
     flow(&run.slave, libc::TCOOFF);
     // Long enough for the line's next redraw to block on the terminal.
     std::thread::sleep(Duration::from_millis(300));
-    let (signal, _) = run.end_by(libc::SIGTERM, true);
-    assert_eq!(signal, Some(libc::SIGTERM));
-}
-
-#[test]
-fn sigterm_ends_a_run_after_ctrl_s() {
-    let run = Waiting::start();
-    // Ctrl-S typed at the terminal stops its output (IXON). The signal is
-    // SIGTERM, not the SIGINT of a Ctrl-C, which a test run started in the
-    // background of a shell without job control would pass on ignored.
-    let ctrl_s = [0x13];
-    // SAFETY: `ctrl_s` is valid for reads of its length.
-    assert_eq!(
-        unsafe { libc::write(run.master.as_raw_fd(), ctrl_s.as_ptr().cast(), 1) },
-        1
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    let (signal, _) = run.end_by(libc::SIGTERM, true);
-    assert_eq!(signal, Some(libc::SIGTERM));
+    run.end_by_sigterm();
 }

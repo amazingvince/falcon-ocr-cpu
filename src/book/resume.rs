@@ -6,7 +6,7 @@ mod pages;
 
 use std::{collections::BTreeMap, path::PathBuf};
 
-pub(crate) use output::Source;
+pub(crate) use output::{Source, open_batch_records};
 pub use output::{is_file_or_missing, open_output, open_output_checked, read_output, scan_output};
 pub use pages::Pages;
 use serde::Deserialize;

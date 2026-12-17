@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use super::args::Usage;
 use crate::{
     RunnerConfig,
-    auto::{HostInfo, MissingTokenizerAdvice},
+    auto::HostInfo,
     config::{DecodeThreads, Drafter, ModelConfig},
     quant::Profile,
 };
@@ -136,11 +136,9 @@ impl Refusals {
     /// error, as in a run (a folder that holds no model has no head to
     /// miss); then the head. Missing tokenizer files alone are a warning
     /// beside a plan for named weights.
-    pub(crate) fn standing(self, weights_named: bool) -> Standing {
+    pub(crate) fn standing(self, warn_about_tokenizer: bool) -> Standing {
         match (self.request, self.folder, self.head) {
-            (None, Some(error), None) if weights_named && error.is::<MissingTokenizerAdvice>() => {
-                Standing::Warned(error)
-            }
+            (None, Some(error), None) if warn_about_tokenizer => Standing::Warned(error),
             (request, folder, head) => request.or(folder).or(head).map_or(Standing::Planned, Standing::Refused),
         }
     }

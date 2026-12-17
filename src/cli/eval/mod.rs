@@ -222,10 +222,10 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
             let (profile, request) = match check_loader_options(model, opts)
                 .and_then(|()| run_profile(model.model_file.as_deref(), opts.profile))
             {
-                Ok(profile) => (
-                    Some(profile),
-                    doctor_refusal(check_runner_request(&config, Some(profile)))?,
-                ),
+                Ok(profile) => (Some(profile), {
+                    apply_auto_batch_size(&mut config, opts, Some(profile));
+                    doctor_refusal(check_runner_request(&config, Some(profile)))?
+                }),
                 // The other eval commands stop here, before runner checks.
                 Err(refused) => (None, Some(refused)),
             };
@@ -234,10 +234,13 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
             // `Session::load` reads: a folder that cannot serve them (no
             // checkpoint, no tokenizer) is the reason there is no plan.
             let loader = loader_request(model, opts);
-            let folder = if request.is_none() {
-                resolve_runner_weights(&loader).err()
+            let (weights, folder) = if request.is_none() {
+                match resolve_runner_weights(&loader) {
+                    Ok(plan) => (Some(plan), None),
+                    Err(error) => (None, Some(error)),
+                }
             } else {
-                None
+                (None, None)
             };
             return print_doctor(
                 &loader,
@@ -252,6 +255,7 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
                     ..Refusals::default()
                 }
                 .standing(false),
+                weights.as_ref(),
             );
         }
         EvalCommand::Bench(bench) => Job::Bench(bench),
@@ -262,8 +266,8 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
     let mut config = checked_config(model, runner, opts)?;
     let profile = run_profile(model.model_file.as_deref(), opts.profile)?;
     // The checks of the runner configuration are the product commands'.
-    check_runner_request(&config, Some(profile))?;
     apply_auto_batch_size(&mut config, opts, Some(profile));
+    check_runner_request(&config, Some(profile))?;
     // Fail invalid output/options before model allocation and any recognition.
     let job = match job {
         Job::Bench(bench) => {
@@ -297,17 +301,7 @@ pub(super) fn execute(cli: &super::args::Cli, settings: &super::config::Settings
 /// images, reports, fixtures and outputs.
 pub(super) fn files(command: &EvalCommand) -> Vec<Named> {
     let files = match command {
-        EvalCommand::Batch(batch) => {
-            let Some(paths) = &batch.paths else {
-                return vec![
-                    Named::UnreadableList(batch.list.clone()),
-                    Named::File(batch.records.clone()),
-                ];
-            };
-            let mut files = paths.clone();
-            files.extend([batch.list.clone(), batch.records.clone()]);
-            files
-        }
+        EvalCommand::Batch(batch) => vec![batch.list.clone(), batch.records.clone()],
         EvalCommand::Doctor(_) => Vec::new(),
         EvalCommand::Route(route) => route.images.clone(),
         EvalCommand::Bench(bench) => bench.files(),
@@ -477,7 +471,6 @@ fn trace_profile(session: &Session<'_>, trace: &TraceArgs) -> Result<()> {
         sink::check_new_output("trace or sidecar", file)?;
     }
     tensors.save(&trace.output)?;
-    super::product::check_trace(&trace.fixture, &trace.output)?;
     write_new(
         &super::product::trace_result(&trace.output),
         &serde_json::json!({"profile":session.profile,"model_file":session.model_args.model_file,

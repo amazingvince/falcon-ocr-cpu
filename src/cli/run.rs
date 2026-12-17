@@ -8,8 +8,8 @@ use super::{
     args::{Format, Usage},
     input::{self, Input},
     run_args::RunArgs,
-    sink, streams,
-    ui::{self, Status, Stream, Tokens},
+    sink,
+    ui::{self, Status, Stream},
 };
 use crate::{FinishReason, GenerationOptions, MaxDimension, Runner, runner::Progress};
 
@@ -84,7 +84,6 @@ impl RunJob {
         let options = run_settings(run)?;
         check_options(&options)?;
         let input = input::collect(run)?;
-        streams::complete(true)?;
         Ok(Self { input, options, format })
     }
 
@@ -111,10 +110,9 @@ impl RunJob {
             runner.set_progress(Some(Arc::clone(progress)));
             status.page(Arc::clone(progress));
         }
-        let stream = progress.filter(|_| streaming).map(|progress| {
-            let tokens = Tokens::new(runner.tokenizer().clone());
-            status.stream(Stream::new(progress, tokens))
-        });
+        if let Some(progress) = progress.filter(|_| streaming) {
+            status.stream(Stream::new(progress, runner.tokenizer().clone()));
+        }
         let Input {
             path,
             source,
@@ -126,8 +124,8 @@ impl RunJob {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                if let Some(stream) = stream {
-                    stream.abort().map_err(sink::stdout_error)?;
+                if streaming {
+                    status.abort().map_err(sink::stdout_error)?;
                 }
                 return Err(error);
             }
@@ -143,13 +141,13 @@ impl RunJob {
                 result.output_tokens
             );
         }
-        if let Some(stream) = &stream {
-            stream.finish(&result.text).map_err(sink::stdout_error)?;
+        if streaming {
+            status.finish(&result.text).map_err(sink::stdout_error)?;
         }
         // A streamed page clears the spinner as it writes. Clear it
         // before printing a buffered page on the same terminal, too.
         drop(status);
-        if stream.is_none() {
+        if !streaming {
             match self.format {
                 Format::Text => sink::print(format_args!("{}\n", &result.text))?,
                 Format::Json => sink::print(format_args!("{}\n", serde_json::to_string(&result)?))?,

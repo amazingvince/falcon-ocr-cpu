@@ -42,6 +42,9 @@ pub fn scan_output(text: &str) -> Existing {
 #[derive(Default)]
 struct Scan {
     existing: Existing,
+    /// Batch experiments check the record format and repair its final line.
+    /// They rerun every input, so they need no resume history.
+    append_only: bool,
     /// The last record of each input decides its state: a page that failed
     /// after it succeeded runs again, and one reread in another mode counts
     /// in that mode only. A done page keeps the number of its [`Kept`].
@@ -84,13 +87,15 @@ impl Scan {
         let nul = line.contains('\0');
         let record = match serde_json::from_str::<Value>(line.trim_start_matches('\0')) {
             Ok(Value::Object(record)) if record.get("path").is_some_and(Value::is_string) => {
-                let path = record.get("path").and_then(Value::as_str).unwrap_or_default();
-                let kinds = &mut self.kinds;
-                let kept = Kept::of(&record).map(|ran| {
-                    let next = kinds.len() as u32;
-                    *kinds.entry(ran).or_insert(next)
-                });
-                self.pages.settle(path, kept);
+                if !self.append_only {
+                    let path = record.get("path").and_then(Value::as_str).unwrap_or_default();
+                    let kinds = &mut self.kinds;
+                    let kept = Kept::of(&record).map(|ran| {
+                        let next = kinds.len() as u32;
+                        *kinds.entry(ran).or_insert(next)
+                    });
+                    self.pages.settle(path, kept);
+                }
                 self.records += 1;
                 true
             }
@@ -160,6 +165,32 @@ pub fn open_output(path: &Path) -> Result<(File, Existing)> {
     Ok((file, existing))
 }
 
+/// Open batch records once, checking their format and repairing a torn
+/// final line without collecting resume history or rereading a clean file.
+pub(crate) fn open_batch_records(path: &Path) -> Result<File> {
+    ensure!(!path.is_dir(), "the records file {} is a directory", path.display());
+    let opening = || format!("opening the records file {}", path.display());
+    let regular = is_file_or_missing(path);
+    let mut file = if regular {
+        regular_output_options(true).open(path)
+    } else {
+        OpenOptions::new().append(true).open(path)
+    }
+    .with_context(opening)?;
+    if regular && file.metadata().with_context(opening)?.is_file() {
+        let (existing, read) = scan_existing(path, &file, true)?;
+        if (existing.keep as u64) < read.len() || existing.unterminated {
+            ensure!(
+                read.matches(&mut file).with_context(opening)?,
+                "{} changed while the run was starting; run it again",
+                path.display()
+            );
+            repair(path, &mut file, &existing, read.len())?;
+        }
+    }
+    Ok(file)
+}
+
 /// What [`read_output`] found at the output's path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Source {
@@ -210,17 +241,7 @@ pub fn open_output_checked(
     // named through a dangling link must still open (and create its target).
     // A file that appeared since the read passes when it is empty, since it
     // matches the fingerprint of no file, and is refused when it holds bytes.
-    let mut options = OpenOptions::new();
-    options.read(true).create(existing.source == Source::Missing);
-    // Unix truncates a file through a handle that appends to it. Windows
-    // needs write access to the data for that, and then writes where the
-    // handle is, which is left at the end below.
-    if cfg!(unix) {
-        options.append(true);
-    } else {
-        options.write(true);
-    }
-    let mut file = match options.open(path) {
+    let mut file = match regular_output_options(existing.source == Source::Missing).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound && existing.source != Source::Missing => {
             return Err(changed());
@@ -230,15 +251,36 @@ pub fn open_output_checked(
     if !read.matches(&mut file).with_context(opening)? {
         return Err(changed());
     }
-    if (existing.keep as u64) < read.len() {
+    repair(path, &mut file, existing, read.len())?;
+    Ok(file)
+}
+
+/// Open a regular output for checking its contents, repairing it, and
+/// appending records. Unix truncates through an append handle. Windows
+/// needs write access and writes where the handle is, at the end.
+fn regular_output_options(create: bool) -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.read(true).create(create);
+    if cfg!(unix) {
+        options.append(true);
+    } else {
+        options.write(true);
+    }
+    options
+}
+
+/// Remove a cut record and end the last complete record with a newline.
+fn repair(path: &Path, file: &mut File, existing: &Existing, length: u64) -> Result<()> {
+    if (existing.keep as u64) < length {
         file.set_len(existing.keep as u64)
             .with_context(|| format!("removing the cut last record of {}", path.display()))?;
     }
-    file.seek(SeekFrom::End(0)).with_context(opening)?;
+    file.seek(SeekFrom::End(0))
+        .with_context(|| format!("opening the records file {}", path.display()))?;
     if existing.unterminated {
         file.write_all(b"\n")?;
     }
-    Ok(file)
+    Ok(())
 }
 
 /// What the output at `path` holds ([`scan_output`]), read without changing
@@ -271,7 +313,20 @@ fn read_existing(path: &Path) -> Result<Existing> {
         }
         Err(error) => return Err(error).with_context(reading),
     };
-    let (mut reader, mut scan, mut read) = (BufReader::new(file), Scan::default(), Fingerprint::default());
+    let (mut existing, read) = scan_existing(path, &file, false)?;
+    existing.source = Source::File(read);
+    Ok(existing)
+}
+
+/// Scan the open file from its start, leaving the handle at the end.
+fn scan_existing(path: &Path, file: &File, append_only: bool) -> Result<(Existing, Fingerprint)> {
+    let reading = || format!("reading the records file {}", path.display());
+    let mut reader = BufReader::new(file);
+    let mut scan = Scan {
+        append_only,
+        ..Scan::default()
+    };
+    let mut read = Fingerprint::default();
     let (mut piece, mut scanning) = (Vec::new(), true);
     loop {
         piece.clear();
@@ -291,15 +346,14 @@ fn read_existing(path: &Path) -> Result<Existing> {
         };
         scanning = scan.line(text);
     }
-    let mut existing = scan.finish();
-    existing.source = Source::File(read);
+    let existing = scan.finish();
     if let Some(line) = existing.foreign {
         bail!(
             "{}: its line {line} is not a record (a JSON object with a \"path\"), so records are not appended to it",
             path.display()
         );
     }
-    Ok(existing)
+    Ok((existing, read))
 }
 
 /// Whether `path` is a regular file or does not exist yet (the output

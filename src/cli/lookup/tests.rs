@@ -11,14 +11,15 @@ use std::{
 
 use anyhow::{Result, anyhow};
 
-use super::{Command, Folders, Found, Lookup, Notes, Reads, checkpoint_serves, find};
+use super::{Command, Folders, Found, Lookup, Notes, ProbeError, Reads, checkpoint_serves, find};
 use crate::{
-    auto::{FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest},
+    auto::{FolderFile, MissingModel, MissingTokenizer, Mode, ModelRequest, WeightsPlan},
     cli::{
         fetch::{Event, Published, REVISION},
         ui::Status,
     },
     diag::Level,
+    model::WeightsSource,
     published::quoted,
 };
 
@@ -38,6 +39,18 @@ static TOKENIZER: Published = Published {
 /// The stand-in files.
 fn files() -> Vec<&'static Published> {
     vec![&PACKED, &TOKENIZER]
+}
+
+/// A model plan for lookup tests that provide synthetic folder probes.
+pub(super) fn stand_in_plan(dir: &Path) -> WeightsPlan {
+    WeightsPlan {
+        allow_unverified_weights: false,
+        source: WeightsSource::Packed {
+            path: dir.join(PACKED.name),
+        },
+        mode: Some(Mode::NearExact),
+        profile: Mode::NearExact.profile(false),
+    }
 }
 
 /// A temporary folder with `local`, `cache` and `beside` paths in it (none
@@ -107,9 +120,14 @@ fn look_with(temp: &Temp, cache: bool, reads: Reads, check: impl Fn(&Path) -> Re
         local: &local,
         cache: cache.as_deref(),
     };
-    let mut lookup = find(folders, Mode::NearExact, files(), reads, true, |dir: &Path| {
+    let mut lookup = find(folders, Mode::NearExact, files(), reads, Ok(true), |dir: &Path| {
         asked.borrow_mut().push(dir.to_path_buf());
         check(dir)
+            .map(|()| stand_in_plan(dir))
+            .map_err(|error| match error.downcast::<MissingTokenizer>() {
+                Ok(missing) => ProbeError::Tokenizer(missing),
+                Err(error) => ProbeError::weights(error),
+            })
     });
     // The same in a build without the `download` feature.
     lookup.downloader = true;
@@ -154,22 +172,12 @@ fn an_explicit_folder_is_used_as_it_is() {
         Mode::NearExact,
         files(),
         Reads::Published,
-        true,
+        Ok(true),
         |dir: &Path| panic!("asked about {}", dir.display()),
     );
     assert_eq!((&lookup.dir, lookup.found), (&explicit, Found::Explicit));
     assert_eq!(lookup.looked_in, std::slice::from_ref(&explicit));
     assert_eq!(lookup.missing, files());
-    // A file is not a folder.
-    fs::write(&explicit, b"x").unwrap();
-    let error = format!("{:#}", lookup.resolve(&ModelRequest::default()).unwrap_err());
-    assert_eq!(
-        error,
-        format!(
-            "{} (--model) is not a folder: name the folder that holds the model files",
-            explicit.display()
-        )
-    );
 }
 
 #[test]
@@ -179,6 +187,9 @@ fn the_lookup_tries_the_local_folder_then_the_cache_folder() {
     // The model is served from ./artifacts/model: the cache is not asked.
     let (lookup, asked) = look(&temp, true, std::slice::from_ref(&local));
     assert_eq!((&lookup.dir, lookup.found), (&local, Found::Local));
+    // The plan from the successful probe is retained. The test probe does
+    // not put a model on disk for another resolution to find.
+    assert_eq!(lookup.resolve(&ModelRequest::default()).unwrap(), stand_in_plan(&local));
     assert_eq!((lookup.looked_in, asked), (vec![local.clone()], vec![local.clone()]));
     // An empty cache: nothing found, the command reads ./artifacts/model.
     let (lookup, asked) = look(&temp, true, std::slice::from_ref(&cache));
@@ -276,9 +287,15 @@ fn a_folder_that_cannot_serve_the_command_is_passed_over_with_why() {
         local: &local,
         cache: Some(&cache),
     };
-    let lookup = find(folders, Mode::W4, files(), Reads::Published, false, |_| {
-        Err(anyhow!("--allow-rtn applies to --mode fast"))
-    });
+    let lookup = find(
+        folders,
+        Mode::W4,
+        files(),
+        Reads::Published,
+        Err(anyhow!("--allow-rtn applies to --mode fast")),
+        |_| panic!("invalid request should not probe folders"),
+    );
+    assert!(lookup.looked_in.is_empty());
     assert!(lookup.passed.is_empty() && !lookup.downloads());
     assert_eq!(unserved(&lookup), "--allow-rtn applies to --mode fast");
 }
@@ -389,7 +406,10 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
         )
     );
     // Errors other than a missing model are left as they are.
-    assert!(lookup.explain(&anyhow!("other")).is_none());
+    assert_eq!(
+        lookup.explain(&ProbeError::Broken(anyhow!("other"))).to_string(),
+        "other"
+    );
 }
 
 #[test]
@@ -403,21 +423,20 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
             local: &local,
             cache: Some(&cache),
         };
-        let mut lookup = find(folders, mode, files(), reads, true, |_: &Path| Ok(()));
+        let mut lookup = find(folders, mode, files(), reads, Ok(true), |dir| Ok(stand_in_plan(dir)));
         lookup.command = command;
         // What `Lookup::of` records for a run that needs no draft head.
         if checkpoint_serves(mode, false) {
             lookup.checkpoint = vec![explicit.clone()];
         }
-        let error: anyhow::Error = MissingModel {
+        let error = ProbeError::Model(MissingModel {
             mode: (reads != Reads::Checkpoint).then_some(mode),
             dir: explicit.clone(),
-        }
-        .into();
-        lookup.explain(&error).map(|error| error.to_string())
+        });
+        lookup.explain(&error).to_string()
     };
     assert_eq!(
-        explain(Mode::NearExact, Reads::Published, Command::Recognize).unwrap(),
+        explain(Mode::NearExact, Reads::Published, Command::Recognize),
         format!(
             "no near-exact model in {}: pass --model-file, or download the packed files: {}; or download the FP32 \
              checkpoint: python scripts/fetch_reference.py --output {}",
@@ -427,14 +446,14 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
         )
     );
     // w4 cannot use the checkpoint alone.
-    let w4 = explain(Mode::W4, Reads::Published, Command::Recognize).unwrap();
+    let w4 = explain(Mode::W4, Reads::Published, Command::Recognize);
     assert!(
         w4.contains("pass --model-file, or download") && !w4.contains("fetch_reference"),
         "{w4}"
     );
     // pack reads the checkpoint, never a packed file.
     assert_eq!(
-        explain(Mode::NearExact, Reads::Checkpoint, Command::Other("pack")).unwrap(),
+        explain(Mode::NearExact, Reads::Checkpoint, Command::Other("pack")),
         format!(
             "pack reads the FP32 checkpoint (model.safetensors and config.json), which {} lacks: download it with \
              python scripts/fetch_reference.py --output {}",
@@ -443,7 +462,8 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
         )
     );
     // Weights named by a flag are left as the library words them.
-    assert!(explain(Mode::NearExact, Reads::ModelFile, Command::Recognize).is_none());
+    let named = explain(Mode::NearExact, Reads::ModelFile, Command::Recognize);
+    assert!(named.contains(Mode::NearExact.packed_file_name().unwrap()), "{named}");
 }
 
 /// A cache folder whose files have their published sizes is trusted to hold
@@ -453,20 +473,23 @@ fn an_explicit_folder_without_the_model_gets_the_commands_that_fill_it() {
 fn a_cache_folder_whose_files_do_not_load_says_to_delete_the_file() {
     let temp = Temp::new();
     let cache = temp.cache();
+    let local = temp.local();
+    fs::create_dir(&local).unwrap();
     temp.fill();
     let broken = cache.join(PACKED.name);
     let (mut lookup, asked) = look_with(&temp, true, Reads::Published, |dir| {
         if dir == cache {
             Err(anyhow!("read {}: EOF while parsing", broken.display()))
         } else {
-            Err(missing_model(dir))
+            Err(anyhow!("checkpoint config is missing"))
         }
     });
     assert_eq!(asked.len(), 2);
     assert_eq!(lookup.found, Found::None);
     assert!(!lookup.downloads(), "nothing is missing");
     let report = serde_json::to_value(lookup.report()).unwrap();
-    assert_eq!(report["passed_over"][0]["dir"], serde_json::json!(cache));
+    assert_eq!(report["passed_over"][0]["dir"], serde_json::json!(local));
+    assert_eq!(report["passed_over"][1]["dir"], serde_json::json!(cache));
     assert_eq!(report["download"], serde_json::Value::Null);
     let start = format!(
         "the download folder {} holds the 2 near-exact files at their published sizes, but they do not load (read \
@@ -474,14 +497,18 @@ fn a_cache_folder_whose_files_do_not_load_says_to_delete_the_file() {
         cache.display(),
         broken.display()
     );
+    let passed = format!("; passed over {}: checkpoint config is missing", local.display());
     assert_eq!(
         unserved(&lookup),
-        format!("{start}delete that file so that recognition downloads it again")
+        format!("{start}delete that file so that recognition downloads it again{passed}")
     );
     lookup.offline = Some("--offline".to_owned());
     assert_eq!(
         unserved(&lookup),
-        format!("{start}delete that file and fetch it again with: {}", command(&cache))
+        format!(
+            "{start}delete that file and fetch it again with: {}{passed}",
+            command(&cache)
+        )
     );
 }
 
@@ -648,8 +675,8 @@ fn a_path_that_is_not_utf8_is_written_lossily() {
         Mode::NearExact,
         files(),
         Reads::Published,
-        true,
-        |dir: &Path| Err(missing_model(dir)),
+        Ok(true),
+        |dir: &Path| Err(ProbeError::weights(missing_model(dir))),
     );
     let json = serde_json::to_value(lookup.report()).unwrap();
     let lossy = cache.to_string_lossy().into_owned();

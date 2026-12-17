@@ -1,32 +1,34 @@
-//! The command's files against its streams, on an [`Own`] of the test's
-//! making: the process's own streams and diagnostics are not touched.
+//! File collision checks with explicit stream identities.
 use std::{
     ffi::{OsStr, OsString},
     fs,
     path::Path,
 };
 
+use clap::CommandFactory;
+
 use super::*;
+use crate::cli::args::Cli;
 
 #[path = "../../../tests/support/files.rs"]
 mod files;
 use files::write_file;
 
-/// What a command knows of its files, with stdout, stderr and stdin the
-/// files given (`None`: a pipe or a terminal).
-fn own(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Own {
-    let file = |path: &Path| match identity(path) {
-        Identity::File(id) => id,
-        Identity::Path(_) => panic!("{} is no regular file", path.display()),
-    };
-    Own {
-        args: Vec::new(),
-        parsed: true,
-        usage_config: None,
+/// The streams when backed by the given paths.
+fn streams(stdout: Option<&Path>, stderr: Option<&Path>, stdin: Option<&Path>) -> Streams {
+    let file = |path: &Path| file_id(path).unwrap();
+    Streams {
         stdin: stdin.map(file),
-        stdout: stdout.map(|path| Identity::File(file(path))),
-        stderr: stderr.map(|path| Identity::File(file(path))),
-        known: Vec::new(),
+        stdout: stdout.map(file),
+        stderr: stderr.map(file),
+    }
+}
+
+/// The command's directly named files.
+fn named(paths: &[&Path]) -> Files {
+    Files {
+        paths: paths.iter().map(|path| (path.to_path_buf(), Why::Uses)).collect(),
+        stdin: false,
     }
 }
 
@@ -40,9 +42,7 @@ fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
     );
     let hard = dir.path().join("hard.toml");
     fs::hard_link(&config, &hard).unwrap();
-    let mut refusing = own(None, Some(&book), None);
-    refusing.add(&config).unwrap();
-    let refusal = refusing.add(&book).unwrap_err();
+    let refusal = check_files(named(&[&config, &book]), streams(None, Some(&book), None)).unwrap_err();
     assert_eq!(
         refusal.to_string(),
         format!(
@@ -59,7 +59,9 @@ fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
             paths: vec![(stderr.to_owned(), why)],
             ..Files::default()
         };
-        own(None, Some(stderr), None).add_files(files).unwrap_err().to_string()
+        check_files(files, streams(None, Some(stderr), None))
+            .unwrap_err()
+            .to_string()
     };
     assert_eq!(
         in_folder(&log, Why::InFolder(dir.path().to_owned())),
@@ -78,31 +80,37 @@ fn stderr_is_refused_when_it_is_a_file_of_the_command_under_any_name() {
         ],
         ..Files::default()
     };
-    let refusal = own(None, Some(&log), None).add_files(files).unwrap_err().to_string();
+    let refusal = check_files(files, streams(None, Some(&log), None))
+        .unwrap_err()
+        .to_string();
     assert!(refusal.contains(", a file this command reads or writes, "), "{refusal}");
     // Another name of the file, either way round.
-    assert!(own(None, Some(&hard), None).add(&config).is_err());
+    assert!(check_files(named(&[&config]), streams(None, Some(&hard), None)).is_err());
     assert!(
-        own(None, Some(&config), None)
-            .add(&dir.path().join("./hard.toml"))
-            .is_err()
+        check_files(
+            named(&[&dir.path().join("./hard.toml")]),
+            streams(None, Some(&config), None)
+        )
+        .is_err()
     );
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink("config.toml", dir.path().join("soft.toml")).unwrap();
         assert!(
-            own(None, Some(&config), None)
-                .add(&dir.path().join("soft.toml"))
-                .is_err()
+            check_files(
+                named(&[&dir.path().join("soft.toml")]),
+                streams(None, Some(&config), None)
+            )
+            .is_err()
         );
     }
     // Another file, a file that does not exist, and a stderr that is none.
-    let mut other = own(None, Some(&log), None);
-    other.add(&config).unwrap();
-    other.add(&book).unwrap();
-    other.add(&dir.path().join("absent.json")).unwrap();
-    own(None, None, None).add(&log).unwrap();
-    assert!(!own(None, None, None).compares());
+    check_files(
+        named(&[&config, &book, &dir.path().join("absent.json")]),
+        streams(None, Some(&log), None),
+    )
+    .unwrap();
+    check_files(named(&[&log]), Streams::default()).unwrap();
 }
 
 #[test]
@@ -113,17 +121,17 @@ fn the_file_stdin_reads_is_one_of_the_commands_files_only_when_it_reads_stdin() 
         stdin,
         ..Files::default()
     };
-    let refusal = own(None, Some(&page), Some(&page)).add_files(files(true)).unwrap_err();
+    let refusal = check_files(files(true), streams(None, Some(&page), Some(&page))).unwrap_err();
     assert!(
         refusal.to_string().starts_with("stderr is the file stdin reads, "),
         "{refusal}"
     );
-    own(None, Some(&page), Some(&page)).add_files(files(false)).unwrap();
-    // As stdout too.
-    let mut printing = own(Some(&page), None, Some(&page));
-    printing.add_files(files(true)).unwrap();
-    let refusal = printing.check_stdout().unwrap_err().to_string();
-    assert!(refusal.starts_with("stdout is the file stdin reads, "), "{refusal}");
+    check_files(files(false), streams(None, Some(&page), Some(&page))).unwrap();
+    let refusal = check_files(files(true), streams(Some(&page), None, Some(&page))).unwrap_err();
+    assert!(
+        refusal.to_string().starts_with("stdout is the file stdin reads, "),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -133,12 +141,11 @@ fn stdout_is_refused_when_it_is_a_file_of_the_command() {
         write_file(dir.path(), "book.jsonl", b""),
         write_file(dir.path(), "log.txt", b""),
     );
-    let mut printing = own(Some(&book), None, None);
-    printing.add(&log).unwrap();
-    printing.check_stdout().unwrap();
-    printing.add(&book).unwrap();
+    check_files(named(&[&log]), streams(Some(&book), None, None)).unwrap();
     assert_eq!(
-        printing.check_stdout().unwrap_err().to_string(),
+        check_files(named(&[&log, &book]), streams(Some(&book), None, None))
+            .unwrap_err()
+            .to_string(),
         format!(
             "stdout is {}, a file this command reads or writes, where its output would be written; redirect stdout \
              elsewhere",
@@ -146,9 +153,10 @@ fn stdout_is_refused_when_it_is_a_file_of_the_command() {
         )
     );
     // Stdout and stderr may be one file that is none of the command's.
-    let mut shared = own(Some(&log), Some(&log), None);
-    shared.add(&book).unwrap();
-    shared.check_stdout().unwrap();
+    check_files(named(&[&book]), streams(Some(&log), Some(&log), None)).unwrap();
+    // The stdout refusal must not corrupt another file via stderr.
+    let refusal = check_files(named(&[&book, &log]), streams(Some(&book), Some(&log), None)).unwrap_err();
+    assert!(refusal.downcast_ref::<StderrIsOutput>().is_some());
 }
 
 #[test]
@@ -170,11 +178,10 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
         args.extend(extra.iter().map(|word| word.to_os_string()));
         args
     };
+    let mut command = Cli::command();
+    command.build();
     let settled = |args: Vec<OsString>, stderr: &Path| {
-        let mut early = own(None, Some(stderr), None);
-        early.args = args;
-        early.parsed = false;
-        early.settle()
+        check_files(raw::files(&args, &command, None), streams(None, Some(stderr), None))
     };
     let word = |text: &str| OsString::from(text);
     let page_arg = page.as_os_str();
@@ -210,14 +217,14 @@ fn a_command_line_that_does_not_parse_names_its_files_from_its_arguments() {
     // Scalar option values are never paths, even on a line that fails to
     // parse. A log named `2` must not become an input of --threads 2.
     for (flag, value) in [("--threads", "2"), ("--mode", "fast"), ("--color", "never")] {
-        let files = raw::files(&args(&[&word(flag), &word(value)]), None);
+        let files = raw::files(&args(&[&word(flag), &word(value)]), &command, None);
         assert!(!files.paths.iter().any(|(path, _)| path == Path::new(value)), "{flag}");
     }
     let two = write_file(dir.path(), "2", b"log");
     assert!(settled(args(&[&word("--threads"), two.as_os_str()]), &two).is_ok());
     // The reserved value auto asks for the normal lookup. An explicit
     // path to a file named auto still counts as a given model path.
-    let files = raw::files(&args(&[&word("--model"), &word("auto")]), None);
+    let files = raw::files(&args(&[&word("--model"), &word("auto")]), &command, None);
     assert!(!files.paths.iter().any(|(path, _)| path == Path::new("auto")));
     let auto = write_file(dir.path(), "auto", b"log");
     assert!(settled(args(&[&word("--model"), auto.as_os_str()]), &auto).is_err());

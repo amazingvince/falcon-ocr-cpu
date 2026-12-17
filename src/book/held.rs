@@ -57,7 +57,8 @@ pub struct Held {
     header: String,
     /// Whether the selected file already contained our header at startup.
     owned: bool,
-    /// Open for appending once this run holds its first page.
+    /// Open once for appending when the run holds its first page. Subsequent
+    /// writes extend the digest without rereading the file.
     file: Option<File>,
     /// The bytes the owned file holds as far as this run knows: what it
     /// read, then what it appended. The file is written to and removed only

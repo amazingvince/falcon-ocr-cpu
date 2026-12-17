@@ -166,6 +166,9 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
             assert!(!child.wait_with_output().unwrap().status.success());
             assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
         }
+        // A parser error does not read a pipe to look for more paths.
+        // When there is no known alias, it still writes the diagnostic.
+        let log = write_file(case.directory.path(), "error.log", b"");
         let error = cli_run::cli(Some(case.directory.path()), None, None)
             .args([
                 "eval",
@@ -177,11 +180,41 @@ fn research_batch_diagnostics_never_append_to_a_listed_image() {
                 "--bogus",
             ])
             .stdin(Stdio::null())
-            .stderr(case.append("valid.png"))
+            .stderr(case.append("error.log"))
             .output()
             .unwrap();
-        assert!(!error.status.success());
+        assert_eq!(error.status.code(), Some(2));
+        assert!(
+            fs::read_to_string(log)
+                .unwrap()
+                .contains("unexpected argument '--bogus'")
+        );
         assert_eq!(fs::read(case.path("valid.png")).unwrap(), before);
+    }
+    for (list, expected) in [
+        ("absent.txt", "reading the input list absent.txt"),
+        ("invalid.txt", "stream did not contain valid UTF-8"),
+    ] {
+        let log = std::fs::File::create(case.path("error.log")).unwrap();
+        let error = cli_run::cli(Some(case.directory.path()), None, None)
+            .args([
+                "eval",
+                "batch",
+                "--model",
+                "missing",
+                "--list",
+                list,
+                "--records",
+                "out.jsonl",
+            ])
+            .stderr(log)
+            .output()
+            .unwrap();
+        assert_eq!(error.status.code(), Some(1));
+        let diagnostic = fs::read_to_string(case.path("error.log")).unwrap();
+        assert!(diagnostic.starts_with("error: reading the input list"), "{diagnostic}");
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(!case.path("out.jsonl").exists());
     }
 }
 
@@ -210,5 +243,71 @@ fn research_batch_records_cannot_replace_its_inputs_or_config() {
             .unwrap();
         failure(&result, 1, Some("would write"));
         assert_eq!(fs::read(case.path(name)).unwrap(), before);
+    }
+}
+
+#[test]
+fn research_batch_checks_its_records_and_draft_head_before_loading_weights() {
+    let case = Case::new();
+    write_file(case.directory.path(), "pages.txt", b"valid.png\n");
+    fs::create_dir(case.path("directory.jsonl")).unwrap();
+    fs::write(case.path("notes.jsonl"), b"not a record\n").unwrap();
+    let model = case.stub();
+    let batch = |records: &str, extra: &[&str]| {
+        let mut command = cli_run::cli(Some(case.directory.path()), None, None);
+        command
+            .args([
+                "eval",
+                "batch",
+                "--model",
+                model,
+                "--mode",
+                "exact",
+                "--list",
+                "pages.txt",
+                "--records",
+                records,
+            ])
+            .args(extra);
+        command
+    };
+    for (path, flags, message) in [
+        ("directory.jsonl", &[][..], "is a directory"),
+        ("absent/records.jsonl", &[][..], "opening the records file"),
+        ("notes.jsonl", &[][..], "line 1 is not a record"),
+        (
+            "unused.jsonl",
+            &["--drafter", "head"][..],
+            "the draft-head drafters need a draft head file",
+        ),
+    ] {
+        let error = failure(&output(&mut batch(path, flags)), 1, Some(message));
+        assert!(!error.contains(output_case::STUB_LOAD), "{error}");
+    }
+    failure(&output(&mut batch("valid.jsonl", &[])), 1, Some(output_case::STUB_LOAD));
+    assert!(!case.path("unused.jsonl").exists());
+    assert_eq!(fs::read(case.path("notes.jsonl")).unwrap(), b"not a record\n");
+
+    #[cfg(unix)]
+    {
+        use std::{
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+
+        let made = Command::new("mkfifo").arg(case.path("records.pipe")).status();
+        if made.is_ok_and(|status| status.success()) {
+            let mut child = batch("records.pipe", &[]).stderr(Stdio::piped()).spawn().unwrap();
+            let began = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if began.elapsed() > Duration::from_secs(5) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("batch waited for a records pipe reader before reporting its broken model");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            failure(&child.wait_with_output().unwrap(), 1, Some(output_case::STUB_LOAD));
+        }
     }
 }

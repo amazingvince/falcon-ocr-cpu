@@ -24,8 +24,6 @@ pub(crate) enum Named {
     File(PathBuf),
     /// A research manifest on an invalid command line, including its readable members.
     List(PathBuf),
-    /// A parsed list read failed; its members remain unknown without rereading it.
-    UnreadableList(PathBuf),
     /// A `--model-file`, with every file of its folder, which the
     /// tokenizer, the config and the draft heads are read from.
     ModelFile(PathBuf),
@@ -42,29 +40,14 @@ impl Named {
         let uses = |path: PathBuf| (path, Why::Uses);
         match self {
             Self::File(path) => paths.push(uses(path)),
-            Self::UnreadableList(path) => {
-                let error = format!("reading the input list {}", path.display());
-                paths.push((path, Why::UnreadableList(error)));
-            }
             Self::List(path) => {
-                // Usage errors must not wait on a manifest that is a named pipe.
-                let inputs = match std::fs::metadata(&path) {
-                    Ok(meta) if meta.is_file() => Some(crate::book::read_list(&path)),
-                    Ok(meta) if !meta.is_dir() => Some(Err(anyhow::anyhow!(
-                        "cannot inspect the contents of nonregular input list {} while reporting an error",
-                        path.display()
-                    ))),
-                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => Some(Err(error.into())),
-                    _ => None,
-                };
-                if let Some(inputs) = inputs {
-                    match inputs {
-                        Ok(inputs) => paths.extend(inputs.into_iter().map(uses)),
-                        Err(error) => {
-                            paths.push((path, Why::UnreadableList(format!("{error:#}"))));
-                            return;
-                        }
-                    }
+                // Usage errors protect named paths without waiting on a pipe
+                // or turning an unreadable list into a silent failure.
+                if path.is_file() {
+                    let _ = crate::book::read_list_checked(&path, |inputs| {
+                        paths.extend(inputs.iter().cloned().map(uses));
+                        Ok(())
+                    });
                 }
                 paths.push(uses(path));
             }
@@ -142,20 +125,13 @@ pub(super) fn named(cli: &Cli, action: &Action, settings: &Settings) -> Files {
     Files { stdin, ..own(named) }
 }
 
-/// Every regular file directly in the model folder `dir`, as one of the
-/// command's for being there ([`Why::InFolder`]).
+/// Known model and download names, including files in a directory that
+/// permits traversal but cannot be listed. The stream check probes each
+/// path directly so an absent file costs just one lookup.
 fn in_folder(dir: &Path) -> Vec<(PathBuf, Why)> {
-    let files = folder_files(dir).into_iter();
-    files.map(|file| (file, Why::InFolder(dir.to_owned()))).collect()
-}
-
-/// Existing model and download files the loader can actually use. Do not
-/// enumerate unrelated files such as logs in the same directory; known
-/// names also work when the directory permits traversal but not listing.
-pub(super) fn folder_files(dir: &Path) -> Vec<PathBuf> {
     fetch::download_paths(dir)
         .chain(Model::CHECKPOINT_FILES.map(|name| dir.join(name)))
         .chain([dir.join(DEFAULT_OVERLAY)])
-        .filter(|path| path.is_file())
+        .map(|file| (file, Why::InFolder(dir.to_owned())))
         .collect()
 }

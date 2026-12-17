@@ -1,6 +1,7 @@
 //! `falcon-ocr doctor`: the host, the files found in the model directory, the
 //! plan for a request, and optionally a load and a bandwidth probe.
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -9,13 +10,15 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, draft_head_path,
-    load_requested, model_files_dir, reads_default_overlay, request_uses_w4, resolve_weights, weights::packed_path,
+    DEFAULT_OVERLAY, DRAFT_HEAD_FILE, HostInfo, Mode, ModelFacts, ModelRequest, Resolved, WeightsPlan, draft_head_path,
+    load_requested, model_files_dir, reads_default_overlay, resolve_weights, w4_requested_by_flags,
+    weights::packed_path,
 };
 use crate::{
     config::{Drafter, HeadMode, RunnerConfig},
     draft_head::DraftHead,
     model::{Model, WeightsSource},
+    quant::Weights,
     tokenizer::OcrTokenizer,
 };
 
@@ -174,9 +177,26 @@ pub fn doctor(request: &ModelRequest<'_>, config: &RunnerConfig, load: bool, pro
         request,
         config,
         config.validate().err().map(|e| format!("{e:#}")),
+        None,
         load,
         probe,
     )
+}
+
+/// Report a lookup result without resolving its weights again. Weight and
+/// overlay metadata still supply the model facts for requests with a plan.
+pub(crate) fn doctor_with_weights(
+    request: &ModelRequest<'_>,
+    config: &RunnerConfig,
+    weights: Option<&WeightsPlan>,
+    refusal: Option<&anyhow::Error>,
+    load: bool,
+    probe: bool,
+) -> Result<Doctor> {
+    let refusal = refusal
+        .map(|error| format!("{error:#}"))
+        .or_else(|| config.validate().err().map(|error| format!("{error:#}")));
+    report(request, config, refusal, weights, load, probe)
 }
 
 /// The report of a request that is refused for `refusal`, which the caller
@@ -192,13 +212,18 @@ pub fn doctor_refused(
     refusal: &anyhow::Error,
     probe: bool,
 ) -> Result<Doctor> {
-    report(request, config, Some(format!("{refusal:#}")), false, probe)
+    report(request, config, Some(format!("{refusal:#}")), None, false, probe)
 }
 
 /// The files `doctor` looks for in the folder of `request`, before any plan
 /// replaces the rows the plan names.
-fn files_of(request: &ModelRequest<'_>) -> Files {
+fn files_of(request: &ModelRequest<'_>, weights: Option<&WeightsPlan>) -> Files {
     let dir = request.model_dir;
+    let files_dir = model_files_dir(request);
+    let w4 = weights.map_or_else(
+        || w4_requested_by_flags(request),
+        |plan| plan.profile.weights == Weights::Int4,
+    );
     Files {
         model_file: request.model_file.map(|p| FileStatus::of(p.to_path_buf())),
         packed_exact: FileStatus::of(packed_path(dir, Mode::Exact)),
@@ -211,13 +236,16 @@ fn files_of(request: &ModelRequest<'_>) -> Files {
             .w4_artifact
             .or(request.w8_artifact)
             .map(Path::to_path_buf)
-            .or_else(|| reads_default_overlay(request).then(|| dir.join(DEFAULT_OVERLAY)))
+            .or_else(|| {
+                let overlay = dir.join(DEFAULT_OVERLAY);
+                (overlay.is_file() && reads_default_overlay(request)).then_some(overlay)
+            })
             .map(FileStatus::of),
-        tokenizer: FileStatus::of_set(dir, &OcrTokenizer::FILES),
+        tokenizer: FileStatus::of_set(&files_dir, &OcrTokenizer::FILES),
         // An inventory row, as the packed files above are: the folder's head
         // is listed whether or not the plan drafts from it, so that a folder
         // without one shows it missing before `--drafter head` asks.
-        draft_head: FileStatus::of(draft_head_path(&model_files_dir(request), request_uses_w4(request))),
+        draft_head: FileStatus::of(draft_head_path(&files_dir, w4)),
     }
 }
 
@@ -250,20 +278,27 @@ fn report(
     request: &ModelRequest<'_>,
     config: &RunnerConfig,
     refusal: Option<String>,
+    weights: Option<&WeightsPlan>,
     load: bool,
     probe: bool,
 ) -> Result<Doctor> {
     let host = HostInfo::detect().clone();
     let dir = request.model_dir;
-    let mut files = files_of(request);
+    let prepared = weights;
+    let weights = refusal.is_none().then(|| match prepared {
+        Some(plan) => Ok(Cow::Borrowed(plan)),
+        None => resolve_weights(request).map(Cow::Owned),
+    });
+    let resolved = weights.as_ref().and_then(|plan| plan.as_ref().ok()).map(Cow::as_ref);
+    let mut files = files_of(request, resolved.or(prepared));
     let (mut plan, mut load_report) = (None, None);
-    let error = match refusal {
+    let error = match weights {
         // A run refuses its configuration before it looks for weights.
-        Some(refusal) => Some(refusal),
-        None => 'resolve: {
+        None => refusal,
+        Some(weights) => 'resolve: {
             // A header or config.json that does not read is reported, not
             // fatal.
-            let resolved = resolve_weights(request).and_then(|weights| {
+            let resolved = weights.and_then(|weights| {
                 ModelFacts::from_plan_with_overlay_error(&weights)
                     .map(|(facts, error)| (weights, (facts.keeping_fp32(request.keep_fp32), error)))
             });

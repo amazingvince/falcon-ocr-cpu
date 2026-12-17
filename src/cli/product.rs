@@ -22,7 +22,7 @@ use super::{
 use crate::{
     CacheLayout, Mode, Model, Runner, RunnerConfig, WeightLayout,
     auto::{
-        ModelRequest, WeightsPlan, draft_head_path, load_requested, model_files_dir, request_uses_w4,
+        ModelRequest, WeightsPlan, draft_head_path, load_requested, model_files_dir, resolve_weights,
         with_default_draft_head,
     },
     config::Drafter,
@@ -169,13 +169,18 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // The mode determines which head is required, independently of the
     // folder. Use the same check for candidates and the final selection
     // (including explicit paths and newly downloaded files).
-    let draft_mode = if request_uses_w4(&local) { Some(Mode::W4) } else { mode };
+    let file_plan = local.model_file.map(|_| resolve_weights(&local));
+    let draft_mode = file_plan
+        .as_ref()
+        .and_then(|plan| plan.as_ref().ok())
+        .and_then(|plan| Mode::of_weights(plan.profile.weights))
+        .or(mode);
     let required = required_heads(cli, draft_mode);
     let check_heads = required.as_ref().map(|check| check as FolderCheck<'_>);
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
     let mut recognition = job.map(|job| (job, ui::Status::start()));
-    let mut lookup = Lookup::of(settings, &local, command, refusal.is_some(), check_heads);
+    let mut lookup = Lookup::of(settings, &local, file_plan, command, refusal.is_some(), check_heads);
     lookup.announce();
     if let Some((_, status)) = &recognition {
         lookup.download(status)?;
@@ -196,12 +201,17 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
             // `doctor` reports a refusal, a missing head too, as the reason
             // there is no plan (the request's was checked before the lookup
             // above).
+            let (weights, folder) = match lookup.resolve(&request) {
+                Ok(plan) => (Some(plan), None),
+                Err(error) => (None, Some(error)),
+            };
+            let named_weights = lookup.named_weights();
             let standing = Refusals {
                 request: refusal,
-                folder: lookup.resolve(&request).err(),
+                folder,
                 head: check_heads.and_then(|check| check(&files_dir).err()),
             }
-            .standing(lookup.names_its_weights());
+            .standing(lookup.warn_about_tokenizer());
             let format = settings.format(Format::Text);
             let report = settings.report(format);
             return print_doctor(
@@ -212,6 +222,7 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
                 Some(&lookup),
                 Some(&report),
                 standing,
+                weights.as_ref().or(named_weights),
             );
         }
         ProductCommand::Inspect => Work::Inspect,
@@ -339,7 +350,7 @@ pub(super) fn trace_result(output: &Path) -> PathBuf {
 /// with the extension `.json`, which is the name its result takes, and a
 /// trace or result that is the fixture. `focr eval trace` checks the same.
 /// A stdout that is one of them, where the result is printed, was refused
-/// before ([`streams::complete`](super::streams::complete)).
+/// before ([`streams::check`](super::streams::check)).
 pub(super) fn check_trace(fixture: &Path, output: &Path) -> Result<()> {
     let result = trace_result(output);
     ensure!(

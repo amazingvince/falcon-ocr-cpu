@@ -244,16 +244,20 @@ pub(crate) fn exit(error: clap::Error, args: &[OsString]) -> std::process::ExitC
         .ok()
         .and_then(|mut colors| colors.pop());
     if !error.use_stderr() {
-        crate::diag::release();
         let _ = error.with_cmd(&command.color(color.unwrap_or_default())).print();
         return std::process::ExitCode::SUCCESS;
     }
-    let color = color.unwrap_or_else(|| {
-        let loaded = super::config::load(&ConfigArgs::of_arguments(&command, args));
-        let color = loaded.values.color.unwrap_or_default();
-        super::streams::usage_config(loaded);
-        color
-    });
+    let loaded = color
+        .is_none()
+        .then(|| super::config::load(&ConfigArgs::of_arguments(&command, args)));
+    let color = color
+        .or_else(|| loaded.as_ref().and_then(|loaded| loaded.values.color))
+        .unwrap_or_default();
+    if let Err(refusal) = super::streams::check_usage(args, &command, loaded)
+        && let Some(refusal) = refusal.downcast_ref::<super::streams::StderrIsOutput>()
+    {
+        return refusal.exit();
+    }
     print_usage(&error.format(&mut command), color)
 }
 

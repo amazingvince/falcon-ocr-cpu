@@ -720,6 +720,15 @@ fn content_range_gives_the_first_byte_and_the_total() {
     assert_eq!(parse("bytes 0-0/*"), Some((0, None)));
     assert_eq!(parse("bytes */2000"), None);
     assert_eq!(parse("items 1-2/3"), None);
+    for invalid in [
+        "bytes 0-1/nope",
+        "bytes 2-1/*",
+        "bytes 0-x/*",
+        "bytes 0-2/2",
+        "bytes 0-0/0",
+    ] {
+        assert_eq!(parse(invalid), None, "{invalid}");
+    }
     assert_eq!(content_range(&HeaderMap::new()), None);
 }
 
@@ -788,8 +797,11 @@ fn a_socks_proxy_is_refused_naming_its_variable() {
 fn a_build_without_download_support_says_so_with_the_manual_command() {
     let dir = tempfile::tempdir().unwrap();
     let files = files_for(Mode::NearExact);
-    let held = super::lock(dir.path(), &files, &mut |_| {}).unwrap();
-    let error = fetch(&held, &files, &mut |_| {}).unwrap_err().to_string();
+    let _held = super::lock(dir.path(), &files, &mut |_| {}).unwrap();
+    let error = match check_source(dir.path(), &files) {
+        Ok(_) => panic!("a build without a downloader constructed a source"),
+        Err(error) => error.to_string(),
+    };
     assert!(error.contains("no downloader"), "{error}");
     assert!(error.ends_with(&manual_command(dir.path(), &files)), "{error}");
     let names: Vec<_> = fs::read_dir(dir.path())
@@ -811,8 +823,9 @@ fn live_download_resumes_and_verifies() {
     let files: Vec<&Published> = names.iter().map(|name| published(name).unwrap()).collect();
     let digest = |file: &Published| format!("{:x}", Sha256::digest(fs::read(dir.join(file.name)).unwrap()));
     let held = super::lock(&dir, &files, &mut |_| {}).unwrap();
+    let mut source = check_source(&dir, &files).unwrap();
     let mut events = Vec::new();
-    fetch(&held, &files, &mut |event| events.push(event.clone())).unwrap();
+    fetch(&held, &files, &mut source, &mut |event| events.push(event.clone())).unwrap();
     assert!(missing(&dir, &files).is_empty());
     for file in &files {
         assert_eq!(digest(file), file.sha256, "{}", file.name);
@@ -825,7 +838,7 @@ fn live_download_resumes_and_verifies() {
     fs::remove_file(dir.join(head.name)).unwrap();
     fs::write(part_path(&dir, head), &bytes[..half as usize]).unwrap();
     events.clear();
-    fetch(&held, &files, &mut |event| events.push(event.clone())).unwrap();
+    fetch(&held, &files, &mut source, &mut |event| events.push(event.clone())).unwrap();
     report("resumed fetch", &events);
     assert_eq!(events.first(), Some(&start(head, half)));
     assert_eq!(events.last(), Some(&Event::Done { name: head.name }));

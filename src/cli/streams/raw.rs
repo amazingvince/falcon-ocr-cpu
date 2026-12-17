@@ -2,11 +2,9 @@
 //! corrupt an input, model, config, or research output.
 use std::{ffi::OsString, path::PathBuf};
 
-use clap::CommandFactory;
-
 use super::{
     super::{
-        args::{self, Cli, ModelDir},
+        args::{self, ModelDir},
         config::{self, ConfigArgs, Loaded, State},
         fetch,
         files::{self, Named},
@@ -17,17 +15,15 @@ use super::{
 
 /// The files the command line `args` (the program name first) names, as
 /// far as can be told without parsing it ([`raw`](self)).
-pub(super) fn files(args: &[OsString], loaded: Option<Loaded>) -> Files {
-    let mut command = Cli::command();
-    command.build();
-    let given = args::given(&command, args);
+pub(super) fn files(args: &[OsString], command: &clap::Command, loaded: Option<Loaded>) -> Files {
+    let given = args::given(command, args);
     let trace = given.subcommands.last().is_some_and(|name| name == "trace");
     let inputs: Vec<PathBuf> = given.operands.iter().map(PathBuf::from).collect();
     let mut named: Vec<Named> = inputs.iter().cloned().map(Named::File).collect();
     for (id, value) in given.values {
         named.extend(named_by(&id, trace, PathBuf::from(value)));
     }
-    let loaded = loaded.unwrap_or_else(|| config::load(&ConfigArgs::of_arguments(&command, args)));
+    let loaded = loaded.unwrap_or_else(|| config::load(&ConfigArgs::of_arguments(command, args)));
     if loaded.state != State::Disabled {
         named.extend(loaded.path.map(Named::File));
     }

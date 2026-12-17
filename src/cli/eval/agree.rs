@@ -229,8 +229,11 @@ impl crate::trace::Trace for Agreement {
         let log_q = log_softmax(logits);
         if let Some(dump) = &mut self.dump {
             let mut order: Vec<u32> = (0..log_q.len() as u32).collect();
-            order.select_nth_unstable_by(TOP_K, |&a, &b| log_q[b as usize].total_cmp(&log_q[a as usize]));
-            let mut top: Vec<(u32, f32)> = order[..TOP_K].iter().map(|&i| (i, log_q[i as usize] as f32)).collect();
+            if order.len() > TOP_K {
+                order.select_nth_unstable_by(TOP_K, |&a, &b| log_q[b as usize].total_cmp(&log_q[a as usize]));
+                order.truncate(TOP_K);
+            }
+            let mut top: Vec<(u32, f32)> = order.iter().map(|&i| (i, log_q[i as usize] as f32)).collect();
             top.sort_by(|a, b| b.1.total_cmp(&a.1));
             debug_assert_eq!(dump.len(), step);
             dump.push(top);
@@ -256,6 +259,12 @@ fn forced_tokens(report: &Path) -> Result<HashMap<String, Vec<u32>>> {
         let outputs = reference_report["samples"][0]["outputs"]
             .as_array()
             .context("reference outputs")?;
+        ensure!(
+            inputs.len() == outputs.len(),
+            "reference has {} inputs but {} outputs",
+            inputs.len(),
+            outputs.len()
+        );
         for (input, output) in inputs.iter().zip(outputs) {
             let path = PathBuf::from(input["path"].as_str().context("reference path")?);
             let ids = output["token_ids"]
@@ -500,6 +509,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             [9, 3]
         );
+    }
+
+    #[test]
+    fn a_reference_has_one_output_for_every_input() {
+        let case = Case::new();
+        let page = case.page("d1");
+        for outputs in [
+            serde_json::json!([]),
+            serde_json::json!([{"token_ids": [1]}, {"token_ids": [2]}]),
+        ] {
+            let reference = case.file(
+                "reference.json",
+                serde_json::json!({
+                    "inputs": [{"path": page}],
+                    "samples": [{"outputs": outputs}]
+                })
+                .to_string()
+                .as_bytes(),
+            );
+            let error = format!("{:#}", case.args(&[&page], reference).check().err().unwrap());
+            assert!(error.contains("reference has 1 inputs but"), "{error}");
+        }
+    }
+
+    #[test]
+    fn top_k_accepts_vocabularies_no_larger_than_k() {
+        use crate::trace::Trace;
+
+        for size in [0, 1, TOP_K, TOP_K + 1] {
+            let mut agreement = Agreement {
+                steps: 0,
+                flips: Vec::new(),
+                dump: Some(Vec::new()),
+                reference: None,
+                kl: Vec::new(),
+            };
+            let logits: Vec<_> = (0..size).map(|i| i as f32).collect();
+            agreement.teacher_logits(0, &logits);
+            let top = &agreement.dump.unwrap()[0];
+            assert_eq!(top.len(), size.min(TOP_K));
+            assert_eq!(top.first().map(|&(id, _)| id), size.checked_sub(1).map(|id| id as u32));
+        }
     }
 
     /// Everything that `run` would find after the load, and after earlier

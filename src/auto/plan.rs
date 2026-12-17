@@ -369,7 +369,8 @@ impl Resolved {
                 }
                 if profile.kv == Kv::Q16 {
                     // A Q8 layer stores 96 fewer key and 64 fewer value bytes
-                    // per position and KV group.
+                    // per position and KV group. This constructor requires
+                    // a validated config, so the mask names real layers.
                     let layers = config.tuning.kv_q8_layers.count_ones() as usize;
                     budget.kv_per_position -= facts.config.n_kv_heads * (96 + 64) * layers;
                 }

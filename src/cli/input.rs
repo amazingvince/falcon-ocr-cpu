@@ -67,22 +67,11 @@ fn kind_of(stdin: &impl std::os::fd::AsFd) -> StdinKind {
 /// The kind of the open handle `stdin`: a disk file or a pipe holds data;
 /// a character device (`NUL`) or no handle does not.
 #[cfg(windows)]
-fn kind_of(stdin: &impl std::os::windows::io::AsRawHandle) -> StdinKind {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetFileType(file: *mut std::ffi::c_void) -> u32;
-    }
-    const FILE_TYPE_DISK: u32 = 1;
-    const FILE_TYPE_PIPE: u32 = 3;
-    let handle = stdin.as_raw_handle();
-    if handle.is_null() {
-        return StdinKind::Nothing;
-    }
-    // SAFETY: GetFileType only reads the type of the handle it is given,
-    // and answers FILE_TYPE_UNKNOWN for a handle that is not open.
-    match unsafe { GetFileType(handle) } {
-        FILE_TYPE_DISK | FILE_TYPE_PIPE => StdinKind::Data,
-        _ => StdinKind::Nothing,
+fn kind_of(stdin: &impl winapi_util::AsHandleRef) -> StdinKind {
+    if winapi_util::file::typ(stdin).is_ok_and(|kind| kind.is_disk() || kind.is_pipe()) {
+        StdinKind::Data
+    } else {
+        StdinKind::Nothing
     }
 }
 

@@ -118,3 +118,16 @@ fn stdin_kinds_follow_the_file_type() {
     let null = std::fs::File::open("/dev/null").unwrap();
     assert_eq!(kind_of(&null), StdinKind::Nothing);
 }
+
+/// The Windows handle helper distinguishes disk files and pipes from NUL.
+#[cfg(windows)]
+#[test]
+fn stdin_kinds_follow_the_windows_handle_type() {
+    let file = tempfile::tempfile().unwrap();
+    assert_eq!(kind_of(&file), StdinKind::Data);
+    let (reader, _) = io::pipe().unwrap();
+    let handle = std::os::windows::io::OwnedHandle::from(reader);
+    assert_eq!(kind_of(&std::fs::File::from(handle)), StdinKind::Data);
+    let null = std::fs::File::open("NUL").unwrap();
+    assert_eq!(kind_of(&null), StdinKind::Nothing);
+}

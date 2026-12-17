@@ -17,7 +17,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::{
-    auto::{self, Doctor, ModelRequest},
+    auto::{self, Doctor, ModelRequest, WeightsPlan},
     config::RunnerConfig,
 };
 
@@ -59,89 +59,62 @@ pub(crate) use runner_args::RunnerArgs;
 /// was closed ([`sink::StdoutClosed`]) exits 1 quietly, and so does one whose
 /// stderr is a file it reads or writes ([`streams::StderrIsOutput`]), which
 /// writes no line to it and says why on stdout, when that is a terminal,
-/// and nowhere else; a command whose stdout is such a file, where it would
-/// print, is refused with an `error:` line. Every line on stderr is held
-/// while stderr is a regular file, until the command knows it is none of
-/// its files ([`streams`]). Every line goes through the writer that `ui.rs`
-/// installs once the config file is read, which honours --color, -q and -v
-/// and the file's `color` and `quiet`.
+/// and nowhere else. A command that prints on stdout refuses a collision
+/// with it as an `error:` line. The writer that `ui.rs` installs after the
+/// config is read honours --color, -q and -v and the file's `color` and
+/// `quiet`.
 pub fn main() -> ExitCode {
     crate::cpu::return_large_frees_to_os();
     let args: Vec<_> = std::env::args_os().collect();
-    // Before the arguments are parsed, so that a usage error of the parser
-    // is held too while stderr is a file, and settled from the files the
-    // arguments name ([`streams::finish`]).
-    streams::start(&args);
-    let code = command(&args);
-    streams::finish(code)
+    command(&args)
 }
 
-/// [`main`] once the streams are known: parse `args`, read the config
-/// file, and run the command.
+/// Parse `args`, read the config, check for redirected stream collisions,
+/// and run the command.
 fn command(args: &[std::ffi::OsString]) -> ExitCode {
-    let (cli, mut action) = match args::parse(args) {
+    let (cli, action) = match args::parse(args) {
         Ok(parsed) => parsed,
         Err(error) => return args::exit(error, args),
     };
-    streams::parsed();
     // The config file is read before anything is printed, so that its
     // colour and quiet hold from the first line on.
     let settings = Settings::new(&cli, &action, config::load(&cli.config));
-    // A research list's members must be known even when a config/model
-    // error ends the command. Keep this parsed list for the actual run.
-    let input_error = match &mut action {
-        Action::Eval(eval) => match &mut eval.command {
-            eval::EvalCommand::Batch(batch) => match crate::book::read_list(&batch.list) {
-                Ok(paths) => {
-                    batch.paths = Some(paths);
-                    None
-                }
-                Err(error) => Some(error),
-            },
-            _ => None,
-        },
-        _ => None,
-    };
-    // The files the arguments and the config file name: a command whose
-    // stderr is one of them would put its messages into that file.
-    if let Err(refusal) = streams::know(|| files::named(&cli, &action, &settings)) {
-        return refusal.exit();
-    }
-    ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
-    // Every command but recognition knows its files now; recognition knows
-    // them once it has read its inputs (`RunJob::new`). `pack` prints
-    // nothing on stdout.
-    let known = match &action {
-        Action::Product {
-            command: ProductCommand::Run(_),
-            ..
-        } => Ok(()),
-        Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Batch(_)) => streams::complete(false),
+    // Check explicit paths before reporting errors. Commands that discover
+    // inputs later, from a manifest or clipboard, check them when read.
+    let prints = match &action {
+        Action::Eval(eval) => !matches!(eval.command, eval::EvalCommand::Batch(_)),
         Action::Product {
             command: ProductCommand::Pack(_),
             ..
-        } => streams::complete(false),
-        _ => streams::complete(true),
+        } => false,
+        _ => true,
     };
-    // `doctor` and `eval doctor` report a broken file instead.
-    let reports_config = action.is_doctor()
-        || matches!(&action, Action::Eval(eval) if matches!(eval.command, eval::EvalCommand::Doctor(_)));
-    if let Some(error) = settings.error().filter(|_| !reports_config) {
+    let known = streams::check(prints, || files::named(&cli, &action, &settings));
+    if let Err(error) = &known
+        && let Some(refusal) = error.downcast_ref::<streams::StderrIsOutput>()
+    {
+        return refusal.exit();
+    }
+    ui::install(&settings, cli.display.verbose, matches!(action, Action::Eval(_)));
+    // Doctors report a broken config in their output. Batch reports the
+    // error after checking whether any listed input is redirected stderr.
+    let checks_config = action.is_doctor()
+        || matches!(&action, Action::Eval(eval) if matches!(eval.command,
+            eval::EvalCommand::Doctor(_) | eval::EvalCommand::Batch(_)));
+    if let Some(error) = settings.error().filter(|_| !checks_config) {
         error!("{error:#}");
         return ExitCode::FAILURE;
     }
     // `eval` runs before any of the product path's mode, model request or
     // runner configuration code.
-    let result = known
-        .and_then(|()| input_error.map_or(Ok(()), Err))
-        .and_then(|()| match &action {
-            Action::Eval(eval) => eval::execute(&cli, &settings, eval),
-            Action::Product { command, .. } => product::execute(&cli, &settings, command),
-        });
+    let result = known.and_then(|()| match &action {
+        Action::Eval(eval) => eval::execute(&cli, &settings, eval),
+        Action::Product { command, .. } => product::execute(&cli, &settings, command),
+    });
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
-    if let Some(refusal) = streams::StderrIsOutput::caused(&error) {
+    if let Some(refusal) = error.downcast_ref::<streams::StderrIsOutput>() {
         return refusal.exit();
     }
     if sink::StdoutClosed::caused(&error) {
@@ -179,18 +152,19 @@ pub(crate) fn print_doctor(
     lookup: Option<&lookup::Lookup>,
     settings: Option<&config::Report>,
     standing: Standing,
+    weights: Option<&WeightsPlan>,
 ) -> Result<()> {
     let args::DoctorArgs { load, probe } = *doctor;
     let mut report = match &standing {
-        Standing::Refused(refusal) => auto::doctor_refused(request, config, refusal, probe)?,
+        Standing::Refused(refusal) => auto::doctor_with_weights(request, config, weights, Some(refusal), false, probe)?,
         // A file of the lookup's folder that does not load says so, as in a
         // run.
         Standing::Planned | Standing::Warned(_) => {
-            auto::doctor(request, config, load && matches!(standing, Standing::Planned), probe).map_err(|error| {
-                match lookup {
-                    Some(lookup) => lookup.unloadable(error),
-                    None => error,
-                }
+            let load = load && matches!(standing, Standing::Planned);
+            let report = auto::doctor_with_weights(request, config, weights, None, load, probe);
+            report.map_err(|error| match lookup {
+                Some(lookup) => lookup.unloadable(error),
+                None => error,
             })?
         }
     };

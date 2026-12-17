@@ -19,6 +19,11 @@ fn regular_files_and_their_hard_links_have_one_identity() {
     assert!(file_id(&page).is_some());
     assert!(file_id(directory.path()).is_none());
     assert!(file_id(&directory.path().join("missing")).is_none());
+    assert!(same_file(
+        &directory.path().join("missing/report.json"),
+        &directory.path().join("missing/deeper/../report.json")
+    ));
+    assert!(same_file(&page, &directory.path().join("missing/../page.png")));
 }
 
 #[cfg(unix)]
@@ -35,6 +40,10 @@ fn symbolic_links_identify_the_file_the_os_opens() {
     for alias in ["page-link", "folder-link/page.png"] {
         assert!(same_file(&page, &directory.path().join(alias)), "{alias}");
     }
+    assert!(same_file(
+        &directory.path().join("actual/new/report.json"),
+        &directory.path().join("folder-link/new/deeper/../report.json")
+    ));
 }
 
 #[cfg(unix)]
