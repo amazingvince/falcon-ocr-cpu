@@ -132,6 +132,9 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
     symlink("la", case.path("lb")).unwrap();
     symlink("nowhere/x", case.path("dangling")).unwrap();
     symlink("nowhere/result", case.path("sidecar.json")).unwrap();
+    fs::create_dir(case.path("results")).unwrap();
+    symlink("results", case.path("folder.st")).unwrap();
+    symlink("folder.st/result.json", case.path("folder.json")).unwrap();
     let long = "n".repeat(name_max(case.directory.path()) + 1);
     let build = |command: &str, name: &str| -> Command {
         match command {
@@ -160,6 +163,8 @@ fn an_output_that_cannot_be_made_is_refused_before_the_lookup() {
         let accepted = output(&mut build(command, "dangling"));
         let free = output(&mut build(command, "free-out"));
         assert_eq!(accepted.stderr, free.stderr);
+        // Replacing this directory link would cut off the sidecar.
+        fails(&output(&mut build(command, "folder.st")), "folder.st is a directory");
     }
     fails(
         &output(&mut build("trace", "sidecar.st")),

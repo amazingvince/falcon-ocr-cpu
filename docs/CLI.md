@@ -92,12 +92,12 @@ adds `-q` still accepts a `-q`.
   that can be written. `-o FILE` and `--records FILE` must be names a file
   can have, in a folder that exists (for a link, the folder of what it
   points to). `pack --output` and `trace --output` write a temporary file
-  in an existing folder and rename it over the output, replacing a link
-  at that name. The `.json` file beside a trace is written through a link
-  and its folder must exist. The `eval` report, top-K dump, trace and
-  sidecar, and Gram folder must be unused names in folders that exist or
-  can be made. A new folder or file that cannot be written fails the run at
-  its first page.
+  in an existing folder and rename it over the output. They can replace
+  a dangling link but refuse a link to a directory. The `.json` file
+  beside a trace is written through a link and its folder must exist.
+  The `eval` report, top-K dump, trace and sidecar, and Gram folder must
+  be unused names in folders that exist or can be made. A new folder or
+  file that cannot be written fails the run at its first page.
 - Stdout and stderr are not written into the command's own files: what it
   reads or writes, under any name (an input, a page a list names, the
   `--list`, `--records`, `-o` or config file, a page file, what `pack`,

@@ -116,10 +116,12 @@ pub(crate) fn check_creatable(flag: &str, path: &Path) -> Result<()> {
 }
 
 /// Check `pack --output` and `trace --output`. The safetensors writer
-/// renames a sibling over the entry itself. A link there already has a
-/// parent folder and its target need not exist or be writable.
+/// renames a sibling over the entry itself. A dangling link already has
+/// a parent folder, even if its target does not. Keep the checks on
+/// existing destinations, in particular a link to a directory that the
+/// model or the trace's result may need.
 pub(crate) fn check_tensor_output(flag: &str, path: &Path) -> Result<()> {
-    if path.is_symlink() {
+    if path.is_symlink() && matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
     check_writable(flag, path)
