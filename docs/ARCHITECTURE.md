@@ -43,7 +43,8 @@ nearest-neighbour sampling, alpha pages use premultiplied resampling,
 16-bit grayscale is resized before clipping to RGB, and CMYK JPEG channels
 are resized before RGB conversion. Other 16-bit PNG channels use Pillow's
 truncation to 8 bits. JPEG goes through libjpeg-turbo, matching the pinned
-Pillow decoder byte for byte; PNG through the `image` crate. A build
+Pillow decoder byte for byte. The `image` crate decodes PNG and WebP.
+WebP with alpha follows the same resize path as an 8-bit RGBA PNG. A build
 without the `turbojpeg` feature decodes JPEG with `zune-jpeg`, which gives
 the same bytes on the test fixtures and refuses arithmetic-coded files
 ([DEVELOPMENT.md](DEVELOPMENT.md#cargo-features)). The prompt starts at the
@@ -144,8 +145,8 @@ decode team the size of a 16-thread pool.
 
 `Runner::new(model, model_dir, config)` builds the runner's thread pool,
 which the runner owns, and loads the tokenizer from `model_dir`.
-`recognize_file` reads a page from a file, `recognize_bytes` takes a PNG or
-JPEG held in memory, and `recognize_source` a page decoded beforehand
+`recognize_file` reads a page from a file, `recognize_bytes` takes PNG,
+JPEG or WebP bytes in memory, and `recognize_source` a page decoded beforehand
 (`preprocess::decode_bytes`, `SourceImage::from_rgba8`); each returns an
 `OcrResult` that carries its `plan`. The multi-page entry points and the
 progress handle follow in [multi-page execution](#multi-page-execution).
@@ -260,8 +261,8 @@ Pipes and `--json` receive the completed result.
 ## Single-image recognition
 
 `cli/run.rs` resolves generation options and decodes exactly one input
-before model lookup: a PNG or JPEG file, PNG/JPEG bytes on stdin, or a
-clipboard image or copied file (`cli/input.rs`). Stdin is read once, up to
+before model lookup. It accepts PNG, JPEG or WebP from a file or stdin,
+or a clipboard image or copied file (`cli/input.rs`). Stdin is read once, up to
 256 MiB, for `-` or implicit redirected input; it is never a path list.
 A terminal, `/dev/null` or a closed stdin without another input is a usage
 error. Clipboard input never reads stdin and refuses multiple copied files.

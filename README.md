@@ -18,7 +18,7 @@ The note above, read on a Ryzen 7 7700X. The text goes to stdout and the
 status lines to stderr, so `focr` works in a pipe as it does on a terminal.
 The text is the model's own: it writes the note's title as a `##` heading.
 
-- **Input:** one PNG or JPEG file, image bytes on stdin, or one image or
+- **Input:** one PNG, JPEG or WebP file, image bytes on stdin, or one image or
   copied file from the clipboard.
 - **Output:** text on stdout, or `--json` for the text, tokens, timings and
   plan as one JSON object.
@@ -82,7 +82,7 @@ Cargo features.
 focr page.png
 ```
 
-Replace `page.png` with a PNG or JPEG page. The first run downloads the
+Replace `page.png` with a PNG, JPEG or WebP page. The first run downloads the
 default mode's four files (906 MB) into the per-user cache
 (`~/.cache/falcon-ocr` on Linux) and says so; later runs read the cache and
 need no network.
@@ -203,9 +203,9 @@ library never downloads: the cache lookup and the download belong to the
 command line, and [the model folder](docs/CLI.md#the-model-folder) says how
 to fetch the files into a folder yourself.
 
-`recognize_file` reads a page from a file and `recognize_bytes` a PNG or
-JPEG held in memory; each returns an `OcrResult` with the text, the tokens,
-the timings and the plan of the run.
+`recognize_file` reads an image from disk and `recognize_bytes` reads PNG,
+JPEG or WebP bytes from memory. Both return an `OcrResult` with the text,
+tokens, timings and plan of the run.
 [The library](docs/ARCHITECTURE.md#the-library) has the other loaders, the
 two configurations, the draft head and the multi-page entry points.
 

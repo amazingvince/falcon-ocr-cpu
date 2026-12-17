@@ -26,10 +26,11 @@ adds `-q` still accepts a `-q`.
 
 ## Inputs
 
-Choose exactly one input:
+`focr` recognizes PNG, JPEG and WebP by their contents. For animated WebP,
+it reads the first frame. Choose one input.
 
-- One PNG or JPEG path, such as `focr page.png`.
-- `-` for PNG or JPEG bytes on stdin, such as `cat page.png | focr -`.
+- One image path, such as `focr page.webp`.
+- `-` for image bytes on stdin, such as `cat page.png | focr -`.
 - No path when stdin is piped or redirected, such as `focr < page.png`.
   A terminal, `/dev/null` or a closed stdin is a usage error.
 - `-c` / `--clipboard` for one copied image file, else one copied image
@@ -296,7 +297,7 @@ it); the text report prints it as `warning:`.
 
 ## Books and PDFs
 
-`focr` reads PNG and JPEG. `tools/pdf_to_pages.py` turns a PDF into one PNG
+`focr` reads PNG, JPEG and WebP. `tools/pdf_to_pages.py` turns a PDF into one PNG
 per page, `pages.txt` containing absolute page paths in order, and
 `manifest.json` describing the conversion. A page that is just a scan is
 extracted at its native resolution; other pages are rendered at 1536 pixels
