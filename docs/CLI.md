@@ -114,9 +114,9 @@ stderr names one of the command's own files ([Outputs](#outputs)).
 `doctor` and `eval doctor` report a broken config file in their reports;
 other commands fail on it.
 
-On Unix, these signals clear the status line (unless the terminal's output
-is held, by Ctrl-S for one) and end the program by the signal; a shell
-reports the status shown:
+On Unix, signals keep their inherited dispositions. With the default
+dispositions they end the program with the shell statuses below. Abrupt
+termination can leave a partial status line or streamed text.
 
 | Signal | Shell status |
 |---|---:|

@@ -210,10 +210,10 @@ token-parity gates are separate checks.
     `-q`, `-v` and what `focr eval` prints), and that `doctor` prints text
     and `eval doctor` JSON by default.
   - `tests/status_signal.rs` (Linux only): SIGTERM ends a run whose status
-    line is drawn on a pseudo-terminal, with the line cleared when the
-    terminal takes output and promptly when its output is held (`tcflow`,
-    Ctrl-S). The run waits for a download lock that the test holds in a
-    temporary cache folder, behind a proxy that refuses every connection.
+    line is drawn on a pseudo-terminal, promptly even when output is held
+    (`tcflow`, Ctrl-S). The run waits for a download lock that the test
+    holds in a temporary cache folder, behind a proxy that refuses every
+    connection.
 
   Except `tests/config.rs`, which supplies its own config folders, the
   helpers of these files and of `tests/run_cli.rs` and

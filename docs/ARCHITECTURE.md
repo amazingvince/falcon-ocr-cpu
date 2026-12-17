@@ -45,8 +45,14 @@ are resized before RGB conversion. Other 16-bit PNG channels use Pillow's
 truncation to 8 bits. JPEG goes through libjpeg-turbo, matching the pinned
 Pillow decoder byte for byte. The `image` crate decodes the other
 [supported formats](CLI.md#inputs). PNG keeps its source mode from the
-header. Other images with alpha use the same resize path as an 8-bit RGBA
-PNG. A build without the `turbojpeg` feature decodes JPEG with `zune-jpeg`, which gives
+header. GIF uses palette nearest-neighbour sampling for its first frame,
+except identity grayscale palettes, which use bicubic sampling like
+Pillow's grayscale mode. Other formats select their resize path from the
+decoded source colour type. Partially filled GIF first frames retain the
+image decoder's padding, which can differ from Pillow's palette background.
+Source dimensions are checked against the 178,956,970-pixel limit before
+allocating the decoded image. A build without the `turbojpeg` feature
+decodes JPEG with `zune-jpeg`, which gives
 the same bytes on the test fixtures and refuses arithmetic-coded files
 ([DEVELOPMENT.md](DEVELOPMENT.md#cargo-features)). The prompt starts at the
 image class token (no BOS) and plain extraction ends at `OCR_PLAIN`.
@@ -206,7 +212,16 @@ reading and resume matching (`Existing`, `Pages`, `Run`), held-page recovery
 (`Held`) and summaries for library applications. `record_line` wraps an
 `OcrResult` with `path`, `page` and generation `options`, or records a page
 error. This is distinct from product `--json`, which serializes only the
-`OcrResult`. The CLI does not manage journals or resume jobs.
+`OcrResult`. Product recognition does not manage journals or resume jobs.
+
+`eval batch` uses the append-only record writer without constructing resume
+provenance. It opens and validates regular records before loading the model,
+using one handle for reading and appending; repairing a torn tail verifies
+the existing bytes first. Streaming destinations open after loading so a
+FIFO cannot hide a model error while waiting for a reader. Library
+held-page appends update their digest incrementally. Their `.held.v1`
+fallback preserves an unrelated or legacy
+file already occupying `.held`.
 
 `runner::escalate::Escalation` retains the library's `fast -> near-exact`
 and `w4 -> fast -> near-exact` reread policies. Callers supply the runner
@@ -241,7 +256,10 @@ and `finish` appends the rest and resets the stream for the next page.
 
 The pinned decoder maps each token to bytes on its own and applies one lossy
 UTF-8 conversion to the concatenation, so text is released once it no longer
-ends in U+FFFD. It then passes streaming forms of the clean-up that `decode`
+ends in U+FFFD. An ambiguous suffix is re-decoded at doubling thresholds or
+when incoming text settles it, bounding repeated decoding work. The worker
+stops and joins before finishing or aborting a page's stream. It then
+passes streaming forms of the clean-up that `decode`
 makes, in the same order:
 
 - removal of `<|end_of_query|>`,
@@ -279,8 +297,8 @@ Flag parsers and library validation share the same bounds. Cross-flag size
 checks raise the typed `args::Usage`, which exits 2 like clap's errors.
 A missing or undecodable image, model failure or stdout write failure exits
 1 with one `error:` line. A closed stdout pipe exits 1 quietly. A regular
-stderr file that collides with a command file is sealed, also exiting 1
-without writing to it ([the command's own files](#the-commands-own-files)).
+stderr file that collides with a command file receives no diagnostics and
+exits 1 ([the command's own files](#the-commands-own-files)).
 
 After loading, stderr shows the mode, kernel ISA, prefill threads, drafter
 and load time, followed by the input and output format. The load time
@@ -293,10 +311,9 @@ Every diagnostic goes through `diag::emit`, with a level stated by its
 call site; the installed UI writer adds prefixes, colour and status-line
 suspension. While page text streams, other diagnostics wait.
 
-On Unix, SIGINT, SIGTERM, SIGHUP and SIGQUIT clear the status line and end
-the program by the received signal. A signal inherited as ignored stays
-ignored. Clearing is best effort, so a full pipe or output held by Ctrl-S
-cannot prevent termination.
+Unix signals keep their inherited dispositions. No signal handler writes to
+the terminal or competes with the status worker; abrupt termination can
+leave a partial status line or streamed text.
 
 ## Modules
 
@@ -360,25 +377,24 @@ default overlay, download partials and lock. Explicit model-file, head and
 overlay paths are included directly. Unrelated files, such as an OCR log
 beside the weights, are available for shell redirection.
 
-Diagnostics are held while stderr is a regular file until the relevant
-files are known. A collision seals stderr and exits 1 without writing to
-it; the refusal goes to stdout only when stdout is a terminal. Commands
+Before writing diagnostics, commands compare the files they name with
+regular-file stderr. A collision exits 1 without writing to stderr. The
+refusal goes to stdout when stdout is a terminal. Commands
 that print reports or recognized text also refuse a stdout collision.
 `pack` and `trace` compare their output files with their inputs and loaded
 model/config files. Research reports use `create_new` so an existing file
-is not overwritten. `eval batch` instead appends page JSONL through
-`book::open_output` and `book::record_line`, refusing records that alias an
-input, manifest, model, draft head, or config file. Its manifest is read
-once after parsing, before a config or model error can release diagnostics;
-the same resolved paths feed recognition. For an invalid command line,
-the raw reader includes members of a readable regular-file manifest.
-If a list cannot be read or decoded, regular-file stderr stays sealed because
-its members cannot be identified; normal terminal and pipe diagnostics remain
-available. A nonregular list is never read just to report a parser error.
+is not overwritten. `eval batch` appends page JSONL and refuses records
+that alias an input, manifest, model, draft head, or config file. It reads
+its manifest once before model loading, checking the listed paths against
+stderr before using them. Even if the manifest contains invalid UTF-8, an
+error is kept out of the files named by its readable lines. A missing or
+unreadable manifest reports its I/O error to an unrelated log as usual.
 
 Parser errors use the raw argument reader
 (`cli/args/given.rs`, `cli/args/lex.rs`, `cli/streams/raw.rs`) to identify
-files when parsing cannot complete. Help and version print to stdout
+files when parsing cannot complete. It includes readable entries in a
+regular-file manifest but never waits for a manifest on a pipe just to
+report a usage error. Help and version print to stdout
 without opening command files. Copied files become known after the
 clipboard is read; an earlier failure does not read the clipboard merely
 to discover them.
@@ -618,10 +634,10 @@ The command line chooses the model folder before loading the weights
 file's `model`, which only recognition and `doctor` read; a DIR that is a
 file is refused as not a folder. With `auto`, the default, the lookup takes
 the first folder that can serve the command, judged by the loader's own
-checks, in this order (a folder that `--model DIR` or a `--model-file`
-names gets the same two, `resolve_weights` and `check_tokenizer`, before any
-weights load, through `resolve_runner_weights`; it is refused where it
-stands, not passed over):
+checks, in this order. A folder named by `--model DIR` gets the same checks
+and is refused where it stands. A named `--model-file` resolves its profile
+once before looking for a tokenizer folder. The lookup keeps the selected
+weights plan for recognition and `doctor`, rather than resolving it again:
 
 - `resolve_weights` (the mode's packed file, or the checkpoint, which is
   `model.safetensors` and its `config.json`, with the GPTQ overlay for
