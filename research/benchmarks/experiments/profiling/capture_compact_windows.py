@@ -22,6 +22,8 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 
+from capture_windows import run_tool
+
 ROOT = Path(__file__).resolve().parents[4]
 HERE = Path(__file__).resolve().parent
 BUILD = ROOT / 'artifacts/diagnostics/attention64-compact-v1/benchmark-build'
@@ -40,7 +42,7 @@ PIN = {
     'workload': 'b4080bc6a1b38a26cc5363e2f1e92712ed89ad96a6a04b618c5123fa81735e5c',
     'baseline': 'de250d2ad37db564503762952fa8557c05dde24c48d2f4d659af136a7752fa91',
 }
-SOURCE_NAMES = ['capture_compact_windows.py', 'launch_compact_elevated.ps1',
+SOURCE_NAMES = ['capture_compact_windows.py', 'capture_windows.py', 'launch_compact_elevated.ps1',
                 'analyze_compact_stacks.py', 'FalconOcrCpu.wprp',
                 'COMPACT_PROFILE_ACCEPTANCE.md', 'COMPACT_PROFILE_README.md', 'NEXT-PROFILE-V1.md']
 LIMITS = {'model_seconds': 600, 'tool_seconds': 120, 'stop_seconds': 180,
@@ -230,26 +232,6 @@ def loss_counts(text):
         r'(?im)^\s*(Dropped events?|Events Lost|Buffers Lost)\s*:\s*(\d+)\s*$', text)]
     require(values and all(value == 0 for _, value in values), 'Missing/nonzero recorder loss counters')
     return [{'field': name, 'count': value} for name, value in values]
-
-
-def run_tool(command, stem, folder, receipt, timeout):
-    require(os.name == 'nt', 'Native Windows only')
-    command = list(map(str, command))
-    write_new(folder / (stem + '.command.json'), {'command': command, 'started_utc': utc()})
-    with (folder / (stem + '.log')).open('xb') as log:
-        process = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            code = process.wait(timeout=timeout)
-        except BaseException:
-            # Only our exact child handle, never a process name or global session.
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            receipt['tool_results'].append({'name': stem, 'pid': process.pid, 'exit_code': process.returncode, 'interrupted': True})
-            raise
-    receipt['tool_results'].append({'name': stem, 'pid': process.pid, 'exit_code': code, 'interrupted': False})
-    return code, (folder / (stem + '.log')).read_text(encoding='utf-8', errors='replace')
 
 
 def benchmark_check(file):

@@ -8,8 +8,9 @@ import platform
 import subprocess
 import sys
 
-from capture import ROOT, read, sha, write, need, load, closure
-from patch import INPUT_PINS, TEST_FILTER, TEST_NAMES
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+from research.benchmarks.experiments.gemv_pair.capture import ROOT, read, sha, write, need, load, closure
+from research.benchmarks.experiments.gemv_pair.patch import INPUT_PINS, TEST_FILTER, TEST_NAMES
 
 REFERENCE = ROOT / 'artifacts/diagnostics/stage-timing-windows-v1/trace.safetensors'
 REFERENCE_SHA = 'e2dad223ab7afc252a4a02e6294848ce17258ee0aad76dbd56f441af5fd85309'
