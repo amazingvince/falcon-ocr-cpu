@@ -80,7 +80,15 @@ fn refusal(clipboard: &mut Fake) -> String {
 #[test]
 fn one_copied_file_comes_first_and_is_decoded() {
     let dir = tempfile::tempdir().unwrap();
-    for name in ["page.png", "page.webp"] {
+    for name in [
+        "page.png",
+        "page.webp",
+        "page.tiff",
+        "page.bmp",
+        "page.gif",
+        "page.ico",
+        "page.pam",
+    ] {
         let path = dir.path().join(name);
         picture().save(&path).unwrap();
         let mut clipboard = Fake::new(Reply::Holds(vec![path.clone()]), Reply::Holds(picture()));
@@ -101,7 +109,7 @@ fn several_copied_files_are_refused_without_trying_the_image() {
     );
     assert_eq!(
         refusal(&mut clipboard),
-        "the clipboard holds 2 files; copy one PNG, JPEG or WebP image file"
+        "the clipboard holds 2 files; copy one image file"
     );
     assert_eq!(clipboard.asked, ["files"]);
 }

@@ -44,7 +44,7 @@ pub fn read_list(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Check an input before the model loads: a readable regular file that
-/// starts with a PNG, JPEG or WebP signature. A file that passes can still fail to
+/// starts with a supported image signature. A file that passes can still fail to
 /// decode (a truncated or corrupt image); that page then fails when it runs.
 /// The file type is checked before the file is opened: Windows cannot open a
 /// directory as a file, and opening a named pipe would wait for a writer.
@@ -201,7 +201,7 @@ mod tests {
     }
 
     #[test]
-    fn inputs_must_be_readable_png_jpeg_or_webp_files() {
+    fn inputs_must_be_readable_files_with_a_supported_image_signature() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, bytes: &[u8]| {
             let path = dir.path().join(name);
@@ -219,8 +219,8 @@ mod tests {
         let error = |path: &Path| format!("{:#}", check_input(path).unwrap_err());
         assert!(error(&dir.path().join("missing.png")).contains("reading image"));
         assert!(error(dir.path()).contains("not a regular file"));
-        assert!(error(&write("page.gif", b"GIF89a")).contains("expected PNG, JPEG or WebP"));
-        assert!(error(&write("empty.png", b"")).contains("expected PNG, JPEG or WebP"));
+        assert!(error(&write("page.svg", b"<svg/>")).contains("unsupported image format"));
+        assert!(error(&write("empty.png", b"")).contains("unsupported image format"));
     }
 
     /// A named pipe is refused by its type: opening it would wait for a

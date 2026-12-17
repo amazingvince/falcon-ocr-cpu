@@ -21,7 +21,7 @@ fn run_args(arguments: &[&str]) -> RunArgs {
 /// A small white image encoded in the requested format.
 fn white_image(format: image::ImageFormat) -> Vec<u8> {
     let mut bytes = Vec::new();
-    image::RgbImage::from_pixel(16, 8, image::Rgb([255; 3]))
+    image::RgbaImage::from_pixel(16, 8, image::Rgba([255; 4]))
         .write_to(&mut io::Cursor::new(&mut bytes), format)
         .unwrap();
     bytes
@@ -40,28 +40,31 @@ fn refusal(bytes: &[u8], cap: u64) -> String {
 
 #[test]
 fn stdin_holds_one_image_decoded_before_model_loading() {
-    let png = white_image(image::ImageFormat::Png);
-    let webp = white_image(image::ImageFormat::WebP);
-    let jpeg = include_bytes!("../../../tests/fixtures/images/rgb-q75-s0.jpg");
-    for (bytes, dimensions) in [
-        (png.as_slice(), (16, 8)),
-        (jpeg.as_slice(), (33, 49)),
-        (webp.as_slice(), (16, 8)),
-    ] {
+    use image::ImageFormat::{Bmp, Gif, Ico, Png, Pnm, Tiff, WebP};
+    let check = |bytes: &[u8], dimensions| {
         let input = piped(bytes, CAP).unwrap();
         assert_eq!(input.path, Path::new(STDIN_PAGE));
         assert_eq!(input.source.dimensions(), dimensions);
         assert!(input.decode_ms >= 0.0);
+    };
+    check(
+        include_bytes!("../../../tests/fixtures/images/rgb-q75-s0.jpg"),
+        (33, 49),
+    );
+    for format in [Png, WebP, Tiff, Bmp, Gif, Ico, Pnm] {
+        let bytes = white_image(format);
+        check(&bytes, (16, 8));
+        let error = refusal(&bytes[..16], CAP);
+        assert!(error.starts_with("decoding the image on stdin"), "{format:?}: {error}");
     }
-    let error = refusal(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", CAP);
-    assert!(error.starts_with("decoding the image on stdin"), "{error}");
-    let error = refusal(&webp[..16], CAP);
-    assert!(error.starts_with("decoding the image on stdin"), "{error}");
 }
 
 #[test]
 fn stdin_refuses_empty_data_path_lists_and_images_over_the_cap() {
-    assert_eq!(refusal(b"", CAP), "stdin is empty; pipe a PNG, JPEG or WebP image");
+    assert_eq!(
+        refusal(b"", CAP),
+        "stdin is empty; pipe an image into it (`focr < page.png`)"
+    );
     let error = refusal(b"a.png\nb.jpg\n", CAP);
     assert!(error.starts_with("decoding the image on stdin"), "{error}");
     let png = white_image(image::ImageFormat::Png);

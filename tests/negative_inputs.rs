@@ -119,11 +119,11 @@ impl FileCases {
         let missing = path.join("missing.png");
         let empty = path.join("empty.png");
         fs::write(&empty, []).unwrap();
-        let unsupported = path.join("unsupported.gif");
-        fs::write(&unsupported, b"GIF89a").unwrap();
+        let unsupported = path.join("unsupported.dds");
+        fs::write(&unsupported, b"DDS ").unwrap();
         assert_eq!(
             image::guess_format(&fs::read(&unsupported).unwrap()).unwrap(),
-            ImageFormat::Gif
+            ImageFormat::Dds
         );
         let truncated_png = path.join("truncated.png");
         fs::write(&truncated_png, &fs::read(&valid).unwrap()[..24]).unwrap();
@@ -142,7 +142,7 @@ impl FileCases {
             invalid: vec![
                 ("missing", missing, "reading image"),
                 ("empty", empty, ""),
-                ("unsupported", unsupported, "expected PNG, JPEG or WebP"),
+                ("unsupported", unsupported, "unsupported image format"),
                 ("truncated PNG header", truncated_png, ""),
                 ("truncated JPEG header", truncated_jpeg, ""),
             ],

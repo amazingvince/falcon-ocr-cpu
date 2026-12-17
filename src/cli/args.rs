@@ -70,7 +70,7 @@ const STYLES: Styles = Styles::styled()
     name = "focr",
     bin_name = "focr",
     version,
-    about = "Falcon-OCR v1.5 · Extract text from PNG, JPEG or WebP on the CPU",
+    about = "Falcon-OCR v1.5 · Extract text from an image on the CPU",
     long_about = None,
     styles = STYLES,
     args_override_self = true,
@@ -343,7 +343,7 @@ where
         if stdin() != StdinKind::Data {
             return Err(command.error(
                 ErrorKind::MissingRequiredArgument,
-                "no input: give one image path, pipe in a PNG, JPEG or WebP image \
+                "no input: give one image path, pipe in an image \
                  (`focr < page.png`), use --clipboard, or name a subcommand",
             ));
         }

@@ -395,7 +395,8 @@ fn translucent_pattern() -> RgbaImage {
 }
 
 #[test]
-fn lossless_webp_matches_png_with_and_without_alpha() {
+fn lossless_formats_match_png_with_and_without_alpha() {
+    use ImageFormat::{Bmp, Ico, Png, Pnm, Tiff, WebP};
     for source in [
         DynamicImage::ImageRgb8(pattern(97, 61)),
         DynamicImage::ImageRgba8(translucent_pattern()),
@@ -405,13 +406,21 @@ fn lossless_webp_matches_png_with_and_without_alpha() {
             source.write_to(&mut bytes, format).unwrap();
             decode_bytes(bytes.get_ref()).unwrap().0
         };
-        let png = from(ImageFormat::Png);
-        let webp = from(ImageFormat::WebP);
-        for (min, max) in FIRST_RESIZE_BOUNDS {
-            assert_eq!(
-                webp.first_resize(min, max).unwrap(),
-                png.first_resize(min, max).unwrap()
-            );
+        let png = from(Png);
+        for format in [WebP, Tiff, Bmp, Ico, Pnm] {
+            // The ICO decoder requires embedded PNGs to carry an alpha channel.
+            if format == Ico && !source.color().has_alpha() {
+                continue;
+            }
+            let decoded = from(format);
+            for (min, max) in FIRST_RESIZE_BOUNDS {
+                assert_eq!(
+                    decoded.first_resize(min, max).unwrap(),
+                    png.first_resize(min, max).unwrap(),
+                    "{format:?} {:?} at {min}..={max}",
+                    source.color()
+                );
+            }
         }
     }
 }

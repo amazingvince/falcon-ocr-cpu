@@ -137,7 +137,7 @@ pub(crate) fn luma(pixel: &[u8]) -> u8 {
     ((pixel[0] as u32 * 19595 + pixel[1] as u32 * 38470 + pixel[2] as u32 * 7471 + 0x8000) >> 16) as u8
 }
 
-/// Decode a PNG, JPEG or WebP and preserve Pillow's source-mode first resize.
+/// Decode a page and preserve the processor's source-mode first resize.
 /// Metadata orientation and color profiles are not applied, matching upstream.
 pub fn prepare_file(path: &Path, min_dimension: u32, max_dimension: u32) -> Result<PreparedImage> {
     prepare_file_timed(path, min_dimension, max_dimension).map(|(image, _)| image)
@@ -153,7 +153,7 @@ pub fn prepare_file_timed(path: &Path, min_dimension: u32, max_dimension: u32) -
     ))
 }
 
-/// A decoded PNG, JPEG or WebP in the form the processor's first resize starts
+/// A decoded image in the form the processor's first resize starts
 /// from (its source mode), so one decode can serve several resizes.
 pub struct SourceImage {
     /// Decoded source pixels in their pre-resize color mode.
@@ -170,7 +170,7 @@ enum SourcePixels {
     Cmyk(RgbaImage),
 }
 
-/// Read and decode a PNG, JPEG or WebP and return the milliseconds spent.
+/// Read and decode one image as [`decode_bytes`] does and return the milliseconds spent.
 pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
     let decode_started = std::time::Instant::now();
     let bytes = std::fs::read(path).with_context(|| format!("reading image {}", path.display()))?;
@@ -179,8 +179,9 @@ pub fn decode_file(path: &Path) -> Result<(SourceImage, f64)> {
     Ok((source, decode_ms))
 }
 
-/// Decode a PNG, JPEG or WebP held in memory as [`decode_file`] decodes a
-/// file's contents. Both return the time spent decoding in milliseconds.
+/// Decode PNG, JPEG, WebP, TIFF, BMP, GIF, ICO or PNM bytes in memory.
+/// A TIFF supplies its first page and an animation its first frame.
+/// Also returns the time spent decoding in milliseconds.
 pub fn decode_bytes(bytes: &[u8]) -> Result<(SourceImage, f64)> {
     let decode_started = std::time::Instant::now();
     let source = decode(bytes)?;
@@ -188,24 +189,30 @@ pub fn decode_bytes(bytes: &[u8]) -> Result<(SourceImage, f64)> {
     Ok((source, decode_ms))
 }
 
+/// The formats listed in help and in an unsupported input's diagnostic.
+pub(crate) const IMAGE_FORMATS: &str = "PNG, JPEG, WebP, TIFF, BMP, GIF, ICO or PNM";
+
 /// Identify a supported image by its signature for both input checks and decoding.
 pub(crate) fn image_format(bytes: &[u8]) -> Result<ImageFormat> {
+    use ImageFormat::{Bmp, Gif, Ico, Jpeg, Png, Pnm, Tiff, WebP};
     match image::guess_format(bytes) {
-        Ok(format @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP)) => Ok(format),
-        _ => anyhow::bail!("unsupported image format: expected PNG, JPEG or WebP"),
+        Ok(format @ (Png | Jpeg | WebP | Tiff | Bmp | Gif | Ico | Pnm)) => Ok(format),
+        _ => anyhow::bail!("unsupported image format: expected {IMAGE_FORMATS}"),
     }
 }
 
-/// Keep the source mode for the first resize. Animated WebP supplies its first frame.
+/// Keep PNG's source mode for the first resize. Other formats with alpha
+/// follow the same premultiplied resize path as clipboard images.
 fn decode(bytes: &[u8]) -> Result<SourceImage> {
     let format = image_format(bytes)?;
     let pixels = if format == ImageFormat::Jpeg {
         decode_jpeg(bytes)?
     } else {
-        match image::load_from_memory_with_format(bytes, format)? {
-            DynamicImage::ImageRgba8(rgba) if format == ImageFormat::WebP => return Ok(SourceImage::from_rgba8(rgba)),
-            decoded => SourcePixels::Dynamic(decoded),
+        let decoded = image::load_from_memory_with_format(bytes, format)?;
+        if format != ImageFormat::Png && decoded.color().has_alpha() {
+            return Ok(SourceImage::from_rgba8(decoded.into_rgba8()));
         }
+        SourcePixels::Dynamic(decoded)
     };
     let png = if format == ImageFormat::Png {
         ensure!(bytes.len() >= 29 && &bytes[12..16] == b"IHDR", "missing PNG IHDR");

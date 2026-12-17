@@ -62,7 +62,7 @@ fn collect_from(clipboard: &mut dyn Clipboard) -> Result<Input> {
             super::super::streams::add_inputs(&paths)?;
             ensure!(
                 paths.len() == 1,
-                "the clipboard holds {} files; copy one PNG, JPEG or WebP image file",
+                "the clipboard holds {} files; copy one image file",
                 paths.len()
             );
             let path = &paths[0];

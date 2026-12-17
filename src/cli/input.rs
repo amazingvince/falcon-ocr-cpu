@@ -1,4 +1,4 @@
-//! The one image of `focr run`: a PNG, JPEG or WebP file, bytes piped on stdin,
+//! The one image of `focr run`: a file, bytes piped on stdin,
 //! or an image or one file copied to the clipboard. The image is decoded
 //! before the model loads.
 use std::{
@@ -134,7 +134,10 @@ pub(crate) fn collect_with(run: &RunArgs, read: impl FnOnce(u64) -> Result<Vec<u
         return Input::file(path);
     }
     let bytes = read(cap)?;
-    ensure!(!bytes.is_empty(), "stdin is empty; pipe a PNG, JPEG or WebP image");
+    ensure!(
+        !bytes.is_empty(),
+        "stdin is empty; pipe an image into it (`focr < page.png`)"
+    );
     ensure!(
         bytes.len() as u64 <= cap,
         "stdin holds more than {} MiB; save it to a file and pass its path",
@@ -154,7 +157,7 @@ fn read_stdin(cap: u64) -> Result<Vec<u8>> {
     let stdin = io::stdin();
     ensure!(
         !stdin.is_terminal(),
-        Usage("stdin is a terminal; pipe a PNG, JPEG or WebP image into it (`focr - < page.png`)".to_owned())
+        Usage("stdin is a terminal; pipe an image into it (`focr - < page.png`)".to_owned())
     );
     let mut bytes = Vec::new();
     stdin

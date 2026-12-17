@@ -67,13 +67,13 @@ fn bad_images_fail_before_the_model_loads() {
     let case = Case::new();
     let missing = case.path("missing.png");
     let empty = write_file(case.directory.path(), "empty.png", b"");
-    let gif = write_file(case.directory.path(), "page.gif", b"GIF89a");
+    let svg = write_file(case.directory.path(), "page.svg", b"<svg/>");
     let directory = case.path("folder.png");
     fs::create_dir(&directory).unwrap();
     for (image, expected) in [
         (&missing, "reading image"),
         (&empty, "format"),
-        (&gif, "expected PNG, JPEG or WebP"),
+        (&svg, "expected PNG, JPEG, WebP, TIFF, BMP, GIF, ICO or PNM"),
         (&directory, "reading image"),
     ] {
         failure(&case.run(&[], &[arg(image)]), 1, Some(expected));

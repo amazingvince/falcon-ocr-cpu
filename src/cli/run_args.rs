@@ -5,17 +5,26 @@ use std::path::PathBuf;
 use clap::Args;
 
 use super::args::number_in;
-use crate::{GenerationOptions, MaxDimension, preprocess::BlankPatchPrune};
+use crate::{
+    GenerationOptions, MaxDimension,
+    preprocess::{BlankPatchPrune, IMAGE_FORMATS},
+};
 
 /// The input and recognition flags of `run`, and of recognition without
 /// the subcommand. Only Input shows under `-h`.
 #[derive(Args)]
 pub(crate) struct RunArgs {
-    /// One PNG, JPEG or WebP file, or - for stdin.
-    ///
-    /// Without a path or --clipboard, piped or redirected stdin supplies
-    /// the image (`focr < page.png`).
-    #[arg(help_heading = "Input", display_order = 0)]
+    /// The single image path or `-` for stdin.
+    #[arg(
+        help_heading = "Input",
+        display_order = 0,
+        help = format!("{IMAGE_FORMATS} (- for stdin)"),
+        long_help = format!(
+            "One image file, or - for stdin. Accepts {IMAGE_FORMATS}.\n\n\
+             Without a path or --clipboard, piped or redirected stdin supplies the image. \
+             Only the first page of a TIFF or the first frame of an animation is read."
+        )
+    )]
     pub(crate) image: Option<PathBuf>,
     /// Read one image or copied image file from the clipboard.
     ///
