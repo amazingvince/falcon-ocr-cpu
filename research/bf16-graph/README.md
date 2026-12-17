@@ -9,7 +9,6 @@ The retired experimental BF16 execution graph (source only, not compiled).
 | [examples/bf16_ops_probe.rs](examples/bf16_ops_probe.rs) | archived source (Stage A) | history |
 | [examples/bf16_probe.rs](examples/bf16_probe.rs) | archived source (Stage A) | history |
 | [examples/bf16_qk_reduction_probe.rs](examples/bf16_qk_reduction_probe.rs) | archived source (Stage A) | history |
-| [examples/support/bf16_qk_attention.rs](examples/support/bf16_qk_attention.rs) | archived source (Stage A) | history |
 | [examples/support/bf16_qk_candidates.rs](examples/support/bf16_qk_candidates.rs) | archived source (Stage A) | history |
 | [experiments/bf16_attention/analyze_crossings.py](experiments/bf16_attention/analyze_crossings.py) | Inspect saved tile evidence and CPU-only same-argument exp2 counterfactuals | history |
 | [experiments/bf16_attention/analyze_sinks.py](experiments/bf16_attention/analyze_sinks.py) | Replay frozen BF16 sink failures with independent raw/LSE interventions | history |

@@ -50,6 +50,8 @@ mod seal;
 #[cfg(target_arch = "x86_64")]
 mod wide;
 
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use parts::chunk_plan;
 pub(crate) use parts::reserve_verify_parts;
 use parts::with_verify_parts;
 
@@ -568,12 +570,21 @@ impl SplitPrefix {
             self.attention_pairs(q, total_len, sinks, output, wide);
             return;
         }
-        self.attention_generic(q, total_len, sinks, output, selected);
+        self.attention_generic(q, total_len, sinks, output, selected, |t| t);
     }
 
     /// Portable path: one task per query head through the backend's dot/AXPY,
     /// in the compact kernel's order (bit-identical to it for FP32 records).
-    fn attention_generic(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], selected: Simd) {
+    /// `physical` maps logical positions to the linear or tree cache slot.
+    fn attention_generic(
+        &self,
+        q: &[f32],
+        total_len: usize,
+        sinks: &[f32],
+        output: &mut [f32],
+        selected: Simd,
+        physical: impl Fn(usize) -> usize + Sync,
+    ) {
         let dot = kernels::dot_kernel(selected);
         let axpy = kernels::axpy_kernel(selected);
         output.par_chunks_mut(64).enumerate().for_each(|(h, out)| {
@@ -589,7 +600,7 @@ impl SplitPrefix {
                 let len = (total_len - start).min(TILE);
                 let mut block_max = f32::NEG_INFINITY;
                 for (j, logit) in logits[..len].iter_mut().enumerate() {
-                    let t = start + j;
+                    let t = physical(start + j);
                     if t < self.prefix_len {
                         let record = group * self.prefix_len + t;
                         for d in 0..32 {
@@ -618,7 +629,7 @@ impl SplitPrefix {
                 for (j, logit) in logits[..len].iter_mut().enumerate() {
                     let probability = (*logit - shift).exp();
                     denominator += probability;
-                    let t = start + j;
+                    let t = physical(start + j);
                     if t < self.prefix_len {
                         let record = group * self.prefix_len + t;
                         for (d, x) in value.iter_mut().enumerate() {
@@ -695,9 +706,7 @@ impl SplitPrefix {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fn attention_pairs(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], wide: bool) {
         let groups = self.kv_heads;
-        let tiles = total_len.div_ceil(TILE);
-        let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
-        let tiles_per_chunk = tiles.div_ceil(chunks);
+        let (chunks, tiles_per_chunk) = chunk_plan(total_len, self.chunks);
         let mut parts = [Partial::EMPTY; MAX_GROUPS * MAX_CHUNKS];
         let shared = crate::team::SharedMut::new(&mut parts[..groups * chunks]);
         crate::team::for_each(groups * chunks, |index| {
@@ -892,98 +901,21 @@ impl SplitPrefix {
         let base = last - rows;
         for (r, &mask) in masks.iter().enumerate() {
             let (ancestors, depth_plus_1) = unpack_mask(mask);
-            self.attention_generic_tree(
+            self.attention_generic(
                 &q[r * width..(r + 1) * width],
-                base,
-                &ancestors[..depth_plus_1],
+                base + depth_plus_1,
                 sinks,
                 &mut output[r * width..(r + 1) * width],
                 selected,
+                |logical| {
+                    if logical < base {
+                        logical
+                    } else {
+                        base + ancestors[logical - base] as usize
+                    }
+                },
             );
         }
-    }
-
-    /// Portable per-head tree decode attention over `base` shared positions plus `ancestors`.
-    fn attention_generic_tree(
-        &self,
-        q: &[f32],
-        base: usize,
-        ancestors: &[u8],
-        sinks: &[f32],
-        output: &mut [f32],
-        simd: Simd,
-    ) {
-        let total_len = base + ancestors.len();
-        let dot = kernels::dot_kernel(simd);
-        let axpy = kernels::axpy_kernel(simd);
-        let scale = (64_f32).sqrt().recip();
-        let phys_key = |logical: usize| {
-            if logical < base {
-                logical
-            } else {
-                base + ancestors[logical - base] as usize
-            }
-        };
-        output.par_chunks_mut(64).enumerate().for_each(|(h, out)| {
-            let qh = &q[h * 64..(h + 1) * 64];
-            let group = h / 2;
-            let spatial = SPATIAL[h % 2];
-            out.fill(0.0);
-            let mut max = f32::NEG_INFINITY;
-            let mut denominator = 0.0_f32;
-            let mut logits = [0.0_f32; TILE];
-            let mut key = [0.0_f32; 64];
-            let mut value = [0.0_f32; 64];
-            for start in (0..total_len).step_by(TILE) {
-                let len = (total_len - start).min(TILE);
-                let mut block_max = f32::NEG_INFINITY;
-                for (j, logit) in logits[..len].iter_mut().enumerate() {
-                    let t = phys_key(start + j);
-                    if t < self.prefix_len {
-                        let record = group * self.prefix_len + t;
-                        for d in 0..32 {
-                            key[d] = self.value(record, TEMPORAL + d);
-                            key[32 + d] = self.value(record, spatial + d);
-                        }
-                    } else {
-                        for (d, x) in key.iter_mut().enumerate() {
-                            *x = self.tail_value(group, t - self.prefix_len, d);
-                        }
-                    }
-                    *logit = dot(qh, &key) * scale;
-                    block_max = block_max.max(*logit);
-                }
-                let new_max = max.max(block_max);
-                let scale = if max == f32::NEG_INFINITY {
-                    0.0
-                } else {
-                    (max - new_max).exp()
-                };
-                for x in out.iter_mut() {
-                    *x *= scale;
-                }
-                denominator *= scale;
-                let shift = if new_max == f32::NEG_INFINITY { 0.0 } else { new_max };
-                for (j, logit) in logits[..len].iter_mut().enumerate() {
-                    let probability = (*logit - shift).exp();
-                    denominator += probability;
-                    let t = phys_key(start + j);
-                    if t < self.prefix_len {
-                        let record = group * self.prefix_len + t;
-                        for (d, x) in value.iter_mut().enumerate() {
-                            *x = self.value(record, VALUE + d);
-                        }
-                    } else {
-                        for (d, x) in value.iter_mut().enumerate() {
-                            *x = self.tail_value(group, t - self.prefix_len, 64 + d);
-                        }
-                    }
-                    axpy(probability, &value, out);
-                }
-                max = new_max;
-            }
-            normalize_sink(out, max, denominator, sinks[h]);
-        });
     }
 
     /// Builds up to `MAX_ROWS` linear-row [`Span`]s for `(g, chunk_start..chunk_limit)`
@@ -1106,23 +1038,18 @@ impl SplitPrefix {
     ) {
         let width = self.heads * 64;
         let groups = self.kv_heads;
-        let partition = |total: usize| {
-            let tiles = total.div_ceil(TILE);
-            let chunks = self.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
-            (chunks, tiles.div_ceil(chunks))
-        };
         let mut assigned = [false; MAX_ROWS];
         with_verify_parts(0, |parts_buf| {
             for first in 0..rows {
                 if assigned[first] {
                     continue;
                 }
-                let key = partition(total(first));
+                let key = chunk_plan(total(first), self.chunks);
                 let (chunks, per_chunk) = key;
                 let mut members = [0_usize; MAX_ROWS];
                 let mut n = 0;
                 for r in first..rows {
-                    if !assigned[r] && partition(total(r)) == key {
+                    if !assigned[r] && chunk_plan(total(r), self.chunks) == key {
                         assigned[r] = true;
                         members[n] = r;
                         n += 1;
@@ -1206,6 +1133,7 @@ impl SplitPrefix {
                 sinks,
                 &mut output[r * width..(r + 1) * width],
                 selected,
+                |t| t,
             );
         }
     }
@@ -1260,10 +1188,9 @@ impl SplitPrefix {
                 let mut row_offsets = [0_usize; MAX_ROWS];
                 let mut total_tasks = 0_usize;
                 for r in 0..rows {
-                    let tiles = total_lens[r].div_ceil(TILE);
-                    let chunks = caches[r].chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
+                    let (chunks, per_chunk) = chunk_plan(total_lens[r], caches[r].chunks);
                     row_chunks[r] = chunks;
-                    row_tpc[r] = tiles.div_ceil(chunks);
+                    row_tpc[r] = per_chunk;
                     row_offsets[r] = total_tasks;
                     total_tasks += groups * chunks;
                 }
@@ -1401,13 +1328,8 @@ impl SplitPrefix {
                         row_totals[off + i] = base + count;
                     }
                 }
-                let partition = |total: usize| {
-                    let tiles = total.div_ceil(TILE);
-                    let chunks = cache.chunks.clamp(1, MAX_CHUNKS).min(tiles.max(1));
-                    (chunks, tiles.div_ceil(chunks))
-                };
-                let key = partition(row_totals[off]);
-                let same_partition = (1..n).all(|i| partition(row_totals[off + i]) == key);
+                let key = chunk_plan(row_totals[off], cache.chunks);
+                let same_partition = (1..n).all(|i| chunk_plan(row_totals[off + i], cache.chunks) == key);
                 if same_partition {
                     let (chunks, per_chunk) = key;
                     page_batched[p] = true;
