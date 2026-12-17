@@ -279,7 +279,9 @@ fn layouts_the_mode_cannot_take_are_refused_before_the_lookup() {
 /// announced and before the cache folder is touched, and the refusal ends
 /// with the `hf download` command for the files the run needs, as every
 /// other message that says the files cannot be downloaded does.
-#[cfg(feature = "download")]
+// This automatic download needs a cache redirected through XDG_CACHE_HOME
+// (HOME on macOS); Windows uses a known-folder lookup instead.
+#[cfg(all(unix, feature = "download"))]
 #[test]
 fn a_socks_proxy_is_refused_with_the_command_to_fetch_the_files() {
     let sandbox = Sandbox::new();

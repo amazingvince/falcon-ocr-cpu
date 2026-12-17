@@ -1,8 +1,9 @@
 //! A sandbox for running `focr` without weights or the network: an empty
 //! working directory (so no ./artifacts/model), a temporary per-user cache
-//! folder, and a proxy that refuses every connection, so a download that
+//! folder on Unix, and a proxy that refuses every connection, so a download that
 //! should not happen fails instead of reaching the network. The test files
-//! that include it each use part of it.
+//! that include it each use part of it. Windows names the empty model folder
+//! explicitly because its known-folder cache lookup cannot be redirected.
 #![allow(dead_code)]
 
 use std::{
@@ -20,6 +21,13 @@ use super::packed_fixture::fabricate_packed;
 
 #[path = "cli_run.rs"]
 pub(crate) mod cli_run;
+
+/// Keep Windows runs out of the real model cache; Unix redirects its cache.
+const FLAGS: &[&str] = if cfg!(windows) {
+    &["--no-config", "--model", "artifacts/model"]
+} else {
+    &["--no-config"]
+};
 
 /// The published near-exact files, in the order `focr` names them.
 pub(crate) const NEAR_EXACT: [&str; 4] = [
@@ -85,7 +93,7 @@ impl Sandbox {
     /// folder and the refusing proxy, no config file, stdin `/dev/null`.
     pub(crate) fn focr(&self, arguments: &[&str]) -> Output {
         self.isolation
-            .command(self.root.path(), &["--no-config"])
+            .command(self.root.path(), FLAGS)
             .args(arguments)
             .output()
             .unwrap()
@@ -95,7 +103,7 @@ impl Sandbox {
     /// after the sandbox's own variables.
     pub(crate) fn focr_with(&self, environment: &[(&str, &str)], arguments: &[&str]) -> Output {
         self.isolation
-            .command(self.root.path(), &["--no-config"])
+            .command(self.root.path(), FLAGS)
             .args(arguments)
             .envs(environment.iter().copied())
             .output()
@@ -106,7 +114,7 @@ impl Sandbox {
     pub(crate) fn piped(&self, arguments: &[&str], stdin: &[u8]) -> Output {
         let mut child = self
             .isolation
-            .command(self.root.path(), &["--no-config"])
+            .command(self.root.path(), FLAGS)
             .args(arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
