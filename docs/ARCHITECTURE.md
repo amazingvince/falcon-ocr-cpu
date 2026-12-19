@@ -1,6 +1,6 @@
 # Architecture
 
-Status: current as of 2026-12-17.
+Status: current as of 2026-12-19.
 
 ## Model contract
 
@@ -307,9 +307,15 @@ input decoding and model download. On a terminal the status line shows
 download, load, prefill and decode progress. Streamed and buffered pages
 clear it before writing to stdout. Both use the final `OcrResult` for the
 [summary on stderr](CLI.md#diagnostics-and-exit-status).
-Every diagnostic goes through `diag::emit`, with a level stated by its
-call site; the installed UI writer adds prefixes, colour and status-line
-suspension. While page text streams, other diagnostics wait.
+
+The `error!`, `warning!`, `note!` and `detail!` macros pass a level and
+text to `diag::emit`. The UI writer filters by level, adds prefixes and
+colour, and suspends the status line. Product commands show details such
+as the decode tuner's choices with `-v`. Research commands show details by
+default. In both cases `-q` keeps only warnings and errors.
+
+While page text streams, other diagnostics wait. Usage errors rendered by
+clap go through `diag::emit_text` with their formatting already applied.
 
 Unix signals keep their inherited dispositions. No signal handler writes to
 the terminal or competes with the status worker; abrupt termination can
@@ -323,7 +329,7 @@ leave a partial status line or streamed text.
 | `auto/` | `HostInfo::detect`, `Mode`, `resolve_weights` (packed file, then checkpoint), `Resolved` (the plan a runner executes); `doctor.rs` (`doctor`: host, files, plan, load and probe) |
 | `cli/` | The command line, `cli::main`, with the files [listed below](#the-command-line) |
 | `bin/focr.rs`, `bin/falcon-ocr.rs` | The `focr` executable and the same program under its former name, each one call to `cli::main` |
-| `diag.rs` | Diagnostics: every line the library and the command line print on stderr goes through `diag::emit` at a level its call site states (error, failed page, warning, note or detail), to the one writer a program may install ([diagnostics](#single-image-recognition)) |
+| `diag.rs` | [Diagnostic levels](#single-image-recognition), the writer a program can install and preformatted usage errors |
 | `lossy.rs` | Serializing a path with `to_string_lossy`, so that a path that is not UTF-8 does not fail a JSON report |
 | `telemetry.rs` | Process-memory sampling shared by benchmark reports and Linux phase diagnostics |
 | `published.rs` | The published model files: the repository, its pinned revision, the file table, which files a mode reads, and the `hf download` and `scripts/fetch_reference.py` commands every message gives |

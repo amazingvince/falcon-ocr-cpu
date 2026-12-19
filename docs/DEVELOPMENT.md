@@ -1,6 +1,6 @@
 # Development
 
-Status: current as of 2026-12-17.
+Status: current as of 2026-12-19.
 
 ## Toolchain
 
@@ -58,19 +58,18 @@ it.
 
 ### The executables
 
-The build writes two executables: `focr`, the command line, which
-`cargo run --release -- doctor` runs, and `falcon-ocr`, the same program
-under its former name. The research commands (profiles, timed benchmarks,
-agreement, traces, Gram capture) are `focr eval`. The command line lives in
-the library as `falcon_ocr::cli`, and `src/bin/focr.rs` and
-`src/bin/falcon-ocr.rs` each call `falcon_ocr::cli::main`.
+The build produces `focr` and the same program under its former name,
+`falcon-ocr`. Both call `falcon_ocr::cli::main`. The
+[command line](ARCHITECTURE.md#the-command-line) lives in the library
+under `src/cli/`. Run `cargo run --release -- doctor` to inspect the host
+and model lookup.
 
-One page image without a subcommand runs `run` (`focr page.png` is
-`focr run page.png`), so recognition options cannot precede a subcommand.
-The product commands print the plan and the decode tuner's choices only
-under `-v`; `focr eval` always prints its plan and automatic choices, and
-`-q` silences its notes. Product recognition uses batch size 1;
-`--batch-size` and `--document-drafts` belong to `eval` research commands.
+Product recognition takes one image and uses batch size 1. The commands
+`focr page.png` and `focr run page.png` are equivalent. With an explicit
+`run`, put recognition options after it. Keep experiments under
+[`focr eval`](CLI.md#research-commands), including `--batch-size` and
+`--document-drafts`. The `eval batch` command uses product-mode defaults to
+study continuous batching and the page pipeline. It requires `--model DIR`.
 
 ## The check
 
@@ -98,11 +97,6 @@ which fails and says so on a target with no hash pinned (exit 1).
 Lints: `Cargo.toml` sets `clippy::all` and `unsafe_op_in_unsafe_fn` to warn
 (denied in the check), `clippy.toml` allows eight arguments, `rustfmt.toml`
 sets a 120-column width.
-
-The gate and CI test in release, where clap compiles out its definition
-checks, so `cli::args_tests::the_definition_passes_clap_debug_asserts`
-reports as ignored there. Run `cargo test --locked --lib cli::` (a debug
-build) after changing the argument definitions.
 
 One edit of the library makes `cargo test --release --tests` rebuild every
 test executable, and under the release profile (thin LTO, one codegen unit)
@@ -144,6 +138,34 @@ is also the one in the
 change to the numerics re-pins both. No other target has pins: there the
 smoke test and `tensor_traces_are_bitwise_pinned` fail and say so. The
 token-parity gates are separate checks.
+
+## Changing the command line
+
+Give each public option help text on its clap field and update the
+[CLI reference](CLI.md). Keep experimental tuning flags hidden.
+
+- Use the library's bounds in the flag parser. Test the endpoints and
+  out-of-range values in `src/cli/args_tests/ranges.rs`. Check combinations
+  of generation options in `run::check_options` and runner settings in
+  `cli::preflight` so commands can reject invalid requests before loading
+  weights. Keep the library's own validation for callers outside the CLI.
+- If an option names a file or directory, register it for both successful
+  parses (`files::named` or `eval::files`) and
+  [parser errors](ARCHITECTURE.md#the-commands-own-files)
+  (`src/cli/streams/raw.rs`). Otherwise a usage error can append diagnostics
+  to that file. Add a valid example to `PARSING` in `src/cli/args/given.rs`.
+  The test also inserts an unknown option into each example. In
+  `tests/stream_files.rs`, check that redirection leaves the file intact.
+- Config keys must preserve the recognized text. When a key changes, update
+  the [config reference](../config/config_reference.toml) and check the
+  [example](../config/example.toml). The tests in `src/cli/config/tests.rs`
+  load both files.
+
+After changing argument definitions, run `cargo test --locked --lib cli::`.
+This debug build runs `the_definition_passes_clap_debug_asserts`, which the
+release gate skips. For changes that depend on optional features, also run
+`cargo test --profile quick --locked --no-default-features --tests`.
+Rebuild with defaults before using that profile's binary for a smoke test.
 
 ## Tests
 
@@ -187,10 +209,10 @@ token-parity gates are separate checks.
   fixtures, tokenizer prompts, and `run`'s flags, single-image inputs and
   stdout checks (`tests/run_cli.rs`). The router's parity tests (library)
   compare its 26 statistics, both tree scores and the route bit for bit with the
-  Python specification on synthetic pages and the decode fixtures. The
-  command line has six more files, each of which runs `focr` from a
-  temporary working directory, so no `./artifacts/model` is found, and none
-  reaches the network:
+  Python specification on synthetic pages and the decode fixtures.
+  Other CLI tests cover [preflight checks](../tests/preflight_commands.rs)
+  across commands and [output files](../tests/output_files.rs) under
+  redirection.
   - `tests/config.rs`: the config file end to end, with its own config,
     cache and home folders and every proxy variable pointed at a closed
     port, so that a download that should not happen fails. Each run names
@@ -209,17 +231,22 @@ token-parity gates are separate checks.
   - `tests/diagnostics.rs`: the lines on stderr (`--color`, `NO_COLOR`,
     `-q`, `-v` and what `focr eval` prints), and that `doctor` prints text
     and `eval doctor` JSON by default.
-  - `tests/status_signal.rs` (Linux only): SIGTERM ends a run whose status
-    line is drawn on a pseudo-terminal, promptly even when output is held
-    (`tcflow`, Ctrl-S). The run waits for a download lock that the test
-    holds in a temporary cache folder, behind a proxy that refuses every
-    connection.
+  - On Linux with the `download` feature, `tests/status_signal.rs` checks
+    that SIGTERM ends a run promptly even when a pseudo-terminal blocks
+    status output (`tcflow`, Ctrl-S). The test holds a download lock in a
+    temporary cache folder and sets a proxy that refuses every connection.
 
-  Except `tests/config.rs`, which supplies its own config folders, the
-  helpers of these files and of `tests/run_cli.rs` and
-  `tests/negative_inputs.rs` pass `--no-config`, so no test reads a
-  developer's config file; they pass `--offline` too, or name a model folder
-  or a proxy that cannot download, so none reaches the network.
+  The `cli` helper in `tests/support/cli_run.rs` passes `--offline`
+  and, unless given a config file, `--no-config`. Use a temporary working
+  directory and name the model folder when its contents matter. Offline
+  lookup can still find a developer's cached model. For lookup tests,
+  `tests/support/lookup_sandbox.rs` redirects the cache on Unix and names
+  an empty model folder on Windows, where the system locates the cache
+  independently of `HOME` and `XDG_CACHE_HOME`.
+
+  Build expected paths with `Path::join` and `.display()` so separators
+  match the platform. Apply the same `#[cfg]` conditions to platform-only
+  tests and the imports and helpers used only by those tests.
 
   The unit tests drive the download store with scripted in-memory sources and the
   lookup with temporary folders; the one test that downloads
@@ -300,9 +327,19 @@ token-parity gates are separate checks.
   margin crop, and a page with margins reports its crop and fewer input
   tokens on every entry point.
 
-  With the near-exact file in `artifacts/packed`, the CLI cases exercise
-  one image from a path or stdin, text and raw `OcrResult` JSON output,
-  and closed standard streams.
+  After changing recognition output or diagnostics, run the ignored
+  `run_cli` cases above. They check text and JSON, stdin, closed streams,
+  the summary and the repetition warning. They also compare `eval batch`
+  records with single-image runs. The full target needs the published
+  packed models and draft heads in `artifacts/packed` and the looping page
+  `artifacts/corpus/v3/95928a9b09ccac9e/canonical-rgb.png`.
+
+  For changes to `doctor --load` or `eval doctor --load`, run the separate
+  target that uses the packed W4 file and the FP32 checkpoint.
+
+  ```sh
+  cargo test --release --locked --test doctor_load -- --ignored --test-threads=1
+  ```
 - **W4 draft-head packing** checks the published three-feature head against
   its [FP32 source](https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu/blob/e4262befc0dc1b842d9f8027b9506fd7d202f10b/falcon-ocr-v1.5-draft-head-w4-source.safetensors).
   The shared `falcon-ocr-v1.5-draft-head.safetensors` comes from a different
@@ -346,7 +383,8 @@ token-parity gates are separate checks.
 
 Fixture generation: [preprocessing, decode and router fixtures](../tests/fixtures/README.md)
 and [mode fixtures](../tests/fixtures/modes/README.md). Regenerate a fixture
-only when the numerics change on purpose.
+only when the numerics change on purpose. Document the effect on tokens
+and name the regenerated fixtures in the commit.
 
 The full weights gates also require the original overlay and GPU outputs,
 not just the downloadable packed files. The frozen reference preflight
@@ -360,6 +398,11 @@ Nightly and on manual dispatch, a self-hosted runner labelled
 `falcon-weights` with `artifacts/` and upstream's
 [calibration reference](#token-agreement) runs these steps. Run them by hand
 from the repository root on a machine with the same inputs.
+
+The job selects test executables by name. When splitting up a test file,
+keep its ignored cases in a module of the selected target, as
+[`tests/run_cli.rs`](../tests/run_cli.rs) does for
+[`weights.rs`](../tests/run_cli/weights.rs).
 
 ```sh
 cargo build --release --locked --bins
@@ -472,6 +515,11 @@ setting leaves 8-bit arms under `--backend avx2` unchanged, since their
 FP32 tiles default to the online softmax.
 
 ## Rebuilding packed files and experimental overlays
+
+Published packed models and draft heads carry format identifiers defined
+in `src/model/packed.rs` and `src/draft_head.rs`. Coordinate layout or
+metadata changes with the maintainer first. They require a new identifier
+and republishing the affected files.
 
 The FP32, INT16 and GPTQ INT8 packed files use the pinned FP32 checkpoint;
 fast mode also needs a GPTQ overlay. Install the Python helpers with
@@ -731,6 +779,7 @@ host metadata in its reports; it does not configure inference.
 | `config/` | The config file's reference and a minimal example |
 | `tools/` | Build, model and PDF helpers |
 | `docs/` | The command line, architecture, modes, performance, portability, development; `docs/assets/` holds the README's images |
-| `scripts/` | The frozen GPU-reference closure that the receipts hash (do not edit) |
-| `reference/`, `requirements/` | Receipts and pins |
+| [`scripts/`](../scripts/README.md) | Frozen GPU-reference scripts. Receipts hash them by path, so leave their names and contents unchanged |
+| `reference/` | Add new versioned receipts and locks. Preserve the originals |
+| `requirements/` | Dependency pins. Rerun the corresponding reference or evaluation when changing them |
 | `research/` | The indexed history of every experiment ([research/README.md](../research/README.md)) |
