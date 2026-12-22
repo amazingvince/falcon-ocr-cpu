@@ -66,6 +66,8 @@ pub(crate) struct RunArgs {
     /// per-page blank-patch pruning router with crop-first scale awareness)
     /// [default: 1536].
     /// Routed pages rerun at dense 1536 on repetition or length stops.
+    /// `auto` and `adaptive` can change the recognized text, and they always
+    /// buffer terminal output until recognition finishes.
     #[arg(
         long,
         value_name = "PX|auto|adaptive",
