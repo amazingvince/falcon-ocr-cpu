@@ -1,19 +1,49 @@
 [package]
 name = "falcon-ocr"
-default-run = "falcon-ocr"
+default-run = "focr"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 description = "A model-specific CPU inference runner for Falcon-OCR"
 license = "Apache-2.0"
+repository = "https://github.com/amazingvince/falcon-ocr-cpu"
+readme = "README.md"
+# What the crate needs to build, and the notices for the code it adapts. The
+# library tests under `src` read `tests/support` and the fixtures listed
+# here (`cargo test --lib` from the package); the integration tests are not
+# shipped.
+include = [
+    "/src",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/config",
+    "/LICENSE",
+    "/THIRD_PARTY_NOTICES.md",
+    "/licenses",
+    "/tests/support",
+    "/tests/fixtures/model-config.json",
+    "/tests/fixtures/decode.json",
+    "/tests/fixtures/preprocess.json",
+    "/tests/fixtures/router.json",
+    "/tests/fixtures/images",
+]
 
 [dependencies]
+anstream = "1.0.0"
+anstyle = "1.0.14"
 anyhow = "1.0"
+arboard = { version = "3.7", default-features = false, features = ["image-data"], optional = true }
 bytemuck = { version = "1.24", features = ["extern_crate_alloc"] }
-clap = { version = "4.5", features = ["derive"] }
+clap = { version = "4.5", features = ["derive", "wrap_help"] }
+# clap's own lexer, for the command line read without parsing it
+# (src/cli/args/lex.rs); one crate with clap's while their majors agree.
+clap_lex = "1.1.1"
+dirs = "7.0"
 gemm = "=0.19.0"
 half = { version = "2.7", features = ["bytemuck"] }
-image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "ico", "png", "pnm", "tiff", "webp"] }
+indicatif = { version = "0.18", default-features = false, features = ["unicode-width"] }
 memmap2 = "0.9"
 rayon = "1.12"
 safetensors = "=0.8.0"
@@ -21,13 +51,47 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tokenizers = { version = "=0.22.2", default-features = false, features = ["onig"] }
+# The config file (`src/cli/config.rs`): parsing and serde only, no writer.
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 turbojpeg = { version = "=1.5.1", optional = true, default-features = false, features = ["cmake", "require-simd"] }
+unicode-segmentation = "1.13"
+# The `rustls` feature brings the bundled roots (`webpki-roots`), enough for
+# one public host whose files are checked against pinned digests.
+ureq = { version = "3.6", optional = true, default-features = false, features = ["rustls"] }
+# JPEG input without the `turbojpeg` feature (`preprocess::decode_jpeg_zune`).
+# The exact pin is deliberate: zune-jpeg does not promise bit-identical output,
+# and 0.5.17 is the version the tests found to match libjpeg-turbo byte for
+# byte. Move it only with those tests passing.
+zune-jpeg = "=0.5.17"
+
+[target.'cfg(unix)'.dependencies]
+# The status line clears itself when Ctrl-C interrupts a run (SIGINT).
+libc = "0.2"
+
+[target.'cfg(not(unix))'.dependencies]
+# Whether two paths name one file, hard links included (`src/cli/sink.rs`).
+# Unix compares device and inode from std, which also identifies a file that
+# cannot be opened.
+same-file = "1.0.6"
+
+[target.'cfg(windows)'.dependencies]
+# Distinguish disk-backed standard streams from pipes and consoles.
+winapi-util = "0.1.11"
 
 [features]
-default = ["turbojpeg"]
+default = ["turbojpeg", "clipboard", "download"]
+# `focr run --clipboard`: the files or the image on the system clipboard
+# (`arboard`: X11 on Linux, so Wayland sessions go through XWayland). Without
+# it the flag still parses and fails at run time, saying so.
+clipboard = ["dep:arboard"]
+# Download the published model files on first use (HTTPS through ureq and
+# rustls). Without it, a missing model file is an error that prints the
+# `hf download` command to fetch it.
+download = ["dep:ureq"]
 # libjpeg-turbo for JPEG input: byte-identical to the pinned Pillow decoder
-# (accurate integer IDCT, fancy upsampling, CMYK). Without it the `image`
-# crate decodes JPEG, which is not Pillow-exact; PNG is unaffected.
+# (accurate integer IDCT, fancy upsampling, CMYK). Without it, zune-jpeg
+# decodes JPEG with the same pixels on every file the tests check, so CMake
+# and NASM are not needed; PNG is unaffected.
 turbojpeg = ["dep:turbojpeg"]
 # gemm's AVX-512 kernels (runtime-detected) for prefill projections. Changes
 # prefill rounding on AVX-512 machines, so it is token-checked, and the
@@ -49,10 +113,13 @@ lto = "thin"
 codegen-units = 1
 debug = 1
 
-[[bin]]
-name = "falcon-ocr"
-path = "src/main.rs"
-
-[[bin]]
-name = "falcon-ocr-eval"
-path = "src/bin/falcon-ocr-eval/main.rs"
+# The release profile without link-time optimization, for the edit-and-test
+# loop (`cargo test --profile quick --tests`). Under `release` every test
+# executable optimizes the whole library again after each edit of it; this
+# rebuilds them in about a sixth of the time. The gates, CI and the program
+# that ships stay on `release`.
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+debug = 0

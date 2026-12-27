@@ -47,7 +47,6 @@ fn statistics_and_scores_match_python_on_synthetic_pages() {
     }
 }
 
-#[cfg(feature = "turbojpeg")]
 #[test]
 fn statistics_and_scores_match_python_on_decoded_files() {
     let fixtures = fixtures();

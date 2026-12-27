@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # One-shot portability check for Apple Silicon (M-series) and other aarch64
-# machines. Run from the repository root on the phase4-attempt3 branch:
+# machines. Run from the repository root:
 #
-#   bash tools/m4_check.sh            # full run (~30-60 min)
-#   QUICK=1 bash tools/m4_check.sh    # build + tests + one short bench
+#   bash tools/m4_check.sh    # build, tests, model gates and short benches
 #
 # Prerequisites: rustup (the repo pins 1.94.0), cmake, python3 with numpy and
 # safetensors, the pinned model in artifacts/model (python3
 # scripts/fetch_reference.py), and the four benchmark pages copied from the
-# Windows host (see docs/PORTABILITY.md).
+# Windows host (see docs/PORTABILITY.md). focr runs with --no-config, so a
+# config file of the user's never changes what the check records.
 set -euo pipefail
 
 OUT="artifacts/portability/$(hostname -s)-$(date +%Y%m%d-%H%M%S)"
@@ -37,8 +37,8 @@ log "unit tests (includes NEON == portable bitwise checks)"
 cargo test --release --locked --lib 2>&1 | tee "$OUT/unit-tests.log" | grep -E "test result|FAILED" | tee -a "$OUT/summary.txt"
 
 log "doctor"
-./target/release/falcon-ocr doctor | tee -a "$OUT/summary.txt"
-./target/release/falcon-ocr-eval doctor | tee -a "$OUT/summary.txt"
+./target/release/focr --no-config doctor | tee -a "$OUT/summary.txt"
+./target/release/focr --no-config eval doctor | tee -a "$OUT/summary.txt"
 
 if [ -f artifacts/reference/smoke-fp32/trace.safetensors ]; then
   log "model gates: GPU smoke tokens, cache layouts, screened head, zero decode allocations"
@@ -68,22 +68,12 @@ fi
 log "prefill + decode phase profile (FP32 exact and W8+Q8), ${PERF_CORES} and ${ALL_CORES} threads"
 for threads in "$PERF_CORES" "$ALL_CORES"; do
   for profile in reference w8-body-kv-q8; do
-    ./target/release/falcon-ocr-eval --tune phases=1 --model artifacts/model \
+    ./target/release/focr --no-config eval --tune phases=1 --model artifacts/model \
       --threads "$threads" --profile "$profile" --head screened \
       bench "$IMG" --max-new-tokens 200 --warmup 0 --samples 1 \
       --report "$OUT/phases-$profile-t$threads.json" 2>&1 \
       | grep -E "phases" | sed "s/^/$profile t$threads: /" | tee -a "$OUT/summary.txt"
   done
 done
-
-if [ "${QUICK:-0}" = "1" ]; then log "QUICK=1: stopping before the bracket"; exit 0; fi
-
-log "bracket with token agreement (journal page, full output)"
-python3 research/phase4-hillclimb/attempt3/make_manifest.py "$IMG" --sibling-ground-truth --output "$OUT/cases.json"
-python3 research/phase4-hillclimb/attempt3/bench.py --binary target/release/falcon-ocr-eval --model artifacts/model \
-  --manifest "$OUT/cases.json" --candidate-args "--head screened" \
-  --profiles reference w16-body-kv-q16 w8-body-kv-q8 --schedule interleaved --control-every 2 \
-  --warmup 1 --samples 2 --threads "$ALL_CORES" --output "$OUT/bracket" 2>&1 | tail -8 \
-  | tee -a "$OUT/summary.txt"
 
 log "done: $OUT/summary.txt"

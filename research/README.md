@@ -1,6 +1,8 @@
 # Research archive
 
-Status: indexed on 2026-12-04. Nothing here is compiled into the Rust crate, and CI runs the Python tests in `corpus-qualification/tests` and `quantization-feasibility/tests` (local QAT/exporter tests also live in `qat/test_*.py`); it is the record of how the runner got where it is. Receipts and pinned hashes stay in `reference/`; the frozen GPU-reference scripts stay in `scripts/`.
+Status: indexed on 2026-12-17. Nothing here is compiled into the Rust crate, and CI runs the Python tests in `corpus-qualification/tests` and `quantization-feasibility/tests` (local QAT/exporter tests also live in `qat/test_*.py`). Receipts and pinned hashes stay in `reference/`; the frozen GPU-reference scripts stay in `scripts/`.
+
+Current [research commands](../docs/CLI.md#research-commands) include profile benchmarks and a separate product-mode batch runner. Historical commands below retain their experiment's interface.
 
 | Folder | About |
 |---|---|
@@ -18,5 +20,6 @@ Status: indexed on 2026-12-04. Nothing here is compiled into the Rust crate, and
 | [qat/](qat/EXPERIMENT_LOG.md) | Mixed `W4G32-Asym`/`W8G64` + `Q4Rot`/`Q8` KV quantization-aware training (V1–V5.2), 88-matrix and 22-layer KV sensitivity sweeps, sliding-window sink-pinned EAGLE-3 drafters, and standalone `BF16` packing. Active. |
 | [quantization-feasibility/](quantization-feasibility/README.md) | Early quantized-operator feasibility experiments (source only, not compiled). |
 | [resolution-router/](resolution-router/README.md) | The per-page image-size router: agreement labels, serving noise, the ground-truth development set and the chosen tree policy. Active. |
+| [torch_reference.py](torch_reference.py) | Shared FP32 checkpoint loading, directed BF16 rounding and block quantization for the KV-precision and attention-sparsity studies. |
 | [reviews-2026-09-20/](reviews-2026-09-20/README.md) | Code and math reviews of 2026-09-20 that shaped the phase-4 plan. |
 | [vllm-serving/](vllm-serving/README.md) | Production-style BF16 serving with vLLM and the held-out comparisons made through it. |

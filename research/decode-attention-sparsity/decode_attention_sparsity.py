@@ -43,18 +43,20 @@ Usage (from the repository root; the GPU run needs CUDA):
 from __future__ import annotations
 
 import argparse
-import importlib
 import json
 import math
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from torch_reference import BLOCK, bf16_outward, block_quantize, load_model  # noqa: E402
+
 LAYERS, HEADS, GROUPS, HEAD_DIM = 22, 16, 8, 64
-BLOCK = 32
 SCALE = 0.125  # FlexAttention's default 1/sqrt(head_dim)
 TAUS = (1e-2, 3e-3, 1e-3, 3e-4, 1e-4, 1e-5)
 # Upper bounds on a block's max score, from a per-block summary or sketch:
@@ -98,90 +100,8 @@ DEFAULT_POLICIES = (
 
 
 # ----------------------------------------------------------------------------
-# Quantizers (torch; imported lazily so `summarize` needs only numpy)
-# ----------------------------------------------------------------------------
-
-
-def bf16_up(x):
-    """The smallest BF16 value at or above each non-negative FP32 value."""
-    import torch
-
-    bits = x.contiguous().view(torch.int32)
-    high = (bits >> 16) + ((bits & 0xFFFF) != 0).to(torch.int32)
-    return (high << 16).view(torch.float32)
-
-
-def bf16_outward(x, up: bool):
-    """Each FP32 value rounded to BF16 toward +inf (up) or -inf (down)."""
-    import torch
-
-    bits = x.contiguous().view(torch.int32)
-    low = bits & 0xFFFF
-    trunc = bits - low  # magnitude truncated: toward zero
-    away = (x < 0) if not up else (x >= 0)
-    return torch.where(away & (low != 0), trunc + 0x10000, trunc).view(torch.float32)
-
-
-def block_quantize(x, levels: int, midrise: bool = False):
-    """Dequantized absmax codes of every 32-value block of the last axis and
-    each block's step. levels=127 is the runner's Q8 (codes rounded to nearest
-    even); midrise uses the 2-bit levels +-0.5 and +-1.5 steps."""
-    import torch
-
-    shape = x.shape
-    b = x.reshape(*shape[:-1], -1, BLOCK)
-    top = b.abs().amax(-1, keepdim=True)
-    limit = 1.5 if midrise else float(levels)
-    step = (top.double() / limit).float().clamp_min(float(np.finfo(np.float32).smallest_subnormal))
-    step = torch.where(top == 0, torch.zeros_like(step), bf16_up(step))
-    safe = torch.where(step == 0, torch.ones_like(step), step).double()
-    if midrise:
-        codes = (torch.floor(b.double() / safe) + 0.5).clamp(-1.5, 1.5)
-    else:
-        codes = torch.round(b.double() / safe).clamp(-levels, levels)
-    codes = torch.where(step == 0, torch.zeros_like(codes), codes)
-    return (codes * step.double()).float().reshape(shape), step.squeeze(-1)
-
-
-def q8(x):
-    return block_quantize(x, 127)[0]
-
-
-# ----------------------------------------------------------------------------
 # Model loading and the reference pass
 # ----------------------------------------------------------------------------
-
-
-def load_model(model_dir: Path, device: str):
-    """The checkpoint's own code (through transformers' remote-code loader)
-    with export_reference.py's FP32 settings."""
-    import functools
-
-    import torch
-    from safetensors.torch import load_file
-    from transformers import AutoTokenizer
-    from transformers.dynamic_module_utils import get_class_from_dynamic_module
-
-    torch.set_float32_matmul_precision("highest")
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
-    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
-    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
-    torch.manual_seed(42)
-    cls = get_class_from_dynamic_module(
-        "modeling_falcon_ocr.FalconOCRForCausalLM", str(model_dir), local_files_only=True
-    )
-    mm = importlib.import_module(cls.__module__)
-    for name in ["compiled_flex_attn_prefill", "compiled_flex_attn_decode"]:
-        setattr(mm, name, functools.partial(getattr(mm, name), kernel_options={"FLOAT32_PRECISION": "'ieee'"}))
-    config = mm.FalconOCRConfig.from_json_file(str(model_dir / "config.json"))
-    config._name_or_path = str(model_dir)
-    model = cls(config)
-    model.load_state_dict(load_file(str(model_dir / "model.safetensors")), strict=True, assign=True)
-    model = model.to(device=device, dtype=torch.float32).eval()
-    model._ensure_device_buffers()
-    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=True)
-    return model, mm, config, tokenizer
 
 
 class FlexCheck:
@@ -652,8 +572,8 @@ def teacher_forced(model, mm, page: Page, policy: Policy | None, stats: Stats | 
     if use_q8:
         keys_q8, values_q8 = torch.zeros_like(keys), torch.zeros_like(values)
         for layer in range(LAYERS):
-            keys_q8[layer, :, : page.prefix] = q8(page.k_prefix[layer])
-            values_q8[layer, :, : page.prefix] = q8(page.v_prefix[layer])
+            keys_q8[layer, :, : page.prefix] = block_quantize(page.k_prefix[layer], 127)[0]
+            values_q8[layer, :, : page.prefix] = block_quantize(page.v_prefix[layer], 127)[0]
     geo = Geometry(page.img0, page.img1, page.nb)
     if stats is not None:
         kinds = set(BOUNDS)
@@ -683,8 +603,8 @@ def teacher_forced(model, mm, page: Page, policy: Policy | None, stats: Stats | 
                 keys[layer_id, :, pos] = xk[0, 0]
                 values[layer_id, :, pos] = xv[0, 0, 0::2]
                 if use_q8:
-                    keys_q8[layer_id, :, pos] = q8(xk[0, 0])
-                    values_q8[layer_id, :, pos] = q8(xv[0, 0, 0::2])
+                    keys_q8[layer_id, :, pos] = block_quantize(xk[0, 0], 127)[0]
+                    values_q8[layer_id, :, pos] = block_quantize(xv[0, 0, 0::2], 127)[0]
                 n = pos + 1
                 q = xq[0, 0]
                 if stats is not None:
@@ -1075,7 +995,7 @@ def print_tables(r: dict) -> None:
     print("\nLocality:", json.dumps(r["locality"]))
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     r = sub.add_parser("run", help="GPU: reference, statistics and policy passes per page")
@@ -1094,12 +1014,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     s = sub.add_parser("summarize", help="tables over the pages of one or more run directories")
     s.add_argument("dirs", nargs="+", type=Path)
     s.add_argument("--output", type=Path, required=True, help="new summary JSON")
-    s.add_argument("--cpu-reference", type=Path, help="a falcon-ocr-eval FP32 report to compare tokens with")
-    return parser.parse_args(argv)
+    s.add_argument("--cpu-reference", type=Path, help="a focr eval bench FP32 report to compare tokens with")
+    return parser.parse_args()
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def main() -> int:
+    args = parse_args()
     return run(args) if args.command == "run" else summarize(args)
 
 

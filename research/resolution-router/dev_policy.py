@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase 1 against ground truth: routing policies on the router development
 set (reference/router-dev-v1-*), from CPU fast-mode runs at 1536, 1280, 1024
-and 768 (`falcon-ocr-eval bench` reports).
+and 768 (`focr eval bench` reports).
 
 Per page and resolution: CER against the page's ground truth (raw-text
 Levenshtein over its length, as check_heldout.py), the stop reason and the

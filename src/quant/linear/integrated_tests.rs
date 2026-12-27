@@ -293,6 +293,12 @@ fn exception_large_m_and_prefill_use_the_exact_weights() {
             q.linear(&x, rows, &mut panel, &mut Scratch::default(), Simd::Auto)
                 .unwrap();
             use crate::kernels::PrefillProjection;
+            // This architecture's 8-lane FP32 panels.
+            let fp32_panels = if cfg!(target_arch = "aarch64") {
+                PrefillProjection::PanelNeon
+            } else {
+                PrefillProjection::PanelAvx2
+            };
             let mut fp32 = vec![f32::NAN; rows * n];
             q.prefill(
                 &x,
@@ -300,7 +306,7 @@ fn exception_large_m_and_prefill_use_the_exact_weights() {
                 None,
                 Epilogue::Store(&mut fp32),
                 &mut Scratch::default(),
-                PrefillProjection::PanelAvx2,
+                fp32_panels,
             );
             assert_eq!(q.fits_i16_panels(), n.is_multiple_of(32) && k.is_multiple_of(64));
             #[cfg(target_arch = "x86_64")]

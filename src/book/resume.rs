@@ -1,14 +1,14 @@
 //! The output file that `--resume` continues: what its records hold, how
 //! it is repaired after a crash, and how its records ran compared with this
 //! run.
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs::{File, OpenOptions},
-    io::Write,
-    path::Path,
-};
+mod output;
+mod pages;
 
-use anyhow::{Context, Result, bail, ensure};
+use std::{collections::BTreeMap, path::PathBuf};
+
+pub(crate) use output::{Source, open_batch_records};
+pub use output::{is_file_or_missing, open_output, open_output_checked, read_output, scan_output};
+pub use pages::Pages;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -504,11 +504,17 @@ impl std::fmt::Display for Run {
 /// What an existing output file holds ([`scan_output`]).
 #[derive(Debug, Default, PartialEq)]
 pub struct Existing {
-    /// Inputs, as given, that have a successful record.
-    pub done: HashSet<String>,
-    /// Successful records by how they ran; an escalated record counts
-    /// under the mode it started in.
+    /// Each input, as given, that the records name, by its last record:
+    /// done, keeping the number of how it ran in `kinds`, or failed.
+    pub done: Pages<u32>,
+    /// Each way a successful record ran, by its number.
+    kinds: Vec<Kept>,
+    /// The done pages by how they ran; an escalated record counts under
+    /// the mode it started in.
     pub runs: BTreeMap<Run, usize>,
+    /// What [`read_output`] found at the output's path, which
+    /// [`open_output_checked`] compares the file it opens with.
+    pub(crate) source: Source,
     /// Bytes to keep: all but a last record that a crash cut short.
     pub keep: usize,
     /// Bytes of that cut record.
@@ -563,17 +569,93 @@ fn w4_eos_record_would_escalate(record: &Map<String, Value>) -> bool {
     )
 }
 
+/// Whether `record` is a successful one: it has a `text` and no `error`.
+pub(super) fn is_success(record: &Map<String, Value>) -> bool {
+    record.contains_key("text") && !record.contains_key("error")
+}
+
+/// What [`Existing`] counts of a successful record: how its page ran, and
+/// whether `--escalate` would have reread it. It is all that
+/// [`scan_output`] keeps of a page's record, and the few ways a file's
+/// pages ran are each kept once.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Kept {
+    /// How the page ran.
+    run: Run,
+    /// Why `--escalate` would reread it, when it would.
+    unescalated: Option<Unescalated>,
+}
+
+/// Why a successful fast-mode or w4-mode record that was not reread would
+/// be reread under `--escalate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Unescalated {
+    /// The repetition stop ended it, in w4 mode or not.
+    Repetition { w4: bool },
+    /// A w4-mode page that ended at EOS with low-margin digits or too
+    /// little text for its image.
+    W4Eos,
+}
+
 impl Existing {
-    /// Count `record` when it is a successful record; false when it is not a
-    /// record at all.
-    fn add(&mut self, record: &Map<String, Value>) -> bool {
-        let Some(path) = record.get("path").and_then(Value::as_str) else {
-            return false;
+    /// What the records hold of `inputs` alone: the done pages among them,
+    /// how those ran and which `--escalate` would reread, which is what a
+    /// resumed run of these inputs skips. Its warnings
+    /// ([`resume_warning`], [`escalation_warning`]) count these, not the
+    /// records of pages that are no inputs of the run.
+    pub fn of_inputs(&self, inputs: &[PathBuf]) -> Self {
+        let mut only = Self {
+            kinds: self.kinds.clone(),
+            ..Self::default()
         };
-        if !record.contains_key("text") || record.contains_key("error") {
-            return true;
+        for input in inputs {
+            let path = input.to_string_lossy();
+            if let Some(&kind) = self.done.get(&path) {
+                only.done.settle(&path, Some(kind));
+            }
         }
-        self.done.insert(path.to_owned());
+        only.count_done();
+        only
+    }
+
+    /// Fill `runs` and the `unescalated` counts from the done pages, the
+    /// last record of each deciding ([`scan_output`]).
+    pub(super) fn count_done(&mut self) {
+        let mut pages = vec![0; self.kinds.len()];
+        for (_, &kind) in self.done.done() {
+            pages[kind as usize] += 1;
+        }
+        let kinds = std::mem::take(&mut self.kinds);
+        for (kept, pages) in kinds.iter().zip(pages) {
+            if pages > 0 {
+                self.count(kept, pages);
+            }
+        }
+        self.kinds = kinds;
+    }
+
+    /// Count `pages` pages whose last record is kept as `kept`.
+    fn count(&mut self, kept: &Kept, pages: usize) {
+        *self.runs.entry(kept.run.clone()).or_default() += pages;
+        let (w4, eos) = match kept.unescalated {
+            None => return,
+            Some(Unescalated::Repetition { w4 }) => (w4, false),
+            Some(Unescalated::W4Eos) => (true, true),
+        };
+        self.unescalated += pages;
+        self.unescalated_w4 += if w4 { pages } else { 0 };
+        self.unescalated_eos += if eos { pages } else { 0 };
+    }
+}
+
+impl Kept {
+    /// What [`Existing`] counts of `record` when it is a successful record
+    /// of an input (with a `path`); `None` for anything else.
+    pub(super) fn of(record: &Map<String, Value>) -> Option<Self> {
+        record.get("path").and_then(Value::as_str)?;
+        if !is_success(record) {
+            return None;
+        }
         let plan = record.get("plan");
         let attempt = record.get("escalated_from");
         // An escalated record belongs to its fast attempt. Missing weights
@@ -582,17 +664,13 @@ impl Existing {
         let mode = original("mode").and_then(Value::as_str);
         let precision = original("precision").and_then(Value::as_str);
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+        let mut unescalated = None;
         if attempt.is_none() && matches!(mode, Some("fast" | "w4")) {
             let reason = record.get("finish_reason").and_then(Value::as_str);
             if reason == Some("repetition") {
-                self.unescalated += 1;
-                if mode == Some("w4") {
-                    self.unescalated_w4 += 1;
-                }
+                unescalated = Some(Unescalated::Repetition { w4: mode == Some("w4") });
             } else if mode == Some("w4") && reason == Some("eos") && w4_eos_record_would_escalate(record) {
-                self.unescalated += 1;
-                self.unescalated_w4 += 1;
-                self.unescalated_eos += 1;
+                unescalated = Some(Unescalated::W4Eos);
             }
         }
         let settings = record
@@ -651,174 +729,14 @@ impl Existing {
             attempt_fast_available,
             w4_rereads: None,
         };
-        *self.runs.entry(run).or_default() += 1;
-        true
+        Some(Self { run, unescalated })
     }
 }
 
 /// How the page of `record` ran, as [`scan_output`] reads a successful
 /// record; `None` for anything else.
 pub(super) fn record_run(record: &Map<String, Value>) -> Option<Run> {
-    let mut existing = Existing::default();
-    existing.add(record);
-    existing.runs.into_keys().next()
-}
-
-/// Read an output file's text: every successful record (a line with `path`
-/// and `text` and no `error`), and how to append after it. JSON escapes NUL,
-/// so a line holding a raw NUL byte is damage, what a power loss leaves in
-/// place of data that was never written: a record after leading NULs counts,
-/// and any other such line is skipped, so the pages of the records it
-/// replaced run again; a file with damaged lines and no record is not an
-/// output. A last line without its newline that is not valid JSON but could
-/// be the start of a record (`starts_like_a_record`, NULs around it
-/// aside) was cut short by a crash and is dropped; any other last line
-/// without its newline is kept and gets one, or is not a record. A byte
-/// order mark (an editor's) is kept and skipped.
-pub fn scan_output(text: &str) -> Existing {
-    let mut existing = Existing::default();
-    let bom = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
-    let mut start = bom;
-    let (mut records, mut damaged) = (0, None);
-    for (number, piece) in (1..).zip(text[bom..].split_inclusive('\n')) {
-        let line = piece.trim_end_matches(['\n', '\r']);
-        let nul = line.contains('\0');
-        let record = match serde_json::from_str::<Value>(line.trim_start_matches('\0')) {
-            Ok(Value::Object(record)) if existing.add(&record) => {
-                records += 1;
-                true
-            }
-            Err(_) if !piece.ends_with('\n') && starts_like_a_record(line.trim_matches('\0')) => {
-                existing.cut = piece.len();
-                break;
-            }
-            _ if nul => {
-                damaged = damaged.or(Some(number));
-                true
-            }
-            _ => line.trim().is_empty(),
-        };
-        if !record {
-            existing.foreign = existing.foreign.or(Some(number));
-        }
-        start += piece.len();
-    }
-    if records == 0
-        && let Some(line) = damaged
-    {
-        existing.foreign = Some(existing.foreign.map_or(line, |foreign| foreign.min(line)));
-    }
-    existing.keep = start;
-    existing.unterminated = start > bom && !text[..start].ends_with('\n');
-    existing
-}
-
-/// Whether `text` could be the start of a line that [`super::record_line`]
-/// writes: it opens with `{"path":` (or is a start of that), holds none of
-/// the control characters JSON escapes (below U+0020), and fails to parse
-/// only for want of more input (also once a digit is added, for a number
-/// cut after its `.`, `e` or `-`). Only such a last line is taken for a
-/// record cut short, so that another file given as `--output` (one holding
-/// NaN, a trailing comma, two objects) is refused, not truncated.
-fn starts_like_a_record(text: &str) -> bool {
-    const START: &str = "{\"path\":";
-    let cut = |text: &str| matches!(serde_json::from_str::<Value>(text), Err(error) if error.is_eof());
-    (text.starts_with(START) || START.starts_with(text))
-        && !text.contains(|c: char| c < ' ')
-        && (cut(text) || cut(&format!("{text}0")))
-}
-
-/// Open `path` for appending records, creating it, after reading what it
-/// holds ([`scan_output`]): a record cut short by a crash is removed and a
-/// last line without its newline gets one, so new records start on a line
-/// of their own. A crash can cut a record inside a multi-byte character; any
-/// other invalid UTF-8 is an error. Only a regular file is read: anything
-/// else (`/dev/stdout`, a pipe) is written to as it is, holding nothing, and
-/// a directory is refused by its type, not by a failed open (which reads
-/// differently on Windows).
-pub fn open_output(path: &Path) -> Result<(File, Existing)> {
-    open_output_checked(path, |_| Ok(()))
-}
-
-/// Inspect the latest output and validate remaining inputs before creating or repairing it.
-pub fn open_output_checked(path: &Path, check: impl FnOnce(&Existing) -> Result<()>) -> Result<(File, Existing)> {
-    ensure!(!path.is_dir(), "the output {} is a directory", path.display());
-    if !is_file_or_missing(path) {
-        check(&Existing::default())?;
-        let file = OpenOptions::new()
-            .append(true)
-            .open(path)
-            .with_context(|| format!("opening the output {}", path.display()))?;
-        return Ok((file, Existing::default()));
-    }
-    let (bytes, existing) = read_existing(path)?;
-    check(&existing)?;
-    if existing.keep < bytes.len() {
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .and_then(|file| file.set_len(existing.keep as u64))
-            .with_context(|| format!("removing the cut last record of {}", path.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .with_context(|| format!("opening the output {}", path.display()))?;
-    if existing.unterminated {
-        file.write_all(b"\n")?;
-    }
-    Ok((file, existing))
-}
-
-/// What the output at `path` holds ([`scan_output`]), read without changing
-/// it, as [`open_output`] reads it: nothing when it does not exist yet or is
-/// not a regular file. `run --resume` reads it before the model loads to
-/// check only the inputs that still need a record.
-pub fn read_output(path: &Path) -> Result<Existing> {
-    if !is_file_or_missing(path) {
-        return Ok(Existing::default());
-    }
-    read_existing(path).map(|(_, existing)| existing)
-}
-
-/// The bytes of the output at `path` (none when it does not exist yet) and
-/// what they hold. A crash can cut a record inside a multi-byte character;
-/// any other invalid UTF-8 is an error, and so is a line that is not a
-/// record: such a file (an input list, notes, an image) is not an output.
-fn read_existing(path: &Path) -> Result<(Vec<u8>, Existing)> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error).with_context(|| format!("reading the output {}", path.display())),
-    };
-    let text = match std::str::from_utf8(&bytes) {
-        Ok(text) => text,
-        // A cut character at the very end: the valid part ends inside the last line.
-        Err(error) if error.error_len().is_none() => std::str::from_utf8(&bytes[..error.valid_up_to()])?,
-        Err(_) => bail!("{} is not a UTF-8 JSON-lines file", path.display()),
-    };
-    let existing = scan_output(text);
-    if let Some(line) = existing.foreign {
-        bail!(
-            "{}: its line {line} is not a record (a JSON object with a \"path\"), so records are not appended to it",
-            path.display()
-        );
-    }
-    Ok((bytes, existing))
-}
-
-/// Whether `path` is a regular file or does not exist yet (the output
-/// `--resume` can read).
-pub fn is_file_or_missing(path: &Path) -> bool {
-    match std::fs::metadata(path) {
-        Ok(metadata) => metadata.is_file(),
-        Err(_) => true,
-    }
+    Kept::of(record).map(|kept| kept.run)
 }
 
 /// This run as [`Run`] compares it with records: `mode`, `precision`, the
@@ -852,7 +770,7 @@ pub fn this_run(
     }
 }
 
-/// A warning for a `--resume --escalate` run whose output holds fast-mode or
+/// A warning for a `--resume --escalate` run whose records hold fast-mode or
 /// w4-mode records eligible for escalation that were not reread: their pages
 /// count as done, so this run does not reread them.
 pub fn escalation_warning(existing: &Existing) -> Option<String> {
@@ -862,17 +780,20 @@ pub fn escalation_warning(existing: &Existing) -> Option<String> {
             (0, _) => "w4-mode",
             _ => "fast/w4-mode",
         };
+        let count = existing.unescalated;
+        let (records, were, pages, them) = match count {
+            1 => ("record", "was", "its page", "it"),
+            _ => ("records", "were", "their pages", "them"),
+        };
         if existing.unescalated_eos == 0 {
             format!(
-                "the output holds {} {label} records that the repetition stop ended and that were not reread in \
-                 near-exact mode; --resume skips their pages, --escalate does not reach them",
-                existing.unescalated
+                "the records file holds {count} {label} {records} that the repetition stop ended and that {were} \
+                 not reread in near-exact mode; --resume skips {pages}, --escalate does not reach {them}"
             )
         } else {
             format!(
-                "the output holds {} {label} records eligible for escalation that were not reread; \
-                 --resume skips their pages, --escalate does not reach them",
-                existing.unescalated
+                "the records file holds {count} {label} {records} eligible for escalation that {were} not reread; \
+                 --resume skips {pages}, --escalate does not reach {them}"
             )
         }
     })
@@ -907,7 +828,7 @@ pub fn resume_warning(existing: &Existing, this: &Run) -> Option<String> {
                 .unwrap_or_default()
         };
         format!(
-            "the output holds records that ran otherwise than this run, {this}{rerun}: {}; \
+            "the records file holds records that ran otherwise than this run, {this}{rerun}: {}; \
              --resume skips their pages, it does not reread them",
             others.join(", ")
         )

@@ -39,7 +39,7 @@ python3 research/decode-attention-sparsity/decode_attention_sparsity.py \
   --output artifacts/decode-attention-sparsity/summary.json
 ```
 
-`--cpu-reference` (optional) names a `falcon-ocr-eval` FP32 report whose
+`--cpu-reference` (optional) names a `focr eval bench` FP32 report whose
 tokens are compared with the GPU reference for pages present in both runs.
 The example page is in the recorded CPU anchor; the journal page is not.
 In the recorded study, a page took about 2.2 minutes on an RTX 5090: a

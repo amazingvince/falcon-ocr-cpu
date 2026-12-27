@@ -3,6 +3,8 @@ use super::resample::{nearest_positions, tall_first};
 use super::*;
 use sha2::{Digest, Sha256};
 
+mod formats;
+
 fn pattern(width: u32, height: u32) -> RgbImage {
     RgbImage::from_fn(width, height, |x, y| {
         image::Rgb(std::array::from_fn(|c| {
@@ -111,37 +113,173 @@ fn tall_pages_resize_vertically_first_like_pillow() {
     assert!(tall_first(17, 1701, 1700) && !tall_first(17, 1700, 1600) && !tall_first(17, 1800, 1800));
 }
 
+type JpegDecoder = fn(&[u8]) -> Result<SourcePixels>;
+
+/// The JPEG decoders this build holds to the Pillow fixtures: `zune-jpeg`
+/// always, and libjpeg-turbo with the `turbojpeg` feature.
 #[cfg(feature = "turbojpeg")]
+fn jpeg_decoders() -> Vec<(&'static str, JpegDecoder)> {
+    vec![("zune-jpeg", decode_jpeg_zune), ("libjpeg-turbo", decode_jpeg_turbo)]
+}
+
+/// The JPEG decoders this build holds to the Pillow fixtures: `zune-jpeg`
+/// always, and libjpeg-turbo with the `turbojpeg` feature.
+#[cfg(not(feature = "turbojpeg"))]
+fn jpeg_decoders() -> Vec<(&'static str, JpegDecoder)> {
+    vec![("zune-jpeg", decode_jpeg_zune)]
+}
+
+/// The JPEG fixtures, by file name.
+fn jpeg_fixtures() -> Vec<std::path::PathBuf> {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut paths: Vec<_> = std::fs::read_dir(images)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "jpg"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// A decoded JPEG as RGB8, converting CMYK as the first resize does at full size.
+fn rgb_of(pixels: SourcePixels) -> RgbImage {
+    match pixels {
+        SourcePixels::Dynamic(img) => img.into_rgb8(),
+        SourcePixels::Cmyk(cmyk) => cmyk_to_rgb(&cmyk),
+    }
+}
+
 #[test]
-fn jpeg_decoder_matches_pillow() {
-    let data: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/decode.json")).unwrap();
+fn jpeg_decoders_match_pillow() {
     let mut failures = Vec::new();
-    for case in data["cases"].as_array().unwrap() {
-        let filename = case["file"].as_str().unwrap();
-        if !filename.ends_with(".jpg") || case["minimum"] != 16 || case["maximum"] != 128 {
+    let mut checked = 0;
+    for path in jpeg_fixtures() {
+        let Ok(expected) = std::fs::read(path.with_extension("jpg.rgb")) else {
             continue;
-        }
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/images")
-            .join(filename);
-        let rgb = decode_jpeg_rgb(&std::fs::read(&path).unwrap()).unwrap();
-        let expected = std::fs::read(path.with_extension("jpg.rgb")).unwrap();
-        let changed = rgb.as_raw().iter().zip(&expected).filter(|(a, b)| a != b).count();
-        let max_abs = rgb
-            .as_raw()
-            .iter()
-            .zip(&expected)
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap();
-        if changed > 0 {
-            failures.push(format!("{filename}: {changed} changed bytes, max={max_abs}"));
+        };
+        checked += 1;
+        let bytes = std::fs::read(&path).unwrap();
+        for (name, decode) in jpeg_decoders() {
+            let rgb = rgb_of(decode(&bytes).unwrap());
+            let changed = rgb.as_raw().iter().zip(&expected).filter(|(a, b)| a != b).count();
+            let max_abs = rgb
+                .as_raw()
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            if changed > 0 || rgb.as_raw().len() != expected.len() {
+                failures.push(format!(
+                    "{name} on {}: {changed} changed bytes, max={max_abs}",
+                    path.display()
+                ));
+            }
         }
     }
+    assert!(checked >= 16, "JPEG fixtures with a Pillow decode: {checked}");
     assert!(failures.is_empty(), "JPEG parity failures: {failures:?}");
 }
 
+/// A decoded JPEG's mode, size and samples, to compare decodes exactly.
+fn raw_pixels(pixels: SourcePixels) -> (&'static str, u32, u32, Vec<u8>) {
+    match pixels {
+        SourcePixels::Dynamic(img) => ("rgb", img.width(), img.height(), img.into_rgb8().into_raw()),
+        SourcePixels::Cmyk(cmyk) => ("cmyk", cmyk.width(), cmyk.height(), cmyk.into_raw()),
+    }
+}
+
+/// The decoders agree with each other on every JPEG fixture, those without a
+/// Pillow decode included, whatever the component layout.
 #[cfg(feature = "turbojpeg")]
+#[test]
+fn the_jpeg_decoders_give_identical_pixels() {
+    let fixtures = jpeg_fixtures();
+    assert!(fixtures.len() >= 16, "{} JPEG fixtures", fixtures.len());
+    for path in fixtures {
+        let bytes = std::fs::read(&path).unwrap();
+        let zune = raw_pixels(decode_jpeg_zune(&bytes).unwrap());
+        let turbo = raw_pixels(decode_jpeg_turbo(&bytes).unwrap());
+        assert!(zune == turbo, "{}: zune-jpeg and libjpeg-turbo differ", path.display());
+    }
+}
+
+/// A baseline fixture, by file name.
+fn baseline_fixture(name: &str) -> Vec<u8> {
+    std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/images")
+            .join(name),
+    )
+    .unwrap()
+}
+
+/// An extended sequential file (SOF1, 8-bit) is a baseline file with another
+/// frame marker, and both decoders read it as the baseline file.
+#[test]
+fn an_extended_sequential_jpeg_decodes_as_its_baseline_original() {
+    for name in ["rgb-q75-s2.jpg", "gray.jpg", "cmyk.jpg", "rgb-restart.jpg"] {
+        let baseline = baseline_fixture(name);
+        let mut extended = baseline.clone();
+        let marker = jpeg_frame(&extended).unwrap() - 1;
+        assert_eq!(extended[marker], 0xc0, "{name} is baseline");
+        extended[marker] = 0xc1;
+        for (decoder, decode) in jpeg_decoders() {
+            let expected = raw_pixels(decode(&baseline).unwrap());
+            match decode(&extended) {
+                Ok(pixels) => assert!(raw_pixels(pixels) == expected, "{decoder} on {name} as SOF1"),
+                Err(error) => panic!("{decoder} on {name} as SOF1: {error}"),
+            }
+        }
+    }
+}
+
+/// An arithmetic-coded file (SOF9 sequential, SOF10 progressive), made by
+/// libjpeg-turbo's lossless transform of a fixture, is read as the original
+/// by libjpeg-turbo, and refused by the fallback with a line saying what to
+/// build instead.
+#[cfg(feature = "turbojpeg")]
+#[test]
+fn an_arithmetic_coded_jpeg_is_read_by_libjpeg_turbo_and_refused_by_the_fallback() {
+    for (name, progressive, marker) in [("rgb-q75-s2.jpg", false, 0xc9), ("progressive.jpg", true, 0xca)] {
+        let original = baseline_fixture(name);
+        let mut transform = turbojpeg::Transform::op(turbojpeg::TransformOp::None);
+        transform.arithmetic = true;
+        transform.progressive = progressive;
+        let arithmetic = turbojpeg::transform(&transform, &original).unwrap();
+        assert_eq!(arithmetic[jpeg_frame(&arithmetic).unwrap() - 1], marker, "{name}");
+        let expected = raw_pixels(decode_jpeg_turbo(&original).unwrap());
+        assert!(
+            raw_pixels(decode_jpeg_turbo(&arithmetic).unwrap()) == expected,
+            "{name}"
+        );
+        let error = decode_jpeg_zune(&arithmetic)
+            .err()
+            .expect("an arithmetic-coded JPEG")
+            .to_string();
+        assert!(error.starts_with("decoding JPEG: "), "{name}: {error}");
+        assert!(error.ends_with(ARITHMETIC_HINT), "{name}: {error}");
+    }
+}
+
+#[test]
+fn a_truncated_jpeg_is_an_error_for_every_decoder() {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    for name in [
+        "gray.jpg",
+        "cmyk.jpg",
+        "progressive.jpg",
+        "rgb-q75-s2.jpg",
+        "rgb-restart.jpg",
+    ] {
+        let bytes = std::fs::read(images.join(name)).unwrap();
+        for (decoder, decode) in jpeg_decoders() {
+            let error = decode(&bytes[..bytes.len() / 2]).err();
+            assert!(error.is_some(), "{decoder} decoded half of {name}");
+        }
+    }
+}
+
 #[test]
 fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
     let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
@@ -150,8 +288,10 @@ fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
         let frame = jpeg_frame(&bytes).unwrap();
         // 40000 x 40000: 4.8 GB of RGB, 6.4 GB of CMYK.
         bytes[frame + 3..frame + 7].copy_from_slice(&[0x9c, 0x40, 0x9c, 0x40]);
-        let error = decode_jpeg_rgb(&bytes).unwrap_err().to_string();
-        assert!(error.contains("40000 x 40000 pixels"), "{name}: {error}");
+        for (decoder, decode) in jpeg_decoders() {
+            let error = decode(&bytes).err().expect("a JPEG over the limit").to_string();
+            assert!(error.contains("40000 x 40000 pixels"), "{decoder} on {name}: {error}");
+        }
         // Pillow's limit is in pixels, whatever the components: it
         // opens 13376 x 13376 and refuses 13380 x 13380.
         for (side, opens) in [(13376_u16, true), (13380, false)] {
@@ -165,6 +305,7 @@ fn a_jpeg_too_large_to_decode_fails_instead_of_aborting() {
 #[test]
 fn jpeg_source_modes_match_pillow() {
     let data: serde_json::Value = serde_json::from_str(include_str!("../../tests/fixtures/decode.json")).unwrap();
+    let hash = |image: &PreparedImage| sha256(&image.patches.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
     for case in data["cases"].as_array().unwrap() {
         let filename = case["file"].as_str().unwrap();
         if !filename.ends_with(".jpg") {
@@ -173,14 +314,154 @@ fn jpeg_source_modes_match_pillow() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/images")
             .join(filename);
-        let result = prepare_file(
-            &path,
+        let (minimum, maximum) = (
             case["minimum"].as_u64().unwrap() as u32,
             case["maximum"].as_u64().unwrap() as u32,
-        )
+        );
+        let expected = case["patches_sha256"].as_str().unwrap();
+        // The decoder the build uses, from the file ...
+        assert_eq!(
+            hash(&prepare_file(&path, minimum, maximum).unwrap()),
+            expected,
+            "{case}"
+        );
+        // ... and each decoder the build holds to the fixtures.
+        let bytes = std::fs::read(&path).unwrap();
+        for (decoder, decode) in jpeg_decoders() {
+            let source = SourceImage {
+                pixels: decode(&bytes).unwrap(),
+                resize_mode: ResizeMode::Rgb,
+            };
+            let first = source.first_resize(minimum, maximum).unwrap();
+            assert_eq!(
+                hash(&prepare_resized_rgb(&first).unwrap()),
+                expected,
+                "{decoder}: {case}"
+            );
+        }
+    }
+}
+
+/// First-resize bounds for the 33 x 49 fixtures and the 97 x 61 synthetic
+/// images below: one that shrinks, one that keeps and one that grows them.
+const FIRST_RESIZE_BOUNDS: [(u32, u32); 3] = [(16, 32), (16, 1536), (64, 1536)];
+
+#[test]
+fn decoded_bytes_match_the_decoded_file() {
+    let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images");
+    let mut checked = [0; 2];
+    for entry in std::fs::read_dir(&images).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = match path.extension().and_then(|extension| extension.to_str()) {
+            Some("png") => 0,
+            Some("jpg") => 1,
+            _ => continue,
+        };
+        let (from_file, _) = decode_file(&path).unwrap();
+        let (from_bytes, _) = decode_bytes(&std::fs::read(&path).unwrap()).unwrap();
+        for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+            // tall-17x1800.png cannot shrink to 32 rows: both refuse it alike.
+            let first = |source: &SourceImage| source.first_resize(minimum, maximum).map_err(|e| e.to_string());
+            assert_eq!(
+                first(&from_bytes),
+                first(&from_file),
+                "{} at {minimum}..={maximum}",
+                path.display()
+            );
+        }
+        checked[kind] += 1;
+    }
+    assert!(
+        checked[0] > 0 && checked[1] > 0,
+        "PNG and JPEG files checked: {checked:?}"
+    );
+}
+
+/// The pixels `raw` encoded as an 8-bit PNG of `color` (`Rgb8` or `Rgba8`).
+fn png_bytes(raw: &[u8], width: u32, height: u32, color: image::ExtendedColorType) -> Vec<u8> {
+    use image::ImageEncoder;
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(raw, width, height, color)
         .unwrap();
-        let bytes: Vec<_> = result.patches.iter().flat_map(|v| v.to_le_bytes()).collect();
-        assert_eq!(sha256(&bytes), case["patches_sha256"].as_str().unwrap(), "{case}");
+    png
+}
+
+/// Partial alpha across the pattern, including fully transparent and opaque pixels.
+fn translucent_pattern() -> RgbaImage {
+    let rgb = pattern(97, 61);
+    RgbaImage::from_fn(97, 61, |x, y| {
+        let [r, g, b] = rgb.get_pixel(x, y).0;
+        image::Rgba([r, g, b, ((x * 37 + y * 11) % 256) as u8])
+    })
+}
+
+#[test]
+fn lossless_formats_match_png_with_and_without_alpha() {
+    use ImageFormat::{Bmp, Ico, Png, Pnm, Tiff, WebP};
+    for source in [
+        DynamicImage::ImageRgb8(pattern(97, 61)),
+        DynamicImage::ImageRgba8(translucent_pattern()),
+    ] {
+        let from = |format| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            source.write_to(&mut bytes, format).unwrap();
+            decode_bytes(bytes.get_ref()).unwrap().0
+        };
+        let png = from(Png);
+        for format in [WebP, Tiff, Bmp, Ico, Pnm] {
+            // The ICO decoder requires embedded PNGs to carry an alpha channel.
+            if format == Ico && !source.color().has_alpha() {
+                continue;
+            }
+            let decoded = from(format);
+            for (min, max) in FIRST_RESIZE_BOUNDS {
+                assert_eq!(
+                    decoded.first_resize(min, max).unwrap(),
+                    png.first_resize(min, max).unwrap(),
+                    "{format:?} {:?} at {min}..={max}",
+                    source.color()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rgba8_pixels_are_the_source_of_their_rgba_png() {
+    let rgba = translucent_pattern();
+    let png = png_bytes(rgba.as_raw(), 97, 61, image::ExtendedColorType::Rgba8);
+    assert_eq!(png[24..26], [8, 6], "an 8-bit RGBA PNG");
+    let (decoded, _) = decode_bytes(&png).unwrap();
+    let direct = SourceImage::from_rgba8(rgba);
+    for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+        let expected = decoded.first_resize(minimum, maximum).unwrap();
+        // Only 16..=1536 keeps the size; the others take the premultiplied resize.
+        assert_eq!(expected.dimensions() == (97, 61), maximum > 97 && minimum < 61);
+        assert_eq!(
+            direct.first_resize(minimum, maximum).unwrap(),
+            expected,
+            "{minimum}..={maximum}"
+        );
+    }
+}
+
+#[test]
+fn opaque_rgba8_pixels_read_like_their_rgb_png() {
+    let rgb = pattern(97, 61);
+    let rgba = RgbaImage::from_fn(97, 61, |x, y| {
+        let [r, g, b] = rgb.get_pixel(x, y).0;
+        image::Rgba([r, g, b, 255])
+    });
+    let png = png_bytes(rgb.as_raw(), 97, 61, image::ExtendedColorType::Rgb8);
+    let (decoded, _) = decode_bytes(&png).unwrap();
+    let direct = SourceImage::from_rgba8(rgba);
+    for (minimum, maximum) in FIRST_RESIZE_BOUNDS {
+        assert_eq!(
+            direct.first_resize(minimum, maximum).unwrap(),
+            decoded.first_resize(minimum, maximum).unwrap(),
+            "{minimum}..={maximum}"
+        );
     }
 }
 

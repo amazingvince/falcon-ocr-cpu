@@ -152,6 +152,9 @@ impl Default for Tuning {
     }
 }
 impl Tuning {
+    /// The values of `split_chunks`.
+    pub const SPLIT_CHUNKS: std::ops::RangeInclusive<usize> = 1..=4;
+
     /// Set one knob from a `key=value` pair (`prefill-bf16=off|attention`,
     /// `prefill-projections=fp32|i16`, `prefill-softmax=online|static`,
     /// `prefill-softmax-fp32=online|static`, `split-chunks=1..4`,
@@ -199,8 +202,9 @@ impl Tuning {
                     .parse()
                     .with_context(|| format!("tuning knob split-chunks: `{value}`"))?;
                 ensure!(
-                    (1..=4).contains(&chunks),
-                    "tuning knob split-chunks: expected 1..=4, got {chunks}"
+                    Self::SPLIT_CHUNKS.contains(&chunks),
+                    "tuning knob split-chunks: expected {:?}, got {chunks}",
+                    Self::SPLIT_CHUNKS
                 );
                 self.split_chunks = Some(chunks);
             }

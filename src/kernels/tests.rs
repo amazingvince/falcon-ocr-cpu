@@ -710,6 +710,38 @@ fn fp32_static_softmax_is_near_exact_default_and_never_exact() {
     }
 }
 
+/// A quantized body's FP32 panels are named for the instruction set that
+/// runs them, and each projection's plan label (`Display`) is the name
+/// records carry and read back (serde).
+#[test]
+fn fp32_panels_are_named_for_their_instruction_set() {
+    for simd in implementations() {
+        let planned = prefill_plan(Some(16), false, simd, &crate::config::Tuning::default()).projection;
+        let expected = match VectorIsa::for_simd(simd) {
+            None => PrefillProjection::GemmF32,
+            Some(_) if wide_attention(simd) => PrefillProjection::PanelAvx512,
+            Some(VectorIsa::Neon) => PrefillProjection::PanelNeon,
+            Some(_) => PrefillProjection::PanelAvx2,
+        };
+        assert_eq!(planned, expected, "{simd:?}");
+    }
+    for (projection, label) in [
+        (PrefillProjection::GemmF32, "gemm-f32"),
+        (PrefillProjection::PanelAvx512, "panel-avx512"),
+        (PrefillProjection::PanelAvx2, "panel-avx2"),
+        (PrefillProjection::PanelNeon, "panel-neon"),
+        (PrefillProjection::PanelI16Vnni, "panel-i16-vnni"),
+        (PrefillProjection::PanelI16Avx2, "panel-i16-avx2"),
+    ] {
+        assert_eq!(projection.to_string(), label);
+        assert_eq!(serde_json::to_value(projection).unwrap(), label);
+        assert_eq!(
+            serde_json::from_value::<PrefillProjection>(label.into()).unwrap(),
+            projection
+        );
+    }
+}
+
 #[test]
 fn i16_misfit_keeps_fp32_projection_panels() {
     use crate::config::{PrefillBf16, PrefillProjections, PrefillSoftmax, Tuning};

@@ -15,7 +15,11 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{CONFIG_SHA256, ModelConfig, WEIGHTS_SHA256};
 
-use super::{Layer, Model, Store, Weight, rope::temporal_factors};
+use super::{
+    Layer, Model, Store, Weight,
+    keep::{kept_fp32, rounds_body_to_nearest},
+    rope::temporal_factors,
+};
 
 /// Format of W8 overlays (`tools/convert_w8.py`, `tools/w8_variants.py`):
 /// per body matrix `{name}.__w8_codes` (I8 `[out, in]`) and
@@ -97,6 +101,15 @@ impl QatOverlayFacts {
 }
 
 impl Model {
+    /// The FP32 checkpoint's weights, in the folder the checkpoint loader
+    /// reads.
+    pub const CHECKPOINT: &'static str = "model.safetensors";
+    /// The checkpoint's model configuration, beside [`Model::CHECKPOINT`].
+    pub const CHECKPOINT_CONFIG: &'static str = "config.json";
+    /// Every file the checkpoint loader reads from its folder (an overlay
+    /// is named on its own).
+    pub const CHECKPOINT_FILES: [&'static str; 2] = [Self::CHECKPOINT, Self::CHECKPOINT_CONFIG];
+
     /// Loads and verifies the pinned v1.5 checkpoint before exposing tensor views.
     pub fn load(dir: impl AsRef<Path>) -> Result<Self> {
         Self::load_checkpoint(dir.as_ref(), true)
@@ -114,29 +127,39 @@ impl Model {
     /// Load a checkpoint directory, enforcing pinned SHA-256 digests when
     /// `verified` or validating weight finiteness when `!verified`.
     fn load_checkpoint(dir: &Path, verified: bool) -> Result<Self> {
-        let config_bytes = std::fs::read(dir.join("config.json"))?;
+        let config_path = dir.join(Self::CHECKPOINT_CONFIG);
+        let config_bytes = std::fs::read(&config_path).with_context(|| format!("reading {}", config_path.display()))?;
         if verified {
             ensure!(
                 format!("{:x}", Sha256::digest(&config_bytes)) == CONFIG_SHA256,
-                "config.json SHA-256 mismatch"
+                "{} SHA-256 mismatch",
+                config_path.display()
             );
         }
-        let config: ModelConfig = serde_json::from_slice(&config_bytes)?;
+        let config: ModelConfig =
+            serde_json::from_slice(&config_bytes).with_context(|| format!("parsing {}", config_path.display()))?;
         config.validate()?;
-        let file = File::open(dir.join("model.safetensors"))
-            .context("open model.safetensors; run scripts/fetch_reference.py first")?;
+        let path = dir.join(Self::CHECKPOINT);
+        let file = File::open(&path).with_context(|| {
+            format!(
+                "opening {}: fetch the checkpoint first with: {}",
+                path.display(),
+                crate::published::fetch_reference_command(dir)
+            )
+        })?;
         // SAFETY: read-only mapping lives with Model (when mapped); API documents
         // that backing files must remain unchanged. Every typed tensor view is
         // checked for alignment and size.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(&file).with_context(|| format!("mapping {}", path.display()))? };
         let hash = format!("{:x}", Sha256::digest(&map));
         if verified {
             ensure!(
                 hash == WEIGHTS_SHA256,
-                "checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}"
+                "{}: checkpoint SHA-256 mismatch: expected {WEIGHTS_SHA256}, found {hash}",
+                path.display()
             );
         }
-        let tensors = SafeTensors::deserialize(&map)?;
+        let tensors = SafeTensors::deserialize(&map).with_context(|| format!("reading {}", path.display()))?;
         let all_f32 = verified || tensors.tensors().iter().all(|(_, t)| t.dtype() == Dtype::F32);
         let mut owned_words: Vec<u32> = Vec::new();
         let mut weights = HashMap::new();
@@ -465,7 +488,7 @@ impl Model {
         model.source = super::WeightsSource::Checkpoint {
             dir: dir.to_path_buf(),
             overlay: artifact.map(Path::to_path_buf),
-            rtn: artifact.is_none() && profile.quantizes_body() && profile.weight_bits() <= 8,
+            rtn: rounds_body_to_nearest(profile, artifact.is_some(), keep_fp32, model.config.n_layers),
         };
         if !profile.quantizes_body() {
             return Ok(model);
@@ -554,7 +577,7 @@ impl Model {
                     output: usize|
          -> Result<Option<Arc<crate::quant::linear::QuantLinear>>> {
             use crate::quant::linear::QuantLinear;
-            if keep_fp32.iter().any(|pattern| glob_match(pattern, name)) {
+            if kept_fp32(keep_fp32, name) {
                 return Ok(None);
             }
             let q = match profile.weights {
@@ -627,7 +650,7 @@ impl Model {
         self.profile.kv = kv;
         self
     }
-    /// Weight storage of this model (`falcon-ocr-eval` reports it).
+    /// Weight storage of this model (`focr eval` reports it).
     pub fn memory_report(&self) -> MemoryReport {
         let qbytes = |w: &Weight| w.quantized.as_ref().map_or(0, |q| q.payload_bytes());
         let effective = |w: &Weight| w.quantized.as_ref().map_or(w.range.len(), |q| q.payload_bytes());
@@ -667,7 +690,7 @@ pub struct MemoryReport {
 }
 
 /// Names of the body matrices a W8 overlay may hold, layer by layer.
-fn body_matrix_names(layers: usize) -> Vec<String> {
+pub(super) fn body_matrix_names(layers: usize) -> Vec<String> {
     (0..layers)
         .flat_map(|i| super::packed::BODY.map(|name| format!("layers.{i}.{name}.weight")))
         .collect()
@@ -941,26 +964,6 @@ pub(super) fn round_bf16_bits(bits: u32) -> u32 {
         return bits;
     }
     (bits.wrapping_add(0x7FFF + ((bits >> 16) & 1))) & 0xFFFF_0000
-}
-
-/// `*` in `pattern` matches any run of characters; everything else literally.
-fn glob_match(pattern: &str, name: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
-        return pattern == name;
-    }
-    let (first, last) = (parts[0], parts[parts.len() - 1]);
-    if !name.starts_with(first) || !name[first.len()..].ends_with(last) {
-        return false;
-    }
-    let mut rest = &name[first.len()..name.len() - last.len()];
-    for part in &parts[1..parts.len() - 1] {
-        match rest.find(part) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
-    }
-    true
 }
 
 #[cfg(test)]

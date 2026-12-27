@@ -30,11 +30,14 @@ use crate::{
 };
 
 mod attend;
+mod header;
 #[cfg(test)]
 mod tests;
 mod tree;
 
 use attend::{Kv, attend_roots_batch};
+pub(crate) use header::check_header;
+use header::{Header, ensure_distinct_layers, header_end};
 
 /// Hidden dimension shared by the target model and draft decoder block.
 const DIM: usize = 768;
@@ -370,84 +373,25 @@ fn rms(src: &[f32], dst: &mut [f32]) {
     kernels::rms_norm(src, dst, src.len(), f32::EPSILON, None);
 }
 
-/// Ensure `layers` contains no duplicate target-layer indices.
-fn ensure_distinct_layers(layers: &[usize]) -> Result<()> {
-    for (i, &layer) in layers.iter().enumerate() {
-        ensure!(
-            !layers[..i].contains(&layer),
-            "duplicate draft head feature layer {layer}"
-        );
-    }
-    Ok(())
-}
-
 impl DraftHead {
-    /// Load an exported or prepacked draft head.
+    /// Load an exported or prepacked draft head. An error names the file and
+    /// is a [`FolderFile`](crate::auto::FolderFile) of its folder.
     pub(crate) fn load(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("reading draft head {}", path.display()))?;
-        ensure!(bytes.len() >= 8, "short draft head file");
-        let len = usize::try_from(u64::from_le_bytes(bytes[..8].try_into()?))?;
-        let end = 8usize.checked_add(len).context("draft head header overflow")?;
-        ensure!(end <= bytes.len(), "draft head header out of bounds");
-        let header: serde_json::Value = serde_json::from_slice(&bytes[8..end])?;
-        let meta = |key: &str| header["__metadata__"][key].as_str();
-        let (packed, v2) = match meta("format") {
-            Some(FORMAT) => (false, false),
-            Some(FORMAT_V2) => (false, true),
-            Some(PACKED_FORMAT) => (true, false),
-            Some(PACKED_FORMAT_V2) => (true, true),
-            other => anyhow::bail!("unsupported draft head format {other:?} in {}", path.display()),
-        };
-        ensure!(
-            meta("image") == Some("false"),
-            "only text-only draft heads are supported"
-        );
-        ensure!(
-            matches!(meta("num_layers"), None | Some("1")),
-            "only single-layer draft heads are supported"
-        );
-        ensure!(
-            matches!(meta("vis_mode"), None | Some("none")),
-            "visual-context draft heads are not supported by this loader"
-        );
-        let layers: Vec<usize> = meta("layers")
-            .context("draft head layers missing")?
-            .split(',')
-            .map(str::parse)
-            .collect::<std::result::Result<_, _>>()?;
-        if v2 {
-            ensure!(!layers.is_empty(), "draft head needs at least one feature layer");
-            let declared = meta("n_feat_layers").context("v2 draft head n_feat_layers missing")?;
-            let expected: usize = declared.parse().context("invalid draft head n_feat_layers")?;
-            ensure!(
-                layers.len() == expected,
-                "draft head header n_feat_layers ({expected}) disagrees with layers ({})",
-                layers.len()
-            );
-        } else {
-            ensure!(
-                layers.len() == 3,
-                "v1 draft head requires exactly 3 feature layers, got {}",
-                layers.len()
-            );
-        }
-        ensure_distinct_layers(&layers)?;
-        let draft_window = meta("draft_window")
-            .map(|s| s.parse::<usize>().context("invalid draft head draft_window"))
-            .transpose()?
-            .unwrap_or(0);
-        let draft_sink_tokens = meta("draft_sink_tokens")
-            .map(|s| s.parse::<usize>().context("invalid draft head draft_sink_tokens"))
-            .transpose()?
-            .unwrap_or(0);
-        if draft_window == 0 {
-            ensure!(draft_sink_tokens == 0, "draft_sink_tokens requires draft_window > 0");
-        } else {
-            ensure!(
-                draft_window >= 2 && draft_sink_tokens <= draft_window / 2,
-                "invalid draft_window / draft_sink_tokens"
-            );
-        }
+        Self::load_file(path)
+            .with_context(|| format!("loading {}", path.display()))
+            .map_err(|error| crate::auto::FolderFile::mark(path.parent().unwrap_or(Path::new("")), error))
+    }
+
+    /// [`DraftHead::load`]'s work, its errors unmarked.
+    fn load_file(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let Header {
+            packed,
+            v2,
+            layers,
+            draft_window,
+            draft_sink_tokens,
+        } = Header::parse(&bytes[..header_end(&bytes, bytes.len() as u64)?], path)?;
         let n_feat = layers.len();
         let tensors = SafeTensors::deserialize(&bytes)?;
         let matrix = |name: &str, rows, cols| {

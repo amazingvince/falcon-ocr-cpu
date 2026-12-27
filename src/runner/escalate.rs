@@ -352,6 +352,14 @@ pub fn escalated(fast: OcrResult, mut rerun: OcrResult) -> OcrResult {
 /// `--model-file` when there is one (the published files sit together), else
 /// what `--mode <mode>` resolves to in the model directory, its packed file or
 /// the checkpoint quantized at load. Reads no tensors.
+///
+/// Only the folder, the model file's neighbours and the unverified-weights
+/// permission carry over: a reread has its own weights and cache, so the
+/// primary's `--w8-artifact`, `--w4-artifact` and `--kv-cache` do not apply,
+/// and its `--allow-rtn` cannot either: a fast reread follows only a w4 run,
+/// which refuses `--allow-rtn` ([`crate::auto::request_mode`]), and the
+/// near-exact reread has no overlay to replace. The load options
+/// (`--verify-model-file`) travel with the plans to the loader.
 fn mode_weights(request: &ModelRequest<'_>, mode: Mode) -> Result<WeightsPlan> {
     let beside = mode
         .packed_file_name()

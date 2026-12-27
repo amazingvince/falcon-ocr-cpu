@@ -60,7 +60,7 @@ pub enum Kv {
 }
 
 /// A weight and KV storage pair. Labels are the strings kernel-ready files
-/// record and the eval binary's `--profile` takes.
+/// record and `focr eval --profile` takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Profile {
     pub weights: Weights,

@@ -953,15 +953,18 @@ impl QuantLinear {
         scratch: &mut Scratch,
         kernel: crate::kernels::PrefillProjection,
     ) {
-        use crate::kernels::panel_gemm;
+        use crate::kernels::{PrefillProjection, Simd, VectorIsa, panel_gemm};
         assert_eq!(input.len(), rows * self.in_dim, "prefill input shape");
         #[cfg(target_arch = "x86_64")]
         {
-            use crate::kernels::{PrefillProjection, panel_i16};
+            use crate::kernels::panel_i16;
             let isa = match kernel {
                 PrefillProjection::PanelI16Vnni => Some(panel_i16::Isa::Vnni),
                 PrefillProjection::PanelI16Avx2 => Some(panel_i16::Isa::Avx2),
-                _ => None,
+                PrefillProjection::GemmF32
+                | PrefillProjection::PanelAvx512
+                | PrefillProjection::PanelAvx2
+                | PrefillProjection::PanelNeon => None,
             };
             if let Some(isa) = isa {
                 assert!(
@@ -1020,17 +1023,12 @@ impl QuantLinear {
             }
         }
         let (fp32_isa, fill_simd) = match kernel {
-            crate::kernels::PrefillProjection::PanelAvx512 => {
-                (crate::kernels::VectorIsa::Avx512, crate::kernels::Simd::Auto)
+            PrefillProjection::PanelAvx512 => (VectorIsa::Avx512, Simd::Auto),
+            PrefillProjection::PanelAvx2 => (VectorIsa::Avx2, Simd::Avx2),
+            PrefillProjection::PanelNeon => (VectorIsa::Neon, Simd::Neon),
+            PrefillProjection::GemmF32 | PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2 => {
+                panic!("unexpected FP32 panel kernel {kernel}")
             }
-            crate::kernels::PrefillProjection::PanelAvx2 => {
-                #[cfg(target_arch = "aarch64")]
-                let (isa, s) = (crate::kernels::VectorIsa::Neon, crate::kernels::Simd::Neon);
-                #[cfg(not(target_arch = "aarch64"))]
-                let (isa, s) = (crate::kernels::VectorIsa::Avx2, crate::kernels::Simd::Avx2);
-                (isa, s)
-            }
-            other => panic!("unexpected FP32 panel kernel {other}"),
         };
         panel_gemm::pack_panels(
             self.out_dim,

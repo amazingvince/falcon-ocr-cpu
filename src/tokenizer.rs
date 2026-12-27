@@ -1,9 +1,13 @@
 //! The released tokenizer, full-page plain prompt, and upstream text cleanup.
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use tokenizers::Tokenizer;
+
+mod stream;
+
+pub use stream::TextStream;
 
 /// The full-page plain OCR instruction, with an image placeholder.
 pub const PLAIN_PROMPT: &str = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>";
@@ -14,8 +18,13 @@ const IMAGE_END: u32 = 230;
 /// ID of the digit `0`; `1` to `9` follow it. The pre-tokenizer isolates
 /// every digit, so a number is always a run of these single-digit tokens.
 pub(crate) const DIGIT_ZERO: u32 = 539;
+/// Stop-token spellings removed from decoded text, each from the result of
+/// removing the one before it.
+const STOP_SPELLINGS: [&str; 2] = ["<|end_of_query|>", "<|end_of_text|>"];
 
-/// Pinned tokenizer and prompt tokens for full-page plain OCR.
+/// Pinned tokenizer and prompt tokens for full-page plain OCR. A clone copies
+/// the whole vocabulary.
+#[derive(Clone)]
 pub struct OcrTokenizer {
     tokenizer: Tokenizer,
     prompt_suffix: Vec<u32>,
@@ -23,20 +32,32 @@ pub struct OcrTokenizer {
 }
 
 impl OcrTokenizer {
+    /// The files [`OcrTokenizer::load`] reads from its folder.
+    pub const FILES: [&'static str; 2] = ["tokenizer.json", "tokenizer_config.json"];
+
     /// Load and verify the pinned tokenizer files and required special tokens.
-    /// Returns an error for missing, modified, or incompatible artifacts.
+    /// Returns an error for missing, modified, or incompatible artifacts, a
+    /// [`FolderFile`](crate::auto::FolderFile) of `model_dir`.
     pub fn load(model_dir: &Path) -> Result<Self> {
-        let path = model_dir.join("tokenizer.json");
-        let tokenizer_bytes = pinned_file(
-            &path,
-            "4a9892af2b1ef021a421f140c7e3c064f5b255f7d75ba18c883996d86e1cf15a",
-        )?;
+        Self::load_files(model_dir).map_err(|error| crate::auto::FolderFile::mark(model_dir, error))
+    }
+
+    /// [`OcrTokenizer::load`]'s work, its errors unmarked.
+    fn load_files(model_dir: &Path) -> Result<Self> {
+        // A folder that lacks a file says how to fetch it, as the lookup's
+        // advice does, instead of the bare error of reading it.
+        if let Some(lacking) = crate::auto::MissingTokenizer::lacking(model_dir) {
+            bail!("{}", lacking.advice());
+        }
+        let [tokenizer_file, config_file] = Self::FILES;
+        let path = model_dir.join(tokenizer_file);
+        let tokenizer_bytes = pinned_file(&path, crate::published::published(tokenizer_file).unwrap().sha256)?;
         let tokenizer =
             Tokenizer::from_bytes(&tokenizer_bytes).map_err(|error| anyhow!("loading {}: {error}", path.display()))?;
-        let config_path = model_dir.join("tokenizer_config.json");
+        let config_path = model_dir.join(config_file);
         let config: serde_json::Value = serde_json::from_slice(&pinned_file(
             &config_path,
-            "074e03d3fd56d190dac763ec5dfe75a728e15783fc5d919d4b5cbe72bcd24d26",
+            crate::published::published(config_file).unwrap().sha256,
         )?)?;
 
         for (token, expected) in [
@@ -119,21 +140,17 @@ impl OcrTokenizer {
 
     /// Decode IDs, remove stop-token spellings and trim Python whitespace.
     /// Other special tokens and interior spacing are preserved.
+    /// [`TextStream`] produces the same text incrementally.
     pub fn decode(&self, ids: &[u32]) -> Result<String> {
-        // The pinned Transformers 5.14.1 TokenizersBackend deliberately skips
-        // WordPiece-style space cleanup for this BPE tokenizer, even though the
-        // checkpoint config says clean_up_tokenization_spaces=true. Preserve
-        // punctuation spacing, special tokens and table markup; remove only the
-        // two stop-token spellings and apply the reference's Python str.strip.
-        let text = self
-            .tokenizer
+        self.decode_raw(ids).map(clean)
+    }
+
+    /// Decode IDs to the tokenizer's text, special tokens included, before
+    /// any clean-up.
+    fn decode_raw(&self, ids: &[u32]) -> Result<String> {
+        self.tokenizer
             .decode(ids, false)
-            .map_err(|e| anyhow!("decoding OCR output: {e}"))?;
-        Ok(text
-            .replace("<|end_of_query|>", "")
-            .replace("<|end_of_text|>", "")
-            .trim_matches(python_whitespace)
-            .to_owned())
+            .map_err(|e| anyhow!("decoding OCR output: {e}"))
     }
 
     /// Return the end-of-text and end-of-query token IDs.
@@ -153,6 +170,19 @@ fn pinned_file(path: &Path, expected: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The upstream clean-up of raw decoded text.
+fn clean(mut text: String) -> String {
+    // The pinned Transformers 5.14.1 TokenizersBackend deliberately skips
+    // WordPiece-style space cleanup for this BPE tokenizer, even though the
+    // checkpoint config says clean_up_tokenization_spaces=true. Preserve
+    // punctuation spacing, special tokens and table markup; remove only the
+    // two stop-token spellings and apply the reference's Python str.strip.
+    for spelling in STOP_SPELLINGS {
+        text = text.replace(spelling, "");
+    }
+    text.trim_matches(python_whitespace).to_owned()
+}
+
 // Python 3.12 str.isspace includes four ASCII information separators that Rust's
 // Unicode White_Space predicate excludes. Spell out the pinned set explicitly.
 fn python_whitespace(value: char) -> bool {
@@ -164,6 +194,13 @@ fn python_whitespace(value: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pinned model directory: `FALCON_OCR_MODEL`, else `artifacts/model`.
+    pub(super) fn model_dir() -> std::path::PathBuf {
+        std::env::var_os("FALCON_OCR_MODEL")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/model"))
+    }
 
     #[test]
     fn python_strip_preserves_interior_spacing_and_zero_width_characters() {
@@ -179,16 +216,17 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(directory.path().join("tokenizer.json"), b"{}").unwrap();
         let error = OcrTokenizer::load(directory.path()).err().unwrap().to_string();
-        assert!(error.contains("SHA-256 mismatch"));
+        assert!(error.contains("lacks tokenizer_config.json"), "{error}");
+        assert!(error.contains("hf download"), "{error}");
+        std::fs::write(directory.path().join("tokenizer_config.json"), b"{}").unwrap();
+        let error = OcrTokenizer::load(directory.path()).err().unwrap().to_string();
+        assert!(error.contains("SHA-256 mismatch"), "{error}");
     }
 
     #[test]
     #[ignore = "requires the downloaded pinned model artifacts"]
     fn pinned_tokenizer_prompt_and_decode() {
-        let dir = std::env::var_os("FALCON_OCR_MODEL")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("artifacts/model"));
-        let tokenizer = OcrTokenizer::load(&dir).unwrap();
+        let tokenizer = OcrTokenizer::load(&model_dir()).unwrap();
         let ids = tokenizer.prompt(4).unwrap();
         assert_eq!(&ids[..10], &[244, 245, 246, 247, 248, 227, 227, 227, 227, 230]);
         assert_eq!(ids.last(), Some(&257));

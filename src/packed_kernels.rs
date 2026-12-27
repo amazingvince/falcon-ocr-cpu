@@ -15,6 +15,10 @@ use std::ptr::NonNull;
 
 use crate::kernels::Simd;
 
+/// The most rows one call projects jointly: the `f32` lanes of one AVX2
+/// vector, which holds a column's outputs.
+pub const MAX_ROWS: usize = 8;
+
 fn elements(rows: usize, width: usize) -> usize {
     rows.checked_mul(width).expect("packed FP32 shape overflow")
 }
@@ -74,7 +78,7 @@ impl PhasePackedLinear {
     /// Requires AVX2 and FMA at runtime; there is deliberately no implicit ISA or
     /// reduction-order fallback inside this isolated experimental interface.
     pub fn linear_avx2(&self, input: &[f32], rows: usize, output: &mut [f32]) {
-        assert!(rows <= 8, "phase-packed FP32 supports at most eight rows");
+        assert!(rows <= MAX_ROWS, "phase-packed FP32 supports at most eight rows");
         assert_eq!(input.len(), elements(rows, self.input_dim), "packed FP32 input shape");
         assert_eq!(
             output.len(),
@@ -179,9 +183,9 @@ mod x86 {
         input: &[f32],
         width: usize,
         weight: &[f32],
-        output: &mut [f32; 8],
+        output: &mut [f32; super::MAX_ROWS],
     ) {
-        debug_assert!(B > 0 && B <= 8 && [1, 2, 4].contains(&P));
+        debug_assert!(B > 0 && B <= super::MAX_ROWS && [1, 2, 4].contains(&P));
         debug_assert_eq!(input.len(), B * width);
         debug_assert_eq!(weight.len(), width);
         let blocks = width / 32;

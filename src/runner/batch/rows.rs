@@ -102,6 +102,16 @@ pub(super) struct Row {
     spec: Option<RowSpec>,
 }
 
+/// A row's timings as of now, counted from the start of its page, given its
+/// prefill `timings` and when it began `decoding`, with `earlier_ms` of the
+/// attempt before it, if any.
+fn page_timings(timings: &Timings, decoding: Option<Instant>, earlier_ms: Option<f64>) -> Timings {
+    let mut timings = timings.clone();
+    timings.decode_ms = decoding.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+    timings.count_stages(timings.image_decode_ms, earlier_ms.unwrap_or(timings.image_decode_ms));
+    timings
+}
+
 /// The runner's [`Engine`]: rows of pages from `feed`, decoded jointly on
 /// the runner's pool and decode team.
 pub(super) struct Rows<'r, F> {
@@ -404,17 +414,9 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
     /// Turn a finished [`Row`] into its [`OcrResult`], attaching any recorded
     /// route and adding any prior safety-net attempt's time.
     fn finalize_row(&self, row: Row) -> Result<OcrResult> {
-        let has_safety_net = row.route.as_ref().is_some_and(|(route, _)| route.safety_net.is_some());
-        let mut timings = row.timings;
-        timings.decode_ms = row
-            .decoding
-            .map_or(0.0, |decoding| decoding.elapsed().as_secs_f64() * 1000.0);
-        timings.time_to_first_token_ms = if has_safety_net {
-            timings.preprocessing_ms + timings.prefill_ms
-        } else {
-            timings.image_decode_ms + timings.preprocessing_ms + timings.prefill_ms
-        };
-        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        // A safety-net rerun follows an attempt whose total counts the decoding.
+        let earlier = row.route.as_ref().and_then(|(route, _)| route.safety_net.as_ref());
+        let timings = page_timings(&row.timings, row.decoding, earlier.map(|a| a.total_ms));
         let low_margin_digits = row.generation.recorded_low_margin_digits();
         let mut result = self.runner.finish_result(Page {
             tokens: row.generation.tokens,
@@ -430,12 +432,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             timings,
         })?;
         result.decode_threads = row.tail_decode_threads.or(result.decode_threads);
-        if let Some((route, _)) = row.route {
-            if let Some(attempt) = &route.safety_net {
-                result.timings.total_ms += attempt.total_ms;
-            }
-            result.route = Some(route);
-        }
+        result.route = row.route.map(|(route, _)| route);
         Ok(result)
     }
 }
@@ -511,15 +508,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                             &text,
                         )
                     {
-                        let decode_ms = row.decoding.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
                         route.safety_net = Some(RoutedAttempt {
                             max_dimension: route.max_dimension,
                             finish_reason: reason,
                             output_tokens: row.generation.len(),
-                            total_ms: row.timings.image_decode_ms
-                                + row.timings.preprocessing_ms
-                                + row.timings.prefill_ms
-                                + decode_ms,
+                            total_ms: page_timings(&row.timings, row.decoding, None).total_ms,
                         });
                         let keep = route.multicol_tile.then(|| image.clone());
                         let retry = super::super::safety_net_rerun_options(self.options);
@@ -889,6 +882,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             team.record(ms, self.tokens.len());
             (next, ms)
         } else {
+            // Not under the allocation gate: see tests/decode_allocations.rs.
             runner.pool.install(|| {
                 let team = DecodeTeam::new(runner, None);
                 let started = Instant::now();
@@ -969,7 +963,7 @@ impl Runner {
             prefill_ms,
             ..
         } = prefilled;
-        let mut generation = Generation::new(max_new_tokens, self.repetition_stop);
+        let mut generation = self.generation(max_new_tokens, self.repetition_stop);
         // Use the faster 128-token routed loop stop and 64-token margin probe
         // under the adaptive policy when a dense 1536 fallback is ready.
         generation.set_early_routed_stop(early_routed);

@@ -9,7 +9,17 @@ import time
 from ocr_scores import score
 
 
-def main():
+def run_trial(cmd, raw, log_path, pages):
+    """Run one command, read its page records and score them."""
+    with log_path.open("w", encoding="utf8") as log:
+        start = time.perf_counter()
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=log, check=True)
+        elapsed = time.perf_counter() - start
+    records = [json.loads(line) for line in raw.read_text(encoding="utf-8-sig").splitlines()]
+    return elapsed, records, score(records, pages)
+
+
+if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for arg in ("binary", "model", "overlay", "head", "pages", "out"):
         p.add_argument("--" + arg, type=Path, required=True)
@@ -25,7 +35,7 @@ def main():
     raw = args.out.with_suffix(".jsonl")
     if raw.exists() or args.out.with_suffix(".json").exists():
         raise FileExistsError(raw)
-    cmd = [str(args.binary.resolve()), "--model", str(args.model), "--threads", str(args.threads),
+    cmd = [str(args.binary.resolve()), "--no-config", "eval", "batch", "--model", str(args.model), "--threads", str(args.threads),
            "--decode-threads", "auto", "--batch-size", "4", "--w4-artifact", str(args.overlay),
            "--draft-head", str(args.head), "--draft-confidence", "0.45"]
     if args.backend != "auto":
@@ -34,24 +44,16 @@ def main():
         cmd += ["--tune", "phases=1"]
     if args.both:
         cmd += ["--drafter", "both", "--speculate-min-match", "4"]
-    cmd += ["run", "--list", str(args.pages), "--max-dimension", str(args.max_dimension), "--pipeline",
-            "--output", str(raw), "--progress"]
+    cmd += ["--list", str(args.pages), "--max-dimension", str(args.max_dimension), "--pipeline",
+            "--records", str(raw)]
     if args.limit:
         cmd += ["--max-new-tokens", str(args.limit)]
     if args.crop_margins:
         cmd += ["--crop-margins"]
     pages = [Path(s) for s in args.pages.read_text(encoding="utf-8-sig").splitlines() if s]
-    with args.out.with_suffix(".log").open("w", encoding="utf8") as log:
-        start = time.perf_counter()
-        subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, check=True)
-        elapsed = time.perf_counter() - start
-    records = [json.loads(s) for s in raw.read_text(encoding="utf-8-sig").splitlines()]
+    elapsed, _, scores = run_trial(cmd, raw, args.out.with_suffix(".log"), pages)
     result = dict(command=cmd, binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
                   manifest_sha256=hashlib.sha256(args.pages.read_bytes()).hexdigest(),
-                  wall_s=elapsed, pages_hour=len(pages)*3600/elapsed, **score(records, pages))
+                  wall_s=elapsed, pages_hour=len(pages)*3600/elapsed, **scores)
     args.out.with_suffix(".json").write_text(json.dumps(result, indent=2), encoding="utf8")
     print(args.out.name, round(elapsed, 2), result["tokens"], result["cer"], flush=True)
-
-
-if __name__ == "__main__":
-    main()

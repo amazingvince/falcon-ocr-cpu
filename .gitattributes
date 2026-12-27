@@ -1,0 +1,3 @@
+# The checkpoint's config.json, whose bytes the loader checks against a pinned
+# SHA-256: a checkout must not convert its line endings.
+tests/fixtures/model-config.json -text

@@ -1,4 +1,6 @@
 //! Model identity, supported dimensions and inference configuration validation.
+use std::ops::{RangeFrom, RangeInclusive};
+
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +46,9 @@ pub enum CacheLayout {
     #[default]
     Compact,
 }
+/// The most rows that phase-packed weights decode jointly: the largest
+/// configured batch size with [`WeightLayout::PhasePacked`].
+pub const PHASE_PACKED_MAX_ROWS: usize = crate::packed_kernels::MAX_ROWS;
 /// Optional additional weight layout for joint decode projections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -145,12 +150,18 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
+    /// The transformer block count of the supported checkpoint.
+    pub const LAYERS: usize = 22;
+    /// The context length of the supported checkpoint, in tokens, which
+    /// [`Self::validate`] requires `max_seq_len` to be.
+    pub const CONTEXT: usize = 16384;
+
     /// Reject dimensions, patch geometry, constants or token IDs that differ
     /// from the supported checkpoint.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.dim == 768
-                && self.n_layers == 22
+                && self.n_layers == Self::LAYERS
                 && self.n_heads == 16
                 && self.head_dim == 64
                 && self.n_kv_heads == 8
@@ -163,7 +174,7 @@ impl ModelConfig {
             "unsupported patch configuration"
         );
         ensure!(
-            self.max_seq_len == 16384 && self.rope_theta == 10000.0 && self.norm_eps == 1e-5,
+            self.max_seq_len == Self::CONTEXT && self.rope_theta == 10000.0 && self.norm_eps == 1e-5,
             "unsupported positional/normalization configuration"
         );
         ensure!(
@@ -254,25 +265,36 @@ impl Default for GenerationOptions {
     }
 }
 impl GenerationOptions {
+    /// The values of `min_dimension` in pixels, which must also be at most
+    /// `max_dimension`.
+    pub const MIN_DIMENSIONS: RangeFrom<u32> = 1..;
+    /// The values of `max_new_tokens`: at least one, and at most what the
+    /// model's context leaves after the one input token that a page has at
+    /// the least, so a larger count fits no page. A count that fits some
+    /// pages and not others is refused per page ([`Self::budget`]).
+    pub const NEW_TOKENS: RangeInclusive<usize> = 1..=ModelConfig::CONTEXT - 1;
+
     /// Reject invalid resize bounds, an empty output budget or crop padding
     /// that cannot fit the requested resolution.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.min_dimension > 0 && self.min_dimension <= self.max_dimension,
-            "require 0 < min_dimension <= max_dimension"
+            MaxDimension::fits(self.max_dimension),
+            "max_dimension must be a multiple of {} in {:?}",
+            MaxDimension::STEP,
+            MaxDimension::RANGE
         );
         ensure!(
-            (16..=16384).contains(&self.max_dimension) && self.max_dimension.is_multiple_of(16),
-            "max_dimension must be a multiple of 16 in 16..=16384"
+            Self::MIN_DIMENSIONS.contains(&self.min_dimension) && self.min_dimension <= self.max_dimension,
+            "require {} <= min_dimension <= max_dimension",
+            Self::MIN_DIMENSIONS.start
         );
-        ensure!(self.max_new_tokens > 0, "max_new_tokens must be positive");
+        ensure!(
+            Self::NEW_TOKENS.contains(&self.max_new_tokens),
+            "max_new_tokens must be in {:?}",
+            Self::NEW_TOKENS
+        );
         if let Some(pad) = self.crop_margins {
-            // A routed page may run at the router's smallest size.
-            let smallest = if self.route {
-                crate::router::SIZES[0]
-            } else {
-                self.max_dimension
-            };
+            let smallest = self.smallest_cap();
             ensure!(
                 pad < smallest,
                 "crop_margins padding {pad} must be below {smallest}, the smallest maximum dimension a page runs at: \
@@ -290,6 +312,16 @@ impl GenerationOptions {
             );
         }
         Ok(())
+    }
+    /// The smallest maximum dimension a page runs at: `max_dimension`, or
+    /// with `route` the router's smallest size. A crop padding must be
+    /// below it.
+    pub fn smallest_cap(&self) -> u32 {
+        if self.route {
+            crate::router::SIZES[0]
+        } else {
+            self.max_dimension
+        }
     }
     /// These options at one fixed maximum dimension (what a routed page runs with).
     pub fn at(&self, max_dimension: u32) -> Self {
@@ -353,6 +385,16 @@ pub enum DecodeThreads {
     /// As many threads as the prefill pool.
     Pool,
 }
+impl DecodeThreads {
+    /// The sizes of a `Fixed` team (a runner also caps it at its threads).
+    pub const FIXED: RangeFrom<usize> = 1..;
+
+    /// The sizes of a `Fixed` team that a runner with a pool of `pool`
+    /// threads takes: at least one, and at most its own.
+    pub fn counts(pool: usize) -> RangeInclusive<usize> {
+        1..=pool
+    }
+}
 impl std::str::FromStr for DecodeThreads {
     type Err = String;
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
@@ -363,7 +405,7 @@ impl std::str::FromStr for DecodeThreads {
             return Ok(Self::Pool);
         }
         match value.parse::<usize>() {
-            Ok(n) if n >= 1 => Ok(Self::Fixed(n)),
+            Ok(n) if Self::FIXED.contains(&n) => Ok(Self::Fixed(n)),
             _ => Err(format!(
                 "expected `auto`, `pool` or a positive thread count, got `{value}`"
             )),
@@ -394,17 +436,23 @@ pub enum BatchSize {
 impl BatchSize {
     /// Maximum supported continuous-batch concurrency (`MAX_ROWS`).
     pub const MAX: usize = crate::head_screen::MAX_ROWS;
+    /// The batch sizes a runner takes (`RunnerConfig::batch_size`).
+    pub const RANGE: RangeInclusive<usize> = 1..=Self::MAX;
 }
 impl std::str::FromStr for BatchSize {
     type Err = String;
+    /// `auto`, or a batch size in [`Self::RANGE`].
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         if value.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
-        value
-            .parse::<usize>()
-            .map(Self::Fixed)
-            .map_err(|_| format!("expected `auto` or a batch size, got `{value}`"))
+        match value.parse::<usize>() {
+            Ok(n) if Self::RANGE.contains(&n) => Ok(Self::Fixed(n)),
+            _ => Err(format!(
+                "expected `auto` or a batch size in {:?}, got `{value}`",
+                Self::RANGE
+            )),
+        }
     }
 }
 impl std::fmt::Display for BatchSize {
@@ -429,6 +477,17 @@ pub enum MaxDimension {
     Adaptive,
 }
 impl MaxDimension {
+    /// A fixed cap is a multiple of this many pixels, one patch side.
+    pub const STEP: u32 = 16;
+    /// The fixed caps in pixels, multiples of [`Self::STEP`].
+    pub const RANGE: RangeInclusive<u32> = Self::STEP..=16384;
+
+    /// Whether `pixels` is a fixed cap: a multiple of [`Self::STEP`] in
+    /// [`Self::RANGE`].
+    pub fn fits(pixels: u32) -> bool {
+        Self::RANGE.contains(&pixels) && pixels.is_multiple_of(Self::STEP)
+    }
+
     /// Set `options.max_dimension`, `options.route`, and `options.route_policy`
     /// from this choice.
     pub fn apply(self, options: &mut GenerationOptions) {
@@ -441,6 +500,7 @@ impl MaxDimension {
 }
 impl std::str::FromStr for MaxDimension {
     type Err = String;
+    /// `auto`, `adaptive`, or a fixed cap that [`Self::fits`].
     fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
         if value.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
@@ -448,10 +508,14 @@ impl std::str::FromStr for MaxDimension {
         if value.eq_ignore_ascii_case("adaptive") {
             return Ok(Self::Adaptive);
         }
-        value
-            .parse::<u32>()
-            .map(Self::Fixed)
-            .map_err(|_| format!("expected `auto`, `adaptive` or a size in pixels, got `{value}`"))
+        match value.parse::<u32>() {
+            Ok(pixels) if Self::fits(pixels) => Ok(Self::Fixed(pixels)),
+            _ => Err(format!(
+                "expected `auto`, `adaptive` or a size in pixels, a multiple of {} in {:?}, got `{value}`",
+                Self::STEP,
+                Self::RANGE
+            )),
+        }
     }
 }
 impl std::fmt::Display for MaxDimension {
@@ -468,13 +532,21 @@ impl std::fmt::Display for MaxDimension {
 /// output so far by an n-gram match of at least `min_match` tokens are
 /// verified in one step. Every accepted token is the model's own greedy
 /// choice, so outputs never change; drafting pauses itself while it does not
-/// pay. Single pages with a split KV cache only.
+/// pay. It needs a split KV cache. It runs on a single page and on the rows
+/// of continuous batching while fewer than twelve pages decode together;
+/// fixed cohorts and traced runs draft nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Speculation {
-    /// Maximum drafted tokens verified per step (`1..=7`).
+    /// Maximum drafted tokens verified per step ([`Self::MAX_DRAFTS`]).
     pub max_draft: usize,
-    /// Minimum matching n-gram prefix length (`>= 1`).
+    /// Minimum matching n-gram prefix length ([`Self::MIN_MATCHES`]).
     pub min_match: usize,
+}
+impl Speculation {
+    /// The values of `max_draft`.
+    pub const MAX_DRAFTS: RangeInclusive<usize> = 1..=7;
+    /// The values of `min_match`.
+    pub const MIN_MATCHES: RangeFrom<usize> = 1..;
 }
 impl Default for Speculation {
     fn default() -> Self {
@@ -503,7 +575,9 @@ pub enum Drafter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RunnerConfig {
-    /// Maximum threads in the owned compute pool. Zero selects logical CPUs.
+    /// Maximum threads in the owned compute pool. Zero selects
+    /// `RAYON_NUM_THREADS` when it is a positive integer, else the logical
+    /// CPUs ([`crate::cpu::pool_threads`]).
     pub threads: usize,
     /// Maximum active requests. Prefill is independent; decoding shares projections.
     pub batch_size: usize,
@@ -567,6 +641,9 @@ impl Default for RunnerConfig {
     }
 }
 impl RunnerConfig {
+    /// The values of `draft_confidence`, a probability.
+    pub const DRAFT_CONFIDENCES: RangeInclusive<f32> = 0.0..=1.0;
+
     /// The reference configuration used by CPU traces and the numerical
     /// gates: platform-exact exp, full head, no speculation or repetition
     /// stop, one decode team the size of a 16-thread pool.
@@ -582,24 +659,50 @@ impl RunnerConfig {
             ..Self::default()
         }
     }
+    /// Reject the cache layout, the weight layout and the `kv-layers` knob
+    /// that a model of `profile` cannot take: every profile but the
+    /// reference needs the compact source cache and unpacked weights, and
+    /// `kv-layers` a Q16 or Q4Rot cache and layers below `layers`. The flags
+    /// alone decide this when they name the mode, so the command line asks
+    /// it before it looks for the model (with [`ModelConfig::LAYERS`]), and
+    /// the runner asks it again of the model it got.
+    pub fn check_layouts(&self, profile: crate::quant::Profile, layers: usize) -> Result<()> {
+        self.tuning.check_kv_layers(profile.kv, layers)?;
+        if profile != crate::quant::Profile::REFERENCE {
+            ensure!(
+                self.cache_layout == CacheLayout::Compact,
+                "quantized profiles require compact source caches"
+            );
+            ensure!(
+                self.weight_layout == WeightLayout::Unpacked,
+                "quantized profiles do not combine with phase-packed FP32 copies"
+            );
+        }
+        Ok(())
+    }
     /// Reject unsupported backend or layout choices and invalid batch,
     /// drafting, cache-chunk or decode-team settings.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.batch_size > 0, "batch_size must be positive");
         ensure!(
-            self.batch_size <= crate::head_screen::MAX_ROWS,
-            "batch_size must be in 1..={}",
-            crate::head_screen::MAX_ROWS
+            BatchSize::RANGE.contains(&self.batch_size),
+            "batch_size must be in {:?}",
+            BatchSize::RANGE
         );
         self.backend.simd().validate().map_err(anyhow::Error::msg)?;
         ensure!(
-            self.tuning.split_chunks.is_none_or(|chunks| (1..=4).contains(&chunks)),
-            "tuning.split_chunks must be 1..=4"
+            self.tuning
+                .split_chunks
+                .is_none_or(|chunks| Tuning::SPLIT_CHUNKS.contains(&chunks)),
+            "tuning.split_chunks must be {:?}",
+            Tuning::SPLIT_CHUNKS
         );
         if let Some(speculation) = self.speculation {
             ensure!(
-                (1..=7).contains(&speculation.max_draft) && speculation.min_match >= 1,
-                "speculation needs 1..=7 drafts and a minimum match of at least 1"
+                Speculation::MAX_DRAFTS.contains(&speculation.max_draft)
+                    && Speculation::MIN_MATCHES.contains(&speculation.min_match),
+                "speculation needs {:?} drafts and a minimum match of at least {}",
+                Speculation::MAX_DRAFTS,
+                Speculation::MIN_MATCHES.start
             );
         }
         ensure!(
@@ -607,12 +710,14 @@ impl RunnerConfig {
             "the draft-head drafters need a draft head file"
         );
         ensure!(
-            (0.0..=1.0).contains(&self.draft_confidence),
-            "draft confidence must be between 0 and 1"
+            Self::DRAFT_CONFIDENCES.contains(&self.draft_confidence),
+            "draft confidence must be in {:?}",
+            Self::DRAFT_CONFIDENCES
         );
         ensure!(
-            !matches!(self.decode_threads, DecodeThreads::Fixed(0)),
-            "decode_threads must be at least 1"
+            !matches!(self.decode_threads, DecodeThreads::Fixed(n) if !DecodeThreads::FIXED.contains(&n)),
+            "decode_threads must be at least {}",
+            DecodeThreads::FIXED.start
         );
         if self.weight_layout == WeightLayout::PhasePacked {
             ensure!(
@@ -620,8 +725,9 @@ impl RunnerConfig {
                 "phase-packed weights require AVX2/FMA: use backend avx2 or auto on a compatible CPU"
             );
             ensure!(
-                self.batch_size <= 8,
-                "phase-packed weights support configured batch sizes 1–8; packing is used only with 2–8 live decode rows"
+                self.batch_size <= PHASE_PACKED_MAX_ROWS,
+                "phase-packed weights support configured batch sizes 1–{PHASE_PACKED_MAX_ROWS}; packing is used only \
+                 with 2–{PHASE_PACKED_MAX_ROWS} live decode rows"
             );
         }
         Ok(())
@@ -629,171 +735,4 @@ impl RunnerConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn max_dimension_auto_turns_on_the_router_at_its_cap() {
-        let mut options = GenerationOptions::default();
-        "auto".parse::<MaxDimension>().unwrap().apply(&mut options);
-        assert!(options.route && options.max_dimension == crate::router::CAP);
-        options.validate().unwrap();
-        assert!(!options.at(768).route && options.at(768).max_dimension == 768);
-        "1024".parse::<MaxDimension>().unwrap().apply(&mut options);
-        assert!(!options.route && options.max_dimension == 1024);
-        assert!("big".parse::<MaxDimension>().is_err());
-        // The router's trees were trained from the 1536 cap only.
-        let other = GenerationOptions {
-            max_dimension: 1280,
-            route: true,
-            ..GenerationOptions::default()
-        };
-        assert!(other.validate().is_err());
-    }
-    #[test]
-    fn margin_crop_is_off_by_default_and_its_padding_is_checked() {
-        let options = GenerationOptions::default();
-        assert_eq!(options.crop_margins, None);
-        for pad in [0, 24, 1535] {
-            let cropped = GenerationOptions {
-                crop_margins: Some(pad),
-                ..options.clone()
-            };
-            cropped.validate().unwrap();
-            // Routed pages crop the resize they run at.
-            assert_eq!(cropped.at(768).crop_margins, Some(pad));
-        }
-        let error = GenerationOptions {
-            crop_margins: Some(1536),
-            ..options.clone()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(error.to_string().contains("crop_margins padding 1536"), "{error}");
-        // Routed pages may run at 768, so the padding must be below that.
-        let routed = |pad| GenerationOptions {
-            route: true,
-            crop_margins: Some(pad),
-            ..options.clone()
-        };
-        routed(767).validate().unwrap();
-        let error = routed(768).validate().unwrap_err();
-        assert!(error.to_string().contains("padding 768 must be below 768"), "{error}");
-        // Options serialized before the field existed read as uncropped.
-        let old: GenerationOptions =
-            serde_json::from_str(r#"{"min_dimension":64,"max_dimension":1536,"max_new_tokens":8}"#).unwrap();
-        assert_eq!(old.crop_margins, None);
-    }
-    #[test]
-    fn token_budget_is_exact_and_checked() {
-        let o = GenerationOptions::default();
-        assert_eq!(o.budget(8192, 16384).unwrap(), 8192);
-        assert!(o.budget(8193, 16384).is_err());
-        assert!(o.budget(usize::MAX, 16384).is_err());
-        let fit = GenerationOptions { fit_budget: true, ..o };
-        assert_eq!(fit.budget(8192, 16384).unwrap(), 8192);
-        assert_eq!(fit.budget(8193, 16384).unwrap(), 8191);
-        assert_eq!(fit.budget(16383, 16384).unwrap(), 1);
-        assert!(fit.budget(16384, 16384).is_err());
-        assert!(fit.budget(usize::MAX, 16384).is_err());
-    }
-    #[test]
-    fn default_is_automatic_and_reference_is_bit_exact() {
-        let auto = RunnerConfig::default();
-        assert_eq!(auto.threads, 0);
-        assert_eq!(auto.head, HeadMode::Screened);
-        assert_eq!(auto.speculation, Some(Speculation::default()));
-        assert!(auto.document_drafts && auto.repetition_stop);
-        assert_eq!(auto.decode_threads, DecodeThreads::Auto);
-        assert_eq!(auto.exp, ExpMode::Fast);
-        auto.validate().unwrap();
-        let reference = RunnerConfig::reference();
-        assert_eq!(reference.threads, 16);
-        assert_eq!(reference.head, HeadMode::Full);
-        assert_eq!(reference.speculation, None);
-        assert!(!reference.document_drafts && !reference.repetition_stop);
-        assert_eq!(reference.decode_threads, DecodeThreads::Pool);
-        assert_eq!(reference.exp, ExpMode::Exact);
-        reference.validate().unwrap();
-        for bad in [
-            RunnerConfig {
-                speculation: Some(Speculation {
-                    max_draft: 8,
-                    min_match: 2,
-                }),
-                ..Default::default()
-            },
-            RunnerConfig {
-                speculation: Some(Speculation {
-                    max_draft: 4,
-                    min_match: 0,
-                }),
-                ..Default::default()
-            },
-            RunnerConfig {
-                decode_threads: DecodeThreads::Fixed(0),
-                ..Default::default()
-            },
-        ] {
-            assert!(bad.validate().is_err());
-        }
-        assert_eq!("auto".parse::<DecodeThreads>().unwrap(), DecodeThreads::Auto);
-        assert_eq!("pool".parse::<DecodeThreads>().unwrap(), DecodeThreads::Pool);
-        assert_eq!("12".parse::<DecodeThreads>().unwrap(), DecodeThreads::Fixed(12));
-        assert!("0".parse::<DecodeThreads>().is_err());
-        RunnerConfig {
-            batch_size: crate::head_screen::MAX_ROWS,
-            ..Default::default()
-        }
-        .validate()
-        .unwrap();
-        let over_cap = RunnerConfig {
-            batch_size: crate::head_screen::MAX_ROWS + 1,
-            ..Default::default()
-        }
-        .validate()
-        .unwrap_err();
-        assert!(
-            over_cap.to_string().contains("batch_size must be in 1..="),
-            "{over_cap}"
-        );
-    }
-    #[test]
-    fn phase_packing_is_opt_in_and_rejects_incompatible_dispatch() {
-        let legacy: RunnerConfig = serde_json::from_str(r#"{"threads":2,"batch_size":4}"#).unwrap();
-        assert_eq!(legacy.weight_layout, WeightLayout::Unpacked);
-        assert!(
-            RunnerConfig {
-                backend: Backend::Scalar,
-                weight_layout: WeightLayout::PhasePacked,
-                ..Default::default()
-            }
-            .validate()
-            .is_err()
-        );
-        if crate::kernels::Simd::Avx2.validate().is_ok() {
-            for backend in [Backend::Auto, Backend::Avx2] {
-                for batch_size in [1, 2, 4, 8] {
-                    assert!(
-                        RunnerConfig {
-                            backend,
-                            batch_size,
-                            weight_layout: WeightLayout::PhasePacked,
-                            ..Default::default()
-                        }
-                        .validate()
-                        .is_ok()
-                    );
-                }
-            }
-            assert!(
-                RunnerConfig {
-                    batch_size: 9,
-                    weight_layout: WeightLayout::PhasePacked,
-                    ..Default::default()
-                }
-                .validate()
-                .is_err()
-            );
-        }
-    }
-}
+mod tests;

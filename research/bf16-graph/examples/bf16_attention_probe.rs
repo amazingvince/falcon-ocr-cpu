@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use falcon_ocr::{
     bf16_attention::{self, Parameters},
-    bf16_kernels::Backend,
+    bf16_kernels::{self, Backend},
     trace::{TensorTrace, Trace},
 };
 use half::bf16;
@@ -116,7 +116,7 @@ fn main() -> Result<()> {
         let mut raw = out.clone();
         let mut lse = vec![0.; rows * heads];
         pool.install(|| {
-            bf16_attention::attention(&q, &k, &v, &sinks, p, &mut out, &mut raw, &mut lse, backend)
+            bf16_attention::attention(&q, &k, &v, &sinks, p, &mut out, &mut raw, &mut lse, backend, bf16_kernels::dot)
         });
         for (label, values) in [("raw", &raw), ("scaled", &out)] {
             trace.tensor(

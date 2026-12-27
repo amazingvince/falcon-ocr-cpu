@@ -1,6 +1,6 @@
 # Performance
 
-Status: current as of 2026-12-09. Host, unless a section says otherwise:
+Status: current as of 2026-12-17. Host, unless a section says otherwise:
 Ryzen 9 7950X (16 cores, 32 threads, DDR5, AVX-512 with BF16), Windows 11.
 Page: the journal benchmark page, 6,544 input tokens. Earlier measurements on
 the tiny 256×128 fixture are archived in
@@ -10,11 +10,19 @@ Raw 7950X receipts live under `artifacts/phase4/` on that host; they are not
 included in the repository. [DEVELOPMENT.md](DEVELOPMENT.md) gives the
 measurement commands and timing protocol.
 
+Multi-page throughput measurements below used the former multi-page CLI.
+Their `--pipeline`, product `--batch-size` and related flag spellings are
+historical. The library retains these execution paths; the current product
+CLI recognizes one image per invocation, so a shell loop also pays model
+loading for each page. Use [`eval batch`](CLI.md#research-commands) for
+current continuous-batch experiments; those runs do not reproduce these
+historical measurements by themselves.
+
 ## The roofline
 
 Decode streams every body weight, the vocabulary head (or its INT8 screen)
 and the whole KV cache once per token, so its floor is bytes per token
-divided by achievable read bandwidth; `falcon-ocr doctor --probe` measures
+divided by achievable read bandwidth; `focr doctor --probe` measures
 that bandwidth (about 50-54 GB/s here) and prints the floor for the plan.
 Prefill is compute-bound (about 6.1 TFLOP per full page).
 
@@ -36,7 +44,9 @@ softmax), projections 1.3 s (FP32 panels), split/RoPE/append 0.1 s; decode
 attention 4.2 ms, W13 1.5, head 1.0, W2 0.8, QKV 0.7, WO 0.4 ms. The FP32
 prefill attention tiles run QK at about 75% and PV at about 90% of FP32
 peak. The panel GEMM throughput probe measures 1.7-1.8 TFLOP/s at prefill
-shapes. FP32 prefill takes about 4.1 s against fast mode's 2.9 s with BF16
+shapes.
+
+FP32 prefill takes about 4.1 s against fast mode's 2.9 s with BF16
 attention. Fast mode's current defaults, INT16 projections and the static
 softmax, halve the projections and shorten the attention; their
 measurements are on the Ryzen 7 7700X
@@ -65,6 +75,7 @@ measurements are on the Ryzen 7 7700X
 | INT16 prefill projections and static softmax (fast mode; Ryzen 7 7700X, [below](#int16-projections-and-static-softmax)) | transformer prefill 5.28 → 3.65 s, flips 67 → 66 |
 | Static softmax in the FP32 prefill tiles (near-exact; Ryzen 7 7700X, [below](#near-exact-prefill-attention)) | transformer prefill 7.91 → 7.16 s, flips 1 → 1 |
 | Each layer's KV sealed right after its prefill attention, lazily zeroed forward buffers and split tail, fixed glibc thresholds (Ryzen 7 7700X, 300 tokens, [below](#peak-memory)) | Peak RSS 1,864 → 1,095 MB near-exact, 1,699 → 754 MB fast, 2,216 → 1,918 MB exact; tokens identical |
+| Every big core counts as a performance core on multi-tier Arm hosts (Radxa Orion O6, 2026-12-15, sample page, [below](#on-a-radxa-orion-o6)) | Automatic decode team: near-exact 12 → 8 threads, decode 29.3 → 23.9 s; exact 2 → 8 threads, decode 70.0 → 30.8 s; tokens identical |
 
 ## Decode exponential
 
@@ -107,8 +118,10 @@ head, continued on 48k pages. The latter cuts held-out page time another
 | Published stage-3 head | 135.7 s | 1.50× | 76% |
 
 The published head gives 1.5-1.9× decode speedup across modes against no
-speculation and cuts page totals by 21-26% against n-gram drafts. The other
-modes use the same 16 pages and preserve tokens in every arm:
+speculation and cuts page totals by 21-26% against n-gram drafts: 21% in
+fast mode, 25% in near-exact and 26% in exact, with identical tokens. It
+helps prose as well as repetitive pages. The other modes use the same 16
+pages and preserve tokens in every arm:
 
 | Mode | No speculation | N-gram drafts | Published head | Decode speedup vs none | Acceptance |
 |---|---:|---:|---:|---:|---:|
@@ -177,12 +190,17 @@ The INT8-activation simulation quantized each 64-input activation group to
 kernels, whose integer sums equal a `vpdpbusd` kernel's. Teacher-forced on
 anchor pages `4a756837631f4f69` and `705b5079f112131e` (1,024 steps against
 the 7700X FP32 reference), the current defaults give 5 flips and KL
-8.18e-4; 8-bit activations give 40 flips and KL 1.66e-2 in all four
-projections, 32 and 1.24e-2 in all but W2, and 7 and 1.10e-3 (QKV), 7 and
-1.61e-3 (WO), 21 and 5.66e-3 (W13) or 11 and 1.96e-3 (W2) in one. QKV
-alone, on one page, adds 1.33e-5 to the 52-page anchor's mean KL, most of
-a 5% allowance on the default's 2.99e-4, so no full run was made. The
-cause is resolution, not outliers: in the GPTQ calibration Grams
+8.18e-4; 8-bit activations give, as flips and KL:
+
+- 40 and 1.66e-2 in all four projections;
+- 32 and 1.24e-2 in all but W2;
+- in one projection only: 7 and 1.10e-3 (QKV), 7 and 1.61e-3 (WO), 21 and
+  5.66e-3 (W13) or 11 and 1.96e-3 (W2).
+
+QKV alone, on one page, adds 1.33e-5 to the 52-page anchor's mean KL, most of
+a 5% allowance on the default's 2.99e-4, so no full run was made.
+
+The cause is resolution, not outliers: in the GPTQ calibration Grams
 (`artifacts/w8/gram/`, from their diagonals) the strongest channel's RMS in
 a 64-input group is at most 6 (WO), 10 (QKV) and 13 (W13) times the group's
 median, yet those fail, W13 worst; only W2 has outlier groups (30% of its
@@ -193,17 +211,20 @@ The huge-page and pinning rows come from one screen on the 7700X. Each arm
 ran against its own baseline in one sweep: three interleaved rounds of 8
 configurations (fast and near-exact, the journal page and the 1418 × 1224
 sample page, with and without speculation), with private packed files
-evicted and warmed per process. An arm had to make decode with `--speculate
-0` at least 3% faster on the journal page in both modes, keep page totals
-at most 1.01 times the baseline, load at most 500 ms longer and RSS at most
-1.05 times the baseline, and show that its huge pages or pins took effect.
-The rows give decode gains and RSS as fast mode, then near-exact.
+evicted and warmed per process.
+
+An arm had to make decode with `--speculate 0` at least 3% faster on the
+journal page in both modes, keep page totals at most 1.01 times the
+baseline, load at most 500 ms longer and RSS at most 1.05 times the
+baseline, and show that its huge pages or pins took effect. The rows give
+decode gains and RSS as fast mode, then near-exact.
+
 `MADV_HUGEPAGE` on a file mapping takes effect only when the pages enter
 the page cache under the advised mapping (`CONFIG_READ_ONLY_THP_FOR_FS`
 off, ext4). The knobs and code are at tag
 `checkpoint/hugepages-2026-11-06`.
 
-Multi-page batching (`--batch-size`) is available: on a scanned book it gives
+Library multi-page batching is available: on a scanned book it gave
 2-8% more pages per hour where the page pipeline gives 12-20%
 ([below](#book-runs)). Fixed cohorts gave +14% on short pages in fast mode
 without the draft head.
@@ -393,9 +414,12 @@ beside the forward workspace and a build with per-layer sealing: three
 interleaved rounds of fresh processes, `--model artifacts/packed
 --decode-threads 8` and default speculation, with the arms' order swapped
 in the second round, on a quiet host (largest unrelated process 2.8% CPU).
+
 The journal page is capped at 300 tokens (`--max-new-tokens 300`) and the
-1418 × 1224 sample page (`falcon-ocr-comparison.png`) runs at the default
-budget. Peak RSS comes from `/usr/bin/time -v`, and MB is 10^6 bytes.
+1418 × 1224 sample page (`falcon-ocr-comparison.png`, about 1,300 output
+tokens: 1,295 in near-exact) runs at the default budget. Peak RSS comes from
+`/usr/bin/time -v`, and MB is 10^6 bytes.
+
 Medians, baseline → per-layer sealing; tokens were identical in every pair.
 `prefill_ms` is the like-for-like prefill column: `transformer_prefill_ms`
 includes sealing in the per-layer build and excludes it in the baseline:
@@ -408,6 +432,11 @@ includes sealing in the per-layer build and excludes it in the baseline:
 | fast | sample | 1,760 → 769 | 0.437 | 4,099 → 3,834 | 0.935 | 5.30 → 5.20 | 11,026 → 10,638 | 0.965 | 544k → 240k |
 | exact | journal | 2,216 → 1,918 | 0.866 | 8,268 → 8,219 | 0.994 | 13.73 → 13.88 | 12,500 → 12,526 | 1.002 | 584k → 544k |
 | exact | sample | 2,842 → 1,958 | 0.689 | 9,387 → 8,787 | 0.936 | 14.53 → 14.70 | 28,567 → 27,941 | 0.978 | 815k → 577k |
+
+On the sample page, per-layer sealing gives the totals and peak memory the
+README's mode table quotes: 18.8 s and 1.1 GB in near-exact, 10.6 s and 0.8 GB
+in fast mode, and 27.9 s and 2.0 GB in exact mode. They are medians of three
+runs on the Ryzen 7 7700X (8 cores) under Linux, with 8 decode threads.
 
 The timing columns carry scatter. An earlier sweep of the same binaries on
 a busier host gave total ratios of 0.990 and 0.978 in near-exact (journal,
@@ -494,10 +523,12 @@ run (before the AVX-512 `load32_wide` nibble unpack in
 [W4 QAT kernels, AVX-512 wide paths, and batched tree verification](#w4-qat-kernels-avx-512-wide-paths-and-batched-tree-verification)),
 `q4r` streamed fewer bytes than `q8` but unpacked its 4-bit codes to the 8-bit
 loads (`load8`/`load32`), before `Simd::load_i4_32` vectorized 8-lane nibble
-unpacking on AVX2 and NEON, and was 15% slower. On near-exact's weights `q8r` streams 23% fewer bytes per
-step than `q16`; with the platform exp that its agreement run used, it
-decodes 21% faster without speculation and 7% faster with the draft head.
-The exception-column file had no draft head beside it, so its speculative
+unpacking on AVX2 and NEON, and was 15% slower.
+
+On near-exact's weights `q8r` streams 23% fewer bytes per step than `q16`;
+with the platform exp that its agreement run used, it decodes 21% faster
+without speculation and 7% faster with the draft head. The
+exception-column file had no draft head beside it, so its speculative
 runs used n-gram drafts and are left out. Their fidelity is in
 [MODES.md](MODES.md#rotated-kv-cache-experimental) and
 [MODES.md](MODES.md#exception-columns-experimental).
@@ -524,16 +555,19 @@ run's on all 10.
 
 Fast mode's default prefill kernels since 2026-11-03;
 [MODES.md](MODES.md#int16-projections-and-static-softmax) has their
-fidelity, token checks and the decision. Journal page, `--mode fast
+fidelity, token checks and the decision.
+
+Journal page, `--mode fast
 --speculate 0 --decode-threads 8 --max-new-tokens 300 --tune phases=1`,
 three interleaved rounds of fresh processes with no other work on the host,
 while both kernels were opt-in knobs. On a current build the previous
 default is `--tune prefill-projections=fp32 --tune prefill-softmax=online`,
-and each single-kernel arm sets one of the two. Transformer prefill is the
-median [range] in milliseconds; the attention and projection columns are
-its phase split. This is a separate three-round run from the five-round
-BF16-projection comparison above (INT16 4,066 ms there, 4,103 ms here;
-FP32 5,247 ms there, 5,284 ms here):
+and each single-kernel arm sets one of the two.
+
+Transformer prefill is the median [range] in milliseconds; the attention
+and projection columns are its phase split. This is a separate three-round
+run from the five-round BF16-projection comparison above (INT16 4,066 ms
+there, 4,103 ms here; FP32 5,247 ms there, 5,284 ms here):
 
 | Arm | Transformer prefill | Attention | Projections | Against previous default |
 |---|---:|---:|---:|---:|
@@ -601,18 +635,17 @@ milliseconds; attention is its phase split:
 The other phase lines sum to 2.54-2.55 s in every arm (transformer prefill
 less attention is 2.68-2.69 s). The static softmax takes 0.76 s (14%) off
 attention, 9.5% of transformer prefill; an earlier run of the two FP32 arms
-gave 7,903 and 7,116 ms, within 0.6% of these. BF16 attention takes 3.06 s
-(58%) off attention and 38.5% off transformer prefill, 2.29 s more than the
-static softmax; its attention phase is about fast mode's 2,151 ms with the
-same kernel ([above](#int16-projections-and-static-softmax)).
-Teacher-forced against FP32 the static softmax has the online softmax's 1
-flip and 1.3% more KL, and BF16 attention 13 flips and 127 times the KL;
-on the held-out gate's 207 pages the static softmax changed no token and
-BF16 attention raised the gated micro CER by 0.503 pt. Under `--tune
-prefill-profile=1`, on a busy host and so an indication only, the softmax
-stage (in the static tiles: masking, exp and denominators) takes 24.9% and
-24.5% of FP32 attention's thread cycles in two online runs and 7.3% with
-the static softmax.
+gave 7,903 and 7,116 ms, within 0.6% of these.
+
+BF16 attention takes 3.06 s (58%) off attention and 38.5% off transformer
+prefill, 2.29 s more than the static softmax; its attention phase is about
+fast mode's 2,151 ms with the same kernel
+([above](#int16-projections-and-static-softmax)).
+
+Under `--tune prefill-profile=1`, on a busy host and so an indication only,
+the softmax stage (in the static tiles: masking, exp and denominators)
+takes 24.9% and 24.5% of FP32 attention's thread cycles in two online runs
+and 7.3% with the static softmax.
 
 For scale, one profiled run each of the whole journal page with the draft
 head (`--decode-threads 8 --tune phases=1 --tune prefill-profile=1`, which
@@ -642,14 +675,18 @@ tokens. Decode attention per step by rows in the step, medians in ms:
 Decode time falls 11.6% in fast mode and 6.4% in near-exact. Appending one
 position per row (`cache_append`) went from 0.18 to 0.06 ms per row in
 single-row steps and from 0.17-0.18 to 0.04-0.05 ms per row in steps of 2
-to 5 rows. `verify_rows_probe` (22 layers, 8 threads) puts each extra row
+to 5 rows.
+
+`verify_rows_probe` (22 layers, 8 threads) puts each extra row
 at 1.76 → 1.07 ms for `q8`, 1.71 → 1.04 for `q16` and 0.78 → 0.47 for
 `f32-split`; single-row decode attention
 (`decode_attention_bandwidth_probe`) does not slow down. On one thread, in
 an 8-row step, an extra `q8` row still costs about 27 cycles per group and
 key (6.2 ms over 22 layers, 8 KV groups and 6,552 keys, at about 5 GHz),
 against the 16 cycles that its 256 multiply-adds take at 16 FMA lanes per
-cycle. Not adopted: a batched horizontal sum of eight keys on 8-lane
+cycle.
+
+Not adopted: a batched horizontal sum of eight keys on 8-lane
 vectors (about 3% at 5-8 rows), two rows per PV pass sharing value loads
 (no gain; the kernels are FMA-bound) and 16-key sub-tiles (mixed).
 
@@ -714,6 +751,69 @@ What each comparison shows:
   of the 256×128 smoke page, all producing identical 16-token outputs.
   Flags were `--mode w4 --head full --threads 16 --decode-threads 8
   --batch-size 8 --speculate 0` with a 256-pixel cap.
+
+## On a Radxa Orion O6
+
+Host, 2026-12-15: Radxa Orion O6 (8 Cortex-A720 and 4 Cortex-A520 cores,
+29 GiB RAM), Ubuntu 26.04, aarch64 Linux, a native build with the default
+features ([PORTABILITY.md](PORTABILITY.md#what-has-run-on-aarch64) has the
+core tiers and what was verified). Single runs with nothing else running on
+the board, automatic settings unless stated; the tokens match the 7700X's on
+these pages. Raw records are local under `artifacts/board-2026-12-15/` and
+`artifacts/x86-pass-2026-12-15/`.
+
+The 10 validation pages (67,072 input tokens and 10,344 output tokens in
+near-exact) in near-exact, after the core-count fix below: prefill 314 s,
+decode 195 s (53.2 tokens/s), 511 s wall, peak resident memory 1,601 MB,
+automatic decode team of 8. On the Ryzen 7 7700X at the same commit (one run
+on a desktop in use): prefill 73 s, decode 82 s (125.9 tokens/s), 157 s in
+total, team of 6. The board is 4.3 times slower in prefill and 2.4 times
+slower in decode on these pages: about 51 s per page against about 16 s on
+the 7700X, 3.3 times as long in total.
+
+The three modes on the board at `955733e`, before the core-count fix below:
+
+| Mode | Prefill | Decode | Tokens/s | Peak resident memory |
+|---|---:|---:|---:|---:|
+| near-exact | 317 s | 228 s | 45.4 | 1,593 MB |
+| fast | 315 s | 220 s | 47.0 | 1,243 MB |
+| exact | 427 s | 570 s | 18.2 | 2,438 MB |
+
+Fast mode is no faster than near-exact on aarch64: its INT16 projections and
+BF16 attention are x86-only, so its prefill is the same FP32 path, and its
+8-bit decode gains 4% here. Its one advantage on this host is 350 MB less
+memory. Exact mode's 18.2 tokens/s was the two-thread team described next.
+
+**Decode team and the core-count fix.** `cpu::performance_cores()` counted
+only the CPUs at the largest `cpu_capacity`. This SoC's big cores sit at four
+capacities, so it reported 2 performance cores of 12, and the decode team
+candidates were 2, 6, 9 and 12, never the 8 A720 cores. Counting the CPUs
+whose capacity is at least half the largest (commit `9b603a2`) gives 8 here.
+The sweep, on the sample page (6,780 input tokens, 1,295 output tokens) in
+near-exact at `955733e`:
+
+| Decode team | 2 | 4 | 6 | 8 | 9 | 10 | 12 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Decode (s) | 77.7 | 39.7 | 29.3 | 23.6 | 29.9 | 28.6 | 28.0 |
+| Tokens/s | 16.7 | 32.7 | 44.1 | 54.9 | 43.3 | 45.3 | 46.3 |
+
+Eight, the A720 cores, is the fastest; a team of 9, 10 or 12, which adds A520
+cores, decodes 16 to 21% slower. Prefill is 30 to 32 s for every setting (it
+uses all 12 threads), and the tokens are the same for every team size.
+
+On the same page the fix moved near-exact's automatic team from 12 threads
+to 8 and decode from 29.3 to 23.9 s (44.2 to 54.2 tokens/s), and exact's
+from 2 threads to 8 and decode from 70.0 to 30.8 s (18.5 to 42.1
+tokens/s); prefill is unchanged (31.3 s near-exact, 43.1 s exact).
+
+After the fix near-exact takes 55.3 s in total (prefill 31.3 s, decode
+23.9 s), against 17.4 s on the 7700X in one run (prefill 7.3 s, decode
+10.1 s, 128.7 tokens/s). A streamed terminal run of the page measured 54.0
+tokens/s against 54.1 piped.
+
+**Two processes at once.** Two `focr` processes on the 12 cores decoded the
+17-token smoke page at 6.5 tokens/s each, against 91 alone: the decode team
+busy-waits, so oversubscribed runs starve each other.
 
 ## Measuring
 

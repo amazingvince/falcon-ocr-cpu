@@ -870,25 +870,25 @@ def step_b_rust_sweep(
                     # CLI resume could reuse a held page from an older sweep.
                     cmd = [
                         str(binary),
+                        "--no-config",
+                        "eval", "batch",
                         "--model", to_cli_arg(model_dir, win_exe),
                         "--mode", "w4",
                         "--batch-size", str(batch_size),
-                        "run",
                         "--list", to_cli_arg(list_file, win_exe),
                         "--pipeline",
                         "--max-new-tokens", str(max_new_tokens),
                         "--min-dimension", str(min_dim),
                         "--max-dimension", str(eff_dim),
-                        "--output", to_cli_arg(out_jsonl, win_exe),
+                        "--records", to_cli_arg(out_jsonl, win_exe),
                         "--keep-going",
-                        "--progress",
                     ]
                     if eff_prune is not None:
                         cmd.extend(["--prune-patches", eff_prune])
 
                     print(f"[step-b] running {view_name} ({len(group_paths)} pages): {' '.join(cmd)}", flush=True)
                     previous_lines = _existing_line_count(out_jsonl)
-                    proc = subprocess.run(cmd, check=False)
+                    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, check=False)
                     group_ids = [input_path_to_pid[p.lower() if os.name == "nt" else p] for p in group_paths]
                     signatures = {
                         raw: _view_signature(feat_cache[pid], dim, crop_first, prune_mode, model_sha256)

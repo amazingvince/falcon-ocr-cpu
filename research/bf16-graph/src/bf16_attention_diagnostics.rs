@@ -68,7 +68,7 @@ pub fn trace_prefill_head(
             pv[dim] = bf16_kernels::dot(&probabilities, &column, backend);
             accumulator[dim] = state.value[dim] * alpha + pv[dim];
         }
-        update(&mut state, q, k, v, head, query, start, full, p, backend);
+        update(&mut state, q, k, v, head, query, start, full, p, backend, &bf16_kernels::dot);
         ensure!(
             state.maximum.to_bits() == maximum.to_bits()
                 && state.denominator.to_bits() == denominator.to_bits()

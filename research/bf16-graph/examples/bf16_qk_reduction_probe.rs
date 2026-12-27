@@ -1,13 +1,11 @@
 //! Diagnostic-only QK reduction hypotheses. Production/model dispatch is untouched.
-#[path = "support/bf16_qk_attention.rs"]
-mod candidate_attention;
 #[path = "support/bf16_qk_candidates.rs"]
 mod qk_candidates;
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use falcon_ocr::{
     bf16_attention::{self, Parameters},
-    bf16_kernels::Backend,
+    bf16_kernels::{self, Backend},
     trace::{TensorTrace, Trace},
 };
 use half::bf16;
@@ -149,7 +147,7 @@ fn main() -> Result<()> {
             let mut raw = out.clone();
             let mut lse = vec![0.; rows * heads];
             pool.install(|| {
-                candidate_attention::attention(
+                bf16_attention::attention(
                     &q,
                     &k,
                     &v,
@@ -159,7 +157,7 @@ fn main() -> Result<()> {
                     &mut raw,
                     &mut lse,
                     Backend::Avx512Bf16,
-                    candidate,
+                    |a, b, _| candidate.dot(a, b),
                 )
             });
             if matches!(candidate, qk_candidates::Candidate::Baseline) {
@@ -177,6 +175,7 @@ fn main() -> Result<()> {
                         &mut checkraw,
                         &mut checklse,
                         Backend::Avx512Bf16,
+                        bf16_kernels::dot,
                     )
                 });
                 ensure!(
@@ -300,7 +299,6 @@ fn main() -> Result<()> {
         "fixture_sha256":format!("{:x}",Sha256::digest(&input_bytes)),"tile_fixture_sha256":format!("{:x}",Sha256::digest(&tiles_bytes)),
         "probe_sha256":format!("{:x}",Sha256::digest(include_bytes!("bf16_qk_reduction_probe.rs"))),
         "candidate_source_sha256":format!("{:x}",Sha256::digest(include_bytes!("support/bf16_qk_candidates.rs"))),
-        "attention_copy_sha256":format!("{:x}",Sha256::digest(include_bytes!("support/bf16_qk_attention.rs"))),
         "production_attention_sha256":format!("{:x}",Sha256::digest(include_bytes!("../src/bf16_attention.rs"))),
         "threads":args.threads,"os":std::env::consts::OS,"debug_assertions":cfg!(debug_assertions),
         "baseline_entire_fixture_bit_exact":true,"production_changed":false,"bounds_changed":false,"timings_collected":false,

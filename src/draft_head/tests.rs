@@ -133,38 +133,7 @@ fn int8_attention_and_window() {
     }
 }
 
-#[test]
-#[ignore = "needs matching FALCON_OCR_DRAFT_HEAD and FALCON_OCR_DRAFT_PACKED files"]
-fn prepacked_head_matches_w4_quantization_of_fp32_head() {
-    let raw_path = std::env::var_os("FALCON_OCR_DRAFT_HEAD").expect("set FALCON_OCR_DRAFT_HEAD");
-    let packed_path = std::env::var_os("FALCON_OCR_DRAFT_PACKED").expect("set FALCON_OCR_DRAFT_PACKED");
-    let raw_bytes = std::fs::read(&raw_path).unwrap();
-    let raw_tensors = SafeTensors::deserialize(&raw_bytes).unwrap();
-    let fp32_loaded = DraftHead::load(Path::new(&raw_path)).unwrap();
-    assert_eq!(fp32_loaded.fc.bits(), 8, "FP32 draft heads load as INT8 group-64");
-    let b = DraftHead::load(Path::new(&packed_path)).unwrap();
-    assert_eq!(b.fc.bits(), 4, "prepacked W4 draft heads load as W4G32");
-    assert_eq!(fp32_loaded.layers, b.layers);
-    assert_eq!(fp32_loaded.vocab, b.vocab);
-    assert_eq!(fp32_loaded.norm, b.norm);
-    let check_w4 = |name: &str, out_dim: usize, in_dim: usize, right: &QuantLinear| {
-        let b0 = format!("blocks.0.{name}");
-        let key = if raw_tensors.tensor(&b0).is_ok() {
-            b0.as_str()
-        } else {
-            name
-        };
-        let w = tensor_f32(&raw_tensors, key, &[out_dim, in_dim]).unwrap();
-        let left = QuantLinear::quantize_w4g32_asym(&w, out_dim, in_dim).unwrap();
-        assert!(left.raw_parts() == right.raw_parts(), "{name} packed weights differ");
-    };
-    let n_feat = b.layers.len();
-    check_w4("fc.weight", DIM, n_feat * DIM, &b.fc);
-    check_w4("qkv.weight", QKV, 2 * DIM, &b.qkv);
-    check_w4("o.weight", DIM, HEADS * HEAD_DIM, &b.o);
-    check_w4("w13.weight", 2 * FFN, DIM, &b.w13);
-    check_w4("w2.weight", DIM, FFN, &b.w2);
-}
+mod prepacked;
 
 #[test]
 #[ignore = "timing probe; needs FALCON_OCR_DRAFT_HEAD; run in release with --nocapture"]

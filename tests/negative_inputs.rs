@@ -9,12 +9,19 @@ use falcon_ocr::{
     trace::Trace,
 };
 use image::{ImageFormat, Rgb, RgbImage};
+#[path = "support/images.rs"]
+mod images;
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Stdio,
     sync::Arc,
 };
+
+#[path = "support/cli_run.rs"]
+mod cli_run;
+use cli_run::{cli, failure};
 
 fn error_contains<T>(result: Result<T>, expected: &str) {
     match result {
@@ -49,7 +56,7 @@ fn invalid_options() -> Vec<(&'static str, GenerationOptions, &'static str)> {
                 max_dimension: 0,
                 ..base.clone()
             },
-            "min_dimension",
+            "multiple of 16",
         ),
         (
             "reversed bounds",
@@ -106,18 +113,17 @@ impl FileCases {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path();
         let valid = path.join("valid.png");
-        let image = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
-        image.save_with_format(&valid, ImageFormat::Png).unwrap();
-        let jpeg = path.join("valid.jpg");
-        image.save_with_format(&jpeg, ImageFormat::Jpeg).unwrap();
+        images::white_png(&valid);
+        // The `image` crate is built without its JPEG codec, so the JPEG is a fixture.
+        let jpeg = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/images/gray.jpg");
         let missing = path.join("missing.png");
         let empty = path.join("empty.png");
         fs::write(&empty, []).unwrap();
-        let unsupported = path.join("unsupported.gif");
-        fs::write(&unsupported, b"GIF89a").unwrap();
+        let unsupported = path.join("unsupported.dds");
+        fs::write(&unsupported, b"DDS ").unwrap();
         assert_eq!(
             image::guess_format(&fs::read(&unsupported).unwrap()).unwrap(),
-            ImageFormat::Gif
+            ImageFormat::Dds
         );
         let truncated_png = path.join("truncated.png");
         fs::write(&truncated_png, &fs::read(&valid).unwrap()[..24]).unwrap();
@@ -136,7 +142,7 @@ impl FileCases {
             invalid: vec![
                 ("missing", missing, "reading image"),
                 ("empty", empty, ""),
-                ("unsupported", unsupported, "only PNG and JPEG"),
+                ("unsupported", unsupported, "unsupported image format"),
                 ("truncated PNG header", truncated_png, ""),
                 ("truncated JPEG header", truncated_jpeg, ""),
             ],
@@ -159,7 +165,7 @@ fn generation_and_runner_options_reject_invalid_values() {
             ..RunnerConfig::reference()
         }
         .validate(),
-        "batch_size must be positive",
+        "batch_size must be in 1..=12",
     );
     error_contains(
         RunnerConfig {
@@ -184,61 +190,131 @@ fn file_preparation_returns_errors_for_missing_empty_unsupported_and_truncated_f
     }
 }
 
-fn cli() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_falcon-ocr"));
-    command.env("CUDA_VISIBLE_DEVICES", "-1");
-    command
-}
-
-fn assert_cli_error(output: Output, expected: &str) {
-    assert!(!output.status.success(), "invalid input unexpectedly succeeded");
-    assert!(output.status.code().is_some(), "CLI terminated without an exit code");
-    assert!(
-        output.stdout.is_empty(),
-        "error path emitted a result: {:?}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains(expected), "expected {expected:?}, got {error:?}");
+#[test]
+fn cli_requires_one_image_before_attempting_model_load() {
+    let temporary = tempfile::tempdir().unwrap();
+    let output = cli(None, None, Some("-1"))
+        .arg("--model")
+        .arg(temporary.path().join("no-model"))
+        .arg("run")
+        .output()
+        .unwrap();
+    failure(&output, 2, Some("no input:"));
 }
 
 #[test]
-fn cli_requires_an_image_before_attempting_model_load() {
+fn cli_reports_missing_empty_and_unsupported_images_before_model_lookup() {
+    let cases = FileCases::new();
+    for (_, image, expected) in &cases.invalid[..3] {
+        let output = cli(None, None, Some("-1"))
+            .arg("--model")
+            .arg("no-model")
+            .arg(image)
+            .output()
+            .unwrap();
+        failure(&output, 1, Some(if expected.is_empty() { "format" } else { expected }));
+    }
+}
+
+#[test]
+fn stdin_content_errors_are_runtime_errors() {
+    let cases = FileCases::new();
+    let png = fs::read(&cases.valid).unwrap();
+    for (bytes, expected) in [
+        (&[][..], "stdin is empty"),
+        (&png[..40], "decoding the image on stdin"),
+        (&b"valid.png\n"[..], "decoding the image on stdin"),
+    ] {
+        let mut child = cli(None, None, Some("-1"))
+            .args(["--model", "no-model", "run", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(bytes);
+        let output = child.wait_with_output().unwrap();
+        failure(&output, 1, Some(expected));
+    }
+}
+
+#[test]
+fn invalid_size_combinations_fail_before_the_model_loads() {
+    let cases = FileCases::new();
+    for (flags, expected) in [
+        (
+            &["--min-dimension", "800", "--max-dimension", "auto"][..],
+            "--min-dimension 800 must be at most 768",
+        ),
+        (
+            &["--crop-margins=768", "--max-dimension", "auto"],
+            "--crop-margins=768 must be below 768",
+        ),
+        (&["--decode-threads", "2", "--threads", "1"], "--decode-threads must be"),
+    ] {
+        let output = cli(None, None, Some("-1"))
+            .arg("--model")
+            .arg("no-model")
+            .arg(&cases.valid)
+            .args(flags)
+            .output()
+            .unwrap();
+        failure(&output, 2, Some(expected));
+    }
+}
+
+#[test]
+fn cli_crop_margins_takes_an_optional_pixel_padding() {
     let temporary = tempfile::tempdir().unwrap();
-    let absent_model = temporary.path().join("no-model");
-    let output = cli().arg("--model").arg(absent_model).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
-    assert_cli_error(output, "<IMAGES>");
+    let run = |flag: &str| {
+        cli(None, None, Some("-1"))
+            .arg("--model")
+            .arg(temporary.path().join("no-model"))
+            .args(["run", flag, "page.png"])
+            .output()
+            .unwrap()
+    };
+    for flag in ["--crop-margins", "--crop-margins=40"] {
+        let output = run(flag);
+        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
+        failure(&output, 1, Some("reading image"));
+    }
+    let output = run("--crop-margins=wide");
+    failure(&output, 2, Some("--crop-margins"));
 }
 
 #[test]
 fn cli_kv_cache_applies_to_run_and_doctor_only() {
     let temporary = tempfile::tempdir().unwrap();
     let model = temporary.path();
-    // Refused before any model file is read.
+    // Refused as a usage error before any model file is read.
     for command in [
         &["trace", "--fixture", "f", "--output", "o"][..],
         &["pack", "--output", "o"],
         &["inspect"],
     ] {
         for kv_cache in ["q16", "q8r"] {
-            let output = cli()
+            let output = cli(None, None, Some("-1"))
                 .arg("--model")
                 .arg(model)
                 .args(["--kv-cache", kv_cache])
                 .args(command)
                 .output()
                 .unwrap();
-            assert_cli_error(output, "--kv-cache applies to run and doctor");
+            assert_eq!(output.status.code(), Some(2), "{command:?}");
+            failure(&output, 2, Some("--kv-cache applies to run and doctor"));
         }
     }
     // The doctor's plan names the profile that would run.
     fs::write(model.join("model.safetensors"), b"stub").unwrap();
     fs::write(model.join("config.json"), include_str!("fixtures/model-config.json")).unwrap();
-    let output = cli()
+    for name in ["tokenizer.json", "tokenizer_config.json"] {
+        fs::write(model.join(name), b"{}").unwrap();
+    }
+    let output = cli(None, None, Some("-1"))
         .arg("--model")
         .arg(model)
-        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q16", "doctor"])
+        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q16", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -246,10 +322,10 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     assert_eq!(report["plan"]["profile"], "w8-body-kv-q16");
     assert_eq!(report["plan"]["kv_cache"], "q16");
     assert!(report["plan"]["mode"].is_null());
-    let output = cli()
+    let output = cli(None, None, Some("-1"))
         .arg("--model")
         .arg(model)
-        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q8r", "doctor"])
+        .args(["--mode", "fast", "--allow-rtn", "--kv-cache", "q8r", "doctor", "--json"])
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -259,7 +335,7 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
     assert!(report["plan"]["mode"].is_null());
 
     for (mode, layers) in [("fast", "0"), ("near-exact", "22")] {
-        let output = cli()
+        let output = cli(None, None, Some("-1"))
             .arg("--model")
             .arg(model)
             .args([
@@ -269,210 +345,20 @@ fn cli_kv_cache_applies_to_run_and_doctor_only() {
                 "--tune",
                 &format!("kv-layers={layers}"),
                 "doctor",
+                "--json",
             ])
             .output()
             .unwrap();
-        assert_cli_error(output, "kv-layers needs a Q16 or Q4Rot cache and layers below 22");
-    }
-}
-
-#[test]
-fn eval_profile_picks_the_kv_cache_of_a_model_file() {
-    let temporary = tempfile::tempdir().unwrap();
-    // A kernel-ready file header (the doctor reads no tensor).
-    let file = temporary.path().join("fast.safetensors");
-    let data = [0_u8; 4];
-    let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![1], &data).unwrap();
-    let metadata = std::collections::HashMap::from([
-        ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT.to_owned()),
-        ("profile".to_owned(), "w8-body-kv-q8".to_owned()),
-        (
-            "config".to_owned(),
-            include_str!("fixtures/model-config.json").to_owned(),
-        ),
-    ]);
-    safetensors::serialize_to_file(vec![("t", view)], Some(metadata), &file).unwrap();
-    let doctor = |profile: &str| -> serde_json::Value {
-        let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-            .arg("--model")
-            .arg(temporary.path())
-            .arg("--model-file")
-            .arg(&file)
-            .args(["--profile", profile, "doctor"])
-            .output()
-            .unwrap();
+        // A request the run refuses is the reason `doctor` has no plan.
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        serde_json::from_slice(&output.stdout).unwrap()
-    };
-    // The file's weights with the profile's cache, or a refusal.
-    let report = doctor("w8-body-kv-q16");
-    assert_eq!(report["plan"]["profile"], "w8-body-kv-q16");
-    assert_eq!(report["plan"]["kv_cache"], "q16");
-    let report = doctor("w16-body-kv-q8");
-    assert!(report["plan"].is_null());
-    let error = report["error"].as_str().unwrap();
-    assert!(error.contains("w8-body-kv-q8 weights"), "{error}");
-    let report = doctor("w8-body-kv-q8r");
-    assert_eq!(report["plan"]["profile"], "w8-body-kv-q8r");
-    assert_eq!(report["plan"]["kv_cache"], "q8r");
-    let report = doctor("w16-body-kv-q8r");
-    assert!(report["plan"].is_null());
-    let error = report["error"].as_str().unwrap();
-    assert!(error.contains("w8-body-kv-q8 weights"), "{error}");
-    // The checkpoint loader's options are refused, not silently ignored,
-    // by the doctor as by the commands that run.
-    for flag in [
-        &["--w8-artifact", "overlay.safetensors"][..],
-        &["--keep-fp32", "layers.3.*"],
-        &["--weights-bf16"],
-    ] {
-        for command in [&["bench", "page.png", "--report", "report.json"][..], &["doctor"]] {
-            let output = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-                .arg("--model")
-                .arg(temporary.path())
-                .arg("--model-file")
-                .arg(&file)
-                .args(flag)
-                .args(command)
-                .output()
-                .unwrap();
-            assert_cli_error(output, "apply to the checkpoint loader, not to --model-file");
-        }
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["plan"].is_null(), "{mode}: {report}");
+        let error = report["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("kv-layers needs a Q16 or Q4Rot cache and layers below 22"),
+            "{mode}: {error}"
+        );
     }
-    // A packed W4 file succeeds in `falcon-ocr-eval doctor`, while a 4-bit
-    // profile without `--model-file` is rejected by both `bench` and `doctor`.
-    let w4_file = temporary.path().join("w4.safetensors");
-    let w4_view = safetensors::tensor::TensorView::new(safetensors::Dtype::U8, vec![384], &[0; 384]).unwrap();
-    let w4_meta = std::collections::HashMap::from([
-        ("format".to_owned(), falcon_ocr::model::PACKED_FORMAT_W4.to_owned()),
-        ("profile".to_owned(), "w4-body-kv-q4r".to_owned()),
-        ("weight_bits".to_owned(), "4".to_owned()),
-        ("group_size".to_owned(), "32".to_owned()),
-        ("kv_q8_layers".to_owned(), "13,14,16".to_owned()),
-        (
-            "config".to_owned(),
-            include_str!("fixtures/model-config.json").to_owned(),
-        ),
-    ]);
-    safetensors::serialize_to_file(
-        vec![("layers.0.attention.wo.__qweight", w4_view)],
-        Some(w4_meta),
-        &w4_file,
-    )
-    .unwrap();
-    let w4_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
-        .arg(temporary.path())
-        .arg("--model-file")
-        .arg(&w4_file)
-        .arg("doctor")
-        .output()
-        .unwrap();
-    assert!(
-        w4_doc_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&w4_doc_out.stderr)
-    );
-    let w4_doc: serde_json::Value = serde_json::from_slice(&w4_doc_out.stdout).unwrap();
-    assert!(w4_doc["error"].is_null(), "{w4_doc}");
-    assert_eq!(w4_doc["plan"]["profile"], "w4-body-kv-q4r");
-    assert_eq!(w4_doc["plan"]["mode"], "w4");
-    assert_eq!(w4_doc["plan"]["experimental"], true);
-
-    let w4_bench_err = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
-        .arg(temporary.path())
-        .args(["--profile", "w4-body-kv-q4r", "bench", "page.png", "--report", "r.json"])
-        .output()
-        .unwrap();
-    assert_cli_error(w4_bench_err, "4-bit profile w4-body-kv-q4r requires QAT weights");
-
-    let w4_rtn_doc_out = Command::new(env!("CARGO_BIN_EXE_falcon-ocr-eval"))
-        .arg("--model")
-        .arg(temporary.path())
-        .args(["--profile", "w4-body-kv-q4r", "doctor"])
-        .output()
-        .unwrap();
-    assert!(w4_rtn_doc_out.status.success());
-    let w4_rtn_doc: serde_json::Value = serde_json::from_slice(&w4_rtn_doc_out.stdout).unwrap();
-    assert!(w4_rtn_doc["plan"].is_null());
-    assert!(
-        w4_rtn_doc["error"]
-            .as_str()
-            .unwrap()
-            .contains("4-bit profile w4-body-kv-q4r requires QAT weights")
-    );
-}
-
-#[test]
-fn cli_crop_margins_takes_an_optional_pixel_padding() {
-    let temporary = tempfile::tempdir().unwrap();
-    let run = |flag: &str| {
-        cli()
-            .arg("--model")
-            .arg(temporary.path().join("no-model"))
-            .args(["run", flag, "page.png"])
-            .output()
-            .unwrap()
-    };
-    // Accepted flags pass Clap and fail at run time with exit 1, not Clap's 2
-    // (here at the input check, which finds no page.png).
-    for flag in ["--crop-margins", "--crop-margins=40"] {
-        let output = run(flag);
-        assert_eq!(output.status.code(), Some(1), "{flag}: {output:?}");
-    }
-    let output = run("--crop-margins=wide");
-    assert_eq!(output.status.code(), Some(2), "Clap argument rejection");
-    assert_cli_error(output, "--crop-margins");
-
-    // Pre-model-load validation rejects `--batch-size 13` and invalid `--adaptive` flag combinations.
-    let cases = FileCases::new();
-    let valid = cases.valid.to_str().unwrap();
-    let no_model = temporary.path().join("no-model");
-    for (global, run_args, expected) in [
-        (
-            &["--batch-size", "13"][..],
-            &[valid][..],
-            "batch_size must be in 1..=12",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--max-dimension", "auto"],
-            "--adaptive already selects --max-dimension adaptive",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--crop-margins=768"],
-            "crop_margins padding 768 must be below 768",
-        ),
-        (
-            &[],
-            &[valid, "--adaptive", "--escalate"],
-            "this run is near-exact already",
-        ),
-        (
-            &["--mode", "exact"],
-            &[valid, "--adaptive", "--escalate"],
-            "this run is exact already",
-        ),
-    ] {
-        let out = cli()
-            .arg("--model")
-            .arg(&no_model)
-            .args(global)
-            .arg("run")
-            .args(run_args)
-            .output()
-            .unwrap();
-        assert_cli_error(out, expected);
-    }
-    let doc_over = cli()
-        .arg("--model")
-        .arg(&no_model)
-        .args(["--batch-size", "13", "doctor"])
-        .output()
-        .unwrap();
-    assert_cli_error(doc_over, "batch_size must be in 1..=12");
 }
 
 fn model_directory() -> PathBuf {
@@ -516,7 +402,7 @@ fn public_runner_errors_and_empty_collections_do_not_generate() {
                 ..RunnerConfig::reference()
             },
         ),
-        "batch_size must be positive",
+        "batch_size must be in 1..=12",
     );
     let context = model.config().max_seq_len;
     let runner = Runner::new(
@@ -669,37 +555,4 @@ fn public_runner_errors_and_empty_collections_do_not_generate() {
         runner.score_teacher_file(&cases.valid, &[11], &cropped, &mut NoModelWork),
         "teacher scoring compares with the uncropped page",
     );
-}
-
-#[test]
-#[ignore = "requires pinned checkpoint/tokenizer assets; CLI rejection only, no successful generation"]
-fn cli_runtime_errors_exit_nonzero_without_partial_json_results() {
-    let cases = FileCases::new();
-    let run = |arguments: &[&str], files: &[&Path]| {
-        let mut command = cli();
-        command
-            .arg("--model")
-            .arg(model_directory())
-            .args(["--threads", "1", "--backend", "scalar"]);
-        command.args(arguments).arg("run").args(files);
-        command.output().unwrap()
-    };
-    assert_cli_error(
-        run(&["--batch-size", "0"], &[&cases.valid]),
-        "batch_size must be positive",
-    );
-    let missing = &cases.invalid[0].1;
-    assert_cli_error(run(&[], &[missing]), "reading image");
-    assert_cli_error(run(&["--batch-size", "2"], &[&cases.valid, missing]), "reading image");
-    let unsupported = &cases.invalid[2].1;
-    assert_cli_error(run(&[], &[unsupported]), "only PNG and JPEG");
-    let output = cli()
-        .arg("--model")
-        .arg(model_directory())
-        .args(["--threads", "1", "--backend", "scalar", "run"])
-        .arg(&cases.valid)
-        .args(["--max-new-tokens", "0"])
-        .output()
-        .unwrap();
-    assert_cli_error(output, "max_new_tokens must be positive");
 }

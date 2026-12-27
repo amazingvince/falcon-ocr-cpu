@@ -1,12 +1,8 @@
-//! Tests of the automatic configuration: modes, weights resolution, the plan
-//! and `doctor`.
+//! Tests of the automatic configuration: modes, the plan and `doctor`. Which
+//! files a request reads is tested in `weights/tests.rs`.
 use super::*;
 
-use crate::model::{PACKED_FORMAT, PACKED_FORMAT_FP32};
-
-#[path = "../../tests/support/packed_fixture.rs"]
-mod packed_fixture;
-use packed_fixture::fabricate_packed;
+use weights::tests::{packed_fixture::fabricate_packed, write_checkpoint_stub};
 
 #[test]
 fn mode_labels_profiles_and_packed_names_round_trip() {
@@ -64,8 +60,16 @@ fn doctor_reads_projection_bytes_and_kv_policy_from_a_qat_overlay() {
     assert_eq!(plan.bytes.weights_per_token, 64);
     assert_eq!(plan.bytes.kv_per_position, 8 * (20 * 90 + 2 * 170));
     assert_eq!(plan.tuning.kv_q8_layers, (1 << 2) | (1 << 11));
+    // A cache policy that conflicts with the overlay's is the request's
+    // refusal, reported as the reason there is no plan, like any other.
     config.tuning.kv_q8_layers = 1;
-    assert!(doctor(&request, &config, false, false).is_err());
+    let report = doctor(&request, &config, false, true).unwrap();
+    assert!(report.plan.is_none(), "{report:?}");
+    assert_eq!(
+        report.error.as_deref(),
+        Some("kv-layers conflicts with the QAT overlay")
+    );
+    assert_eq!(report.probe.unwrap().decode_floor_ms, None);
 }
 
 #[test]
@@ -216,7 +220,7 @@ fn packed_fp32_uses_exact_cache_defaults_and_explicit_overrides() {
         .is_err()
     );
     // Packing reads the original checkpoint even when the FP32 file exists.
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let plan = resolve_weights(&ModelRequest {
         from_checkpoint: true,
         ..request
@@ -224,217 +228,6 @@ fn packed_fp32_uses_exact_cache_defaults_and_explicit_overrides() {
     .unwrap();
     assert!(matches!(plan.source, WeightsSource::Checkpoint { .. }));
     assert_eq!(plan.profile, Profile::REFERENCE);
-}
-
-#[test]
-fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    // Nothing there: every mode fails with a remedy.
-    let request = ModelRequest {
-        model_dir: root,
-        ..ModelRequest::default()
-    };
-    let error = resolve_weights(&request).unwrap_err().to_string();
-    assert!(error.contains("no near-exact model"), "{error}");
-    assert!(
-        error.contains("hf download BEE-spoke-data/falcon-ocr-v1.5-cpu") && error.contains("fetch_reference"),
-        "{error}"
-    );
-    // A checkpoint alone: near-exact quantizes at load, fast needs the overlay.
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
-    let plan = resolve_weights(&request).unwrap();
-    assert_eq!(
-        (plan.mode, plan.profile),
-        (Some(Mode::NearExact), Profile::W16_BODY_KV_Q16)
-    );
-    assert!(matches!(
-        plan.source,
-        WeightsSource::Checkpoint {
-            overlay: None,
-            rtn: false,
-            ..
-        }
-    ));
-    let fast = ModelRequest {
-        model_dir: root,
-        mode: Some(Mode::Fast),
-        ..ModelRequest::default()
-    };
-    let error = resolve_weights(&fast).unwrap_err().to_string();
-    assert!(
-        error.contains("--allow-rtn") && error.contains("make_gptq_overlay"),
-        "{error}"
-    );
-    let rtn = ModelRequest {
-        allow_rtn: true,
-        ..fast.clone()
-    };
-    assert!(matches!(
-        resolve_weights(&rtn).unwrap().source,
-        WeightsSource::Checkpoint {
-            rtn: true,
-            overlay: None,
-            ..
-        }
-    ));
-    std::fs::write(root.join(DEFAULT_OVERLAY), b"stub").unwrap();
-    assert!(matches!(
-        resolve_weights(&fast).unwrap().source,
-        WeightsSource::Checkpoint {
-            rtn: false,
-            overlay: Some(_),
-            ..
-        }
-    ));
-    assert!(
-        resolve_weights(&ModelRequest {
-            w8_artifact: Some(Path::new("x")),
-            ..request.clone()
-        })
-        .is_err()
-    );
-    // Exact: the split cache for single pages, the reference cache otherwise.
-    let exact = ModelRequest {
-        model_dir: root,
-        mode: Some(Mode::Exact),
-        split_exact: true,
-        ..ModelRequest::default()
-    };
-    assert_eq!(resolve_weights(&exact).unwrap().profile, Profile::SPLIT_F32);
-    let exact = ModelRequest {
-        split_exact: false,
-        ..exact
-    };
-    assert_eq!(resolve_weights(&exact).unwrap().profile, Profile::REFERENCE);
-    // A packed file next to the checkpoint wins for its mode, unless the
-    // caller wants the checkpoint (pack).
-    let packed = root.join(Mode::NearExact.packed_file_name().unwrap());
-    fabricate_packed(&packed, "w16-body-kv-q16");
-    let plan = resolve_weights(&request).unwrap();
-    assert_eq!(plan.source, WeightsSource::Packed { path: packed.clone() });
-    assert_eq!(
-        (plan.mode, plan.profile),
-        (Some(Mode::NearExact), Profile::W16_BODY_KV_Q16)
-    );
-    assert!(matches!(
-        resolve_weights(&ModelRequest {
-            from_checkpoint: true,
-            ..request.clone()
-        })
-        .unwrap()
-        .source,
-        WeightsSource::Checkpoint { .. }
-    ));
-    // A mislabelled packed file is refused.
-    fabricate_packed(&packed, "w8-body-kv-q8");
-    let error = resolve_weights(&request).unwrap_err().to_string();
-    assert!(error.contains("not a near-exact"), "{error}");
-    // An explicit file decides the mode; a disagreeing --mode is an error.
-    let file = root.join("custom.safetensors");
-    fabricate_packed(&file, "w8-body-kv-q8");
-    let explicit = ModelRequest {
-        model_dir: root,
-        model_file: Some(&file),
-        ..ModelRequest::default()
-    };
-    let plan = resolve_weights(&explicit).unwrap();
-    assert_eq!(plan.mode, Some(Mode::Fast));
-    let conflict = ModelRequest {
-        mode: Some(Mode::NearExact),
-        ..explicit.clone()
-    };
-    let error = resolve_weights(&conflict).unwrap_err().to_string();
-    assert!(error.contains("--mode near-exact"), "{error}");
-    fabricate_packed(&file, "w8-body");
-    let error = resolve_weights(&explicit).unwrap_err().to_string();
-    assert!(error.contains("research profile"), "{error}");
-    let research = resolve_weights(&ModelRequest {
-        allow_research: true,
-        ..explicit.clone()
-    })
-    .unwrap();
-    assert_eq!((research.mode, research.profile), (None, Profile::W8_BODY));
-    // A named research profile reads the checkpoint (8-bit: overlay or RTN).
-    let named = ModelRequest {
-        model_dir: root,
-        profile: Some(Profile::KV_Q8),
-        ..ModelRequest::default()
-    };
-    let named_plan = resolve_weights(&named).unwrap();
-    assert_eq!((named_plan.mode, named_plan.profile), (None, Profile::KV_Q8));
-    assert!(matches!(
-        named_plan.source,
-        WeightsSource::Checkpoint {
-            rtn: false,
-            overlay: None,
-            ..
-        }
-    ));
-    let named = ModelRequest {
-        profile: Some(Profile::W8_BODY_KV_Q8),
-        ..named
-    };
-    let named_plan = resolve_weights(&named).unwrap();
-    assert_eq!(named_plan.mode, Some(Mode::Fast));
-    assert!(matches!(
-        named_plan.source,
-        WeightsSource::Checkpoint { overlay: Some(_), .. }
-    ));
-    assert!(
-        resolve_weights(&ModelRequest {
-            mode: Some(Mode::Exact),
-            ..named
-        })
-        .is_err()
-    );
-    // The tokenizer comes from the file's folder only when it holds one.
-    assert_eq!(
-        plan.source.tokenizer_dir(Path::new("elsewhere")),
-        PathBuf::from("elsewhere")
-    );
-    std::fs::write(root.join("tokenizer.json"), b"{}").unwrap();
-    assert_eq!(plan.source.tokenizer_dir(Path::new("elsewhere")), root.to_path_buf());
-}
-
-/// `--w8-artifact` is used even when a packed fast file, which would
-/// otherwise win, sits in the model directory.
-#[test]
-fn an_explicit_overlay_reads_the_checkpoint_over_a_packed_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    fabricate_packed(&root.join(Mode::Fast.packed_file_name().unwrap()), "w8-body-kv-q8");
-    let fast = ModelRequest {
-        model_dir: root,
-        mode: Some(Mode::Fast),
-        ..ModelRequest::default()
-    };
-    assert!(matches!(
-        resolve_weights(&fast).unwrap().source,
-        WeightsSource::Packed { .. }
-    ));
-    let overlay = root.join("w8-gptq-other.safetensors");
-    let with_overlay = ModelRequest {
-        w8_artifact: Some(&overlay),
-        ..fast
-    };
-    // Without a checkpoint the overlay has nothing to apply to.
-    let error = resolve_weights(&with_overlay).unwrap_err().to_string();
-    assert!(
-        error.contains("applies to the FP32 checkpoint") && error.contains("drop --w8-artifact"),
-        "{error}"
-    );
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
-    let plan = resolve_weights(&with_overlay).unwrap();
-    assert_eq!(
-        plan.source,
-        WeightsSource::Checkpoint {
-            dir: root.to_path_buf(),
-            overlay: Some(overlay.clone()),
-            rtn: false
-        }
-    );
-    assert_eq!((plan.mode, plan.profile), (Some(Mode::Fast), Profile::W8_BODY_KV_Q8));
 }
 
 #[test]
@@ -481,7 +274,7 @@ fn byte_budget_matches_the_documented_figures() {
 fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
+    write_checkpoint_stub(root);
     let request = |mode, kv_cache| ModelRequest {
         model_dir: root,
         mode,
@@ -545,7 +338,7 @@ fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     };
     let plan = resolve_weights(&explicit).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W8_BODY_KV_Q16));
-    // A research profile with a model file (the eval binary's doctor)
+    // A research profile with a model file (`focr eval doctor`)
     // must name the file's weights; its cache comes from `kv_cache`.
     let research = |profile| ModelRequest {
         profile: Some(profile),
@@ -690,36 +483,6 @@ fn plans_count_exception_columns_from_headers() {
     assert_eq!(without.bytes.weights_per_token, 179_232_768);
     assert_eq!(with.bytes.weights_per_token, 179_232_768 + exception_bytes);
     assert_eq!(with.bytes.head_per_token, without.bytes.head_per_token);
-}
-
-/// A missing or unreadable `--w8-artifact` still gets a plan (counting no
-/// exception columns); the report says why instead of failing.
-#[test]
-fn doctor_reports_an_unreadable_overlay_and_still_plans() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
-    std::fs::write(
-        root.join("config.json"),
-        include_str!("../../tests/fixtures/model-config.json"),
-    )
-    .unwrap();
-    let stub = root.join("stub.safetensors");
-    std::fs::write(&stub, b"not safetensors").unwrap();
-    for (overlay, present) in [(root.join("missing.safetensors"), false), (stub, true)] {
-        let request = ModelRequest {
-            model_dir: root,
-            mode: Some(Mode::Fast),
-            w8_artifact: Some(&overlay),
-            ..ModelRequest::default()
-        };
-        let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();
-        assert_eq!(report.plan.as_ref().unwrap().bytes.weights_per_token, 179_232_768);
-        assert_eq!(report.files.overlay.present, present);
-        let error = report.error.as_deref().unwrap();
-        assert!(error.contains(&overlay.display().to_string()), "{error}");
-        assert!(report.to_string().contains("warning: W8 overlay header"));
-    }
 }
 
 #[test]
@@ -1280,19 +1043,19 @@ fn doctor_accounts_for_mixed_w4_i8g64_bf16_and_f32_embeddings() {
             ),
         ]),
     );
-    assert!(
-        doctor(
-            &ModelRequest {
-                model_dir: dir,
-                model_file: Some(&both),
-                ..Default::default()
-            },
-            &RunnerConfig::default(),
-            false,
-            false,
-        )
-        .is_err()
-    );
+    // doctor reports it as the reason there is no plan.
+    let rejected = doctor(
+        &ModelRequest {
+            model_dir: dir,
+            model_file: Some(&both),
+            ..Default::default()
+        },
+        &RunnerConfig::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(rejected.plan.is_none() && rejected.error.is_some(), "{rejected:?}");
 
     // 5. Non-zero `routed_margin_floor` and `strict_digits` appear in `Resolved::Display`,
     //    while zero / None stay omitted; `doctor --probe` respects explicit `config.threads`.

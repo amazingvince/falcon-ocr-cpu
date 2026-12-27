@@ -10,27 +10,9 @@ pub(crate) fn report_memory(enabled: bool, label: &str) {
         return;
     }
     #[cfg(target_os = "linux")]
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        let mb = |key: &str| {
-            status
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix(key)?
-                        .split_whitespace()
-                        .next()?
-                        .parse::<f64>()
-                        .ok()
-                        .map(|kib| kib * 1024.0 / 1_000_000.0)
-                })
-                .unwrap_or(0.0)
-        };
-        crate::note!(
-            "memory {label}: rss={:.3} hwm={:.3} anon={:.3} file={:.3}",
-            mb("VmRSS:"),
-            mb("VmHWM:"),
-            mb("RssAnon:"),
-            mb("RssFile:")
-        );
+    if let Some(kib) = crate::telemetry::process_memory().linux_kib {
+        let [rss, hwm, anon, file] = kib.map(|value| value * 1024.0 / 1_000_000.0);
+        crate::note!("memory {label}: rss={rss:.3} hwm={hwm:.3} anon={anon:.3} file={file:.3}");
     }
     #[cfg(not(target_os = "linux"))]
     let _ = label;

@@ -3,7 +3,6 @@
 This post-build helper has a separate launch/end source closure. The complete
 saved CPU trace is the numerical control; it is not a fresh GPU qualification.
 """
-import argparse
 import hashlib
 import json
 import os
@@ -14,6 +13,9 @@ import sys
 
 from capture import ROOT, read, sha, write, need, load, closure
 from patch import INPUT_PINS, TEST_FILTER, TEST_NAMES
+
+sys.path.insert(0, str(ROOT))
+from research.benchmarks.experiments.gemv_pair.run_smoke import output_closure, parser
 
 REFERENCE = ROOT / 'artifacts/diagnostics/stage-timing-windows-v1/trace.safetensors'
 REFERENCE_SHA = 'e2dad223ab7afc252a4a02e6294848ce17258ee0aad76dbd56f441af5fd85309'
@@ -32,22 +34,17 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def parser(description):
-    p = argparse.ArgumentParser(description=description)
-    p.add_argument('--prepared', type=Path, required=True)
-    p.add_argument('--preparation-sha256', required=True)
-    p.add_argument('--build-sha256', required=True)
-    p.add_argument('--operators-sha256', required=True)
-    return p
-
-
 def helper_sources(*extra):
     # These post-build helpers are intentionally not retroactively inserted
     # into the earlier preparation source inventory. Each launch binds its
     # actual helper closure separately, before reading experiment inputs.
     here = Path(__file__).resolve().parent
     return {p.resolve(): sha(p) for p in [here / 'run_smoke.py', here / 'capture.py',
-            here / 'patch.py', *extra]}
+            here / 'patch.py',
+            ROOT / 'research/benchmarks/experiments/gemv_pair/run_smoke.py',
+            ROOT / 'research/benchmarks/experiments/gemv_pair/capture.py',
+            ROOT / 'research/benchmarks/experiments/gemv_pair/patch.py',
+            *extra]}
 
 
 def check_bound(bound):
@@ -94,13 +91,6 @@ def validated_inputs(args, helpers):
 def close_inputs(directory, prep, bound):
     closure(directory, prep)
     check_bound(bound)
-
-
-def output_closure(output, expected):
-    need({p.name for p in output.iterdir() if p.is_file()} == set(expected),
-         'Output artifact inventory changed')
-    for name, value in expected.items():
-        need(sha(output / name) == value, 'Output artifact changed: ' + name)
 
 
 def main():

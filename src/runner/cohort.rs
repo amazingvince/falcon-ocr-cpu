@@ -85,7 +85,7 @@ impl Runner {
         Ok(results)
     }
 
-    /// Batch PNG/JPEG files without losing source-mode resize semantics.
+    /// Batch image files without losing source-mode resize semantics.
     pub fn recognize_files<P: AsRef<Path>>(&self, paths: &[P], options: &GenerationOptions) -> Result<Vec<OcrResult>> {
         self.recognize_files_with_trace(paths, options, &mut NoTrace)
     }
@@ -275,9 +275,7 @@ impl Runner {
             trace,
             &[],
         )?;
-        result.timings.image_decode_ms = image_decode_ms;
-        result.timings.total_ms += image_decode_ms;
-        result.timings.time_to_first_token_ms += image_decode_ms;
+        result.timings.count_from_page_start(image_decode_ms, image_decode_ms);
         self.finish_batch_page(result, margin64, page.route, options, trace)
     }
 
@@ -381,7 +379,7 @@ impl Runner {
         }
         let budget_clamped = budget != options.max_new_tokens;
         if budget_clamped {
-            crate::note!(
+            crate::warning!(
                 "max_new_tokens lowered to {budget}: the longest input of {} tokens leaves no more room in the {}-token context",
                 inputs.iter().map(|i| i.tokens.len()).max().unwrap_or(0),
                 c.max_seq_len
@@ -434,7 +432,7 @@ impl Runner {
             };
             let prefill_ms = prefill_started.elapsed().as_secs_f64() * 1000.;
             let first_token_ms = chunk_started.elapsed().as_secs_f64() * 1000.;
-            let mut generation = Generation::new(budget, self.repetition_stop);
+            let mut generation = self.generation(budget, self.repetition_stop);
             generation.set_early_routed_stop(early);
             generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
             generation.set_probe_digits_limit(digit_cap);
@@ -485,6 +483,9 @@ impl Runner {
         }
         let decode_started = Instant::now();
         let mut step = 0;
+        if sessions.iter().any(Session::is_split) {
+            crate::quant::kv::reserve_verify_parts();
+        }
         let mut team = DecodeTeam::new(self, None);
         trace.decode_start();
         while !active.is_empty() {

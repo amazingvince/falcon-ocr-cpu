@@ -1,10 +1,11 @@
 //! Compare independent sequential requests against bounded mixed-batch
 //! execution: the fixed cohorts of `recognize_batch`, and the continuous
 //! batching and page pipeline that `falcon-ocr run --batch-size N` and
-//! `--pipeline` use.
+//! `--pipeline` use. A page's bytes in memory (`recognize_bytes`,
+//! `recognize_source`) also read like its file.
 use falcon_ocr::{
     Backend, DecodeThreads, GenerationOptions, Model, OcrResult, Pipeline, Runner, RunnerConfig,
-    preprocess::first_resize_rgb,
+    preprocess::{decode_bytes, first_resize_rgb},
     router::{self, Route},
     runner::ControlFlow,
 };
@@ -97,6 +98,153 @@ fn mixed_batches_preserve_tokens_order_stops_and_limits() {
             let expected = &expected[i % expected.len()];
             assert_eq!(result.token_ids, &expected.token_ids[..3.min(expected.token_ids.len())]);
             assert!(result.output_tokens <= 3);
+        }
+    }
+}
+
+/// `recognize_bytes` on a file's bytes, and `recognize_source` on those bytes
+/// decoded beforehand, read the page `recognize_file` reads from the file:
+/// the same tokens and text, at a fixed size and through the router.
+#[test]
+#[ignore = "requires pinned model and smoke input PNG"]
+fn a_files_bytes_and_its_decoded_source_read_like_the_file() {
+    let model = Arc::new(Model::load("artifacts/model").unwrap());
+    let config = RunnerConfig {
+        threads: 4,
+        ..RunnerConfig::reference()
+    };
+    let runner = Runner::new(model, "artifacts/model", config).unwrap();
+    let page = Path::new("artifacts/reference/smoke-fp32/canonical-rgb.png");
+    let bytes = std::fs::read(page).unwrap();
+    let fixed = GenerationOptions {
+        max_dimension: 256,
+        max_new_tokens: 24,
+        ..Default::default()
+    };
+    let routed = GenerationOptions {
+        route: true,
+        max_new_tokens: 24,
+        ..Default::default()
+    };
+    for (label, options) in [("fixed", &fixed), ("routed", &routed)] {
+        let from_file = runner.recognize_file(page, options).unwrap();
+        let from_bytes = runner.recognize_bytes(&bytes, options).unwrap();
+        let (source, decode_ms) = decode_bytes(&bytes).unwrap();
+        let from_source = runner.recognize_source(source, decode_ms, options).unwrap();
+        assert_eq!(from_source.timings.image_decode_ms, decode_ms, "{label}");
+        assert!(from_source.timings.total_ms >= decode_ms, "{label}");
+        for (name, result) in [("bytes", from_bytes), ("source", from_source)] {
+            assert_eq!(result.text, from_file.text, "{label}, {name}");
+            assert_same_pages(&format!("{label}, {name}"), &[result], std::slice::from_ref(&from_file));
+        }
+    }
+}
+
+/// The time to the first token minus the preprocessing and prefill before
+/// it: the file decoding, which every page counts once.
+fn before_preparation(result: &OcrResult) -> f64 {
+    let timings = &result.timings;
+    timings.time_to_first_token_ms - timings.preprocessing_ms - timings.prefill_ms
+}
+
+/// A page read again by the router's safety net counts its file decoding in
+/// its time to the first token, as a page read once does, and once in its
+/// total: a page decoded beforehand (`recognize_source`, with a decode far
+/// longer than the inference), and pages of continuous batching and of the
+/// pipeline, decoded from their files. One output token makes the routed
+/// note end by length below the cap, which the safety net reruns at the cap.
+#[test]
+#[ignore = "requires pinned model"]
+fn a_reread_page_counts_its_decoding_before_its_first_token() {
+    let model = Arc::new(Model::load("artifacts/model").unwrap());
+    let config = |batch_size| RunnerConfig {
+        threads: 4,
+        batch_size,
+        ..RunnerConfig::reference()
+    };
+    let runner = Runner::new(model.clone(), "artifacts/model", config(1)).unwrap();
+    let note = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/assets/note.png");
+    let bytes = std::fs::read(&note).unwrap();
+    let decode_ms = 30_000.0;
+    let reread = |max_new_tokens| GenerationOptions {
+        route: true,
+        max_new_tokens,
+        ..Default::default()
+    };
+    for (label, options, rerun) in [("control", reread(256), false), ("reread", reread(1), true)] {
+        let (source, _) = decode_bytes(&bytes).unwrap();
+        let began = std::time::Instant::now();
+        let result = runner.recognize_source(source, decode_ms, &options).unwrap();
+        let inference_ms = began.elapsed().as_secs_f64() * 1000.0;
+        let route = result.route.as_ref().unwrap();
+        assert_eq!(route.safety_net.is_some(), rerun, "{label}: {route:?}");
+        if let Some(attempt) = &route.safety_net {
+            assert!(attempt.total_ms >= decode_ms, "{label}: {attempt:?}");
+        }
+        let timings = &result.timings;
+        assert_eq!(timings.image_decode_ms, decode_ms, "{label}");
+        assert!(timings.time_to_first_token_ms >= decode_ms, "{label}: {timings:?}");
+        assert!(
+            timings.time_to_first_token_ms <= timings.total_ms,
+            "{label}: {timings:?}"
+        );
+        assert!(
+            timings.total_ms < decode_ms + inference_ms,
+            "{label}: {timings:?}, {inference_ms} ms"
+        );
+        assert!(
+            (before_preparation(&result) - decode_ms).abs() < 1e-3,
+            "{label}: {timings:?}"
+        );
+    }
+    // External decode time need not fit behind an Instant on this host.
+    // This is a valid Duration but exceeds signed monotonic-clock ranges.
+    let (source, _) = decode_bytes(&bytes).unwrap();
+    let external_ms = 1e22;
+    let result = runner.recognize_source(source, external_ms, &reread(1)).unwrap();
+    assert_eq!(result.timings.image_decode_ms, external_ms);
+    assert!(result.timings.preprocessing_ms >= 0.);
+    assert!(result.timings.total_ms >= external_ms);
+    assert!(result.timings.time_to_first_token_ms >= external_ms);
+    assert!(result.route.unwrap().safety_net.unwrap().total_ms >= external_ms);
+    let pages = [note.clone(), note.clone(), note];
+    // The pipeline prefills on a second pool beside a one-thread team.
+    let overlap = Pipeline {
+        prefill_threads: Some(1),
+    };
+    for (label, batch_size) in [("streaming", 2), ("pipelined", 1), ("pipelined", 3)] {
+        let pipelined = label == "pipelined";
+        let config = RunnerConfig {
+            decode_threads: if pipelined {
+                DecodeThreads::Fixed(1)
+            } else {
+                RunnerConfig::reference().decode_threads
+            },
+            ..config(batch_size)
+        };
+        let runner = Runner::new(model.clone(), "artifacts/model", config).unwrap();
+        let results = collect(|on_page| {
+            if pipelined {
+                runner.recognize_files_pipelined(&pages, &reread(1), &overlap, on_page)
+            } else {
+                runner.recognize_files_streaming(&pages, &reread(1), on_page)
+            }
+            .unwrap()
+        });
+        for (i, result) in results.iter().enumerate() {
+            let label = format!("{label}, batch {batch_size}, page {i}");
+            let timings = &result.timings;
+            assert!(result.route.as_ref().unwrap().safety_net.is_some(), "{label}");
+            assert!(timings.image_decode_ms > 0.0, "{label}: {timings:?}");
+            assert!(
+                timings.time_to_first_token_ms <= timings.total_ms,
+                "{label}: {timings:?}"
+            );
+            let decoding = before_preparation(result);
+            assert!(
+                (decoding - timings.image_decode_ms).abs() < 1e-6,
+                "{label}: {timings:?}"
+            );
         }
     }
 }

@@ -1,15 +1,13 @@
 //! Page recognition, decoding, and result reporting for a loaded model.
 use crate::{
-    config::{CacheLayout, GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
+    config::{GenerationOptions, HeadMode, RunnerConfig, WeightLayout},
     model::{Model, Next, Session, image_range, positions},
-    preprocess::{Crop, PreparedImage, decode_file, first_resize_rgb, prepare_file_timed, prepare_resized_rgb_pruned},
-    router::Route,
+    preprocess::{Crop, PreparedImage, prepare_file_timed, prepare_resized_rgb_pruned},
     tokenizer::OcrTokenizer,
-    trace::{NoTrace, Trace},
+    trace::Trace,
 };
 use anyhow::{Context, Result, ensure};
 use image::RgbImage;
-use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc, time::Instant};
 
 mod batch;
@@ -18,160 +16,24 @@ mod cohort;
 pub mod escalate;
 mod generate;
 mod pipeline;
+mod progress;
+mod result;
 mod routed;
+mod single;
 mod speculate;
 mod stream;
 #[cfg(test)]
 mod tests;
 
-use generate::{DecodeLoop, Generation, Page};
+use generate::{DecodeLoop, Page};
 pub use pipeline::{AdaptivePipeline, Pipeline};
+pub use progress::Progress;
+pub use result::{FinishReason, OcrResult, Timings};
 pub(crate) use routed::count_non_ws_chars;
 use routed::{
     RoutedStop, has_broken_structure, needs_safety_net_rerun, prepare_first_for_options, safety_net_rerun_options,
 };
 pub use std::ops::ControlFlow;
-
-/// Why a page stopped generating tokens.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum FinishReason {
-    /// Ended naturally at an end-of-sequence token.
-    Eos,
-    /// Reached `max_new_tokens` (or context-clamped token budget).
-    Length,
-    /// Stopped by the repetition stop (`RunnerConfig::repetition_stop`).
-    Repetition,
-    /// Stopped early at token 64 due to low routed `margin64` confidence.
-    LowConfidence,
-}
-/// Per-page durations in milliseconds for preparation and inference.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Timings {
-    /// File decode time; zero for an already decoded RGB buffer.
-    pub image_decode_ms: f64,
-    /// Image resize, cropping, patch extraction, and prompt setup duration in milliseconds.
-    pub preprocessing_ms: f64,
-    /// Image-projector linear call only; contained in prefill_ms. Excludes
-    /// feature allocation and copying features/token embeddings into the prefix.
-    /// None means the historical/backend result did not measure this stage.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image_projection_ms: Option<f64>,
-    /// Complete transformer prefill forward, including per-layer cache sealing
-    /// and final vocabulary logits; contained in prefill_ms. Excludes embedding,
-    /// setup and argmax.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transformer_prefill_ms: Option<f64>,
-    /// End-to-end prefill duration in milliseconds.
-    pub prefill_ms: f64,
-    /// Autoregressive decode duration in milliseconds.
-    pub decode_ms: f64,
-    /// Wall time of a page run on its own, from the start of its
-    /// preparation. A page of a fixed cohort (`recognize_files` and
-    /// `recognize_batch` with a batch size above 1, traced runs) counts from
-    /// the start of its cohort. A page of continuous batching
-    /// (`recognize_files_streaming` with a batch size above 1, `run
-    /// --batch-size N`) or of the page pipeline (`recognize_files_pipelined`)
-    /// reports the sum of its own stages, `time_to_first_token_ms +
-    /// decode_ms`, where a batched page's `decode_ms` runs from its first
-    /// joint step until its result is taken after its last (pages that end
-    /// in the same step are taken in turn, so a page also counts the
-    /// safety-net reruns and escalations of those taken before it); the
-    /// stages overlap other pages', so these totals add up to more than the
-    /// run took.
-    pub total_ms: f64,
-    /// Time to the first token, counted as `total_ms` is: file decoding,
-    /// preprocessing and prefill for a continuously batched or pipelined
-    /// page (time waiting for a row or a pool is not counted).
-    pub time_to_first_token_ms: f64,
-}
-/// Recognized text, tokens, execution provenance, and timings for one page.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct OcrResult {
-    /// Decoded UTF-8 page transcription.
-    pub text: String,
-    /// Generated token IDs (including any trailing stop token).
-    pub token_ids: Vec<u32>,
-    /// Reason generation terminated.
-    pub finish_reason: FinishReason,
-    /// Final prepared model-input width in pixels.
-    pub width: usize,
-    /// Final prepared model-input height in pixels.
-    pub height: usize,
-    /// Prompt + image patch token count fed into prefill.
-    pub input_tokens: usize,
-    /// Number of generated output tokens (`token_ids.len()`).
-    pub output_tokens: usize,
-    /// `fp32` for the exact profiles, else the weight/cache profile label.
-    pub precision: String,
-    /// Instruction set of the decode kernels (`avx2`, `neon`, `scalar`).
-    pub backend: String,
-    /// The mode the page ran in (`null` for a research profile).
-    #[serde(default)]
-    pub mode: Option<crate::auto::Mode>,
-    /// Fixed or tuned decode team size (`null` while tuning), including a
-    /// larger team if this page used one after the prefill queue drained.
-    #[serde(default)]
-    pub decode_threads: Option<usize>,
-    /// Everything `auto` decided for the runner (`Runner::resolved`).
-    #[serde(default)]
-    pub plan: Option<crate::auto::Resolved>,
-    /// The decode-thread tuner's measurements, on the page during which it
-    /// chose (`Runner::decode_tuning` has it afterwards).
-    #[serde(default)]
-    pub decode_tuning: Option<crate::tune::TuneReport>,
-    /// Records written before compact caches existed were expanded.
-    #[serde(default = "legacy_cache_layout")]
-    pub cache_layout: CacheLayout,
-    /// Weight layout used for decode projections.
-    #[serde(default)]
-    pub weight_layout: WeightLayout,
-    /// Shared packed tensor payload on Model, separate from per-request KV.
-    #[serde(default)]
-    pub packed_weight_bytes: usize,
-    /// Milliseconds spent preparing phase-packed weight copies on load.
-    #[serde(default)]
-    pub weight_packing_ms: f64,
-    /// True when run under teacher forcing (`score_teacher_file` / reference trace).
-    pub teacher_forced: bool,
-    /// `max_new_tokens` was lowered to fit the context
-    /// (`GenerationOptions::fit_budget`).
-    #[serde(default)]
-    pub budget_clamped: bool,
-    /// The resolution router's choice (`GenerationOptions::route`); `width`
-    /// and `height` are those of the input that produced `text`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<Route>,
-    /// The margin crop the input was cut to after the first resize
-    /// (`GenerationOptions::crop_margins`), in first-resize pixels; `width`
-    /// and `height` stay those of the final model input.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub crop: Option<Crop>,
-    /// Blank 16x16 patches dropped when `GenerationOptions::prune_patches` was
-    /// set (`0` when pruning left the page whole).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pruned_patches: Option<usize>,
-    /// The fast-mode attempt that this near-exact rerun replaced
-    /// (`falcon-ocr run --escalate`, `escalate::Escalation`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub escalated_from: Option<escalate::EscalatedAttempt>,
-    /// Why this fast-mode page could not be reread in near-exact mode
-    /// (`--escalate`); the result is the fast one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub escalation_error: Option<String>,
-    /// Count of low-margin (`L_top1 - L_top2 < 1.25`) digit tokens observed
-    /// when full-page digit-margin probing was active (`Mode::W4` with
-    /// `strict-digits > 0`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub low_margin_digits: Option<u32>,
-    /// Per-stage wall-clock timing breakdown in milliseconds.
-    pub timings: Timings,
-}
-
-/// Default `serde` fallback for historical records written before compact KV caches.
-fn legacy_cache_layout() -> CacheLayout {
-    CacheLayout::Expanded
-}
 
 pub use crate::config::DecodeThreads;
 
@@ -202,6 +64,8 @@ pub struct Runner {
     document: Option<std::sync::Mutex<crate::draft::DocumentHistory>>,
     /// The trained draft head, when the drafter uses one.
     draft_head: Option<Arc<crate::draft_head::DraftHead>>,
+    /// Where accepted tokens are reported (`Runner::set_progress`).
+    progress: Option<Arc<Progress>>,
 }
 
 /// Decode worker-team ownership policy.
@@ -336,31 +200,25 @@ impl Runner {
     ) -> Result<Self> {
         config.tuning.apply_qat_overlay(model.qat_overlay, model.profile().kv)?;
         config.validate()?;
-        config
-            .tuning
-            .check_kv_layers(model.profile().kv, model.config.n_layers)?;
+        config.check_layouts(model.profile(), model.config.n_layers)?;
         if model.profile() != crate::quant::Profile::REFERENCE {
-            ensure!(
-                config.cache_layout == CacheLayout::Compact,
-                "quantized profiles require compact source caches"
-            );
             ensure!(
                 config.batch_size <= crate::head_screen::MAX_ROWS,
                 "quantized profiles support 1..={} active rows",
                 crate::head_screen::MAX_ROWS
             );
-            ensure!(
-                config.weight_layout == WeightLayout::Unpacked,
-                "quantized profiles do not combine with phase-packed FP32 copies"
-            );
         }
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(config.threads).build()?;
+        // The pool's size is resolved here, not left to Rayon, so that the
+        // preflight and the plan, which read the same number, name this pool.
+        let host = crate::auto::HostInfo::detect();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(host.pool_threads(config.threads))
+            .build()?;
         let tokenizer = OcrTokenizer::load(model_dir)?;
         if config.weight_layout == WeightLayout::PhasePacked {
             model.prepare_phase_packed();
         }
         let pool_threads = pool.current_num_threads();
-        let host = crate::auto::HostInfo::detect();
         let resolved = crate::auto::Resolved::new(host, &config, &model.facts(), model_dir);
         let speculation = config
             .speculation
@@ -368,9 +226,10 @@ impl Runner {
         let decode = match config.decode_threads {
             DecodeThreads::Auto => Decode::Auto(Box::new(auto_threads(host, pool_threads, speculation.is_some())?)),
             DecodeThreads::Fixed(threads) => {
+                let counts = DecodeThreads::counts(pool_threads);
                 ensure!(
-                    (1..=pool_threads).contains(&threads),
-                    "decode threads must be between 1 and the runner's thread count"
+                    counts.contains(&threads),
+                    "decode threads must be {counts:?}, the runner's threads"
                 );
                 Decode::Fixed(crate::team::Team::new(threads)?)
             }
@@ -400,6 +259,7 @@ impl Runner {
             draft_head,
             config,
             resolved,
+            progress: None,
         };
         runner.set_head_mode(head)?;
         crate::model::report_memory(runner.config.tuning.phases, "load");
@@ -500,35 +360,6 @@ impl Runner {
     pub fn resolved(&self) -> &crate::auto::Resolved {
         &self.resolved
     }
-    /// Recognize one PNG or JPEG, including file decode in its timings.
-    /// Returns image, option-validation or inference failures to the caller.
-    pub fn recognize_file(&self, path: impl AsRef<Path>, options: &GenerationOptions) -> Result<OcrResult> {
-        self.recognize_file_with_trace(path, options, &mut NoTrace)
-    }
-    /// [`Self::recognize_file`] with tensor and phase callbacks to `trace`.
-    /// A trace error aborts the page.
-    pub fn recognize_file_with_trace(
-        &self,
-        path: impl AsRef<Path>,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-    ) -> Result<OcrResult> {
-        options.validate()?;
-        let start = Instant::now();
-        let (source, decode_ms) = decode_file(path.as_ref())?;
-        let result = if options.route {
-            let first_at = |max| source.first_resize(options.min_dimension, max);
-            self.recognize_routed(&first_at, decode_ms, options, trace, start)?
-        } else {
-            let first = source.first_resize(options.min_dimension, options.max_dimension)?;
-            // Free the decoded page before generation; only its first resize is needed.
-            drop(source);
-            self.recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
-                .0
-        };
-        self.record_document_page(&result, trace);
-        Ok(result)
-    }
     /// Teacher-forced run over `teacher` (for example a reference run's
     /// token IDs): every step feeds the forced token, and a trace whose
     /// `scores_teacher` is true receives the greedy choice at each step.
@@ -553,32 +384,6 @@ impl Runner {
         Ok(self
             .run_attempt(prepared, tokens, options, 0.0, RoutedStop::Off, trace, teacher)?
             .0)
-    }
-    /// Recognize a decoded RGB image, reporting zero file-decode time.
-    /// Returns option-validation, preprocessing or inference failures.
-    pub fn recognize(&self, image: &RgbImage, options: &GenerationOptions) -> Result<OcrResult> {
-        self.recognize_with_trace(image, options, &mut NoTrace)
-    }
-    /// [`Self::recognize`] with tensor and phase callbacks sent to `trace`.
-    /// A trace error aborts the page.
-    pub fn recognize_with_trace(
-        &self,
-        image: &RgbImage,
-        options: &GenerationOptions,
-        trace: &mut dyn Trace,
-    ) -> Result<OcrResult> {
-        options.validate()?;
-        let start = Instant::now();
-        let result = if options.route {
-            let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
-            self.recognize_routed(&first_at, 0., options, trace, start)?
-        } else {
-            let first = first_resize_rgb(image, options.min_dimension, options.max_dimension)?;
-            self.recognize_first_with_crop(first, None, 0., options, RoutedStop::Off, trace, start)?
-                .0
-        };
-        self.record_document_page(&result, trace);
-        Ok(result)
     }
 
     /// Prepare and recognize a first-resized page. `pre_crop` records a crop
@@ -669,7 +474,7 @@ impl Runner {
         let budget = options.budget(tokens.len(), c.max_seq_len)?;
         let budget_clamped = budget != options.max_new_tokens;
         if budget_clamped {
-            crate::note!(
+            crate::warning!(
                 "max_new_tokens lowered to {budget}: {} input tokens leave no more room in the {}-token context",
                 tokens.len(),
                 c.max_seq_len
@@ -807,15 +612,18 @@ impl Runner {
         } else {
             None
         };
-        let mut generation = Generation::new(page.max_new_tokens, stop_loops);
+        let mut generation = self.generation(page.max_new_tokens, stop_loops);
         generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);
-        let mut team = DecodeTeam::new(self, None);
-        trace.decode_start();
         let speculate = self
             .speculation
             .filter(|_| teacher_tokens.is_empty() && !trace.enabled() && session.is_split());
+        if speculate.is_some() {
+            crate::quant::kv::reserve_verify_parts();
+        }
+        let mut team = DecodeTeam::new(self, None);
+        trace.decode_start();
         // Teacher forcing runs through its whole script; EOS never stops it.
         let eos: &[u32] = if teacher_tokens.is_empty() { &stops } else { &[] };
         let mut decode = DecodeLoop {
@@ -978,7 +786,8 @@ enum Decoder {
     /// Its own decode (`Runner::decode_prefilled`), drafting when the runner
     /// speculates.
     Page,
-    /// A row of continuous batching: the joint step's workspace, no drafts.
+    /// A row of continuous batching: it decodes with the joint step's
+    /// workspace, and the batch sets up its drafts (`batch/rows.rs`).
     Row,
 }
 

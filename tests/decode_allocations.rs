@@ -1,5 +1,15 @@
 //! One test per binary keeps the process-wide counter isolated from other tests.
-use falcon_ocr::{CacheLayout, GenerationOptions, HeadMode, Model, Runner, RunnerConfig, WeightLayout, trace::Trace};
+//!
+//! The gate counts heap allocations in the decode window of single pages,
+//! of cohort batches (`recognize_batch`) and of continuous batching on its
+//! persistent decode team (`recognize_files_streaming`). It does not
+//! measure the step-by-step fallback that `Rows::step_inner` takes when a
+//! cache is not split, which no mode's default cache is: that path builds
+//! its decode team inside the decode window, so a pool thread's first step
+//! there can allocate once.
+use falcon_ocr::{
+    CacheLayout, GenerationOptions, HeadMode, Model, Progress, Runner, RunnerConfig, WeightLayout, trace::Trace,
+};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::{
@@ -91,6 +101,8 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             )
             .unwrap();
             runner.set_head_mode(head).unwrap();
+            // A streaming progress handle must not allocate within its tap.
+            runner.set_progress(Some(Arc::new(Progress::streaming())));
             runner.recognize(&image, &options).unwrap();
             let result = runner.recognize_with_trace(&image, &options, &mut Probe);
             ACTIVE.store(false, Ordering::SeqCst);
@@ -115,6 +127,7 @@ fn warm_fp32_decode_has_no_heap_allocations() {
             )
             .unwrap();
             batch_runner.set_head_mode(head).unwrap();
+            batch_runner.set_progress(Some(Arc::new(Progress::streaming())));
             let pages = [image.clone(), image.clone(), image.clone(), image.clone()];
             batch_runner.recognize_batch(&pages, &options).unwrap();
             let result = batch_runner.recognize_batch_with_trace(&pages, &options, &mut Probe);
@@ -140,9 +153,10 @@ fn warm_fp32_decode_has_no_heap_allocations() {
         let p1 = dir.path().join("p1.png");
         image.save(&p0).unwrap();
         image.save(&p1).unwrap();
-        // Use 1 prefill thread + 1 decode thread for batched streaming so Rayon's
-        // work-stealing prefill does not introduce random cross-thread `for_each_init`
-        // buffer splits while testing deterministic `Rows::step()` allocations.
+        // Every runner below has a pool of four threads and a decode team of
+        // two. The pool hands a page to any of its threads, so the warm-up
+        // page and a measured one may decode on different threads: the
+        // runner reserves each thread's scratch before its decode window.
         let make_spec_runner = |draft_confidence: f32, threads: usize| {
             let cfg = falcon_ocr::auto::with_default_draft_head(
                 RunnerConfig {

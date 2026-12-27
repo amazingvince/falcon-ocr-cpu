@@ -52,7 +52,7 @@
 //! cache and the next page's prefill (its completed layers' sealed caches,
 //! one FP32 layer and forward workspace), on top of a sequential run's peak.
 use std::{
-    ops::ControlFlow,
+    ops::{ControlFlow, RangeInclusive},
     path::Path,
     sync::{Mutex, OnceLock, mpsc},
 };
@@ -83,6 +83,14 @@ pub struct Pipeline {
     /// two. With `None` an automatic decode team takes at most half of three
     /// or more threads (see the module notes).
     pub prefill_threads: Option<usize>,
+}
+
+impl Pipeline {
+    /// The values of `prefill_threads` a runner with `threads` threads
+    /// takes: at least one, and at most its own.
+    pub fn prefill_thread_counts(threads: usize) -> RangeInclusive<usize> {
+        1..=threads
+    }
 }
 
 /// Configuration for [`Runner::recognize_files_adaptive`]: combines overlapped
@@ -186,9 +194,9 @@ impl Runner {
         self.recognize_files_pipelined_inner(paths, options, pipeline, &mut Emitter::new(&mut on_page))
     }
 
-    /// Stream pages in input order and observe successful results waiting
-    /// behind unfinished pages. The book runner saves those results before
-    /// an interruption can discard the runner's queue.
+    /// Stream pages in input order and observe results waiting behind
+    /// unfinished pages, including failures. A caller can save successful
+    /// waiting pages and account for failures before a stop discards the queue.
     #[doc(hidden)]
     pub fn recognize_files_saving_waiting<P: AsRef<Path> + Sync>(
         &self,
@@ -196,17 +204,12 @@ impl Runner {
         options: &GenerationOptions,
         pipeline: Option<&Pipeline>,
         mut on_page: impl FnMut(usize, Result<OcrResult>) -> ControlFlow<()>,
-        mut on_waiting: impl FnMut(usize, &OcrResult),
+        mut on_waiting: impl FnMut(usize, &Result<OcrResult>),
     ) -> Result<()> {
         if pipeline.is_none() && self.config.batch_size == 1 {
             return self.recognize_files_streaming(paths, options, on_page);
         }
-        let mut waiting = |index, result: &Result<OcrResult>| {
-            if let Ok(page) = result {
-                on_waiting(index, page);
-            }
-        };
-        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut waiting);
+        let mut emit = Emitter::new(&mut on_page).observe_waiting(&mut on_waiting);
         if let Some(pipeline) = pipeline {
             self.recognize_files_pipelined_inner(paths, options, pipeline, &mut emit)
         } else {
@@ -225,11 +228,10 @@ impl Runner {
     ) -> Result<()> {
         options.validate()?;
         let threads = self.pool.current_num_threads();
+        let counts = Pipeline::prefill_thread_counts(threads);
         ensure!(
-            pipeline
-                .prefill_threads
-                .is_none_or(|prefill| (1..=threads).contains(&prefill)),
-            "the page pipeline's prefill threads must be 1..={threads}, the runner's threads"
+            pipeline.prefill_threads.is_none_or(|prefill| counts.contains(&prefill)),
+            "the page pipeline's prefill threads must be {counts:?}, the runner's threads"
         );
         if pipeline.prefill_threads.is_none() {
             self.leave_half_to_prefill(threads, self.config.batch_size);
@@ -323,7 +325,7 @@ impl Runner {
             && let Some(cap) = crate::tune::pipeline_decode_cap(physical, threads, batch_size)
             && let Some(largest) = auto.tuner.lock().unwrap().limit(cap)
         {
-            crate::note!(
+            crate::detail!(
                 "pipeline: the automatic decode team uses at most {largest} of {threads} threads, so the next \
                  page's prefill keeps the rest"
             );
@@ -342,7 +344,7 @@ impl Runner {
         let pool = self.pool.current_num_threads();
         let decided = match prefill_threads(pipeline.prefill_threads, pool, team) {
             None => {
-                crate::note!(
+                crate::warning!(
                     "pipeline: the {team}-thread decode team leaves fewer than two of {pool} threads to prefill \
                      beside it; pages prefill between decodes (--prefill-threads N overlaps anyway)"
                 );
@@ -354,14 +356,14 @@ impl Runner {
                 .build()
             {
                 Ok(built) => {
-                    crate::note!(
+                    crate::detail!(
                         "pipeline: the next page prefills on a {threads}-thread pool beside the {team}-thread decode team"
                     );
                     Some(built)
                 }
                 Err(error) => {
-                    crate::note!(
-                        "warning: pipeline: the {threads}-thread prefill pool could not be built ({error}); \
+                    crate::warning!(
+                        "pipeline: the {threads}-thread prefill pool could not be built ({error}); \
                          pages prefill between decodes"
                     );
                     None
@@ -419,10 +421,7 @@ impl Runner {
         let (mut result, margin64) = self
             .pool
             .install(|| self.decode_prefilled(prefilled, &mut NoTrace, &[]))?;
-        let timings = &mut result.timings;
-        timings.image_decode_ms = image_decode_ms;
-        timings.time_to_first_token_ms = image_decode_ms + timings.preprocessing_ms + timings.prefill_ms;
-        timings.total_ms = timings.time_to_first_token_ms + timings.decode_ms;
+        result.timings.count_stages(image_decode_ms, image_decode_ms);
         self.finish_batch_page(result, margin64, route, options, &mut NoTrace)
     }
 }

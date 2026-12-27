@@ -109,6 +109,7 @@ fn update(
     full: bool,
     p: Parameters,
     backend: Backend,
+    qk_dot: &(impl Fn(&[bf16], &[bf16], Backend) -> f32 + Sync),
 ) {
     if key_start >= p.kv_len {
         return;
@@ -124,7 +125,7 @@ fn update(
         {
             let offset = (key * p.heads + head) * 64;
             *score =
-                (bf16_kernels::dot(q, &k[offset..offset + 64], backend) * 0.125) * 1.442_695_04_f32;
+                (qk_dot(q, &k[offset..offset + 64], backend) * 0.125) * 1.442_695_04_f32;
         }
     }
     let maximum = scores.iter().copied().fold(state.maximum, f32::max);
@@ -155,6 +156,7 @@ fn update(
 /// Q/K/V and outputs are token-major `[tokens,heads,64]`. LSE is token-major
 /// `[query_len,heads]`. The raw and sink-scaled BF16 outputs are both exposed
 /// so local operator checks can inspect the otherwise hidden cast boundary.
+/// `qk_dot` selects the QK reduction; P*V uses the selected backend.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
     q: &[bf16],
@@ -166,6 +168,7 @@ pub fn attention(
     raw: &mut [bf16],
     lse: &mut [f32],
     backend: Backend,
+    qk_dot: impl Fn(&[bf16], &[bf16], Backend) -> f32 + Sync,
 ) {
     assert!(p.query_len > 0 && p.heads > 0 && p.kv_len > 0);
     assert!(p.capacity >= p.kv_len && p.capacity <= 16384 && p.capacity.is_multiple_of(128));
@@ -207,6 +210,7 @@ pub fn attention(
                             false,
                             p,
                             backend,
+                            &qk_dot,
                         );
                     }
                     let lo = (15 - split) * tiles_per_split;
@@ -223,6 +227,7 @@ pub fn attention(
                             true,
                             p,
                             backend,
+                            &qk_dot,
                         );
                     }
                 }
@@ -244,10 +249,10 @@ pub fn attention(
             } else {
                 let mut state = Partial::new();
                 for &tile in &schedule.partial[..schedule.partial_len] {
-                    update(&mut state, q, k, v, head, query, tile, false, p, backend);
+                    update(&mut state, q, k, v, head, query, tile, false, p, backend, &qk_dot);
                 }
                 for &tile in &schedule.full[..schedule.full_len] {
-                    update(&mut state, q, k, v, head, query, tile, true, p, backend);
+                    update(&mut state, q, k, v, head, query, tile, true, p, backend, &qk_dot);
                 }
                 (
                     state.value,
@@ -327,6 +332,7 @@ mod tests {
                 &mut raw,
                 &mut lse,
                 Backend::Scalar,
+                bf16_kernels::dot,
             );
             for row in 0..p.query_len {
                 let count = visible_limit(row + p.query_offset, p) + 1;

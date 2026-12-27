@@ -31,13 +31,11 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import functools
-import importlib
 import json
 import math
 import pathlib
 import sys
 import time
-import types
 
 import torch
 from PIL import Image
@@ -45,16 +43,12 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers import AutoTokenizer
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3] / "scripts"))
+from export_reference import import_model  # noqa: E402
+
 PROMPT = "<|image|>Extract the text content from this image.\n<|OCR_PLAIN|>"
 TOP_K = 256
 BODY = ("attention.wqkv", "attention.wo", "feed_forward.w13", "feed_forward.w2")
-
-
-def import_model(model_path: pathlib.Path):
-    package = types.ModuleType("pinned_falcon_ocr")
-    package.__path__ = [str(model_path)]
-    sys.modules[package.__name__] = package
-    return importlib.import_module("pinned_falcon_ocr.modeling_falcon_ocr")
 
 
 def fake_store(w: torch.Tensor, kind: str) -> torch.Tensor:

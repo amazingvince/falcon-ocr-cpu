@@ -79,10 +79,10 @@ source, and `cpu-ab/` holds every A/B.
   steps evict the drafter; cold memory traffic determines its cost.
 - Offline estimates run high: failed first drafts, cold caches and
   unchanged prefill work reduce the measured gain.
-- Measure on a quiet host with page totals and token identity against no
-  speculation. Windows' `Win32_Processor.LoadPercentage` misreports load
+- Follow the [measurement protocol](../../docs/DEVELOPMENT.md#measuring-performance-and-input-changes).
+  Windows' `Win32_Processor.LoadPercentage` misreports load
   (use `Get-Counter`), and WSL and Windows clocks jump (use the binary's
-  timings). See [the measurement protocol](../../docs/DEVELOPMENT.md#measuring-performance-and-input-changes).
+  timings).
 
 ## Operational notes
 

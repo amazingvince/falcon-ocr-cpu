@@ -57,7 +57,7 @@ The implementation and timing checks are:
 - **Parity.** `src/router` matches the Python specification bit for bit
   (every statistic and both raw scores) on synthetic pages and the decode
   fixtures (`tests/fixtures/router.json`, library tests) and on all 389
-  development pages (`falcon-ocr-eval route --statistics`): no statistic and
+  development pages (`focr eval route --statistics`): no statistic and
   no decision differs. Routes: 73 to 768, 185 to 1024, 131 at 1536. Cost:
   11-12 ms per page (median), the page-resolution passes in parallel.
 - **End to end** ([check_auto.py](check_auto.py)): `bench --max-dimension
@@ -105,9 +105,7 @@ gains come from pages where 1536 itself fails badly (academic tables, long
 formula pages cut short), and the fresh pages have few of those. Fast at
 1536 reads them at 13.4% CER against 20.9% on the development set.
 
-Consequence: the router stays opt-in, not the fast-mode default, and reads as
-about a quarter less CPU time for about +0.3 pt CER on printed English. The
-English gate pages are spent for router work; with the development set they
+The English gate pages are spent for router work; with the development set they
 cover every English OmniDocBench page with ground truth outside the corpora,
 so a next router version needs new held-out pages.
 
