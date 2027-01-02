@@ -61,10 +61,10 @@ pub(crate) struct RunArgs {
         hide_short_help = true
     )]
     pub(crate) min_dimension: u32,
-    /// Resolution cap in pixels, `auto` (standard 3-tier `{768, 1024, 1536}`
-    /// router), or `adaptive` (4-tier `{768, 1024, 1280, 1536}` resolution +
-    /// per-page blank-patch pruning router with crop-first scale awareness)
-    /// [default: 1536].
+    /// Resolution cap in pixels, `auto` (learned ResRouterMLP + PatchRanker
+    /// in default `unified` mode, or 3-tier `{768, 1024, 1536}` heuristic
+    /// router in legacy modes), or `adaptive` (4-tier `{768, 1024, 1280, 1536}`
+    /// heuristic router) [default: auto in unified mode, 1536 otherwise].
     /// Routed pages rerun at dense 1536 on repetition or length stops.
     /// `auto` and `adaptive` can change the recognized text, and they always
     /// buffer terminal output until recognition finishes.

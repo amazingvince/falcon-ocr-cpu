@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use image::RgbImage;
 
-use super::{OcrResult, RoutedStop, Runner};
+use super::{OcrResult, PriorTranscript, RoutedStop, Runner};
 use crate::{
     config::GenerationOptions,
     preprocess::{SourceImage, decode_bytes, decode_file, first_resize_rgb},
@@ -22,6 +22,19 @@ impl Runner {
     pub fn recognize_file(&self, path: impl AsRef<Path>, options: &GenerationOptions) -> Result<OcrResult> {
         self.recognize_file_with_trace(path, options, &mut NoTrace)
     }
+    /// [`Self::recognize_file`] seeded with a prior-rung transcript for lossless
+    /// speculative verification.
+    pub(crate) fn recognize_file_with_prior(
+        &self,
+        path: impl AsRef<Path>,
+        options: &GenerationOptions,
+        prior: Option<PriorTranscript<'_>>,
+    ) -> Result<OcrResult> {
+        options.validate()?;
+        let start = Instant::now();
+        let (source, decode_ms) = decode_file(path.as_ref())?;
+        self.recognize_decoded_with_prior(source, decode_ms, options, prior, &mut NoTrace, start)
+    }
     /// [`Self::recognize_file`] with tensor and phase callbacks to `trace`.
     /// A trace error aborts the page.
     pub fn recognize_file_with_trace(
@@ -33,7 +46,7 @@ impl Runner {
         options.validate()?;
         let start = Instant::now();
         let (source, decode_ms) = decode_file(path.as_ref())?;
-        self.recognize_decoded(source, decode_ms, options, trace, start)
+        self.recognize_decoded_with_prior(source, decode_ms, options, None, trace, start)
     }
     /// Recognize an image held in memory (standard input, a download)
     /// as [`Self::recognize_file`] recognizes a file holding these bytes,
@@ -79,15 +92,53 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
+        self.recognize_decoded_with_prior(source, decode_ms, options, None, trace, start)
+    }
+    fn recognize_decoded_with_prior(
+        &self,
+        source: SourceImage,
+        decode_ms: f64,
+        options: &GenerationOptions,
+        prior: Option<PriorTranscript<'_>>,
+        trace: &mut dyn Trace,
+        start: Instant,
+    ) -> Result<OcrResult> {
+        let transcript = self.build_transcript_drafter(prior);
+        if self.has_unified_routing() {
+            let prep_start = Instant::now();
+            let first_at = |max| source.first_resize(options.min_dimension, max);
+            let (prepared, route) = self.prepare_batch_page(&first_at, options)?;
+            drop(source);
+            let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
+            let page = super::cohort::PreparedPage {
+                input: super::cohort::BatchInput {
+                    prepared,
+                    tokens,
+                    image_decode_ms: decode_ms,
+                    preprocessing_ms: prep_start.elapsed().as_secs_f64() * 1000.,
+                },
+                route,
+            };
+            return self.run_page_with_prior(page, options, transcript, trace);
+        }
         let result = if options.route {
             let first_at = |max| source.first_resize(options.min_dimension, max);
-            self.recognize_routed(&first_at, decode_ms, options, trace, start)?
+            self.recognize_routed_with_prior(&first_at, decode_ms, options, transcript, trace, start)?
         } else {
             let first = source.first_resize(options.min_dimension, options.max_dimension)?;
             // Free the decoded page before generation; only its first resize is needed.
             drop(source);
-            self.recognize_first_with_crop(first, None, decode_ms, options, RoutedStop::Off, trace, start)?
-                .0
+            self.recognize_first_with_crop_and_prior(
+                first,
+                None,
+                decode_ms,
+                options,
+                RoutedStop::Off,
+                transcript,
+                trace,
+                start,
+            )?
+            .0
         };
         self.record_document_page(&result, trace);
         Ok(result)
@@ -107,6 +158,21 @@ impl Runner {
     ) -> Result<OcrResult> {
         options.validate()?;
         let start = Instant::now();
+        if self.has_unified_routing() {
+            let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
+            let (prepared, route) = self.prepare_batch_page(&first_at, options)?;
+            let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
+            let page = super::cohort::PreparedPage {
+                input: super::cohort::BatchInput {
+                    prepared,
+                    tokens,
+                    image_decode_ms: 0.,
+                    preprocessing_ms: start.elapsed().as_secs_f64() * 1000.,
+                },
+                route,
+            };
+            return self.run_page(page, options, trace);
+        }
         let result = if options.route {
             let first_at = |max| first_resize_rgb(image, options.min_dimension, max);
             self.recognize_routed(&first_at, 0., options, trace, start)?

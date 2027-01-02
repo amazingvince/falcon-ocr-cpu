@@ -18,9 +18,10 @@
 //! files (`falcon-ocr-draft-head-w4g32-v1` / `-v2`) carry `W4G32-Asym` weights
 //! directly. Drafts only affect speed: the target model verifies every drafted
 //! token.
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
+use memmap2::Mmap;
 use safetensors::{Dtype, SafeTensors};
 
 use crate::{
@@ -38,6 +39,7 @@ mod tree;
 use attend::{Kv, attend_roots_batch};
 pub(crate) use header::check_header;
 use header::{Header, ensure_distinct_layers, header_end};
+pub(crate) use tree::EXTRA_CHUNK_CONFIDENCE;
 
 /// Hidden dimension shared by the target model and draft decoder block.
 const DIM: usize = 768;
@@ -198,7 +200,7 @@ impl Head {
 #[derive(Default)]
 pub(crate) struct DraftState {
     /// Confidence, backoff, window, and KV storage settings for this page.
-    options: DraftOptions,
+    pub(crate) options: DraftOptions,
     /// Number of initial verified positions pinned when sliding-window attention is active (`0` = disabled).
     pub(crate) sink_tokens: usize,
     /// Cached keys and values of all verified base positions on this page.
@@ -380,6 +382,90 @@ impl DraftHead {
         Self::load_file(path)
             .with_context(|| format!("loading {}", path.display()))
             .map_err(|error| crate::auto::FolderFile::mark(path.parent().unwrap_or(Path::new("")), error))
+    }
+
+    /// Zero-copy load of the 4-step `W4G32-Asym` EAGLE-3 draft head embedded
+    /// inside a `falcon-ocr-unified-qat-v1` pack (`draft.*` tensors).
+    pub(crate) fn from_unified_mmap(
+        map: &Arc<Mmap>,
+        tensors: &SafeTensors<'_>,
+        meta: &std::collections::HashMap<String, String>,
+    ) -> Result<Self> {
+        let layers: Vec<usize> = meta
+            .get("draft_taps")
+            .map(String::as_str)
+            .unwrap_or("2,11,19")
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<usize>().context("invalid draft_taps"))
+            .collect::<Result<_>>()?;
+        ensure!(!layers.is_empty(), "unified draft_taps must be non-empty");
+        ensure_distinct_layers(&layers)?;
+        let n_feat = layers.len();
+        let draft_window: usize = meta.get("draft_window").and_then(|s| s.parse().ok()).unwrap_or(1024);
+        let draft_sink_tokens: usize = meta.get("draft_sink_tokens").and_then(|s| s.parse().ok()).unwrap_or(4);
+
+        let base = map.as_ptr() as usize;
+        let load_w4 = |stem: &str, out_d: usize, in_d: usize| -> Result<QuantLinear> {
+            let qw_name = format!("draft.{stem}.qweight");
+            let sz_name = format!("draft.{stem}.sz");
+            let qw_view = tensors.tensor(&qw_name).with_context(|| format!("missing {qw_name}"))?;
+            ensure!(
+                qw_view.dtype() == Dtype::U8
+                    && (qw_view.shape() == [out_d, in_d / 2] || qw_view.shape() == [out_d, in_d / 32, 16]),
+                "{qw_name}: bad dtype {:?} or shape {:?}",
+                qw_view.dtype(),
+                qw_view.shape()
+            );
+            let sz_view = tensors.tensor(&sz_name).with_context(|| format!("missing {sz_name}"))?;
+            ensure!(
+                matches!(sz_view.dtype(), Dtype::I32 | Dtype::U32) && sz_view.shape() == [out_d, in_d / 32],
+                "{sz_name}: bad dtype {:?} or shape {:?}",
+                sz_view.dtype(),
+                sz_view.shape()
+            );
+            let qw_s = qw_view.data().as_ptr() as usize - base;
+            let sz_s = sz_view.data().as_ptr() as usize - base;
+            QuantLinear::from_mapped_u4g32(
+                out_d,
+                in_d,
+                map,
+                qw_s..qw_s + qw_view.data().len(),
+                sz_s..sz_s + sz_view.data().len(),
+            )
+        };
+
+        let vocab_view = tensors.tensor("draft.vocab_ids").context("missing draft.vocab_ids")?;
+        ensure!(
+            vocab_view.dtype() == Dtype::I32 && vocab_view.shape().len() == 1,
+            "bad draft.vocab_ids"
+        );
+        let vocab: Vec<u32> = vocab_view
+            .data()
+            .chunks_exact(4)
+            .map(|b| {
+                let id = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                u32::try_from(id).context("draft vocab id must be non-negative")
+            })
+            .collect::<Result<_>>()?;
+        ensure!(!vocab.is_empty(), "unified draft vocab must be non-empty");
+        let v = vocab.len();
+        let theta = 10000_f32;
+
+        Ok(Self {
+            layers,
+            fc: load_w4("fc", DIM, n_feat * DIM)?,
+            qkv: load_w4("qkv", QKV, 2 * DIM)?,
+            o: load_w4("o", DIM, HEADS * HEAD_DIM)?,
+            w13: load_w4("w13", 2 * FFN, DIM)?,
+            w2: load_w4("w2", DIM, FFN)?,
+            head: Head::Dense(load_w4("head", v, DIM)?),
+            norm: tensor_f32(tensors, "draft.norm.weight", &[DIM])?,
+            vocab,
+            inv_freq: std::array::from_fn(|i| theta.powf(-(i as f32) / (HEAD_DIM / 2) as f32)),
+            draft_window,
+            draft_sink_tokens,
+        })
     }
 
     /// [`DraftHead::load`]'s work, its errors unmarked.
@@ -796,12 +882,13 @@ impl DraftHead {
             max_positions
         };
         let mut buf = Buffers::default();
+        let max_single_rows = crate::head_screen::MAX_ROWS.max(MAX_TREE);
         buf.reserve(
-            MAX_TREE,
+            max_single_rows,
             self.layers.len(),
             self.vocab.len(),
             rank,
-            HEADS * (window + MAX_TREE),
+            HEADS * (window + max_single_rows),
             true,
         );
         DraftState {

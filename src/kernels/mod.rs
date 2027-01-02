@@ -20,12 +20,15 @@ mod tests;
 pub(crate) use tests::values as test_values;
 
 pub(crate) use attention::{
-    Bf16Kv, attention_prefill_bf16, attention_with, prefill_bf16_rows_available, store_prefill_bf16_row_pair,
+    Bf16Kv, attention_prefill_bf16, attention_prefill_bf16_converted, attention_with, prefill_bf16_only_available,
+    prefill_bf16_rows_available, store_prefill_bf16_row_pair,
 };
 pub use attention::{CompactKv, Geometry, PrefillOptions, attention, attention_with_simd};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use exp as vexp;
 pub(crate) use panels::panel as panel_gemm;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use panels::panel_i8;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use panels::panel_i16;
 pub use plan::{PrefillAttention, PrefillPlan, PrefillProjection, prefill_plan};

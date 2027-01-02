@@ -21,6 +21,10 @@ pub enum PrefillProjection {
     PanelI16Vnni,
     /// The INT16 panels on AVX2, bitwise the same as `PanelI16Vnni`.
     PanelI16Avx2,
+    /// 8-bit codes into INT8 panels with biased-`u8` INT8 activations via
+    /// AVX512-VNNI `vpdpbusd` (`panel_i8`, 64 MACs/cyc/core) for `QKV`/`WO`/`W13`,
+    /// falling back to `panel_i16` on `W2` and mixed `W4G32` layers.
+    PanelI8Vnni,
 }
 
 /// Prefill attention kernel.
@@ -106,6 +110,7 @@ impl std::fmt::Display for PrefillProjection {
             Self::PanelNeon => "panel-neon",
             Self::PanelI16Vnni => "panel-i16-vnni",
             Self::PanelI16Avx2 => "panel-i16-avx2",
+            Self::PanelI8Vnni => "panel-i8-vnni",
         })
     }
 }
@@ -172,12 +177,21 @@ pub fn prefill_plan(
     // that do not fit INT16 panels (e.g. 8-bit groups of 32) keep FP32
     // projection panels (`QuantLinear::prefill` asserts as much).
     let bf16_attention = panel && matches!(body_bits, Some(4 | 8)) && simd == Simd::Auto && bf16_available();
+    let i8_vnni = panel
+        && matches!(body_bits, Some(4 | 8))
+        && !i16_misfit
+        && tuning.prefill_projections == PrefillProjections::I8;
     let i16 = panel
         && matches!(body_bits, Some(4 | 8))
         && !i16_misfit
-        && tuning.prefill_projections == PrefillProjections::I16;
+        && matches!(
+            tuning.prefill_projections,
+            PrefillProjections::I16 | PrefillProjections::I8
+        );
     let projection = if !panel {
         PrefillProjection::GemmF32
+    } else if i8_vnni && let Some(isa) = i8_projection(simd) {
+        isa
     } else if i16 && let Some(isa) = i16_projection(simd) {
         isa
     } else if wide_attention(simd) {
@@ -210,6 +224,24 @@ pub fn prefill_plan(
         }
     };
     PrefillPlan { projection, attention }
+}
+
+/// The INT8 `vpdpbusd` projection kernel for backend `simd`: available only
+/// under `auto` on x86-64 CPUs with AVX512-VNNI.
+fn i8_projection(simd: Simd) -> Option<PrefillProjection> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if simd == Simd::Auto && super::kernel_isa().avx512vnni {
+            Some(PrefillProjection::PanelI8Vnni)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = simd;
+        None
+    }
 }
 
 /// The INT16 projection kernel for backend `simd` on this CPU: VNNI for

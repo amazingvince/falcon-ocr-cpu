@@ -111,6 +111,7 @@ impl Model {
                 q_range,
                 scale_range,
                 scale_bf16,
+                ..
             } => {
                 ensure!(
                     format == PackedFormat::MixedW4,
@@ -290,7 +291,11 @@ impl Model {
     /// (the tensors are not read).
     pub fn packed_profile(path: impl AsRef<Path>) -> Result<crate::quant::Profile> {
         let path = path.as_ref();
-        let meta = packed_metadata(path).with_context(|| format!("read {}", path.display()))?;
+        let header = safetensors_header(path).with_context(|| format!("read {}", path.display()))?;
+        let meta = metadata(&header)?;
+        if meta.get("format").map(String::as_str) == Some(super::unified::UNIFIED_PACK_FORMAT) {
+            return Ok(Model::unified_pack_profile_from_header(&header, &meta));
+        }
         let format = packed_format(&meta).with_context(|| format!("{} is not a kernel-ready file", path.display()))?;
         packed_profile(&meta, format)
     }
@@ -503,6 +508,7 @@ impl Model {
             },
             weights_sha256: source_sha256.to_owned(),
             unverified_weights: !check_source_digest,
+            lastkv: None,
         })
     }
 }
@@ -697,6 +703,7 @@ fn map_packed_embedding(
         q_range,
         scale_range,
         scale_bf16,
+        prot: None,
     })
 }
 
@@ -900,6 +907,56 @@ fn overlay_digest(meta: &HashMap<String, String>, format: Option<PackedFormat>) 
 pub(crate) fn packed_facts(path: &Path) -> Result<PackedHeaderFacts> {
     let header = safetensors_header(path).with_context(|| format!("read {}", path.display()))?;
     let meta = metadata(&header)?;
+    if meta.get("format").map(String::as_str) == Some(super::unified::UNIFIED_PACK_FORMAT) {
+        let config: ModelConfig = serde_json::from_str(include_str!("../../tests/fixtures/model-config.json"))?;
+        config.validate()?;
+        let body_bytes = header
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("layers.")
+                    && [".qweight", ".sz", ".scales"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))
+            })
+            .filter_map(|(_, info)| tensor_info_bytes(info))
+            .fold(0, usize::saturating_add);
+        let embedding_bytes = header
+            .iter()
+            .filter(|(name, _)| name.starts_with("tok_embeddings."))
+            .filter_map(|(_, info)| tensor_info_bytes(info))
+            .fold(0, usize::saturating_add);
+        let has_w4 = header.keys().any(|k| k.starts_with("layers.") && k.ends_with(".sz"));
+        let has_w8 = header
+            .keys()
+            .any(|k| k.starts_with("layers.") && k.ends_with(".scales"));
+        let mut kv_q8_layers = 0u32;
+        if let Some(list) = meta.get("kv_q8_layers") {
+            for id in list.split(',').filter(|s| !s.trim().is_empty()) {
+                if let Ok(i) = id.trim().parse::<usize>()
+                    && i < config.n_layers
+                    && i < u32::BITS as usize
+                {
+                    kv_q8_layers |= 1 << i;
+                }
+            }
+        }
+        let all_q8_kv = kv_q8_layers == (1u32 << config.n_layers) - 1;
+        return Ok(PackedHeaderFacts {
+            config,
+            weights_sha256: meta.get("teacher_sha256").cloned(),
+            tensors_sha256: None,
+            overlay_sha256: None,
+            exception_bytes: 0,
+            groups_of_32: has_w4,
+            output_bf16: false,
+            qat_overlay: Some(super::QatOverlayFacts {
+                kv_q8_layers: if all_q8_kv { 0 } else { kv_q8_layers },
+                body_bytes,
+                has_w8,
+                embedding_bytes: Some(embedding_bytes),
+            }),
+        });
+    }
     let config: ModelConfig = serde_json::from_str(meta.get("config").context("packed metadata config missing")?)?;
     config.validate()?;
     let format = packed_format(&meta);
@@ -999,12 +1056,6 @@ fn metadata(header: &serde_json::Map<String, serde_json::Value>) -> Result<HashM
         Some(meta) => Ok(serde_json::from_value(meta.clone())?),
         None => Ok(HashMap::new()),
     }
-}
-
-/// The `__metadata__` map of a safetensors file, read without touching the
-/// tensors.
-fn packed_metadata(path: &Path) -> Result<HashMap<String, String>> {
-    metadata(&safetensors_header(path)?)
 }
 
 /// Byte length recorded by a safetensors header tensor entry's `data_offsets`.

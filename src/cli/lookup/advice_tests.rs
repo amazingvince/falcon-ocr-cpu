@@ -21,7 +21,8 @@ fn a_command_that_never_downloads_names_the_recognition_of_its_mode() {
     let temp = tempfile::tempdir().unwrap();
     let (local, cache) = (temp.path().join("local"), temp.path().join("cache"));
     for (mode, recognition) in [
-        (Mode::NearExact, "focr <image>"),
+        (Mode::Unified, "focr <image>"),
+        (Mode::NearExact, "focr --mode near-exact <image>"),
         (Mode::Fast, "focr --mode fast <image>"),
         (Mode::W4, "focr --mode w4 <image>"),
     ] {

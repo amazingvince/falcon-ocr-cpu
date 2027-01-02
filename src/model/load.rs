@@ -282,6 +282,7 @@ impl Model {
             },
             weights_sha256: hash,
             unverified_weights: !verified,
+            lastkv: None,
         })
     }
 

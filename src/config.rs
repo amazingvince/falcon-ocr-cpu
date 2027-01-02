@@ -608,6 +608,10 @@ pub struct RunnerConfig {
     /// The draft head keeps drafting while its top token's probability is at
     /// least this.
     pub draft_confidence: f32,
+    /// Whether `draft_confidence` was chosen automatically (allowing the online
+    /// speculation controller to explore scaled thresholds around it) rather
+    /// than pinned explicitly via `--draft-confidence`.
+    pub auto_draft_confidence: bool,
     /// Stop a page once it repeats a cycle of at most 128 tokens for at least
     /// `max(256, 4 * cycle)` tokens, or counts in one (only numbers change,
     /// each by a fixed step) 128 times over at least 256 tokens
@@ -635,6 +639,7 @@ impl Default for RunnerConfig {
             drafter: Drafter::Ngram,
             draft_head: None,
             draft_confidence: 0.35,
+            auto_draft_confidence: true,
             repetition_stop: true,
             decode_threads: DecodeThreads::Auto,
         }

@@ -227,6 +227,7 @@ fn prefill_kinds(prefill: &Value) -> Option<(String, String)> {
     let projection = match prefill.get("projection")?.as_str()? {
         "panel-bf16" => "bf16",
         "panel-i16-vnni" | "panel-i16-avx2" => "i16",
+        "panel-i8-vnni" => "i8",
         _ => "fp32",
     };
     Some((attention.to_owned(), projection.to_owned()))
@@ -246,6 +247,7 @@ fn projection_flag(projection: &str) -> Option<String> {
     match projection {
         "bf16" => Some("BF16 projections".to_owned()),
         "i16" => Some("INT16 projections".to_owned()),
+        "i8" => Some("INT8 projections".to_owned()),
         _ => None,
     }
 }
@@ -439,10 +441,11 @@ impl std::fmt::Display for Run {
             // hex, unless the file was edited.
             let short: String = overlay.chars().take(12).collect();
             details.push(format!("overlay {short}"));
-        } else if self
-            .precision
-            .as_deref()
-            .is_some_and(|precision| precision.starts_with("w8"))
+        } else if self.mode.as_deref() != Some(Mode::Unified.label())
+            && self
+                .precision
+                .as_deref()
+                .is_some_and(|precision| precision.starts_with("w8"))
         {
             details.push("round-to-nearest".to_owned());
         }

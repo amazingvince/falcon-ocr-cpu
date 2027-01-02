@@ -325,7 +325,13 @@ impl Resolved {
                 }
             }
         };
-        let mode = Mode::of_profile(profile);
+        let is_unified =
+            matches!(&facts.source, WeightsSource::Packed { path } if Model::is_unified_pack(path).unwrap_or(false));
+        let mode = if is_unified {
+            Some(Mode::Unified)
+        } else {
+            Mode::of_profile(profile)
+        };
         Self {
             mode,
             experimental: mode == Some(Mode::W4),
@@ -339,7 +345,7 @@ impl Resolved {
             decode_isa: format!("{:?}", simd.resolved()).to_lowercase(),
             wide_rows: profile.kv != Kv::Compact && crate::kernels::wide_rows(simd),
             prefill: crate::kernels::prefill_plan(facts.body_bits, facts.i16_misfit, simd, &config.tuning),
-            escalation_prefill: matches!(Mode::of_profile(profile), Some(Mode::Fast | Mode::W4))
+            escalation_prefill: matches!(mode, Some(Mode::Fast | Mode::W4))
                 .then(|| crate::kernels::prefill_plan(Some(16), true, simd, &config.tuning)),
             exp: config.exp,
             head: config.head,

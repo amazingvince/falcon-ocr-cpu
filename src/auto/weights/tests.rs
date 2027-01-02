@@ -45,6 +45,7 @@ fn a_checkpoint_without_its_config_is_named_before_the_load() {
     std::fs::write(root.join("model.safetensors"), b"stub").unwrap();
     let request = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         ..ModelRequest::default()
     };
     let error = resolve_weights(&request).unwrap_err();
@@ -80,6 +81,7 @@ fn pack_without_a_checkpoint_asks_for_the_checkpoint() {
     std::fs::write(root.join(Mode::NearExact.packed_file_name().unwrap()), b"x").unwrap();
     let pack = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         from_checkpoint: true,
         ..ModelRequest::default()
     };
@@ -118,7 +120,7 @@ fn a_missing_w4_model_names_only_its_packed_file() {
         "no w4 model in models: pass --model-file, or download the packed files: hf download \
          BEE-spoke-data/falcon-ocr-v1.5-cpu falcon-ocr-v1.5-int4-qat-g32.safetensors \
          falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json tokenizer_config.json --revision \
-         8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir models"
+         ac2a99c688596ce9193a8a6bf8eb99789ac37e5e --local-dir models"
     );
 }
 
@@ -133,12 +135,13 @@ fn a_request_s_own_checks_come_before_its_folder() {
         w8_artifact,
         ..ModelRequest::default()
     };
-    assert_eq!(request_mode(&request(None, false, None)).unwrap(), Mode::NearExact);
+    assert_eq!(request_mode(&request(None, false, None)).unwrap(), Mode::Unified);
     assert_eq!(
         request_mode(&request(Some(Mode::Fast), true, None)).unwrap(),
         Mode::Fast
     );
     for bad in [
+        request(Some(Mode::Unified), true, None),
         request(Some(Mode::W4), true, None),
         request(Some(Mode::NearExact), false, Some(Path::new("w8.safetensors"))),
     ] {
@@ -214,6 +217,7 @@ fn lookup_prefers_packed_files_then_the_checkpoint_and_names_remedies() {
     // Nothing there: every mode fails with a remedy.
     let request = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         ..ModelRequest::default()
     };
     let error = resolve_weights(&request).unwrap_err().to_string();

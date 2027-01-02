@@ -599,6 +599,17 @@ fn waits_for_the_lock_then_fetches_only_what_is_still_missing() {
 fn each_mode_fetches_its_packed_file_draft_head_and_tokenizer() {
     for &mode in Mode::value_variants() {
         let names: Vec<&str> = files_for(mode).iter().map(|file| file.name).collect();
+        if mode == Mode::Unified {
+            assert_eq!(
+                names,
+                [
+                    mode.packed_file_name().unwrap(),
+                    "tokenizer.json",
+                    "tokenizer_config.json"
+                ]
+            );
+            continue;
+        }
         let head = if mode == Mode::W4 {
             DRAFT_HEAD_W4_FILE
         } else {
@@ -653,10 +664,10 @@ fn the_table_holds_exactly_the_files_the_modes_read() {
 fn the_cache_folder_is_named_after_the_revision() {
     assert_eq!(
         cache_dir_in(Path::new("/home/u/.cache")),
-        Path::new("/home/u/.cache/falcon-ocr/8a9f909dd6f7")
+        Path::new("/home/u/.cache/falcon-ocr/ac2a99c68859")
     );
     if let Some(dir) = cache_dir() {
-        assert!(dir.ends_with("falcon-ocr/8a9f909dd6f7"), "{}", dir.display());
+        assert!(dir.ends_with("falcon-ocr/ac2a99c68859"), "{}", dir.display());
     }
 }
 
@@ -664,19 +675,19 @@ fn the_cache_folder_is_named_after_the_revision() {
 fn the_manual_command_names_the_repo_files_revision_and_folder() {
     let files = files_for(Mode::W4);
     assert_eq!(
-        manual_command(Path::new("/home/u/.cache/falcon-ocr/8a9f909dd6f7"), &files),
+        manual_command(Path::new("/home/u/.cache/falcon-ocr/ac2a99c68859"), &files),
         "hf download BEE-spoke-data/falcon-ocr-v1.5-cpu falcon-ocr-v1.5-int4-qat-g32.safetensors \
          falcon-ocr-v1.5-draft-head-w4.safetensors tokenizer.json tokenizer_config.json \
-         --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir /home/u/.cache/falcon-ocr/8a9f909dd6f7"
+         --revision ac2a99c688596ce9193a8a6bf8eb99789ac37e5e --local-dir /home/u/.cache/falcon-ocr/ac2a99c68859"
     );
     #[cfg(windows)]
     {
         let spaced = manual_command(
-            Path::new(r"C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7"),
+            Path::new(r"C:\Users\A B\AppData\Local\falcon-ocr\ac2a99c68859"),
             &files[2..3],
         );
         assert!(
-            spaced.ends_with(r#"tokenizer.json --revision 8a9f909dd6f7ebe3082183fd46aef147c3853c62 --local-dir "C:\Users\A B\AppData\Local\falcon-ocr\8a9f909dd6f7""#),
+            spaced.ends_with(r#"tokenizer.json --revision ac2a99c688596ce9193a8a6bf8eb99789ac37e5e --local-dir "C:\Users\A B\AppData\Local\falcon-ocr\ac2a99c68859""#),
             "{spaced}"
         );
     }
@@ -702,7 +713,7 @@ fn urls_resolve_the_pinned_revision() {
     assert_eq!(
         url(published("tokenizer.json").unwrap()),
         "https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu/resolve/\
-         8a9f909dd6f7ebe3082183fd46aef147c3853c62/tokenizer.json"
+         ac2a99c688596ce9193a8a6bf8eb99789ac37e5e/tokenizer.json"
     );
 }
 

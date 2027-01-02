@@ -502,6 +502,7 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
         },
         weights_sha256: WEIGHTS_SHA256.to_owned(),
         unverified_weights: false,
+        lastkv: None,
     };
     model.prepare_screened_head().unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -675,6 +676,7 @@ fn mixed_w4_write_packed_uses_bf16_head_and_embeddings_and_loads_both_bf16_and_f
         },
         weights_sha256: WEIGHTS_SHA256.to_owned(),
         unverified_weights: false,
+        lastkv: None,
     };
     assert!(model_bf16.output_bf16());
     let report = model_bf16.memory_report();
@@ -946,6 +948,7 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
                 q_range,
                 scale_range,
                 scale_bf16,
+                prot: None,
             },
             projector: proj_w,
             norm: norm_w,
@@ -977,6 +980,7 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
             },
             weights_sha256: WEIGHTS_SHA256.to_owned(),
             unverified_weights: false,
+            lastkv: None,
         };
         model.prepare_screened_head().unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1104,6 +1108,7 @@ fn mixed_w4_i8g64_embeddings_round_trip_and_validate() {
             source: super::super::WeightsSource::Packed { path: out_path },
             weights_sha256: WEIGHTS_SHA256.to_owned(),
             unverified_weights: false,
+            lastkv: None,
         };
 
         let mut scratch = [0.0_f32; 768];
@@ -1204,6 +1209,7 @@ fn mixed_w4_optional_screen_cache_loads_verifies_and_rebuilds_bitwise_identical(
             q_range,
             scale_range,
             scale_bf16: true,
+            prot: None,
         },
         projector: proj_w,
         norm: norm_w,
@@ -1235,6 +1241,7 @@ fn mixed_w4_optional_screen_cache_loads_verifies_and_rebuilds_bitwise_identical(
         },
         weights_sha256: WEIGHTS_SHA256.to_owned(),
         unverified_weights: false,
+        lastkv: None,
     };
     model.prepare_screened_head().unwrap();
 

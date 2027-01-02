@@ -4,8 +4,9 @@
 use super::TILE;
 use super::{MAX_CHUNKS, MAX_GROUPS, MAX_ROWS, decode::Partial};
 
-/// Initial [`Partial`] scratch capacity covering `MAX_ROWS * MAX_GROUPS * MAX_CHUNKS`.
-const MAX_VERIFY_PARTS: usize = MAX_ROWS * MAX_GROUPS * MAX_CHUNKS;
+/// Initial [`Partial`] scratch capacity covering both donor and local partials
+/// (`2 * MAX_ROWS * MAX_GROUPS * MAX_CHUNKS`) so LastKV never reallocates mid-decode.
+const MAX_VERIFY_PARTS: usize = 2 * MAX_ROWS * MAX_GROUPS * MAX_CHUNKS;
 
 thread_local! {
     /// Reusable per-thread [`Partial`] buffer for multi-row and batched split-KV decode.

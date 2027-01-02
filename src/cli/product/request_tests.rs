@@ -43,6 +43,20 @@ fn doctor_plans_the_weights_the_run_loads() {
             mode.profile(false).label(),
         );
     }
+    {
+        let unified_path = packed.join(Mode::Unified.packed_file_name().unwrap());
+        let stub = safetensors::tensor::TensorView::new(safetensors::Dtype::I8, vec![64], &[0; 64]).unwrap();
+        let kv_all: String = (0..22).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        safetensors::serialize_to_file(
+            vec![("layers.0.attention.wo.scales", stub)],
+            Some(std::collections::HashMap::from([
+                ("format".to_owned(), crate::model::UNIFIED_PACK_FORMAT.to_owned()),
+                ("kv_q8_layers".to_owned(), kv_all),
+            ])),
+            &unified_path,
+        )
+        .unwrap();
+    }
     for name in Model::CHECKPOINT_FILES {
         std::fs::write(
             checkpoint.join(name),
@@ -51,8 +65,9 @@ fn doctor_plans_the_weights_the_run_loads() {
         .unwrap();
     }
     std::fs::write(checkpoint.join(crate::auto::DEFAULT_OVERLAY), b"stub").unwrap();
-    let cases: [&[&str]; 8] = [
+    let cases: [&[&str]; 9] = [
         &[],
+        &["--mode", "unified"],
         &["--mode", "exact"],
         &["--mode", "near-exact"],
         &["--mode", "fast"],
@@ -93,9 +108,10 @@ fn doctor_plans_the_weights_the_run_loads() {
             }
         }
     }
-    // Every case plans from the published files, and all but w4 (which
-    // needs QAT weights) from the checkpoint.
-    assert_eq!(planned, 2 * cases.len() - 1);
+    // Every case plans from the published files, and all but unified/w4
+    // (default `[]`, `--mode unified`, `--mode w4`, `--verify-model-file`)
+    // from the checkpoint.
+    assert_eq!(planned, 2 * cases.len() - 4);
     let (cli, action) = parsed(&[], &["inspect"]);
     assert!(request_of(&cli, &action, &packed).verify);
 }

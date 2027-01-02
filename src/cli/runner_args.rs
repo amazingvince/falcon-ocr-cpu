@@ -163,6 +163,7 @@ impl RunnerArgs {
             }),
             draft_head: self.draft_head.clone().or(base.draft_head.clone()),
             draft_confidence: self.draft_confidence.unwrap_or(base.draft_confidence),
+            auto_draft_confidence: self.draft_confidence.is_none() && base.auto_draft_confidence,
             exp: self.exp.unwrap_or(base.exp),
             tuning: Tuning::from_pairs(&self.tune)?,
             ..base

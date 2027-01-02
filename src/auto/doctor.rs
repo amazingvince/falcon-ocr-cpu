@@ -79,6 +79,9 @@ impl FileStatus {
 pub struct Files {
     /// Explicit `--model-file` path when requested.
     pub model_file: Option<FileStatus>,
+    /// The kernel-ready unified QAT file used by default unified mode.
+    #[serde(default = "missing_packed_unified")]
+    pub packed_unified: FileStatus,
     /// The kernel-ready FP32 file used by exact mode.
     pub packed_exact: FileStatus,
     /// The kernel-ready INT16 file used by near-exact mode.
@@ -107,6 +110,11 @@ pub struct Files {
     /// (`--draft-head`), replaces it.
     #[serde(default = "missing_draft_head")]
     pub draft_head: FileStatus,
+}
+
+/// Default `serde` fallback when deserializing older reports without `packed_unified`.
+fn missing_packed_unified() -> FileStatus {
+    FileStatus::of(PathBuf::from(Mode::Unified.packed_file_name().unwrap_or_default()))
 }
 
 /// Default `serde` fallback when deserializing older reports without `packed_w4`.
@@ -226,6 +234,7 @@ fn files_of(request: &ModelRequest<'_>, weights: Option<&WeightsPlan>) -> Files 
     );
     Files {
         model_file: request.model_file.map(|p| FileStatus::of(p.to_path_buf())),
+        packed_unified: FileStatus::of(packed_path(dir, Mode::Unified)),
         packed_exact: FileStatus::of(packed_path(dir, Mode::Exact)),
         packed_near_exact: FileStatus::of(packed_path(dir, Mode::NearExact)),
         packed_fast: FileStatus::of(packed_path(dir, Mode::Fast)),
@@ -348,7 +357,9 @@ fn report(
                 });
                 // And the draft head the plan names, after the weights it
                 // must match; it is not timed either.
-                if let (Some(path), Drafter::Head | Drafter::Both) = (&config.draft_head, config.drafter) {
+                if let (Some(path), Drafter::Head | Drafter::Both) = (&config.draft_head, config.drafter)
+                    && !Model::is_unified_pack(path).unwrap_or(false)
+                {
                     DraftHead::load(path)?.check_model(&model.config)?;
                 }
                 plan = Some(Resolved::new(&host, &config, &model.facts(), &tokenizer_dir));
@@ -392,6 +403,7 @@ impl std::fmt::Display for Doctor {
         )?;
         let files = [
             ("model file", self.files.model_file.as_ref()),
+            ("packed unified", Some(&self.files.packed_unified)),
             ("packed exact", Some(&self.files.packed_exact)),
             ("packed near-exact", Some(&self.files.packed_near_exact)),
             ("packed fast", Some(&self.files.packed_fast)),

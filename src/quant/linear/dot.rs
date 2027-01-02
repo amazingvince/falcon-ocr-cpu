@@ -43,7 +43,7 @@ pub(super) enum Dot {
 /// Cached vector ISA level for quantized row decode and dequantization,
 /// detected once per process and respecting explicit `Simd` overrides.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QuantIsa {
+pub(super) enum QuantIsa {
     /// 16-lane AVX-512F + AVX2/FMA implementation.
     #[cfg(target_arch = "x86_64")]
     Avx512,
@@ -84,7 +84,7 @@ impl QuantIsa {
 
     /// Resolve an explicit `Simd` selection against [`Self::host`].
     #[inline]
-    fn for_simd(simd: crate::kernels::Simd) -> Self {
+    pub(super) fn for_simd(simd: crate::kernels::Simd) -> Self {
         match simd {
             crate::kernels::Simd::Scalar => Self::Scalar,
             crate::kernels::Simd::Auto => Self::host(),

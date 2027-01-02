@@ -22,7 +22,7 @@ use lookup_sandbox::Sandbox;
 
 /// The start of the error of a run that reached the lookup, which finds
 /// no model.
-const NO_MODEL: &str = "no near-exact model in";
+const NO_MODEL: &str = "no unified model in";
 
 /// `focr --offline <flags> page.png`, from the sandbox's working directory.
 fn recognize(sandbox: &Sandbox, flags: &[&str]) -> Output {

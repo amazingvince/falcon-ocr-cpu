@@ -538,7 +538,7 @@ fn diagnostics_reach_an_unrelated_file_whole_and_in_order() {
         )
     });
     assert_eq!(output.status.code(), Some(1));
-    assert!(log.contains("error: no near-exact model in"), "{log}");
+    assert!(log.contains("error: no unified model in"), "{log}");
 }
 
 #[cfg(unix)]
@@ -559,14 +559,14 @@ fn a_partial_download_and_the_download_lock_get_no_line() {
     let case = Case::new();
     let cache = cache(&case);
     fs::create_dir_all(&cache).unwrap();
-    for name in ["falcon-ocr-v1.5-int16-g64.safetensors.part", ".focr-download.lock"] {
+    for name in ["falcon-ocr-v1.5-unified.safetensors.part", ".focr-download.lock"] {
         let file = cache.join(name);
         fs::write(&file, b"partial").unwrap();
         // Through a link in the working directory, which `spared` names.
         let link = format!("{name}.link");
         std::os::unix::fs::symlink(&file, case.path(&link)).unwrap();
         // Without --offline the refused run would download.
-        case.spared(&link, 1, "no near-exact model in", || {
+        case.spared(&link, 1, "no unified model in", || {
             let mut command = case.isolation.command(case.root.path(), &["--no-config", "p.png"]);
             command.arg("--offline");
             command

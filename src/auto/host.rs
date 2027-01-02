@@ -196,7 +196,7 @@ pub fn recommend_batch_size(
         .min(eff_threads)
         .max(1);
     let fast_simd = host.features.avx512f || host.features.neon;
-    let light_model = matches!(mode, Some(Mode::W4 | Mode::Fast));
+    let light_model = matches!(mode, Some(Mode::Unified | Mode::W4 | Mode::Fast));
 
     let by_cores: usize = match eff_cores {
         0..=3 => 1,
@@ -222,7 +222,7 @@ pub fn recommend_batch_size(
             }
         }
         12..=23 => match mode {
-            Some(Mode::W4 | Mode::Fast) => 4,
+            Some(Mode::Unified | Mode::W4 | Mode::Fast) => 4,
             Some(Mode::NearExact) => 3,
             _ => 2,
         },
@@ -230,8 +230,8 @@ pub fn recommend_batch_size(
             // Joint draft-tree verification shares MAX_ROWS = 12 across active pages:
             // cap speculative runs at 4 so every page averages at least 2 draft slots,
             // while non-speculative runs (--speculate 0) can scale up to 6.
-            Some(Mode::W4 | Mode::Fast) if speculating => 4,
-            Some(Mode::W4 | Mode::Fast) => 6,
+            Some(Mode::Unified | Mode::W4 | Mode::Fast) if speculating => 4,
+            Some(Mode::Unified | Mode::W4 | Mode::Fast) => 6,
             Some(Mode::NearExact) => 4,
             _ => 3,
         },
@@ -240,6 +240,7 @@ pub fn recommend_batch_size(
     // Approximate resident base + per-active-row KV/workspace bytes.
     const MIB: u64 = 1024 * 1024;
     let (base_bytes, per_row_bytes): (u64, u64) = match mode {
+        Some(Mode::Unified) => (1100 * MIB, 180 * MIB),
         Some(Mode::W4) => (1100 * MIB, 160 * MIB),
         Some(Mode::Fast) => (1250 * MIB, 280 * MIB),
         Some(Mode::NearExact) => (1550 * MIB, 520 * MIB),

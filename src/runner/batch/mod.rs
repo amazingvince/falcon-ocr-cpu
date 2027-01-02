@@ -48,6 +48,7 @@ use super::{
 use crate::{
     config::GenerationOptions,
     trace::{NoTrace, Trace},
+    transcript_draft::TranscriptDrafter,
 };
 use feed::{Ahead, Inline};
 use rows::Rows;
@@ -67,6 +68,19 @@ impl Runner {
         trace: &mut dyn Trace,
         emit: &mut Emitter<'_, Result<OcrResult>>,
     ) {
+        self.stream_rows_with_priors(paths, options, Vec::new(), trace, emit);
+    }
+
+    /// Continuous batching of `paths` with optional per-page prior-rung
+    /// transcript drafters, reporting joint decode steps to `trace`.
+    pub(super) fn stream_rows_with_priors<P: AsRef<Path>>(
+        &self,
+        paths: &[P],
+        options: &GenerationOptions,
+        priors: Vec<Option<TranscriptDrafter>>,
+        trace: &mut dyn Trace,
+        emit: &mut Emitter<'_, Result<OcrResult>>,
+    ) {
         // Each call is one document for cross-page drafts.
         if let Some(mut history) = self.document_history() {
             history.clear();
@@ -77,7 +91,7 @@ impl Runner {
             options,
         };
         let _ = drive(
-            &mut Rows::new(self, options, paths.len(), feed, trace),
+            &mut Rows::new(self, options, paths.len(), priors, feed, trace),
             self.config.batch_size,
             paths.len(),
             emit,
@@ -92,6 +106,7 @@ impl Runner {
         paths: &[P],
         options: &GenerationOptions,
         pipeline: &Pipeline,
+        priors: Vec<Option<TranscriptDrafter>>,
         emit: &mut Emitter<'_, Result<OcrResult>>,
     ) {
         // Each call is one document for cross-page drafts.
@@ -110,7 +125,7 @@ impl Runner {
             // thread even when the run stopped early.
             let feed = Ahead::new(scope, &prefill, &self.pool, &side, paths.len(), queue);
             let _ = drive(
-                &mut Rows::new(self, options, paths.len(), feed, &mut no_trace),
+                &mut Rows::new(self, options, paths.len(), priors, feed, &mut no_trace),
                 self.config.batch_size,
                 paths.len(),
                 emit,

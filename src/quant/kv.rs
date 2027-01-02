@@ -32,6 +32,8 @@
 //! values with the rotated query, followed by the inverse rotation, and it
 //! differs from unrotated storage by rounding and quantization error only.
 //! Q4 records (4-bit codes, two per byte) decode through the 8-bit loads.
+use std::sync::Arc;
+
 use super::{
     Kv,
     rotation::{self, BLOCK, Block},
@@ -45,6 +47,8 @@ use rayon::prelude::*;
 
 mod codec;
 mod decode;
+/// Native 11-scan LastKV decode attention over shared donor image-patch records.
+pub(crate) mod lastkv;
 mod parts;
 mod seal;
 #[cfg(target_arch = "x86_64")]
@@ -61,7 +65,8 @@ use codec::{q4_block, q8_code, q16_code};
 use decode::{
     F32Rec, PairKernel, Partial, Q4Rec, Q8Rec, Q16Rec, RowsKernel, Span, TreeTailKernel, TreeTailSpan, pair_entry,
 };
-use seal::{KvIsa, push_unique_tail, seal_records};
+pub(crate) use seal::PrefixWriter;
+use seal::{KvIsa, alloc_uninit_records, assume_records_init, push_unique_tail, seal_records};
 
 /// Elements per (group, position) record.
 const RECORD: usize = 160;
@@ -78,7 +83,7 @@ const Q8_SCALES: usize = RECORD / 32;
 /// Online-softmax tile, identical to the compact decode kernel.
 const TILE: usize = 128;
 /// Maximum supported GQA KV groups (`n_kv_heads`).
-const MAX_GROUPS: usize = 8;
+pub(crate) const MAX_GROUPS: usize = 8;
 /// Maximum position chunks per KV group in split decode attention.
 const MAX_CHUNKS: usize = 4;
 /// Query rows of one verification step (the last token plus drafts).
@@ -115,7 +120,7 @@ fn rotated_basis<const N: usize>(q: &[f32], output: &mut [f32], decode: impl FnO
 
 /// Backing storage for split-prefix or generated-tail KV records.
 #[derive(Debug)]
-enum Records {
+pub(crate) enum Records {
     /// Uncompressed 32-bit floating-point elements.
     F32(Vec<f32>),
     /// 8-bit codes, one BF16 scale per 32 elements (the codes are computed
@@ -182,12 +187,173 @@ impl Storage {
     }
 }
 
+/// Allocate zeroed tail storage matching `template`'s format for `groups * tail_capacity` records.
+fn alloc_tail_records(template: &Records, groups: usize, tail_capacity: usize) -> Result<Records> {
+    let tail_elements = (groups * tail_capacity)
+        .checked_mul(TAIL_RECORD)
+        .ok_or_else(|| anyhow::anyhow!("tail capacity overflow"))?;
+    Ok(match template {
+        Records::F32(_) => Records::F32(zeroed_tail(tail_elements)?),
+        Records::Q8 { .. } => Records::Q8 {
+            codes: zeroed_tail(tail_elements)?,
+            scales: zeroed_tail(tail_elements / 32)?,
+        },
+        Records::Q16 { .. } => Records::Q16 {
+            codes: zeroed_tail(tail_elements)?,
+            scales: zeroed_tail(tail_elements / 32)?,
+        },
+        Records::Q4 { .. } => Records::Q4 {
+            codes: zeroed_tail(tail_elements / 2)?,
+            scales: zeroed_tail(tail_elements / 32)?,
+        },
+    })
+}
+
+/// Whether `(c, mode)` satisfies [`SplitPrefix`]'s sealable shape constraints.
+pub(crate) fn can_seal_shape(c: &ModelConfig, mode: Kv) -> bool {
+    Storage::of(mode).is_some() && c.head_dim == 64 && c.n_heads == 2 * c.n_kv_heads && c.n_kv_heads <= MAX_GROUPS
+}
+
+/// Validate shared split-prefix geometry/capacity and `simd` backend.
+fn validate_prefix_shape(prefix_len: usize, capacity: usize, c: &ModelConfig, simd: Simd) -> Result<()> {
+    ensure!(
+        c.head_dim == 64 && c.n_heads == 2 * c.n_kv_heads && c.n_kv_heads <= MAX_GROUPS,
+        "split cache requires Falcon 64-wide paired GQA heads"
+    );
+    ensure!(
+        prefix_len > 0 && capacity >= prefix_len,
+        "invalid split-prefix capacity"
+    );
+    simd.validate().map_err(anyhow::Error::msg)?;
+    Ok(())
+}
+
+/// Preallocated [`SplitPrefix`] builder populated directly from fused prefill
+/// row pairs without materializing intermediate FP32 prefix `k`/`v` buffers.
+pub(crate) struct PrefixSealer {
+    /// Uninitialized group-major prefix record storage (`[kv_heads][prefix_len]`).
+    records: Records,
+    /// Number of physical prefix positions being sealed.
+    prefix_len: usize,
+    /// Optional interior `[skip_start, skip_end)` logical rows omitted for LastKV readers.
+    skip_range: Option<(usize, usize)>,
+    /// Total attention query heads (`2 * kv_heads`).
+    heads: usize,
+    /// Number of GQA KV groups.
+    kv_heads: usize,
+    /// Position chunks per KV group for decode attention parallelism.
+    chunks: usize,
+    /// Preallocated zeroed generated-tail record storage (initial slab).
+    tail: Records,
+    /// Currently allocated per-group generated-tail capacity.
+    tail_capacity: usize,
+    /// Maximum allowed per-group generated-tail capacity (`capacity - full_prefix_len`).
+    max_tail_capacity: usize,
+    /// Whether Walsh-Hadamard block rotation is applied before quantization.
+    rotated: bool,
+    /// Requested SIMD policy carried into the finished [`SplitPrefix`].
+    simd: Simd,
+    /// Resolved sealing vector ISA.
+    isa: KvIsa,
+}
+
+impl PrefixSealer {
+    /// Validate shapes and reserve exact prefix record storage plus an initial zeroed tail slab.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        full_prefix_len: usize,
+        capacity: usize,
+        c: &ModelConfig,
+        mode: Kv,
+        chunks: Option<usize>,
+        simd: Simd,
+        skip_range: Option<(usize, usize)>,
+    ) -> Result<Self> {
+        let storage = Storage::of(mode).context("the compact cache is never sealed")?;
+        validate_prefix_shape(full_prefix_len, capacity, c, simd)?;
+        let sealed_len = if let Some((patch_start, patch_end)) = skip_range {
+            ensure!(
+                patch_start <= patch_end && patch_end <= full_prefix_len,
+                "invalid LastKV patch range {patch_start}..{patch_end} inside prefix {full_prefix_len}"
+            );
+            let ctrl_len = full_prefix_len - (patch_end - patch_start);
+            ensure!(ctrl_len > 0, "LastKV reader requires at least one control record");
+            ctrl_len
+        } else {
+            full_prefix_len
+        };
+        let (heads, groups) = (c.n_heads, c.n_kv_heads);
+        let max_tail_capacity = capacity - full_prefix_len;
+        let tail_capacity = max_tail_capacity.min(INITIAL_TAIL_SLAB);
+        let records = alloc_uninit_records(groups, sealed_len, storage.format)?;
+        let tail = alloc_tail_records(&records, groups, tail_capacity)?;
+        Ok(Self {
+            records,
+            prefix_len: sealed_len,
+            skip_range,
+            heads,
+            kv_heads: groups,
+            chunks: default_chunks(storage.format, chunks),
+            tail,
+            tail_capacity,
+            max_tail_capacity,
+            rotated: storage.rotated,
+            simd,
+            isa: KvIsa::for_simd(simd),
+        })
+    }
+
+    /// Borrow a concurrent disjoint-row writer over the reserved prefix records.
+    pub(crate) fn writer(&mut self) -> PrefixWriter<'_> {
+        PrefixWriter::new(
+            &mut self.records,
+            self.prefix_len,
+            self.skip_range,
+            self.kv_heads,
+            self.rotated,
+            self.isa,
+        )
+    }
+
+    /// Commit the initialized prefix records into a [`SplitPrefix`].
+    ///
+    /// # Safety
+    /// Every physical prefix row `0..self.prefix_len` (all logical rows outside `skip_range`)
+    /// must have been written successfully through [`Self::writer`].
+    pub(crate) unsafe fn finish(mut self) -> SplitPrefix {
+        // SAFETY: caller guarantees every record across `0..kv_heads * prefix_len` was initialized.
+        unsafe { assume_records_init(&mut self.records, self.kv_heads, self.prefix_len) };
+        SplitPrefix {
+            records: Arc::new(self.records),
+            prefix_len: self.prefix_len,
+            shared: None,
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            chunks: self.chunks,
+            tail: self.tail,
+            tail_capacity: self.tail_capacity,
+            max_tail_capacity: self.max_tail_capacity,
+            tail_len: 0,
+            fast_exp: false,
+            rotated: self.rotated,
+            simd: self.simd,
+        }
+    }
+}
+
+/// Initial per-group generated tail slab size before dynamic doubling up to `max_tail_capacity`.
+const INITIAL_TAIL_SLAB: usize = 256;
+
 /// Sealed group-major prefix records and generated tail records for decode.
 pub(crate) struct SplitPrefix {
     /// Sealed group-major prefix records (`[kv_heads][prefix_len]` of [`RECORD`] elements).
-    records: Records,
-    /// Number of sealed prefix positions.
+    /// Wrapped in `Arc` so donor layer 21 can share its immutable prefix records with
+    /// the 11 LastKV reader layers with zero copy.
+    records: Arc<Records>,
+    /// Number of sealed prefix positions stored locally in `self.records`.
     prefix_len: usize,
+    /// Optional LastKV link to donor layer 21's immutable image-patch records (`[5..5+P)`).
+    shared: Option<lastkv::SharedDonor>,
     /// Number of query attention heads (`2 * kv_heads`).
     heads: usize,
     /// Number of KV groups (`n_kv_heads`).
@@ -197,8 +363,10 @@ pub(crate) struct SplitPrefix {
     /// Generated positions, `[group][tail_capacity]` records of
     /// [`TAIL_RECORD`] elements in the prefix's storage format.
     tail: Records,
-    /// Maximum number of generated tail positions per KV group.
+    /// Currently allocated generated tail positions per KV group (grows 256 -> 512 -> ... -> max_tail_capacity).
     tail_capacity: usize,
+    /// Hard maximum generated tail positions per KV group (`capacity - prefix_len`).
+    max_tail_capacity: usize,
     /// Number of generated tail positions currently stored.
     tail_len: usize,
     /// x86: the softmax uses the portable polynomial exp (the NEON kernels'
@@ -395,14 +563,7 @@ impl SplitPrefix {
         chunks: Option<usize>,
         simd: Simd,
     ) -> Result<Self> {
-        ensure!(
-            c.head_dim == 64 && c.n_heads == 2 * c.n_kv_heads && c.n_kv_heads <= MAX_GROUPS,
-            "split cache requires Falcon 64-wide paired GQA heads"
-        );
-        ensure!(
-            prefix_len > 0 && capacity >= prefix_len,
-            "invalid split-prefix capacity"
-        );
+        validate_prefix_shape(prefix_len, capacity, c, simd)?;
         ensure!(
             prefix_len.checked_mul(c.query_dim()) == Some(k.len()),
             "split prefix key shape"
@@ -411,41 +572,77 @@ impl SplitPrefix {
             prefix_len.checked_mul(c.kv_dim()) == Some(v.len()),
             "split prefix value shape"
         );
-        simd.validate().map_err(anyhow::Error::msg)?;
         let (heads, groups) = (c.n_heads, c.n_kv_heads);
         let records = seal_records(k, v, prefix_len, heads, groups, storage, simd)?;
-        let tail_capacity = capacity - prefix_len;
-        let tail_elements = (groups * tail_capacity)
-            .checked_mul(TAIL_RECORD)
-            .ok_or_else(|| anyhow::anyhow!("tail capacity overflow"))?;
-        let tail = match &records {
-            Records::F32(_) => Records::F32(zeroed_tail(tail_elements)?),
-            Records::Q8 { .. } => Records::Q8 {
-                codes: zeroed_tail(tail_elements)?,
-                scales: zeroed_tail(tail_elements / 32)?,
-            },
-            Records::Q16 { .. } => Records::Q16 {
-                codes: zeroed_tail(tail_elements)?,
-                scales: zeroed_tail(tail_elements / 32)?,
-            },
-            Records::Q4 { .. } => Records::Q4 {
-                codes: zeroed_tail(tail_elements / 2)?,
-                scales: zeroed_tail(tail_elements / 32)?,
-            },
-        };
+        let max_tail_capacity = capacity - prefix_len;
+        let tail_capacity = max_tail_capacity.min(INITIAL_TAIL_SLAB);
+        let tail = alloc_tail_records(&records, groups, tail_capacity)?;
         Ok(Self {
-            records,
+            records: Arc::new(records),
             prefix_len,
+            shared: None,
             heads,
             kv_heads: groups,
             chunks: default_chunks(storage.format, chunks),
             tail,
             tail_capacity,
+            max_tail_capacity,
             tail_len: 0,
             fast_exp: false,
             rotated: storage.rotated,
             simd,
         })
+    }
+
+    /// Grow per-group tail capacity dynamically (256 -> 512 -> 1024 -> ... -> max_tail_capacity)
+    /// so short/medium pages never allocate an 8K tail slab upfront (~120 MB saved per request!).
+    fn grow_tail(&mut self) {
+        assert!(self.tail_len < self.max_tail_capacity, "split tail capacity");
+        let new_cap = (self.tail_capacity.saturating_mul(2))
+            .max(INITIAL_TAIL_SLAB)
+            .min(self.max_tail_capacity);
+        let mut next = alloc_tail_records(&self.records, self.kv_heads, new_cap).expect("grow split tail records");
+        let old_cap = self.tail_capacity;
+        let len = self.tail_len;
+        match (&self.tail, &mut next) {
+            (Records::F32(src), Records::F32(dst)) => {
+                for g in 0..self.kv_heads {
+                    dst[g * new_cap * TAIL_RECORD..(g * new_cap + len) * TAIL_RECORD]
+                        .copy_from_slice(&src[g * old_cap * TAIL_RECORD..(g * old_cap + len) * TAIL_RECORD]);
+                }
+            }
+            (Records::Q8 { codes: sc, scales: ss }, Records::Q8 { codes: dc, scales: ds }) => {
+                let sc_per_rec = TAIL_RECORD / 32;
+                for g in 0..self.kv_heads {
+                    dc[g * new_cap * TAIL_RECORD..(g * new_cap + len) * TAIL_RECORD]
+                        .copy_from_slice(&sc[g * old_cap * TAIL_RECORD..(g * old_cap + len) * TAIL_RECORD]);
+                    ds[g * new_cap * sc_per_rec..(g * new_cap + len) * sc_per_rec]
+                        .copy_from_slice(&ss[g * old_cap * sc_per_rec..(g * old_cap + len) * sc_per_rec]);
+                }
+            }
+            (Records::Q16 { codes: sc, scales: ss }, Records::Q16 { codes: dc, scales: ds }) => {
+                let sc_per_rec = TAIL_RECORD / 32;
+                for g in 0..self.kv_heads {
+                    dc[g * new_cap * TAIL_RECORD..(g * new_cap + len) * TAIL_RECORD]
+                        .copy_from_slice(&sc[g * old_cap * TAIL_RECORD..(g * old_cap + len) * TAIL_RECORD]);
+                    ds[g * new_cap * sc_per_rec..(g * new_cap + len) * sc_per_rec]
+                        .copy_from_slice(&ss[g * old_cap * sc_per_rec..(g * old_cap + len) * sc_per_rec]);
+                }
+            }
+            (Records::Q4 { codes: sc, scales: ss }, Records::Q4 { codes: dc, scales: ds }) => {
+                let c_per_rec = TAIL_RECORD / 2;
+                let sc_per_rec = TAIL_RECORD / 32;
+                for g in 0..self.kv_heads {
+                    dc[g * new_cap * c_per_rec..(g * new_cap + len) * c_per_rec]
+                        .copy_from_slice(&sc[g * old_cap * c_per_rec..(g * old_cap + len) * c_per_rec]);
+                    ds[g * new_cap * sc_per_rec..(g * new_cap + len) * sc_per_rec]
+                        .copy_from_slice(&ss[g * old_cap * sc_per_rec..(g * old_cap + len) * sc_per_rec]);
+                }
+            }
+            _ => unreachable!("mismatched tail record format"),
+        }
+        self.tail = next;
+        self.tail_capacity = new_cap;
     }
 
     /// Use the portable polynomial exp in decode attention (x86; NEON always
@@ -485,6 +682,9 @@ impl SplitPrefix {
     fn push_unique(&mut self, k: &[f32], v: &[f32]) {
         assert_eq!(k.len(), self.kv_heads * 64);
         assert_eq!(v.len(), k.len());
+        if self.tail_len == self.tail_capacity {
+            self.grow_tail();
+        }
         assert!(self.tail_len < self.tail_capacity, "split tail capacity");
         push_unique_tail(
             &mut self.tail,
@@ -552,7 +752,7 @@ impl SplitPrefix {
         assert_eq!(q.len(), self.heads * 64);
         assert_eq!(output.len(), q.len());
         assert_eq!(sinks.len(), self.heads);
-        assert_eq!(total_len, self.prefix_len + self.tail_len);
+        assert_eq!(total_len, self.logical_prefix_len() + self.tail_len);
         self.in_storage_basis::<{ MAX_GROUPS * 128 }>(q, output, |q, output| {
             self.decode_stored(q, total_len, sinks, output, simd)
         });
@@ -568,6 +768,10 @@ impl SplitPrefix {
 
     /// [`SplitPrefix::attention_decode`] in the records' basis.
     fn decode_stored(&self, q: &[f32], total_len: usize, sinks: &[f32], output: &mut [f32], simd: Simd) {
+        if let Some(shared) = &self.shared {
+            self.decode_shared_stored(shared, q, sinks, output, simd);
+            return;
+        }
         let selected = simd.resolved();
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if KvIsa::has_native_vector(simd) {
@@ -669,7 +873,7 @@ impl SplitPrefix {
         // SAFETY: the caller checked the vector ISA and span bounds; `self.records`
         // and `self.tail` share the same storage variant by construction.
         unsafe {
-            match (&self.records, &self.tail) {
+            match (&*self.records, &self.tail) {
                 (Records::F32(d), Records::F32(t)) => {
                     pair_entry(
                         &F32Rec::<RECORD>(d),
@@ -717,7 +921,7 @@ impl SplitPrefix {
         let (chunks, tiles_per_chunk) = chunk_plan(total_len, self.chunks);
         let mut parts = [Partial::EMPTY; MAX_GROUPS * MAX_CHUNKS];
         let shared = crate::team::SharedMut::new(&mut parts[..groups * chunks]);
-        crate::team::for_each(groups * chunks, |index| {
+        crate::team::for_each_static(groups * chunks, |index| {
             // SAFETY: each task owns one disjoint element of `parts`.
             let part = unsafe { &mut shared.slice(index, 1)[0] };
             let (g, chunk) = (index / chunks, index % chunks);
@@ -785,7 +989,7 @@ impl SplitPrefix {
     unsafe fn dispatch(&self, kernel: &mut impl PairKernel) {
         // SAFETY: the caller guarantees `PairKernel::run`'s ISA and span bounds.
         unsafe {
-            match (&self.records, &self.tail) {
+            match (&*self.records, &self.tail) {
                 (Records::F32(d), Records::F32(t)) => kernel.run(&F32Rec::<RECORD>(d), &F32Rec::<TAIL_RECORD>(t)),
                 (Records::Q8 { codes, scales }, Records::Q8 { codes: tc, scales: ts }) => kernel.run(
                     &Q8Rec::<RECORD> { codes, scales },
@@ -864,6 +1068,14 @@ impl SplitPrefix {
 
     /// [`SplitPrefix::attention_decode_tree`] in the records' stored basis.
     fn tree_stored(&self, q: &[f32], rows: usize, masks: &[u8], sinks: &[f32], output: &mut [f32], simd: Simd) {
+        if let Some(shared) = &self.shared {
+            if rows == 1 {
+                self.decode_shared_stored(shared, q, sinks, output, simd);
+            } else {
+                self.multi_shared_stored(shared, q, rows, Some(masks), sinks, output, simd);
+            }
+            return;
+        }
         let width = self.heads * 64;
         let last = self.prefix_len + self.tail_len;
         if rows == 1 {
@@ -1066,7 +1278,7 @@ impl SplitPrefix {
                 let needed = n * groups * chunks;
                 let parts = &mut parts_buf[..needed];
                 let shared = crate::team::SharedMut::new(parts);
-                crate::team::for_each(groups * chunks, |index| {
+                crate::team::for_each_static(groups * chunks, |index| {
                     let (g, chunk) = (index / chunks, index % chunks);
                     let chunk_start = chunk * per_chunk * TILE;
                     let chunk_limit = (chunk + 1) * per_chunk * TILE;
@@ -1104,6 +1316,14 @@ impl SplitPrefix {
 
     /// [`SplitPrefix::attention_decode_rows`] in the records' stored basis.
     fn rows_stored(&self, q: &[f32], rows: usize, sinks: &[f32], output: &mut [f32], simd: Simd) {
+        if let Some(shared) = &self.shared {
+            if rows == 1 {
+                self.decode_shared_stored(shared, q, sinks, output, simd);
+            } else {
+                self.multi_shared_stored(shared, q, rows, None, sinks, output, simd);
+            }
+            return;
+        }
         let width = self.heads * 64;
         let last = self.prefix_len + self.tail_len;
         if rows == 1 {
@@ -1182,7 +1402,7 @@ impl SplitPrefix {
         let _ = simd.resolved();
         let vector = KvIsa::has_native_vector(simd);
 
-        if !uniform || !vector || pages == 1 {
+        if !uniform || !vector || pages == 1 || caches.iter().any(|c| c.has_shared_donor()) {
             let mut off = 0;
             for (p, &cache) in caches.iter().enumerate() {
                 let n = row_counts[p];

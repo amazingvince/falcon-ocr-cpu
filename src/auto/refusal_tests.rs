@@ -14,6 +14,7 @@ fn doctor_refused_reports_the_refusal_without_planning() {
     write_checkpoint_stub(dir);
     let request = ModelRequest {
         model_dir: dir,
+        mode: Some(Mode::NearExact),
         ..Default::default()
     };
     let config = RunnerConfig::default();

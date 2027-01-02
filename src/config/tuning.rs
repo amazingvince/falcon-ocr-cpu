@@ -29,6 +29,11 @@ pub enum PrefillProjections {
     /// groups. Rounds fast mode's prefill activations.
     #[default]
     I16,
+    /// Biased-`u8` INT8 activations (`vpdpbusd`, 64 MACs/cycle/core) on
+    /// QuaRot-smoothed `QKV`/`WO`/`W13` W8G64 matrices, keeping heavy-tailed
+    /// post-`ReLU^2` `W2` and mixed W4 layers on INT16 panels. Falls back to
+    /// INT16 on AVX2 / non-VNNI CPUs.
+    I8,
 }
 
 /// Softmax of the BF16 prefill attention (`Tuning::prefill_softmax`) or of
@@ -125,6 +130,9 @@ pub struct Tuning {
     /// a `Mode::W4` tabular page before `--escalate` rereads it in `Mode::Fast`
     /// (`0` or `None` disables full-page digit-margin probing).
     pub strict_digits: Option<u32>,
+    /// Enable exact `ReLU^2` zero-skipping FFN (`SparseW13` + `SparseW2`) on
+    /// single-row (`rows == 1`) decode steps (dense FFN stays active for `rows >= 2`).
+    pub sparse_ffn: bool,
 }
 impl Default for Tuning {
     /// The accepted configuration: for 8-bit bodies BF16 attention with the
@@ -148,6 +156,7 @@ impl Default for Tuning {
             decode_fast_exp: None,
             routed_margin_floor: None,
             strict_digits: None,
+            sparse_ffn: false,
         }
     }
 }
@@ -192,7 +201,8 @@ impl Tuning {
                 self.prefill_projections = match value {
                     "fp32" => PrefillProjections::Fp32,
                     "i16" => PrefillProjections::I16,
-                    _ => bail!("tuning knob prefill-projections: expected fp32 or i16, got `{value}`"),
+                    "i8" => PrefillProjections::I8,
+                    _ => bail!("tuning knob prefill-projections: expected fp32, i16 or i8, got `{value}`"),
                 }
             }
             "prefill-softmax" => self.prefill_softmax = softmax(value)?,
@@ -270,6 +280,7 @@ impl Tuning {
                     .with_context(|| format!("tuning knob strict-digits: `{value}`"))?;
                 self.strict_digits = Some(threshold);
             }
+            "sparse-ffn" => self.sparse_ffn = flag(value)?,
             _ => bail!(
                 "unknown tuning knob `{key}` (prefill-bf16, prefill-projections, prefill-softmax, \
                  prefill-softmax-fp32, split-chunks, phases, prefill-profile, draft-backoff, draft-window, draft-kv, \

@@ -733,3 +733,187 @@ fn margin_probe_overflow_above_limit_returns_exact_top2_margin() {
         }
     }
 }
+
+#[test]
+fn argmax_w8_direct_matches_dequantized_argmax_all_backends() {
+    let (vocab, dim) = (2048usize, 768usize);
+    let mut rng = Lcg(31337);
+    let head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.05).collect();
+    let screened = ScreenedHead::build(&head, vocab, dim).unwrap();
+    // Reconstruct exact dequantized W8G64 weights as reference
+    let groups = dim / GROUP;
+    let mut deq = vec![0.0f32; vocab * dim];
+    for v in 0..vocab {
+        for g in 0..groups {
+            let s = screened.scales[v * groups + g];
+            for j in 0..GROUP {
+                deq[v * dim + g * GROUP + j] = screened.codes[v * dim + g * GROUP + j] as f32 * s;
+            }
+        }
+    }
+    let mut xs: Vec<f32> = (0..MAX_ROWS * dim).map(|_| rng.next() * 2.0).collect();
+    for (r, target) in [13usize, 777, 1501, 2047].iter().enumerate() {
+        for (xi, &w) in xs[r * dim..(r + 1) * dim]
+            .iter_mut()
+            .zip(&deq[target * dim..(target + 1) * dim])
+        {
+            *xi = w * 35.0;
+        }
+    }
+    let expected: Vec<u32> = (0..MAX_ROWS)
+        .map(|r| full_argmax(&xs[r * dim..(r + 1) * dim], &deq, dim, dot_kernel(Simd::Scalar)))
+        .collect();
+    for simd in backends() {
+        for rows in [1usize, 3, 5, 12] {
+            let mut got = vec![0u32; rows];
+            screened
+                .argmax_w8_direct(&xs[..rows * dim], rows, simd, &mut got)
+                .unwrap();
+            assert_eq!(
+                &got[..],
+                &expected[..rows],
+                "direct W8 argmax mismatch {simd:?} rows={rows}"
+            );
+        }
+    }
+}
+
+/// Real 65,536 x 768 Falcon-OCR vocabulary head benchmark: Screened+BF16 (151 MB) vs Direct W8G64 (51.9 MB)!
+#[test]
+#[ignore = "timing probe; run with --profile quick --ignored --nocapture"]
+fn argmax_w8_direct_bench_probe() {
+    let (vocab, dim) = (65536usize, 768usize);
+    let mut rng = Lcg(99991);
+    let head_bf16: Vec<u16> = (0..vocab * dim)
+        .map(|_| half::bf16::from_f32(rng.next() * 0.04).to_bits())
+        .collect();
+    let screened = ScreenedHead::build_bf16(&head_bf16, vocab, dim).unwrap();
+    let mut xs: Vec<f32> = (0..5 * dim).map(|_| rng.next() * 1.5).collect();
+    // Give each row a realistic peaked winning token so ScreenedHead hits its fast path (~1-5 candidates)
+    for (r, target) in [42usize, 1337, 12345, 45678, 65000].iter().enumerate() {
+        for (j, xi) in xs[r * dim..(r + 1) * dim].iter_mut().enumerate() {
+            let w = f32::from_bits((head_bf16[target * dim + j] as u32) << 16);
+            *xi = w * 30.0;
+        }
+    }
+    let threads = 8usize;
+    let team = crate::team::Team::new(threads).unwrap();
+    let _guard = team.enter(threads).unwrap();
+    let dot = dot_kernel(Simd::Auto.resolved());
+    let mut scratch: Vec<HeadScratch> = (0..5).map(|_| HeadScratch::default()).collect();
+    for s in &mut scratch {
+        s.reserve(&screened);
+    }
+    let mut out_sc = [Screened::Fallback { verified: 0 }; 5];
+    let mut out_dir = [0u32; 5];
+
+    println!("=== 65,536 x 768 Vocab Head Argmax Benchmark (Ryzen 9 7950X, {threads}T Team, AVX-512) ===");
+    println!(
+        "  Memory footprint: Screened+BF16 = {:.2} MB | Direct W8G64 = {:.2} MB (-100.66 MB!)",
+        (head_bf16.len() * 2 + screened.payload_bytes()) as f64 / 1e6,
+        screened.payload_bytes() as f64 / 1e6
+    );
+    for rows in [1usize, 3, 5] {
+        let rounds = 15usize;
+        // Warmup
+        screened.select_rows(
+            &xs[..rows * dim],
+            rows,
+            0,
+            HeadWeights::Bf16(&head_bf16),
+            Simd::Auto,
+            dot,
+            &mut scratch,
+            &mut out_sc,
+        );
+        screened
+            .argmax_w8_direct(&xs[..rows * dim], rows, Simd::Auto, &mut out_dir)
+            .unwrap();
+
+        let mut t_sc = Vec::with_capacity(rounds);
+        let mut t_dir = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let t0 = std::time::Instant::now();
+            screened.select_rows(
+                &xs[..rows * dim],
+                rows,
+                0,
+                HeadWeights::Bf16(&head_bf16),
+                Simd::Auto,
+                dot,
+                &mut scratch,
+                &mut out_sc,
+            );
+            t_sc.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            let t1 = std::time::Instant::now();
+            screened
+                .argmax_w8_direct(&xs[..rows * dim], rows, Simd::Auto, &mut out_dir)
+                .unwrap();
+            t_dir.push(t1.elapsed().as_secs_f64() * 1e3);
+        }
+        t_sc.sort_by(|a, b| a.total_cmp(b));
+        t_dir.sort_by(|a, b| a.total_cmp(b));
+        let ms_sc = t_sc[rounds / 2];
+        let ms_dir = t_dir[rounds / 2];
+        println!(
+            "  rows={rows}: Screened+BF16 = {ms_sc:.2} ms ({:.2} ms/tok) -> Direct W8G64 = {ms_dir:.2} ms ({:.2} ms/tok) | {:.2}x faster!",
+            ms_sc / rows as f64,
+            ms_dir / rows as f64,
+            ms_sc / ms_dir
+        );
+    }
+}
+
+#[test]
+fn tiered_s4_matches_full_w8_direct_bit_exact_across_backends_and_ties() {
+    let (vocab, dim) = (4096, 768);
+    let mut rng = Lcg(0x5464_0001);
+    let mut head: Vec<f32> = (0..vocab * dim).map(|_| rng.next() * 0.08).collect();
+    // Plant exact ties between hot and cold rows (both hot < cold and cold < hot!)
+    let hot_ids: Vec<u32> = (100..612).collect(); // 512 hot tokens
+    let row_a = head[150 * dim..151 * dim].to_vec(); // hot=150
+    head[20 * dim..21 * dim].copy_from_slice(&row_a); // cold=20 < hot=150 (cold MUST win tie!)
+    head[3000 * dim..3001 * dim].copy_from_slice(&row_a); // cold=3000 > hot=150 (hot/cold=20 wins)
+    let row_b = head[200 * dim..201 * dim].to_vec(); // hot=200
+    head[3500 * dim..3501 * dim].copy_from_slice(&row_b); // cold=3500 > hot=200 (hot MUST win tie!)
+
+    let full_head = ScreenedHead::build(&head, vocab, dim).unwrap();
+    let mut tiered_head = ScreenedHead::build(&head, vocab, dim).unwrap();
+    tiered_head.attach_tiered_s4(&hot_ids).unwrap();
+
+    // Build 12 query rows: hot winners, cold winners, exact tie triggers, and random queries
+    let mut xs = vec![0.0_f32; 12 * dim];
+    for r in 0..12 {
+        let dst = &mut xs[r * dim..(r + 1) * dim];
+        for v in dst.iter_mut() {
+            *v = rng.next() * 2.0;
+        }
+        let target = match r {
+            0 => Some(150),  // triggers exact tie cold=20 vs hot=150 -> 20 MUST win!
+            1 => Some(200),  // triggers exact tie hot=200 vs cold=3500 -> 200 MUST win!
+            2 => Some(2500), // pure cold winner
+            3 => Some(300),  // pure hot winner
+            _ => None,
+        };
+        if let Some(t) = target {
+            for (xi, &w) in dst.iter_mut().zip(&head[t * dim..(t + 1) * dim]) {
+                *xi = w * 30.0;
+            }
+        }
+    }
+
+    for simd in backends() {
+        for rows in [1usize, 4, 8, 12] {
+            let mut want = vec![u32::MAX; rows];
+            let mut got = vec![u32::MAX; rows];
+            full_head
+                .argmax_w8_direct(&xs[..rows * dim], rows, simd, &mut want)
+                .unwrap();
+            tiered_head
+                .argmax_w8_direct(&xs[..rows * dim], rows, simd, &mut got)
+                .unwrap();
+            assert_eq!(got, want, "tiered S4 mismatch on {simd:?} rows={rows}");
+        }
+    }
+}

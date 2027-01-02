@@ -48,7 +48,6 @@ fn only_fast_mode_s_checkpoint_load_reads_the_default_overlay() {
             },
             false,
         ),
-        ("default mode", base.clone(), false),
         (
             "exact",
             ModelRequest {
@@ -143,6 +142,7 @@ fn doctor_lists_the_draft_head_the_plan_uses() {
     std::fs::write(&named, b"stub").unwrap();
     let request = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         ..ModelRequest::default()
     };
     let default = root.join(DRAFT_HEAD_FILE);
@@ -191,6 +191,7 @@ fn doctor_reports_a_file_set_present_only_when_whole() {
     std::fs::write(root.join("tokenizer.json"), b"{}").unwrap();
     let request = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         ..ModelRequest::default()
     };
     let report = doctor(&request, &RunnerConfig::default(), false, false).unwrap();

@@ -13,7 +13,7 @@ use super::{
 
 /// Minimum path probability required to expand global draft nodes beyond the
 /// first 8-row SIMD/KV chunk into batch rows 9..=12.
-const EXTRA_CHUNK_CONFIDENCE: f32 = 0.72;
+pub(crate) const EXTRA_CHUNK_CONFIDENCE: f32 = 0.72;
 
 #[inline]
 fn floor_thresholds(options: DraftOptions) -> (f32, f32) {
@@ -283,6 +283,7 @@ impl DraftHead {
     /// (`1..=crate::head_screen::MAX_ROWS` pages), allocating up to `global_budget`
     /// total draft nodes across all pages from a prior [`DraftHead::draft_roots_batch`] call.
     /// `occupied_rows` includes all base rows and any n-gram drafts.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draft_trees_global_batch<E>(
         &self,
@@ -292,6 +293,39 @@ impl DraftHead {
         max_depth: &[usize],
         occupied_rows: usize,
         global_budget: usize,
+        embed: &E,
+        trees: &mut [DraftTree],
+        simd: Simd,
+    ) -> Result<()>
+    where
+        E: EmbedRow,
+    {
+        self.draft_trees_global_batch_with_extra(
+            states,
+            work,
+            max_nodes,
+            max_depth,
+            occupied_rows,
+            global_budget,
+            EXTRA_CHUNK_CONFIDENCE,
+            embed,
+            trees,
+            simd,
+        )
+    }
+
+    /// Like [`Self::draft_trees_global_batch`], overriding the path-probability
+    /// gate for global rows `9..=12`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draft_trees_global_batch_with_extra<E>(
+        &self,
+        states: &mut [DraftState],
+        work: &mut BatchDraftScratch,
+        max_nodes: &[usize],
+        max_depth: &[usize],
+        occupied_rows: usize,
+        global_budget: usize,
+        extra_chunk_confidence: f32,
         embed: &E,
         trees: &mut [DraftTree],
         simd: Simd,
@@ -386,7 +420,7 @@ impl DraftHead {
         }
 
         let admit = |drafted, prob, page: usize| {
-            occupied_rows + drafted < 8 || prob >= confidences[page].max(EXTRA_CHUNK_CONFIDENCE)
+            occupied_rows + drafted < 8 || prob >= confidences[page].max(extra_chunk_confidence)
         };
 
         // Phase A: place depth-1 top-1 roots across pages in descending probability order.

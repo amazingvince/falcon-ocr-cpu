@@ -79,6 +79,10 @@ fn command_mode(cli: &Cli, command: &ProductCommand) -> Result<Option<Mode>> {
                 cli.model.model_file.is_none(),
                 "pack reads the FP32 checkpoint, not a kernel-ready file"
             );
+            ensure!(
+                mode != Some(Mode::Unified),
+                "pack builds from the FP32 checkpoint and does not support --mode unified; unified packs are exported by QAT training"
+            );
             Some(Mode::selected(mode, cli.product.w4_artifact.as_deref()).unwrap_or(Mode::NearExact))
         }
         (_, mode) => mode,
@@ -95,7 +99,7 @@ fn flag_profile(request: &ModelRequest<'_>) -> Option<Profile> {
         return None;
     }
     let mode = Mode::selected(request.mode, request.w4_artifact);
-    let own = mode.unwrap_or(Mode::NearExact).profile(request.split_exact);
+    let own = mode.unwrap_or(Mode::Unified).profile(request.split_exact);
     Some(request.kv_cache.map_or(own, |kv| Profile::new(own.weights, kv)))
 }
 
@@ -173,9 +177,14 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     let draft_mode = file_plan
         .as_ref()
         .and_then(|plan| plan.as_ref().ok())
-        .and_then(|plan| Mode::of_weights(plan.profile.weights))
-        .or(mode);
-    let required = required_heads(cli, draft_mode);
+        .and_then(|plan| plan.mode.or_else(|| Mode::of_weights(plan.profile.weights)))
+        .or(Mode::selected(mode, local.w4_artifact));
+    let is_unified_file = local
+        .model_file
+        .is_some_and(|path| Model::is_unified_pack(path).unwrap_or(false));
+    let is_unified_mode =
+        is_unified_file || (local.model_file.is_none() && draft_mode.unwrap_or(Mode::Unified) == Mode::Unified);
+    let required = (!is_unified_mode).then(|| required_heads(cli, draft_mode)).flatten();
     let check_heads = required.as_ref().map(|check| check as FolderCheck<'_>);
     // Recognition's status line starts before the lookup, so that a
     // download draws its bar there.
@@ -194,8 +203,35 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // it); `--drafter head` or `both` without --draft-head drafts from it.
     let explicit_drafter = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
     let files_dir = model_files_dir(&request);
-    let mut config = with_default_draft_head(base_config, &files_dir, draft_mode, explicit_drafter);
+    let mut config = if is_unified_mode {
+        base_config
+    } else {
+        with_default_draft_head(base_config, &files_dir, draft_mode, explicit_drafter)
+    };
     apply_mode_defaults(&mut config, draft_mode, cli.runner.draft_confidence.is_none());
+    let unified_pack_path = if is_unified_file {
+        local.model_file.map(Path::to_path_buf)
+    } else if is_unified_mode {
+        Mode::Unified.packed_file_name().map(|name| lookup.dir.join(name))
+    } else {
+        None
+    };
+    if let Some(path) = &unified_pack_path {
+        let has_draft = Model::unified_pack_has_draft_head(path).unwrap_or(false);
+        apply_unified_config_defaults(&mut config, path, cli, has_draft);
+    }
+    if cli.model.unified_tau.is_some() {
+        ensure!(
+            is_unified_mode,
+            "--unified-tau applies only to unified QAT packs (--mode unified or --model-file <unified_pack.safetensors>)"
+        );
+        if let ProductCommand::Run(run) = command {
+            ensure!(
+                matches!(run.max_dimension, None | Some(crate::MaxDimension::Auto)),
+                "--unified-tau cannot be combined with explicit --max-dimension (use --max-dimension auto or omit it)"
+            );
+        }
+    }
     let work = match command {
         ProductCommand::Doctor(doctor) => {
             // `doctor` reports a refusal, a missing head too, as the reason
@@ -259,16 +295,30 @@ pub(super) fn execute(cli: &Cli, settings: &Settings, command: &ProductCommand) 
     // `inspect` verifies whatever it loads ([`model_request`]); a checkpoint
     // load always does.
     let start = Instant::now();
-    let model = Arc::new(load_requested(&request, &plan).map_err(|error| lookup.unloadable(error))?);
+    let (model, unified_extras) = load_model_and_unified(&request, &plan).map_err(|error| lookup.unloadable(error))?;
     let work = match work {
         Work::Pack(output) => return pack(&model, output),
         Work::Inspect => return inspect(&model, &plan, start.elapsed().as_secs_f64() * 1000.),
         Work::Runner(work) => work,
     };
+    let shared_draft = if let Some(extras) = &unified_extras
+        && let WeightsSource::Packed { path } = &plan.source
+        && config.draft_head.as_deref() == Some(path.as_path())
+    {
+        extras.shared_draft_head()
+    } else {
+        None
+    };
     // The runner loads the tokenizer and the draft head from beside the
     // weights; a file of the lookup's folder that does not load says so.
     let tokenizer_dir = plan.source.tokenizer_dir(&lookup.dir);
-    let runner = Runner::new(model, &tokenizer_dir, config).map_err(|error| lookup.unloadable(error))?;
+    let mut runner = Runner::new_with_draft_head(model, &tokenizer_dir, config, shared_draft)
+        .map_err(|error| lookup.unloadable(error))?;
+    if let Some(extras) = unified_extras
+        && let Some(tau) = unified_routing_tau(cli, command)
+    {
+        runner.set_unified_routing(extras, tau, 768);
+    }
     // The load the banner and the trace line report: the weights, the
     // tokenizer and the draft head the banner names.
     let load_ms = start.elapsed().as_secs_f64() * 1000.;
@@ -433,6 +483,69 @@ pub(crate) fn apply_mode_defaults(config: &mut RunnerConfig, mode: Option<Mode>,
     if mode == Some(Mode::W4) && default_confidence {
         config.draft_confidence = 0.45;
     }
+}
+
+/// Load a model from `plan`, returning [`crate::model::UnifiedExtras`] when
+/// `plan.source` is a self-contained `falcon-ocr-unified-qat-v1` pack.
+pub(super) fn load_model_and_unified(
+    request: &ModelRequest<'_>,
+    plan: &WeightsPlan,
+) -> Result<(Arc<Model>, Option<Arc<crate::model::UnifiedExtras>>)> {
+    if let WeightsSource::Packed { path } = &plan.source
+        && Model::is_unified_pack(path).unwrap_or(false)
+    {
+        let (model, extras) = Model::load_unified_pack(path)?;
+        return Ok((Arc::new(model), Some(Arc::new(extras))));
+    }
+    Ok((Arc::new(load_requested(request, plan)?), None))
+}
+
+/// Apply a unified pack's `W8A8` prefill, `0.45` draft confidence, and embedded
+/// W4G32 EAGLE-3 draft head defaults unless explicitly overridden by CLI flags.
+pub(super) fn apply_unified_config_defaults(
+    config: &mut RunnerConfig,
+    pack_path: &Path,
+    cli: &Cli,
+    has_embedded_draft: bool,
+) {
+    let explicit_prefill_proj = cli
+        .runner
+        .tune
+        .iter()
+        .any(|s| s.starts_with("prefill-projections=") || s.starts_with("prefill_projections="));
+    if !explicit_prefill_proj {
+        config.tuning.prefill_projections = crate::config::PrefillProjections::I8;
+    }
+    if cli.runner.draft_confidence.is_none() {
+        config.draft_confidence = 0.45;
+    }
+    let wants_embedded = has_embedded_draft
+        && config.speculation.is_some()
+        && cli.runner.draft_head.is_none()
+        && cli.runner.drafter != Some(Drafter::Ngram);
+    if wants_embedded {
+        if cli.runner.drafter.is_none() {
+            config.drafter = Drafter::Both;
+        }
+        config.draft_head = Some(pack_path.to_path_buf());
+    }
+}
+
+/// Return the learned `ResRouterMLP` threshold `tau` to activate when running a
+/// unified pack: explicit `--unified-tau`, or `DEFAULT_UNIFIED_TAU` (`1.05`)
+/// when `--max-dimension` is omitted or `auto` (`--max-dimension adaptive` keeps
+/// the legacy heuristic pipeline; explicit fixed `--max-dimension 1536` runs dense).
+pub(super) fn unified_routing_tau(cli: &Cli, command: &ProductCommand) -> Option<f32> {
+    let ProductCommand::Run(run) = command else {
+        return None;
+    };
+    if let Some(tau) = cli.model.unified_tau {
+        return Some(tau);
+    }
+    if matches!(run.max_dimension, None | Some(crate::MaxDimension::Auto)) {
+        return Some(crate::model::DEFAULT_UNIFIED_TAU);
+    }
+    None
 }
 
 #[cfg(test)]

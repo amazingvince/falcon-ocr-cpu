@@ -102,7 +102,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
         fs::write(local.join(name), b"{}").unwrap();
     }
     let missing = Path::new("artifacts/model").join(NEAR_EXACT[1]);
-    let record = sandbox.doctor(&["--drafter", "head"]);
+    let record = sandbox.doctor(&["--mode", "near-exact", "--drafter", "head"]);
     assert_eq!(record["model_lookup"]["found"], "none");
     assert!(
         record["error"]
@@ -123,7 +123,7 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
 
     sandbox.fill_cache(&cache, true);
     for drafter in ["head", "both"] {
-        let record = sandbox.doctor(&["--offline", "--drafter", drafter]);
+        let record = sandbox.doctor(&["--offline", "--mode", "near-exact", "--drafter", drafter]);
         let lookup = &record["model_lookup"];
         assert_eq!(lookup["found"], "cache", "{record}");
         assert_eq!(lookup["passed_over"][0]["dir"], "artifacts/model");
@@ -133,7 +133,11 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
             serde_json::json!(cache.join(NEAR_EXACT[1]))
         );
         // The sparse weights fail at load, after the run chose the same folder.
-        let stderr = failure(&sandbox.focr(&["--offline", "--drafter", drafter, "page.png"]), 1, None);
+        let stderr = failure(
+            &sandbox.focr(&["--offline", "--mode", "near-exact", "--drafter", drafter, "page.png"]),
+            1,
+            None,
+        );
         assert!(
             stderr.starts_with(&format!(
                 "warning: passed over artifacts/model: {}\n",
@@ -150,16 +154,19 @@ fn a_required_draft_head_can_move_the_lookup_to_the_cache() {
     // run refuses one that is not a file before it looks for a model.
     packed_fixture::fabricate_draft_head_with(&sandbox.path("work/mine"), packed_fixture::DRAFT_HEAD_HEADER);
     for args in [
-        &[][..],
-        &["--drafter", "ngram"],
-        &["--drafter", "head", "--draft-head", "mine"],
+        &["--mode", "near-exact"][..],
+        &["--mode", "near-exact", "--drafter", "ngram"],
+        &["--mode", "near-exact", "--drafter", "head", "--draft-head", "mine"],
     ] {
         let record = sandbox.doctor(args);
         assert_eq!(record["model_lookup"]["found"], "local", "{record}");
         assert!(record["plan"].is_object(), "{record}");
     }
     fs::write(local.join(NEAR_EXACT[1]), b"stub").unwrap();
-    assert_eq!(sandbox.doctor(&["--drafter", "head"])["model_lookup"]["found"], "local");
+    assert_eq!(
+        sandbox.doctor(&["--mode", "near-exact", "--drafter", "head"])["model_lookup"]["found"],
+        "local"
+    );
 }
 
 /// W4 drafts from its own head; the stock modes' head is not needed.
@@ -201,7 +208,16 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     packed_fixture::fabricate_tokenizer(&model);
     let message = no_head("head", &model.join(NEAR_EXACT[1]));
     let folder = model.to_str().unwrap();
-    let text = sandbox.focr(&["--model", folder, "--drafter", "head", "doctor", "--load"]);
+    let text = sandbox.focr(&[
+        "--mode",
+        "near-exact",
+        "--model",
+        folder,
+        "--drafter",
+        "head",
+        "doctor",
+        "--load",
+    ]);
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
     let text = String::from_utf8(text.stdout).unwrap();
     for row in [
@@ -211,7 +227,17 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
         assert!(text.contains(&row), "{row:?} not in {text}");
     }
     assert!(!text.contains("load:"), "{text}");
-    let json = sandbox.focr(&["--model", folder, "--drafter", "head", "doctor", "--load", "--json"]);
+    let json = sandbox.focr(&[
+        "--mode",
+        "near-exact",
+        "--model",
+        folder,
+        "--drafter",
+        "head",
+        "doctor",
+        "--load",
+        "--json",
+    ]);
     assert!(json.status.success(), "{}", String::from_utf8_lossy(&json.stderr));
     let record: Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(record["plan"], Value::Null, "{record}");
@@ -222,6 +248,8 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     let stub = sandbox.path("stub-head.safetensors");
     packed_fixture::fabricate_draft_head_with(&stub, packed_fixture::DRAFT_HEAD_HEADER);
     let record = sandbox.doctor(&[
+        "--mode",
+        "near-exact",
         "--model",
         folder,
         "--drafter",
@@ -233,7 +261,15 @@ fn doctor_reports_a_folder_that_lacks_the_head_it_drafts_from() {
     assert_eq!(record["error"], Value::Null, "{record}");
     // A run fails there, with the same message.
     let stderr = failure(
-        &sandbox.focr(&["--model", folder, "--drafter", "head", "page.png"]),
+        &sandbox.focr(&[
+            "--mode",
+            "near-exact",
+            "--model",
+            folder,
+            "--drafter",
+            "head",
+            "page.png",
+        ]),
         1,
         None,
     );
@@ -252,9 +288,9 @@ fn doctor_with_a_head_drafter_and_no_model_anywhere_reports_the_lookup() {
     assert!(text.status.success(), "{}", String::from_utf8_lossy(&text.stderr));
     let text = String::from_utf8(text.stdout).unwrap();
     for row in [
-        "plan: none (no near-exact model in artifacts/model or ".to_owned(),
+        "plan: none (no unified model in artifacts/model or ".to_owned(),
         format!("model: none (looked in artifacts/model, then {})", cache.display()),
-        format!("cache: {} (0 of the 4 near-exact files)", cache.display()),
+        format!("cache: {} (0 of the 3 unified files)", cache.display()),
     ] {
         assert!(text.contains(&row), "{row:?} not in {text}");
     }
@@ -265,7 +301,7 @@ fn doctor_with_a_head_drafter_and_no_model_anywhere_reports_the_lookup() {
         record["error"]
             .as_str()
             .unwrap()
-            .starts_with("no near-exact model in artifacts/model or "),
+            .starts_with("no unified model in artifacts/model or "),
         "{record}"
     );
     assert_eq!(record["model_lookup"]["found"], "none", "{record}");

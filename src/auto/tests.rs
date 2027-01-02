@@ -289,7 +289,7 @@ fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     let plan = resolve_weights(&request(Some(Mode::Fast), Some(Kv::Q16))).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W8_BODY_KV_Q16));
     assert!(matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }));
-    let plan = resolve_weights(&request(None, Some(Kv::Q8))).unwrap();
+    let plan = resolve_weights(&request(Some(Mode::NearExact), Some(Kv::Q8))).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W16_BODY_KV_Q8));
     let plan = resolve_weights(&request(Some(Mode::Exact), Some(Kv::Compact))).unwrap();
     assert_eq!((plan.mode, plan.profile), (Some(Mode::Exact), Profile::REFERENCE));
@@ -300,7 +300,7 @@ fn kv_cache_replaces_the_kv_half_of_the_resolved_profile() {
     let plan = resolve_weights(&request(Some(Mode::Fast), Some(Kv::Q8Rot))).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W8_BODY_KV_Q8R));
     assert!(matches!(plan.source, WeightsSource::Checkpoint { rtn: true, .. }));
-    let plan = resolve_weights(&request(None, Some(Kv::Q4Rot))).unwrap();
+    let plan = resolve_weights(&request(Some(Mode::NearExact), Some(Kv::Q4Rot))).unwrap();
     assert_eq!((plan.mode, plan.profile), (None, Profile::W16_BODY_KV_Q4R));
     // The plan reports the profile that runs.
     std::fs::write(
@@ -492,6 +492,7 @@ fn doctor_reports_files_and_a_plan_without_reading_tensors() {
     let config = RunnerConfig::default();
     let request = ModelRequest {
         model_dir: root,
+        mode: Some(Mode::NearExact),
         ..ModelRequest::default()
     };
     let report = doctor(&request, &config, false, false).unwrap();

@@ -401,7 +401,7 @@ pub(crate) fn banner(plan: &Resolved, load_seconds: f64) -> String {
 /// BF16 included), else the decode kernels' (`avx2`, `neon` or `scalar`).
 fn kernel_family(plan: &Resolved) -> &str {
     let projection = match plan.prefill.projection {
-        PrefillProjection::PanelAvx512 | PrefillProjection::PanelI16Vnni => true,
+        PrefillProjection::PanelAvx512 | PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI8Vnni => true,
         PrefillProjection::GemmF32
         | PrefillProjection::PanelAvx2
         | PrefillProjection::PanelNeon

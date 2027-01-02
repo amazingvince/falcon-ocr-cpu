@@ -16,7 +16,7 @@ mod tests;
 pub(crate) const REPO: &str = "BEE-spoke-data/falcon-ocr-v1.5-cpu";
 /// The revision of [`REPO`] that every download reads; [`PUBLISHED`] pins
 /// its files.
-pub(crate) const REVISION: &str = "8a9f909dd6f7ebe3082183fd46aef147c3853c62";
+pub(crate) const REVISION: &str = "ac2a99c688596ce9193a8a6bf8eb99789ac37e5e";
 
 /// One published file: its name in [`REPO`], its size in bytes and the
 /// lowercase hex SHA-256 of its contents at [`REVISION`].
@@ -33,7 +33,12 @@ pub(crate) struct Published {
 /// Every file of [`REPO`] at [`REVISION`] that a mode reads. The large-file
 /// digests are the Hub's own; the two tokenizer files are plain git files
 /// there, and their digests are the ones the tokenizer loader pins.
-pub(crate) static PUBLISHED: [Published; 8] = [
+pub(crate) static PUBLISHED: [Published; 9] = [
+    Published {
+        name: "falcon-ocr-v1.5-unified.safetensors",
+        size: 301_764_616,
+        sha256: "4ee4041919faedee8e7faca9b0d149a1eec16b64f7cb04c82825858473d16513",
+    },
     Published {
         name: "falcon-ocr-v1.5-int16-g64.safetensors",
         size: 806_440_736,
@@ -82,10 +87,15 @@ pub(crate) fn published(name: &str) -> Option<&'static Published> {
 }
 
 /// The published weights, draft head and tokenizer for `mode`.
+/// [`Mode::Unified`] embeds its own W4G32 EAGLE-3 draft head inside the
+/// unified pack, so it downloads no separate draft-head file.
 pub(crate) fn files_for(mode: Mode) -> Vec<&'static Published> {
     let mut names = Vec::new();
     names.extend(mode.packed_file_name());
-    names.extend([draft_head_name(mode), "tokenizer.json", "tokenizer_config.json"]);
+    if mode != Mode::Unified {
+        names.push(draft_head_name(mode));
+    }
+    names.extend(["tokenizer.json", "tokenizer_config.json"]);
     let mut files: Vec<&'static Published> = Vec::new();
     for name in names {
         let file = published(name).expect("every file a mode reads is in the published table");

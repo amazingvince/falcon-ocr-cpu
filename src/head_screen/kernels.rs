@@ -525,3 +525,166 @@ pub(super) fn screen_block_rows_dispatch(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Direct W8G64 Exact Argmax (Unified QAT Head: zero BF16 head, hoisted scale!)
+// ---------------------------------------------------------------------------
+
+/// Direct exact W8G64 argmax over a vocab block `[start..start + len)` for `R` inputs.
+/// Hoists the group scale out of the 4-sub-block inner loop (saving 48 vector muls/row),
+/// skips all L1 norm / bound / `upper[65536]` RAM writes, and tracks `(best_val, best_id)` in registers.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn direct_argmax_avx512_n<const R: usize>(
+    inputs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    start: usize,
+    len: usize,
+) -> [(f32, u32); MAX_ROWS] {
+    use std::arch::x86_64::*;
+    let dim = inputs[0].len();
+    let groups = dim / GROUP;
+    let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_ROWS];
+    let x_ptrs: [*const f32; R] = std::array::from_fn(|r| inputs[r].as_ptr());
+    unsafe {
+        for i in 0..len {
+            let c_ptr = codes.as_ptr().add(i * dim);
+            let row_scales = &scales[i * groups..(i + 1) * groups];
+            let mut acc = [_mm512_setzero_ps(); R];
+            for (g, &scale) in row_scales.iter().enumerate() {
+                let sv = _mm512_set1_ps(scale);
+                let base = g * GROUP;
+                let mut g_acc = [_mm512_setzero_ps(); R];
+                for sub in 0..4usize {
+                    let off = base + sub * 16;
+                    let raw = _mm_loadu_si128(c_ptr.add(off) as *const __m128i);
+                    let q = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(raw));
+                    for (r, slot) in g_acc.iter_mut().enumerate() {
+                        *slot = _mm512_fmadd_ps(_mm512_loadu_ps(x_ptrs[r].add(off)), q, *slot);
+                    }
+                }
+                for r in 0..R {
+                    acc[r] = _mm512_fmadd_ps(g_acc[r], sv, acc[r]);
+                }
+            }
+            let tok = (start + i) as u32;
+            for r in 0..R {
+                let val = _mm512_reduce_add_ps(acc[r]);
+                if val > best[r].0 || (val == best[r].0 && tok < best[r].1) {
+                    best[r] = (val, tok);
+                }
+            }
+        }
+    }
+    best
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,avx512f")]
+unsafe fn direct_argmax_block_avx512(
+    inputs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    start: usize,
+    len: usize,
+) -> [(f32, u32); MAX_ROWS] {
+    unsafe {
+        match inputs.len() {
+            1 => direct_argmax_avx512_n::<1>(inputs, codes, scales, start, len),
+            2 => direct_argmax_avx512_n::<2>(inputs, codes, scales, start, len),
+            3 => direct_argmax_avx512_n::<3>(inputs, codes, scales, start, len),
+            4 => direct_argmax_avx512_n::<4>(inputs, codes, scales, start, len),
+            5 => direct_argmax_avx512_n::<5>(inputs, codes, scales, start, len),
+            6 => direct_argmax_avx512_n::<6>(inputs, codes, scales, start, len),
+            7 => direct_argmax_avx512_n::<7>(inputs, codes, scales, start, len),
+            8 => direct_argmax_avx512_n::<8>(inputs, codes, scales, start, len),
+            9 => direct_argmax_avx512_n::<9>(inputs, codes, scales, start, len),
+            10 => direct_argmax_avx512_n::<10>(inputs, codes, scales, start, len),
+            11 => direct_argmax_avx512_n::<11>(inputs, codes, scales, start, len),
+            _ => direct_argmax_avx512_n::<12>(inputs, codes, scales, start, len),
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn direct_argmax_block_simd<S: crate::simd::Simd>(
+    inputs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    start: usize,
+    len: usize,
+) -> [(f32, u32); MAX_ROWS] {
+    let n = inputs.len();
+    let dim = inputs[0].len();
+    let groups = dim / GROUP;
+    let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_ROWS];
+    unsafe {
+        for i in 0..len {
+            let c_ptr = codes.as_ptr().add(i * dim);
+            let row_scales = &scales[i * groups..(i + 1) * groups];
+            let mut acc = [S::zero(); MAX_ROWS];
+            for (g, &scale) in row_scales.iter().enumerate() {
+                let sv = S::splat(scale);
+                let base = g * GROUP;
+                let mut a0 = [S::zero(); MAX_ROWS];
+                let mut a1 = [S::zero(); MAX_ROWS];
+                for j in (0..GROUP).step_by(16) {
+                    let lo = S::load_i8(c_ptr.add(base + j));
+                    let hi = S::load_i8(c_ptr.add(base + j + 8));
+                    for r in 0..n {
+                        let xp = inputs[r].as_ptr().add(base + j);
+                        a0[r] = S::fma(S::load(xp), lo, a0[r]);
+                        a1[r] = S::fma(S::load(xp.add(8)), hi, a1[r]);
+                    }
+                }
+                for r in 0..n {
+                    acc[r] = S::fma(S::add(a0[r], a1[r]), sv, acc[r]);
+                }
+            }
+            let tok = (start + i) as u32;
+            for r in 0..n {
+                let val = S::sum(acc[r]);
+                if val > best[r].0 || (val == best[r].0 && tok < best[r].1) {
+                    best[r] = (val, tok);
+                }
+            }
+        }
+    }
+    best
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn direct_argmax_block_avx2(
+    inputs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    start: usize,
+    len: usize,
+) -> [(f32, u32); MAX_ROWS] {
+    unsafe { direct_argmax_block_simd::<crate::simd::Avx2>(inputs, codes, scales, start, len) }
+}
+
+/// Dispatch direct W8G64 exact argmax for `1..=MAX_ROWS` inputs over `[start..start + len)`.
+pub(super) fn direct_argmax_block_dispatch(
+    isa: Option<VectorIsa>,
+    inputs: &[&[f32]],
+    codes: &[i8],
+    scales: &[f32],
+    start: usize,
+    len: usize,
+) -> [(f32, u32); MAX_ROWS] {
+    unsafe {
+        match isa {
+            #[cfg(target_arch = "x86_64")]
+            Some(VectorIsa::Avx512) => direct_argmax_block_avx512(inputs, codes, scales, start, len),
+            #[cfg(target_arch = "x86_64")]
+            Some(VectorIsa::Avx2) => direct_argmax_block_avx2(inputs, codes, scales, start, len),
+            #[cfg(target_arch = "aarch64")]
+            Some(VectorIsa::Neon) => direct_argmax_block_simd::<crate::simd::Neon>(inputs, codes, scales, start, len),
+            Some(_) => unreachable!("unsupported vector backend"),
+            None => direct_argmax_block_simd::<crate::simd::Portable>(inputs, codes, scales, start, len),
+        }
+    }
+}

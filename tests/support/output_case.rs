@@ -19,7 +19,7 @@ use files::write_file;
 use images::white_png;
 
 /// The error of a run that got past every path check to the absent model.
-pub const NO_MODEL: &str = "no near-exact model in";
+pub const NO_MODEL: &str = "no unified model in";
 /// The error of a run that got past every path check to the stub's load.
 pub const STUB_LOAD: &str = "checkpoint SHA-256 mismatch";
 

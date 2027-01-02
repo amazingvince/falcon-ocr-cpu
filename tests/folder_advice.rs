@@ -58,7 +58,7 @@ const CASES: &[Case] = &[
     },
     Case {
         files: &[WEIGHTS],
-        flags: &[],
+        flags: &["--mode", "near-exact"],
         says: &[FETCHES_BOTH],
         omits: &["but not its config.json, and"],
     },
@@ -103,13 +103,19 @@ const CASES: &[Case] = &[
     // the checkpoint only where it would serve.
     Case {
         files: &[CONFIG],
-        flags: &[],
+        flags: &["--mode", "near-exact"],
         says: &[
             "no near-exact model in",
             "falcon-ocr-v1.5-int16-g64.safetensors",
             "or download the FP32 checkpoint",
         ],
         omits: &[],
+    },
+    Case {
+        files: &[CONFIG],
+        flags: &[],
+        says: &["no unified model in", "falcon-ocr-v1.5-unified.safetensors"],
+        omits: &["FP32 checkpoint"],
     },
     Case {
         files: &[CONFIG],
@@ -284,7 +290,15 @@ fn a_folder_without_its_tokenizer_files_is_told_how_to_fetch_them() {
         "w16-body-kv-q16",
     );
     let reasons = |sandbox: &Sandbox| {
-        let doctor = sandbox.focr(&["--offline", "--model", "model", "doctor", "--load"]);
+        let doctor = sandbox.focr(&[
+            "--offline",
+            "--mode",
+            "near-exact",
+            "--model",
+            "model",
+            "doctor",
+            "--load",
+        ]);
         assert!(doctor.status.success(), "{}", String::from_utf8_lossy(&doctor.stderr));
         let report = String::from_utf8(doctor.stdout).unwrap();
         assert!(!report.contains("load:"), "{report}");
@@ -294,7 +308,11 @@ fn a_folder_without_its_tokenizer_files_is_told_how_to_fetch_them() {
             .unwrap()
             .to_owned();
         assert!(report.starts_with("plan: none ("), "{report}");
-        let run = failure(&sandbox.focr(&["--offline", "--model", "model", "page.png"]), 1, None);
+        let run = failure(
+            &sandbox.focr(&["--offline", "--mode", "near-exact", "--model", "model", "page.png"]),
+            1,
+            None,
+        );
         (report, run)
     };
     let (report, run) = reasons(&sandbox);
