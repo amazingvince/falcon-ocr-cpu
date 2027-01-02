@@ -10,7 +10,7 @@ impl SplitPrefix {
     /// The stored prefix records as bits: codes, then scales (tests compare
     /// two seals of one prefix).
     pub(crate) fn record_bits(&self) -> Vec<u32> {
-        match &self.records {
+        match &*self.records {
             Records::F32(data) => data.iter().map(|x| x.to_bits()).collect(),
             Records::Q8 { codes, scales } => codes
                 .iter()

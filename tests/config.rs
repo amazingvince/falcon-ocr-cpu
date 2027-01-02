@@ -201,7 +201,7 @@ fn a_relative_model_folder_is_read_from_the_config_file_s_folder() {
     // Recognition reads it too, and fails naming it, without a download.
     let stderr = failure(&case.focr(&["page.png"]), 1, None);
     assert!(
-        stderr.starts_with(&format!("error: no near-exact model in {}: ", folder.display())),
+        stderr.starts_with(&format!("error: no unified model in {}: ", folder.display())),
         "{stderr}"
     );
     // --model on the command line wins, relative to the working directory.

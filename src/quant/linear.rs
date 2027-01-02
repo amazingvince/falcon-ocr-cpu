@@ -14,6 +14,7 @@ use rayon::prelude::*;
 mod dot;
 #[cfg(test)]
 mod integrated_tests;
+mod sparse_ffn;
 #[cfg(test)]
 mod tests;
 
@@ -184,6 +185,16 @@ pub struct QuantLinear {
     /// multi-page prefill never repacks static weights per page.
     #[cfg(target_arch = "x86_64")]
     cached_i16_panels: std::sync::OnceLock<Box<crate::kernels::panel_i16::Panels>>,
+    /// Lazily populated immutable INT8 `vpdpbusd` prefill panels (`in_dim >= 256`,
+    /// W8G64 matrices only) so multi-page prefill never repacks static weights.
+    #[cfg(target_arch = "x86_64")]
+    cached_i8_panels: std::sync::OnceLock<Box<crate::kernels::panel_i8::Panels>>,
+    /// Lazily populated 64-byte cache-line-aligned column-major `SparseW2` for
+    /// exact `ReLU^2` zero-skipping decode (`linear_sparse_w2`).
+    cached_sparse_w2: std::sync::OnceLock<Option<Box<sparse_ffn::SparseW2>>>,
+    /// Lazily populated lossless row-split `SparseW13` (`W_gate` + `W_up`) for
+    /// zero-prefetch-waste `ReLU^2` zero-skipping decode (`linear_glu_sparse`).
+    cached_sparse_w13: std::sync::OnceLock<Option<Box<sparse_ffn::SparseW13>>>,
 }
 
 /// Rejects W4G32 `(scale, zero)` words that cannot dequantize to finite weights.
@@ -305,6 +316,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -377,6 +392,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -520,6 +539,9 @@ pub(crate) struct Scratch {
     /// Reusable INT16 prefill panel scratch for narrow (`in_dim < 256`) matrices.
     #[cfg(target_arch = "x86_64")]
     pub i16: crate::kernels::panel_i16::Panels,
+    /// Reusable INT8 `vpdpbusd` prefill panel scratch for narrow (`in_dim < 256`) W8G64 matrices.
+    #[cfg(target_arch = "x86_64")]
+    pub i8: crate::kernels::panel_i8::Panels,
 }
 impl QuantLinear {
     /// Import the exact custom W8G64 encoding, not GGML Q8_0/Q8_K.
@@ -564,6 +586,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -596,6 +622,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -626,7 +656,10 @@ impl QuantLinear {
         #[cfg(target_arch = "x86_64")]
         {
             self.cached_i16_panels = std::sync::OnceLock::new();
+            self.cached_i8_panels = std::sync::OnceLock::new();
         }
+        self.cached_sparse_w2 = std::sync::OnceLock::new();
+        self.cached_sparse_w13 = std::sync::OnceLock::new();
         Ok(self)
     }
 
@@ -652,7 +685,10 @@ impl QuantLinear {
         #[cfg(target_arch = "x86_64")]
         {
             self.cached_i16_panels = std::sync::OnceLock::new();
+            self.cached_i8_panels = std::sync::OnceLock::new();
         }
+        self.cached_sparse_w2 = std::sync::OnceLock::new();
+        self.cached_sparse_w13 = std::sync::OnceLock::new();
         Ok(self)
     }
 
@@ -710,6 +746,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -745,6 +785,10 @@ impl QuantLinear {
             exceptions: None,
             #[cfg(target_arch = "x86_64")]
             cached_i16_panels: std::sync::OnceLock::new(),
+            #[cfg(target_arch = "x86_64")]
+            cached_i8_panels: std::sync::OnceLock::new(),
+            cached_sparse_w2: std::sync::OnceLock::new(),
+            cached_sparse_w13: std::sync::OnceLock::new(),
         })
     }
 
@@ -902,7 +946,7 @@ impl QuantLinear {
         };
         let tasks = balanced_tasks(ffn);
         let block = ffn.div_ceil(tasks);
-        crate::team::for_each(ffn.div_ceil(block), |b| {
+        crate::team::for_each_static(ffn.div_ceil(block), |b| {
             let out = out.get();
             let (mut gates, mut ups) = ([0.0_f32; MAX_SMALL_M_CHUNK], [0.0_f32; MAX_SMALL_M_CHUNK]);
             for i in b * block..((b + 1) * block).min(ffn) {
@@ -957,9 +1001,52 @@ impl QuantLinear {
         assert_eq!(input.len(), rows * self.in_dim, "prefill input shape");
         #[cfg(target_arch = "x86_64")]
         {
-            use crate::kernels::panel_i16;
+            use crate::kernels::{panel_i8, panel_i16};
+            // Carbon guardrail 1: when `PanelI8Vnni` is requested, run `vpdpbusd` on W8G64
+            // matrices (`fits_i8_panels`) and fall back seamlessly to `panel_i16::Isa::Vnni`
+            // on mixed W4G32 layers.
+            if kernel == PrefillProjection::PanelI8Vnni && self.fits_i8_panels() {
+                assert!(panel_i8::Isa::Vnni.available(), "panel-i8-vnni requires AVX512-VNNI");
+                let build_panels = |out: &mut panel_i8::Panels| {
+                    let Codes::I8(codes) = &self.codes else {
+                        unreachable!("fits_i8_panels checked Codes::I8");
+                    };
+                    panel_i8::pack::<{ panel_i8::NR }>(self.out_dim, self.in_dim, codes, &self.scales, out);
+                    if let Some(exceptions) = &self.exceptions {
+                        panel_i8::pack_exceptions::<{ panel_i8::NR }>(
+                            self.out_dim,
+                            &exceptions.columns,
+                            &exceptions.values,
+                            out,
+                        );
+                    }
+                };
+                let panels = if self.in_dim >= 256 {
+                    self.cached_i8_panels
+                        .get_or_init(|| {
+                            let mut panels = Box::new(panel_i8::Panels::default());
+                            build_panels(&mut panels);
+                            panels
+                        })
+                        .as_ref()
+                } else {
+                    build_panels(&mut scratch.i8);
+                    &scratch.i8
+                };
+                panel_i8::gemm::<{ panel_i8::NR }>(
+                    panel_i8::Isa::Vnni,
+                    input,
+                    rows,
+                    self.in_dim,
+                    panels,
+                    self.out_dim,
+                    row_scale,
+                    epilogue,
+                );
+                return;
+            }
             let isa = match kernel {
-                PrefillProjection::PanelI16Vnni => Some(panel_i16::Isa::Vnni),
+                PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI8Vnni => Some(panel_i16::Isa::Vnni),
                 PrefillProjection::PanelI16Avx2 => Some(panel_i16::Isa::Avx2),
                 PrefillProjection::GemmF32
                 | PrefillProjection::PanelAvx512
@@ -1026,7 +1113,10 @@ impl QuantLinear {
             PrefillProjection::PanelAvx512 => (VectorIsa::Avx512, Simd::Auto),
             PrefillProjection::PanelAvx2 => (VectorIsa::Avx2, Simd::Avx2),
             PrefillProjection::PanelNeon => (VectorIsa::Neon, Simd::Neon),
-            PrefillProjection::GemmF32 | PrefillProjection::PanelI16Vnni | PrefillProjection::PanelI16Avx2 => {
+            PrefillProjection::GemmF32
+            | PrefillProjection::PanelI16Vnni
+            | PrefillProjection::PanelI16Avx2
+            | PrefillProjection::PanelI8Vnni => {
                 panic!("unexpected FP32 panel kernel {kernel}")
             }
         };
@@ -1065,6 +1155,15 @@ impl QuantLinear {
     /// is a multiple of 64.
     pub(crate) fn fits_i16_panels(&self) -> bool {
         fits_i16_panels(self.bits(), self.group_size, self.out_dim, self.in_dim)
+    }
+
+    /// Whether the INT8 `vpdpbusd` prefill panels (`kernels::panel_i8`) hold this
+    /// matrix: 8-bit symmetric codes in groups of 64, 32-aligned outputs, 64-aligned inputs.
+    pub(crate) fn fits_i8_panels(&self) -> bool {
+        self.bits() == 8
+            && self.group_size == 64
+            && self.out_dim.is_multiple_of(I16_PANEL_ROWS)
+            && self.in_dim.is_multiple_of(64)
     }
 
     /// The dot kernel for this matrix's code type, group size and backend.
@@ -1173,7 +1272,7 @@ impl QuantLinear {
             DotRows::None
         };
         let block = out_dim.div_ceil(balanced_tasks(out_dim));
-        crate::team::for_each(out_dim.div_ceil(block), |b| {
+        crate::team::for_each_static(out_dim.div_ceil(block), |b| {
             let mut values = [0.0_f32; MAX_SMALL_M_CHUNK];
             for channel in b * block..((b + 1) * block).min(out_dim) {
                 let mut row0 = 0;

@@ -132,5 +132,15 @@ pub(crate) fn check_header(path: &Path) -> Result<()> {
     let end = header_end(&bytes, total)?;
     bytes.resize(end, 0);
     file.read_exact(&mut bytes[8..])?;
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes[8..])
+        && raw["__metadata__"]["format"].as_str() == Some(crate::model::UNIFIED_PACK_FORMAT)
+    {
+        ensure!(
+            raw.get("draft.vocab_ids").is_some(),
+            "unified pack {} has no embedded draft head (missing draft.vocab_ids)",
+            path.display()
+        );
+        return Ok(());
+    }
     Header::parse(&bytes, path).map(drop)
 }

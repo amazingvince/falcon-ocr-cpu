@@ -99,7 +99,14 @@ impl RunJob {
     /// the summary. Text streams to a terminal when routing cannot
     /// replace an earlier attempt's text.
     pub(crate) fn run(self, mut runner: Runner, mut status: Status) -> Result<()> {
-        let streaming = self.format == Format::Text && std::io::stdout().is_terminal() && !self.options.route;
+        let mut options = self.options;
+        if runner.has_unified_routing() && !options.route {
+            MaxDimension::Auto.apply(&mut options);
+        }
+        let streaming = self.format == Format::Text
+            && std::io::stdout().is_terminal()
+            && !options.route
+            && !runner.has_unified_routing();
         let progress = if streaming {
             Some(Progress::streaming())
         } else {
@@ -119,7 +126,7 @@ impl RunJob {
             decode_ms,
         } = self.input;
         let result = runner
-            .recognize_source(source, decode_ms, &self.options)
+            .recognize_source(source, decode_ms, &options)
             .with_context(|| format!("recognize {}", path.display()));
         let result = match result {
             Ok(result) => result,

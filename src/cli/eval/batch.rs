@@ -1,6 +1,6 @@
 //! The product-mode batch experiment: one model load, continuous rows,
 //! optional overlapped prefill, and the book library's ordered JSONL records.
-use std::{cell::Cell, ops::ControlFlow, path::PathBuf, sync::Arc, time::Instant};
+use std::{cell::Cell, ops::ControlFlow, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use clap::Args;
@@ -40,7 +40,7 @@ pub(crate) struct BatchArgs {
     /// Minimum image side in pixels.
     #[arg(long, default_value_t = 64, value_parser = number_in(GenerationOptions::MIN_DIMENSIONS))]
     min_dimension: u32,
-    /// Resolution cap, auto, or adaptive [default: 1536].
+    /// Resolution cap, auto, or adaptive [default: auto in unified mode, 1536 otherwise].
     #[arg(long)]
     max_dimension: Option<MaxDimension>,
     /// Crop blank margins, keeping PAD pixels (24 when omitted).
@@ -76,16 +76,14 @@ pub(super) fn run(
         crop_margins: args.crop_margins,
         prune_patches: args.prune_patches,
     };
-    let options = run_settings(&generation)?;
+    let mut options = run_settings(&generation)?;
     check_options(&options)?;
     let recognition = ProductCommand::Run(generation);
     let request = product::model_request(cli, &recognition, cli.product.mode, dir);
     let plan = auto::resolve_runner_weights(&request)?;
-    let mode = if plan.profile.weights == Weights::Int4 {
-        Some(Mode::W4)
-    } else {
-        plan.mode
-    };
+    let mode = plan
+        .mode
+        .or_else(|| (plan.profile.weights == Weights::Int4).then_some(Mode::W4));
     let mut config = product::runner_config(cli, &recognition)?;
     config.document_drafts = opts.document_drafts.unwrap_or(RunnerConfig::default().document_drafts);
     if let Some(batch) = auto::auto_batch_size(&config, opts.batch_size, false, mode, Some(paths.len())) {
@@ -94,8 +92,24 @@ pub(super) fn run(
         config.batch_size = batch;
     }
     let explicit = cli.runner.drafter.is_some() || cli.runner.draft_head.is_some();
-    config = auto::with_default_draft_head(config, &auto::model_files_dir(&request), mode, explicit);
-    product::apply_mode_defaults(&mut config, mode, cli.runner.draft_confidence.is_none());
+    let is_unified = matches!(&plan.source, crate::model::WeightsSource::Packed { path } if crate::Model::is_unified_pack(path).unwrap_or(false));
+    if cli.model.unified_tau.is_some() {
+        ensure!(
+            is_unified,
+            "--unified-tau applies only to unified QAT packs (--mode unified or --model-file <unified_pack.safetensors>)"
+        );
+        ensure!(
+            matches!(args.max_dimension, None | Some(MaxDimension::Auto)),
+            "--unified-tau cannot be combined with explicit --max-dimension (use --max-dimension auto or omit it)"
+        );
+    }
+    if !is_unified {
+        config = auto::with_default_draft_head(config, &auto::model_files_dir(&request), mode, explicit);
+        product::apply_mode_defaults(&mut config, mode, cli.runner.draft_confidence.is_none());
+    } else if let crate::model::WeightsSource::Packed { path } = &plan.source {
+        let has_draft = crate::Model::unified_pack_has_draft_head(path).unwrap_or(false);
+        product::apply_unified_config_defaults(&mut config, path, cli, has_draft);
+    }
     crate::cli::preflight::check_runner_request(&config, Some(plan.profile))?;
     let mut read = plan.files(dir);
     read.extend(paths.iter().cloned());
@@ -111,8 +125,24 @@ pub(super) fn run(
     };
     product::warn_of_looser_weights(&plan);
     let load = Instant::now();
-    let model = Arc::new(auto::load_requested(&request, &plan)?);
-    let runner = Runner::new(model, plan.source.tokenizer_dir(dir), config)?;
+    let (model, unified_extras) = product::load_model_and_unified(&request, &plan)?;
+    let shared_draft = if let Some(extras) = &unified_extras
+        && let crate::model::WeightsSource::Packed { path } = &plan.source
+        && config.draft_head.as_deref() == Some(path.as_path())
+    {
+        extras.shared_draft_head()
+    } else {
+        None
+    };
+    let mut runner = Runner::new_with_draft_head(model, plan.source.tokenizer_dir(dir), config, shared_draft)?;
+    if let Some(extras) = unified_extras
+        && let Some(tau) = product::unified_routing_tau(cli, &recognition)
+    {
+        runner.set_unified_routing(extras, tau, 768);
+        if args.max_dimension.is_none() {
+            MaxDimension::Auto.apply(&mut options);
+        }
+    }
     note!("{}", ui::banner(runner.resolved(), load.elapsed().as_secs_f64()));
     for line in ui::plan_lines(runner.resolved()) {
         detail!("{line}");

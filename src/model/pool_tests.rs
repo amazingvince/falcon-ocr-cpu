@@ -247,6 +247,7 @@ fn layer_prefill_is_bitwise_independent_of_the_pool_size() {
                             ExpMode::Fast,
                             &sealed.tuning,
                             Simd::Auto,
+                            None,
                         )
                         .unwrap();
                         let LayerCache::Split(split) = &sealed.layers[0] else {
@@ -345,6 +346,7 @@ fn kv_layers_seal_the_chosen_layers_at_q8() {
             ExpMode::Fast,
             &tuning,
             Simd::Auto,
+            None,
         )
         .unwrap();
         let LayerCache::Split(split) = &layers[layer] else {
@@ -421,6 +423,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
         },
         weights_sha256: String::new(),
         unverified_weights: false,
+        lastkv: None,
     };
     for (mode, mask) in [(Kv::F32Split, 0), (Kv::Q16, 0), (Kv::Q16, 0b010), (Kv::Q8, 0)] {
         model.profile.kv = mode;
@@ -497,6 +500,7 @@ fn sealing_passes_the_prefix_buffers_through_every_layer() {
                 ExpMode::Fast,
                 &tuning,
                 Simd::Auto,
+                None,
             )
             .unwrap();
         }
@@ -595,6 +599,7 @@ fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
             },
             weights_sha256: String::new(),
             unverified_weights: false,
+            lastkv: None,
         }
     };
 
@@ -711,6 +716,7 @@ fn embedding_lookup_matches_exact_f32_bf16_and_int8_g64_scales() {
                 q_range,
                 scale_range,
                 scale_bf16,
+                prot: None,
             },
             payload,
             proj_start..proj_start + proj_bytes.len(),
@@ -825,6 +831,7 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
         },
         weights_sha256: String::new(),
         unverified_weights: false,
+        lastkv: None,
     };
     let EmbeddingWeight::Dense(emb_w) = &direct.embedding else {
         unreachable!()
@@ -879,6 +886,7 @@ fn w4_bf16_rounding_and_memory_report_match_packed_semantics() {
         },
         weights_sha256: String::new(),
         unverified_weights: false,
+        lastkv: None,
     };
     let rep_direct = direct.memory_report();
     let rep_packed = packed_sim.memory_report();

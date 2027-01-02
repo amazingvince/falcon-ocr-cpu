@@ -95,8 +95,22 @@ impl NgramDrafter {
         history: Option<&DocumentHistory>,
         out: &mut Vec<u32>,
     ) {
+        self.propose_with_min_match(tokens, limit, self.min_match, history, out);
+    }
+
+    /// Like [`Self::propose`], overriding the minimum match length for this
+    /// lookup (clamped to `1..=MAX_N`).
+    pub(crate) fn propose_with_min_match(
+        &mut self,
+        tokens: &[u32],
+        limit: usize,
+        min_match: usize,
+        history: Option<&DocumentHistory>,
+        out: &mut Vec<u32>,
+    ) {
         out.clear();
         let len = tokens.len();
+        let min_match = min_match.clamp(1, MAX_N);
         // Index every occurrence that ends before the present, so a match
         // always has at least one known continuation token.
         while self.indexed + 1 < len {
@@ -109,7 +123,7 @@ impl NgramDrafter {
         if limit == 0 {
             return;
         }
-        for n in (self.min_match..=MAX_N.min(len)).rev() {
+        for n in (min_match..=MAX_N.min(len)).rev() {
             if let Some(&start) = self.index.get(&key(&tokens[len - n..len])) {
                 let period = len - start;
                 out.extend((0..limit).map(|j| tokens[start + j % period]));
@@ -283,5 +297,16 @@ mod tests {
         // No longer n-gram matches; the most recent earlier "5" ends at
         // position 9, so the draft copies the two tokens that followed it.
         assert_eq!(out, [3, 5]);
+    }
+
+    #[test]
+    fn propose_with_min_match_overrides_floor_without_reindexing() {
+        let mut drafter = NgramDrafter::new(2);
+        let mut out = Vec::new();
+        let tokens = [10, 11, 12, 13, 99, 10, 11];
+        drafter.propose_with_min_match(&tokens, 3, 4, None, &mut out);
+        assert!(out.is_empty());
+        drafter.propose_with_min_match(&tokens, 3, 2, None, &mut out);
+        assert_eq!(out, [12, 13, 99]);
     }
 }

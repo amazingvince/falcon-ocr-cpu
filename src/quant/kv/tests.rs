@@ -400,7 +400,7 @@ fn q4_codes_pack_two_per_byte_and_decode_like_q8() {
         rotated: false,
     };
     let cache = SplitPrefix::seal(&k, &v, 3, 3, &c, storage, None).unwrap();
-    let Records::Q4 { codes, scales } = &cache.records else {
+    let Records::Q4 { codes, scales } = &*cache.records else {
         unreachable!()
     };
     let store = Q4Rec::<RECORD> { codes, scales };
@@ -536,7 +536,7 @@ fn block_loads_decode_like_scalar_values() {
                 .map(|i| values.value(width, i / width, i % width).to_bits())
                 .collect()
         };
-        let (prefix, tail_loads) = match (&cache.records, &cache.tail) {
+        let (prefix, tail_loads) = match (&*cache.records, &cache.tail) {
             (Records::F32(d), Records::F32(t)) => (
                 all_isas(&F32Rec::<RECORD>(d), records, RECORD),
                 all_isas(&F32Rec::<TAIL_RECORD>(t), tails, TAIL_RECORD),
@@ -1740,13 +1740,15 @@ fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() 
 
                 for backend in backends() {
                     let empty = SplitPrefix {
-                        records: empty_records(storage.format, 0),
+                        records: std::sync::Arc::new(empty_records(storage.format, 0)),
                         prefix_len: 0,
+                        shared: None,
                         heads: c.n_heads,
                         kv_heads: groups,
                         chunks,
                         tail: empty_records(storage.format, groups * 4 * TAIL_RECORD),
                         tail_capacity: 4,
+                        max_tail_capacity: 4,
                         tail_len: 0,
                         fast_exp,
                         rotated: storage.rotated,
@@ -1865,5 +1867,67 @@ fn empty_prefix_and_tail_decode_all_entrypoints_without_underflow_or_div_zero() 
                 }
             }
         }
+    }
+}
+
+#[test]
+fn split_prefix_dynamic_tail_growth_from_256_preserves_exact_records() {
+    let c: ModelConfig = serde_json::from_str(include_str!("../../../tests/fixtures/model-config.json")).unwrap();
+    let (prefix_len, cap) = (4usize, 4 + 2048);
+    let k_pre = vec![0.25f32; prefix_len * c.query_dim()];
+    let v_pre = vec![-0.125f32; prefix_len * c.kv_dim()];
+    for mode in [Kv::Q8, Kv::Q4Rot] {
+        let mut cache = SplitPrefix::from_compact(&k_pre, &v_pre, prefix_len, cap, &c, mode, None).unwrap();
+        // Starts at <= 256 tail slots (NOT 2048!), saving ~8x tail memory on short pages!
+        assert_eq!(cache.tail_capacity, 256);
+        let initial_bytes = cache.bytes();
+
+        // Push 600 tokens across two doublings (256 -> 512 -> 1024)
+        let mut k_row = vec![0.0f32; c.query_dim()];
+        let mut v_row = vec![0.0f32; c.query_dim()];
+        for step in 0..600usize {
+            for g in 0..c.n_kv_heads {
+                for d in 0..64 {
+                    let val = (((step * 17 + g * 31 + d * 7) % 199) as f32 - 99.0) / 64.0;
+                    let val_v = (((step * 23 + g * 13 + d * 11) % 199) as f32 - 99.0) / 64.0;
+                    k_row[(2 * g) * 64 + d] = val;
+                    k_row[(2 * g + 1) * 64 + d] = val;
+                    v_row[(2 * g) * 64 + d] = val_v;
+                    v_row[(2 * g + 1) * 64 + d] = val_v;
+                }
+            }
+            cache.append(&k_row, &v_row);
+        }
+        assert_eq!(cache.tail_len, 600);
+        assert_eq!(cache.tail_capacity, 1024);
+        assert!(cache.bytes() > initial_bytes);
+
+        // Verify decode attention matches a reference cache built with identical tokens!
+        let mut ref_cache =
+            SplitPrefix::from_compact(&k_pre, &v_pre, prefix_len, prefix_len + 600, &c, mode, None).unwrap();
+        for step in 0..600usize {
+            for g in 0..c.n_kv_heads {
+                for d in 0..64 {
+                    let val = (((step * 17 + g * 31 + d * 7) % 199) as f32 - 99.0) / 64.0;
+                    let val_v = (((step * 23 + g * 13 + d * 11) % 199) as f32 - 99.0) / 64.0;
+                    k_row[(2 * g) * 64 + d] = val;
+                    k_row[(2 * g + 1) * 64 + d] = val;
+                    v_row[(2 * g) * 64 + d] = val_v;
+                    v_row[(2 * g + 1) * 64 + d] = val_v;
+                }
+            }
+            ref_cache.append(&k_row, &v_row);
+        }
+        let q = vec![0.1f32; c.query_dim()];
+        let sinks = vec![0.0f32; c.n_heads];
+        let mut out_a = vec![0.0f32; c.query_dim()];
+        let mut out_b = vec![0.0f32; c.query_dim()];
+        cache.attention_decode(&q, prefix_len + 600, &sinks, &mut out_a, Simd::Auto);
+        ref_cache.attention_decode(&q, prefix_len + 600, &sinks, &mut out_b, Simd::Auto);
+        assert_eq!(
+            out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "dynamic tail growth decode mismatch for {mode:?}"
+        );
     }
 }

@@ -168,6 +168,7 @@ pub(super) fn safety_net_rerun_options(options: &GenerationOptions) -> Generatio
 
 /// Shared predicate deciding whether a routed, cropped, or pruned attempt
 /// triggers a dense `router::CAP` safety-net rerun.
+#[cfg(test)]
 pub(super) fn needs_safety_net_rerun(
     route: &Route,
     options: &GenerationOptions,
@@ -175,6 +176,20 @@ pub(super) fn needs_safety_net_rerun(
     budget_clamped: bool,
     reason: FinishReason,
     text: &str,
+) -> bool {
+    needs_safety_net_rerun_with_unified(route, options, was_cropped, budget_clamped, reason, text, false)
+}
+
+/// [`needs_safety_net_rerun`] with `unified_routing = true` enabling
+/// `has_broken_structure` dense `1536` retries on routed/pruned EOS outputs.
+pub(super) fn needs_safety_net_rerun_with_unified(
+    route: &Route,
+    options: &GenerationOptions,
+    was_cropped: bool,
+    budget_clamped: bool,
+    reason: FinishReason,
+    text: &str,
+    unified_routing: bool,
 ) -> bool {
     if options.route_policy == RoutePolicy::Adaptive
         && reason == FinishReason::Length
@@ -192,13 +207,20 @@ pub(super) fn needs_safety_net_rerun(
             || options.prune_patches.is_some()
             || (options.route_policy == RoutePolicy::Adaptive && was_cropped);
     }
-    options.route_policy == RoutePolicy::Adaptive
-        && reason == FinishReason::Eos
+    if reason == FinishReason::Eos
         && (route.max_dimension < router::CAP
             || route.prune_patches.is_some()
             || options.prune_patches.is_some()
-            || was_cropped)
-        && (has_broken_structure(text) || has_premature_eos(route, text))
+            || (options.route_policy == RoutePolicy::Adaptive && was_cropped))
+    {
+        if options.route_policy == RoutePolicy::Adaptive {
+            return has_broken_structure(text) || has_premature_eos(route, text);
+        }
+        if unified_routing {
+            return has_broken_structure(text);
+        }
+    }
+    false
 }
 
 /// Whether the dense reread ended in a multi-column loop or premature EOS.
@@ -240,12 +262,33 @@ impl Runner {
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<OcrResult> {
+        self.recognize_routed_with_prior(first_at, decode_ms, options, None, trace, start)
+    }
+
+    /// [`Self::recognize_routed`] seeded with an optional prior-rung transcript drafter.
+    pub(super) fn recognize_routed_with_prior(
+        &self,
+        first_at: &dyn Fn(u32) -> Result<RgbImage>,
+        decode_ms: f64,
+        options: &GenerationOptions,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+        start: Instant,
+    ) -> Result<OcrResult> {
         let (first, plan, pre_crop) = self.plan_route(first_at, options)?;
         let page_options = options.at_route(&plan.0);
         let early_routed = RoutedStop::for_page(options, Some(&plan), pre_crop.is_some());
         let (mut route, capped) = plan;
-        let (routed, margin64) =
-            self.recognize_first_with_crop(first, pre_crop, decode_ms, &page_options, early_routed, trace, start)?;
+        let (routed, margin64) = self.recognize_first_with_crop_and_prior(
+            first,
+            pre_crop,
+            decode_ms,
+            &page_options,
+            early_routed,
+            transcript,
+            trace,
+            start,
+        )?;
         route.margin64 = margin64;
         let mut result = self.safety_net(routed, &mut route, capped, options, trace)?;
         result.route = Some(route);
@@ -331,13 +374,14 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
-        let should_rerun = needs_safety_net_rerun(
+        let should_rerun = needs_safety_net_rerun_with_unified(
             route,
             options,
             routed.crop.is_some(),
             routed.budget_clamped,
             routed.finish_reason,
             &routed.text,
+            self.unified_routing.is_some(),
         );
         if !should_rerun {
             return match capped {
@@ -358,13 +402,17 @@ impl Runner {
         });
         let mut scoped = PrefixedTrace::new(trace, "rerun");
         let rerun_options = safety_net_rerun_options(options);
+        let transcript = (!scoped.enabled())
+            .then(|| self.build_transcript_drafter(Some(super::PriorTranscript::from_result(&routed))))
+            .flatten();
         let mut rerun = self
-            .recognize_first_with_crop(
+            .recognize_first_with_crop_and_prior(
                 capped,
                 None,
                 0.,
                 &rerun_options,
                 RoutedStop::Off,
+                transcript,
                 &mut scoped,
                 Instant::now(),
             )?

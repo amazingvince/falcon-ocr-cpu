@@ -17,11 +17,17 @@ use crate::{
 #[cfg(test)]
 pub(super) mod tests;
 
-/// What the runner optimizes for. `near-exact` is the default: 16-bit body
-/// weights and a 16-bit KV cache changed 1 token in 24,262 against FP32.
+/// What the runner optimizes for. `unified` is the default: a self-contained
+/// 302 MB QAT-retrained W8G64 + Q8 KV pack with learned resolution routing
+/// (`ResRouterMLP`), Pre-Block-0 `PatchRanker`, W8A8 prefill, and an embedded
+/// W4G32 EAGLE-3 speculative draft head.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
+    /// Self-contained 302 MB unified QAT pack (W8G64 body, Q8 KV cache,
+    /// learned `ResRouterMLP` + Pre-Block-0 `PatchRanker`, embedded W4G32
+    /// EAGLE-3 draft head).
+    Unified,
     /// FP32 weights and caches: matches the FP32 reference's measured tokens.
     Exact,
     /// 16-bit body weights and 16-bit KV cache (absmax scale per 64 weights
@@ -125,7 +131,7 @@ pub fn default_draft_head_path(dir: &Path, w4: bool) -> Option<PathBuf> {
 /// `dir` holds it, speculation is on and the caller chose no drafter
 /// (`!explicit`).
 pub fn with_default_draft_head(config: RunnerConfig, dir: &Path, mode: Option<Mode>, explicit: bool) -> RunnerConfig {
-    if config.draft_head.is_some() {
+    if config.draft_head.is_some() || mode == Some(Mode::Unified) {
         return config;
     }
     let path = default_draft_head_path(dir, mode == Some(Mode::W4));
@@ -152,6 +158,7 @@ impl Mode {
     /// Stable mode name used by the CLI and serialized plans.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Unified => "unified",
             Self::Exact => "exact",
             Self::NearExact => "near-exact",
             Self::Fast => "fast",
@@ -164,6 +171,7 @@ impl Mode {
     /// faster decode).
     pub fn profile(self, split_exact: bool) -> Profile {
         match self {
+            Self::Unified => Profile::W8_BODY_KV_Q8,
             Self::Exact if split_exact => Profile::SPLIT_F32,
             Self::Exact => Profile::REFERENCE,
             Self::NearExact => Profile::W16_BODY_KV_Q16,
@@ -202,6 +210,7 @@ impl Mode {
     /// File name of the published kernel-ready model file for this mode.
     pub fn packed_file_name(self) -> Option<&'static str> {
         match self {
+            Self::Unified => Some("falcon-ocr-v1.5-unified.safetensors"),
             Self::Exact => Some("falcon-ocr-v1.5-fp32.safetensors"),
             Self::NearExact => Some("falcon-ocr-v1.5-int16-g64.safetensors"),
             Self::Fast => Some("falcon-ocr-v1.5-int8-gptq-g64.safetensors"),
@@ -264,7 +273,7 @@ pub struct ModelRequest<'a> {
     pub model_dir: &'a Path,
     /// An explicit kernel-ready file; it decides the mode.
     pub model_file: Option<&'a Path>,
-    /// `None` means near-exact.
+    /// `None` means unified (the default product mode).
     pub mode: Option<Mode>,
     /// An explicit W8 overlay for fast mode, applied to the checkpoint (a
     /// packed fast file in `model_dir` is then not used).
@@ -306,7 +315,7 @@ pub struct ModelRequest<'a> {
 }
 
 impl Default for ModelRequest<'_> {
-    /// Near-exact from `artifacts/model`, the reference cache for exact.
+    /// Unified mode from `artifacts/model`, the reference cache for exact.
     fn default() -> Self {
         Self {
             model_dir: Path::new("artifacts/model"),
@@ -445,6 +454,15 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
     }
     if let Some(path) = request.model_file {
         let profile = Model::packed_profile(path)?;
+        let is_unified = Model::is_unified_pack(path).unwrap_or(false);
+        if is_unified && let Some(kv) = request.kv_cache {
+            ensure!(
+                kv == profile.kv,
+                "{} is a unified QAT pack ({}) whose KV cache cannot be overridden with --kv-cache {kv:?}",
+                path.display(),
+                profile.label()
+            );
+        }
         if let Some(requested) = request.profile {
             ensure!(
                 requested.weights == profile.weights,
@@ -454,7 +472,11 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 requested.label()
             );
         }
-        let mode = Mode::of_profile(profile);
+        let mode = if is_unified {
+            Some(Mode::Unified)
+        } else {
+            Mode::of_profile(profile)
+        };
         ensure!(
             mode.is_some() || request.allow_research,
             "{} holds the research profile {}",
@@ -469,7 +491,10 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
                 mode.map_or("research", Mode::label),
             );
         }
-        ensure!(!(mode == Some(Mode::W4) && request.allow_rtn), "{RTN_ONLY_FAST}");
+        ensure!(
+            !(matches!(mode, Some(Mode::W4 | Mode::Unified)) && request.allow_rtn),
+            "{RTN_ONLY_FAST}"
+        );
         ensure!(
             request.w8_artifact.is_none(),
             "--w8-artifact applies to the checkpoint loader, not to a kernel-ready model file"
@@ -529,12 +554,30 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
         let packed = packed_path(dir, mode);
         if packed.is_file() {
             let profile = Model::packed_profile(&packed)?;
-            ensure!(
-                Mode::of_profile(profile) == Some(mode),
-                "{} holds the {} profile, not a {mode} model",
-                packed.display(),
-                profile.label(),
-            );
+            let is_unified = Model::is_unified_pack(&packed).unwrap_or(false);
+            if mode == Mode::Unified {
+                ensure!(
+                    is_unified,
+                    "{} is not a unified QAT pack (expected {})",
+                    packed.display(),
+                    crate::model::UNIFIED_PACK_FORMAT,
+                );
+                if let Some(kv) = request.kv_cache {
+                    ensure!(
+                        kv == profile.kv,
+                        "{} is a unified QAT pack ({}) whose KV cache cannot be overridden with --kv-cache {kv:?}",
+                        packed.display(),
+                        profile.label()
+                    );
+                }
+            } else {
+                ensure!(
+                    !is_unified && Mode::of_profile(profile) == Some(mode),
+                    "{} holds the {} profile, not a {mode} model",
+                    packed.display(),
+                    profile.label(),
+                );
+            }
             return Ok(WeightsPlan {
                 allow_unverified_weights: request.allow_unverified_weights,
                 source: WeightsSource::Packed { path: packed },
@@ -586,7 +629,7 @@ fn recorded_plan(request: &ModelRequest<'_>) -> Result<WeightsPlan> {
 /// [`resolve_weights`] makes them before it looks in the folder, so such a
 /// request that passes them can fail there only over the folder's files.
 pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
-    let mode = request.mode.unwrap_or(Mode::NearExact);
+    let mode = request.mode.unwrap_or(Mode::Unified);
     ensure!(
         request.w8_artifact.is_none() || mode == Mode::Fast,
         "--w8-artifact applies to --mode fast"
@@ -594,6 +637,10 @@ pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
     ensure!(
         !(mode == Mode::W4 && request.allow_rtn),
         "{RTN_ONLY_FAST} (falcon-ocr-v1.5-int4-qat-g32.safetensors or --w4-artifact)"
+    );
+    ensure!(
+        !(mode == Mode::Unified && request.allow_rtn),
+        "{RTN_ONLY_FAST} (falcon-ocr-v1.5-unified.safetensors)"
     );
     Ok(mode)
 }
@@ -603,12 +650,12 @@ pub fn request_mode(request: &ModelRequest<'_>) -> Result<Mode> {
 /// overlay, no draft head) serves a run in `mode`, as far as its weights
 /// go. Exact and near-exact read the checkpoint, near-exact quantizing at
 /// load; fast needs a GPTQ overlay, so only `allow_rtn` lets it quantize
-/// round-to-nearest; w4 has no round-to-nearest, only QAT weights.
+/// round-to-nearest; unified and w4 have no round-to-nearest, only QAT packs.
 pub fn checkpoint_serves(mode: Mode, allow_rtn: bool) -> bool {
     match mode {
         Mode::Exact | Mode::NearExact => true,
         Mode::Fast => allow_rtn,
-        Mode::W4 => false,
+        Mode::Unified | Mode::W4 => false,
     }
 }
 
@@ -616,9 +663,8 @@ pub fn checkpoint_serves(mode: Mode, allow_rtn: bool) -> bool {
 /// whole, as the sentence that tells the user what to fetch or do; `None`
 /// when the checkpoint serves it. Fast mode needs a GPTQ overlay (the
 /// `has_overlay` of the request: one is named or sits in the folder, or
-/// `--allow-rtn` lets the weights quantize round-to-nearest), and w4 mode
-/// needs QAT weights, which no checkpoint holds: a packed w4 file, or a
-/// `--w4-artifact` overlay (a request that names one never asks this).
+/// `--allow-rtn` lets the weights quantize round-to-nearest), and unified/w4
+/// modes need QAT weights, which no checkpoint holds.
 fn beyond_checkpoint(mode: Mode, dir: &Path, has_overlay: bool) -> Option<String> {
     match mode {
         Mode::Exact | Mode::NearExact => None,
@@ -629,6 +675,11 @@ fn beyond_checkpoint(mode: Mode, dir: &Path, has_overlay: bool) -> Option<String
              with: {}",
             dir.join(DEFAULT_OVERLAY).display(),
             manual_command(dir, &[packed_file(Mode::Fast)])
+        )),
+        Mode::Unified => Some(format!(
+            "unified mode needs the packed unified QAT file (cannot be built from the FP32 checkpoint): \
+             download it with: {}",
+            manual_command(dir, &[packed_file(Mode::Unified)])
         )),
         Mode::W4 => Some(format!(
             "w4 mode needs QAT weights (4-bit round-to-nearest is not supported): pass --w4-artifact <overlay> with \
@@ -864,6 +915,11 @@ fn load_checked(plan: &WeightsPlan, verify: bool, keep_fp32: &[String], weights_
 fn load_weights(plan: &WeightsPlan, verify: bool, keep_fp32: &[String], weights_bf16: bool) -> Result<Model> {
     match &plan.source {
         WeightsSource::Packed { path } => {
+            if Model::is_unified_pack(path).unwrap_or(false) {
+                let (model, _) =
+                    Model::load_unified_pack(path).with_context(|| format!("loading {}", path.display()))?;
+                return Ok(model);
+            }
             // The file records its mode's profile; the plan may name another
             // KV cache for the same weights (`ModelRequest::kv_cache`).
             let model = Model::load_packed_checked(path, verify, !plan.allow_unverified_weights)

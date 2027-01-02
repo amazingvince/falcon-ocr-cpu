@@ -24,14 +24,18 @@ mod speculate;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod verification;
 
 use generate::{DecodeLoop, Page};
 pub use pipeline::{AdaptivePipeline, Pipeline};
 pub use progress::Progress;
 pub use result::{FinishReason, OcrResult, Timings};
 pub(crate) use routed::count_non_ws_chars;
+#[cfg(test)]
+use routed::needs_safety_net_rerun;
 use routed::{
-    RoutedStop, has_broken_structure, needs_safety_net_rerun, prepare_first_for_options, safety_net_rerun_options,
+    RoutedStop, has_broken_structure, needs_safety_net_rerun_with_unified, prepare_first_for_options,
+    safety_net_rerun_options,
 };
 pub use std::ops::ControlFlow;
 
@@ -64,8 +68,13 @@ pub struct Runner {
     document: Option<std::sync::Mutex<crate::draft::DocumentHistory>>,
     /// The trained draft head, when the drafter uses one.
     draft_head: Option<Arc<crate::draft_head::DraftHead>>,
+    /// Bounded cross-page profile bank for the online speculation controller.
+    spec_profiles: crate::spec_controller::ProfileBank,
     /// Where accepted tokens are reported (`Runner::set_progress`).
     progress: Option<Arc<Progress>>,
+    /// Optional unified-pack learned `(ResRouterMLP + PatchRanker)` routing hook
+    /// `(extras, tau, min_cap)` used by batched/pipelined page preparation.
+    unified_routing: Option<(Arc<crate::model::UnifiedExtras>, f32, u32)>,
 }
 
 /// Decode worker-team ownership policy.
@@ -167,6 +176,36 @@ impl<'a> DecodeTeam<'a> {
 #[derive(Clone)]
 pub struct SharedDraftHead(Arc<crate::draft_head::DraftHead>);
 
+impl SharedDraftHead {
+    /// Wrap an already-loaded [`crate::draft_head::DraftHead`] for sharing across runners.
+    pub(crate) fn from_arc(head: Arc<crate::draft_head::DraftHead>) -> Self {
+        Self(head)
+    }
+}
+
+/// Prior-rung transcript borrowed to seed lossless speculative verification on
+/// escalated or safety-net rereads.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub struct PriorTranscript<'a> {
+    /// Prior attempt's generated token IDs.
+    pub token_ids: &'a [u32],
+    /// Trim trailing repeated cycles when the prior attempt hit
+    /// [`FinishReason::Repetition`].
+    pub trim_repetition: bool,
+}
+
+impl<'a> PriorTranscript<'a> {
+    /// Borrow `result`'s tokens, trimming any repeated tail cycle when it ended
+    /// on [`FinishReason::Repetition`].
+    pub fn from_result(result: &'a OcrResult) -> Self {
+        Self {
+            token_ids: &result.token_ids,
+            trim_repetition: result.finish_reason == FinishReason::Repetition,
+        }
+    }
+}
+
 impl Runner {
     /// Build execution teams and load the tokenizer from `model_dir`.
     /// Head-based drafters also load the configured draft head. Rejects invalid
@@ -257,9 +296,11 @@ impl Runner {
             speculation,
             document: config.document_drafts.then(Default::default),
             draft_head,
+            spec_profiles: crate::spec_controller::ProfileBank::default(),
             config,
             resolved,
             progress: None,
+            unified_routing: None,
         };
         runner.set_head_mode(head)?;
         crate::model::report_memory(runner.config.tuning.phases, "load");
@@ -283,6 +324,30 @@ impl Runner {
     pub(super) fn digit_probe_cap(&self) -> Option<u32> {
         self.probes_digits()
             .then(|| self.config.tuning.strict_digits.unwrap_or(0).saturating_add(4).max(16))
+    }
+    /// Build a cursor-aligned transcript drafter for `prior` when speculation
+    /// is enabled and every token ID falls within this model's vocabulary.
+    pub(super) fn build_transcript_drafter(
+        &self,
+        prior: Option<PriorTranscript<'_>>,
+    ) -> Option<crate::transcript_draft::TranscriptDrafter> {
+        let prior = prior?;
+        if self.speculation.is_none_or(|(max_draft, _)| max_draft == 0)
+            || prior.token_ids.is_empty()
+            || prior
+                .token_ids
+                .iter()
+                .any(|&t| (t as usize) >= self.model.config.vocab_size)
+        {
+            return None;
+        }
+        let stops = self.tokenizer.stop_ids();
+        let mut end = prior.token_ids.len();
+        while end > 0 && stops.contains(&prior.token_ids[end - 1]) {
+            end -= 1;
+        }
+        let drafter = crate::transcript_draft::TranscriptDrafter::new(&prior.token_ids[..end], prior.trim_repetition);
+        (!drafter.is_empty()).then_some(drafter)
     }
     /// Acquire cross-page n-gram document history when `document_drafts` is enabled.
     fn document_history(&self) -> Option<std::sync::MutexGuard<'_, crate::draft::DocumentHistory>> {
@@ -351,6 +416,17 @@ impl Runner {
     pub fn head_mode(&self) -> HeadMode {
         self.head
     }
+    /// Enable unified-pack learned `(ResRouterMLP + Pre-Block-0 PatchRanker)`
+    /// routing for single-page, batched, and pipelined runs (`recognize*`).
+    /// Pages stay uncropped (native 2D Golden-RoPE) and fall back to dense
+    /// `1536` through `safety_net` on repetition, length, or broken-table stops.
+    pub fn set_unified_routing(&mut self, extras: Arc<crate::model::UnifiedExtras>, tau: f32, min_cap: u32) {
+        self.unified_routing = Some((extras, tau, min_cap));
+    }
+    /// Whether unified-pack learned `(ResRouterMLP + PatchRanker)` routing is active.
+    pub fn has_unified_routing(&self) -> bool {
+        self.unified_routing.is_some()
+    }
     /// Execution settings are immutable because the owned thread pool and
     /// validated CPU feature selection are established when constructing Runner.
     pub fn config(&self) -> &RunnerConfig {
@@ -386,6 +462,73 @@ impl Runner {
             .0)
     }
 
+    /// Recognize a file using a unified pack's learned `ResRouterMLP` + Pre-Block-0
+    /// `PatchRanker` (variable patch dropping), with an automatic `(1536, dense)`
+    /// safety-net fallback if a routed attempt stops by repetition or length.
+    pub fn recognize_file_unified(
+        &self,
+        path: impl AsRef<Path>,
+        extras: &crate::model::UnifiedExtras,
+        tau: f32,
+        crop_pad: Option<u32>,
+        options: &GenerationOptions,
+    ) -> Result<(OcrResult, u32, f32)> {
+        let start = Instant::now();
+        let (source, decode_ms) = crate::preprocess::decode_file(path.as_ref())?;
+        let first_1536 = source.first_resize(options.min_dimension.min(64), 1536)?;
+        let (prepared, cap, param) = extras.prepare_routed_page(&first_1536, tau, crop_pad, 768)?;
+        let dropped = prepared.pruned_patches.unwrap_or(0);
+        let attempt_opts = GenerationOptions {
+            max_dimension: cap,
+            route: false,
+            crop_margins: None,
+            prune_patches: None,
+            ..options.clone()
+        };
+        validate_prepared_bounds(&prepared, &attempt_opts)?;
+        let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
+        let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
+        let (mut res, _) = self.run_attempt(
+            prepared,
+            tokens,
+            &attempt_opts,
+            prep_ms,
+            RoutedStop::Off,
+            &mut crate::trace::NoTrace,
+            &[],
+        )?;
+        let reduced = cap < 1536 || dropped > 0 || res.crop.is_some();
+        if reduced
+            && (matches!(res.finish_reason, FinishReason::Repetition | FinishReason::Length)
+                || (res.finish_reason == FinishReason::Eos && has_broken_structure(&res.text)))
+        {
+            let dense_opts = options.dense_cap();
+            let dense_prep = crate::preprocess::prepare_first(&first_1536)?;
+            validate_prepared_bounds(&dense_prep, &dense_opts)?;
+            let dense_toks = self.tokenizer.prompt(dense_prep.positions_hw.len())?;
+            let dense_prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
+            let transcript = self.build_transcript_drafter(Some(PriorTranscript::from_result(&res)));
+            let (mut fallback, _) = self.run_attempt_with_prior(
+                dense_prep,
+                dense_toks,
+                &dense_opts,
+                dense_prep_ms,
+                RoutedStop::Off,
+                transcript,
+                &mut crate::trace::NoTrace,
+                &[],
+            )?;
+            fallback.timings.image_decode_ms = decode_ms;
+            fallback.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
+            fallback.timings.time_to_first_token_ms += decode_ms;
+            return Ok((fallback, 1536, 0.0));
+        }
+        res.timings.image_decode_ms = decode_ms;
+        res.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
+        res.timings.time_to_first_token_ms += decode_ms;
+        Ok((res, cap, param))
+    }
+
     /// Prepare and recognize a first-resized page. `pre_crop` records a crop
     /// that adaptive routing already applied to avoid cropping it twice.
     #[allow(clippy::too_many_arguments)]
@@ -396,6 +539,31 @@ impl Runner {
         decode_ms: f64,
         options: &GenerationOptions,
         early_routed_stop: RoutedStop,
+        trace: &mut dyn Trace,
+        start: Instant,
+    ) -> Result<(OcrResult, Option<f32>)> {
+        self.recognize_first_with_crop_and_prior(
+            first,
+            pre_crop,
+            decode_ms,
+            options,
+            early_routed_stop,
+            None,
+            trace,
+            start,
+        )
+    }
+
+    /// [`Self::recognize_first_with_crop`] seeded with an optional prior-rung transcript drafter.
+    #[allow(clippy::too_many_arguments)]
+    fn recognize_first_with_crop_and_prior(
+        &self,
+        first: RgbImage,
+        pre_crop: Option<Crop>,
+        decode_ms: f64,
+        options: &GenerationOptions,
+        early_routed_stop: RoutedStop,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
         trace: &mut dyn Trace,
         start: Instant,
     ) -> Result<(OcrResult, Option<f32>)> {
@@ -411,8 +579,16 @@ impl Runner {
         let tokens = self.tokenizer.prompt(prepared.positions_hw.len())?;
         let prep_ms = start.elapsed().as_secs_f64() * 1000. - decode_ms;
         crate::model::report_memory(self.config.tuning.phases, "preprocess");
-        let (mut result, margin64) =
-            self.run_attempt(prepared, tokens, options, prep_ms, early_routed_stop, trace, &[])?;
+        let (mut result, margin64) = self.run_attempt_with_prior(
+            prepared,
+            tokens,
+            options,
+            prep_ms,
+            early_routed_stop,
+            transcript,
+            trace,
+            &[],
+        )?;
         result.timings.image_decode_ms = decode_ms;
         result.timings.total_ms = start.elapsed().as_secs_f64() * 1000.;
         result.timings.time_to_first_token_ms += decode_ms;
@@ -432,6 +608,31 @@ impl Runner {
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
     ) -> Result<(OcrResult, Option<f32>)> {
+        self.run_attempt_with_prior(
+            prepared,
+            tokens,
+            options,
+            prep_ms,
+            early_routed_stop,
+            None,
+            trace,
+            teacher_tokens,
+        )
+    }
+
+    /// [`Self::run_attempt`] seeded with an optional prior-rung transcript drafter.
+    #[allow(clippy::too_many_arguments)]
+    fn run_attempt_with_prior(
+        &self,
+        prepared: PreparedImage,
+        tokens: Vec<u32>,
+        options: &GenerationOptions,
+        prep_ms: f64,
+        early_routed_stop: RoutedStop,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+        teacher_tokens: &[u32],
+    ) -> Result<(OcrResult, Option<f32>)> {
         self.pool.install(|| {
             let prefilled = self.prefill(
                 prepared,
@@ -443,7 +644,7 @@ impl Runner {
                 teacher_tokens,
                 Decoder::Page,
             )?;
-            self.decode_prefilled(prefilled, trace, teacher_tokens)
+            self.decode_prefilled(prefilled, trace, teacher_tokens, transcript, false)
         })
     }
 
@@ -592,6 +793,8 @@ impl Runner {
         page: Prefilled,
         trace: &mut dyn Trace,
         teacher_tokens: &[u32],
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        prefill_overlapping: bool,
     ) -> Result<(OcrResult, Option<f32>)> {
         let Prefilled {
             mut session,
@@ -616,9 +819,9 @@ impl Runner {
         generation.set_early_routed_stop(early_routed_stop);
         generation.set_low_confidence_floor(self.config.tuning.routed_margin_floor.unwrap_or(0.0));
         generation.set_probe_digits_limit(digit_cap);
-        let speculate = self
-            .speculation
-            .filter(|_| teacher_tokens.is_empty() && !trace.enabled() && session.is_split());
+        let speculate = self.speculation.filter(|&(max_draft, _)| {
+            max_draft > 0 && teacher_tokens.is_empty() && !trace.enabled() && session.is_split()
+        });
         if speculate.is_some() {
             crate::quant::kv::reserve_verify_parts();
         }
@@ -639,7 +842,14 @@ impl Runner {
             next_margin,
         };
         match speculate {
-            Some((max_draft, min_match)) => self.decode_speculative(&mut decode, max_draft, min_match)?,
+            Some((max_draft, min_match)) => self.decode_speculative(
+                &mut decode,
+                max_draft,
+                min_match,
+                transcript,
+                page.input_tokens,
+                prefill_overlapping,
+            )?,
             None => self.decode_plain(&mut decode, teacher_tokens, score)?,
         }
         trace.decode_end();

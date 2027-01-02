@@ -23,6 +23,7 @@ use crate::{
     preprocess::{Crop, margin_crop, prepare_first_cropped},
     router::{RoutePolicy, RoutedAttempt},
     trace::{NoTrace, Trace},
+    transcript_draft::TranscriptDrafter,
 };
 
 /// A page prefilled for a row (`Runner::prefill_row`).
@@ -53,6 +54,8 @@ pub(super) struct Started {
 
 /// Per-page speculative decoding state carried across joint batch steps.
 struct RowSpec {
+    /// Optional prior-rung or safety-net transcript drafter.
+    transcript: Option<TranscriptDrafter>,
     /// Per-page n-gram drafter.
     ngram: crate::draft::NgramDrafter,
     /// Trained draft-head KV state when drafting with `DraftHead`.
@@ -130,6 +133,8 @@ pub(super) struct Rows<'r, F> {
     sessions: Vec<Session>,
     /// Each page's row while it decodes.
     rows: Vec<Option<Row>>,
+    /// Optional per-page prior-rung transcript drafters indexed by input page.
+    priors: Vec<Option<TranscriptDrafter>>,
     /// Shared multi-row decode workspace.
     batch: BatchWorkspace,
     /// Scratch of one step: the fed tokens, the sessions, the selections,
@@ -153,6 +158,8 @@ pub(super) struct Rows<'r, F> {
     draft_batch: crate::draft_head::BatchDraftScratch,
     /// Optional `--tune phases=1` batch-draft profiler.
     draft_profile: Option<DraftProfile>,
+    /// Online speed-driven speculation controller for batched `DraftHead` steps.
+    spec_controller: Option<crate::spec_controller::SpecController>,
     /// Step-level trace observer.
     trace: &'r mut dyn Trace,
 }
@@ -160,6 +167,8 @@ pub(super) struct Rows<'r, F> {
 /// Diagnostic counters printed when `--tune phases=1` is active on batched decode.
 #[derive(Default)]
 struct DraftProfile {
+    /// Row count and cost by source.
+    metrics: Box<super::super::verification::Metrics>,
     /// Joint speculative decode steps executed.
     steps: usize,
     /// Active page-steps summed across `steps`.
@@ -170,6 +179,8 @@ struct DraftProfile {
     proposed: usize,
     /// Matching children on verified paths, excluding the target's bonus token.
     matched: usize,
+    /// Tokens actually emitted by these steps, including committed bonuses.
+    committed: usize,
     /// Cumulative wall time spent proposing trees.
     drafting: std::time::Duration,
 }
@@ -177,13 +188,14 @@ struct DraftProfile {
 impl Drop for DraftProfile {
     fn drop(&mut self) {
         crate::note!(
-            "batch drafts: steps={} page_steps={} head_roots={} proposed={} matched={} draft_ms={:.3}",
+            "batch drafts: steps={} page_steps={} head_roots={} proposed={} matched={} draft_ms={:.3} committed={}",
             self.steps,
             self.page_steps,
             self.head_roots,
             self.proposed,
             self.matched,
-            self.drafting.as_secs_f64() * 1000.
+            self.drafting.as_secs_f64() * 1000.,
+            self.committed
         );
         crate::model::report_decode_phases(true);
     }
@@ -196,6 +208,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
         runner: &'r Runner,
         options: &'r GenerationOptions,
         pages: usize,
+        priors: Vec<Option<TranscriptDrafter>>,
         feed: F,
         trace: &'r mut dyn Trace,
     ) -> Self {
@@ -224,6 +237,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             screen,
             sessions: Vec::with_capacity(pages),
             rows: (0..pages).map(|_| None).collect(),
+            priors,
             batch,
             tokens: Vec::with_capacity(rows),
             indices: Vec::with_capacity(rows),
@@ -234,6 +248,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             team: None,
             draft_batch,
             draft_profile: runner.config.tuning.phases.then(DraftProfile::default),
+            spec_controller: None,
             trace,
         }
     }
@@ -321,14 +336,20 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
         Ok(())
     }
 
+    /// Consume the optional prior-rung transcript drafter assigned to `page`.
+    fn take_prior(&mut self, page: usize) -> Option<TranscriptDrafter> {
+        self.priors.get_mut(page).and_then(Option::take)
+    }
+
     /// Install a prefilled page into slot `page`, wiring its speculative state
     /// when split-cache drafting is active. Returns `true` while it needs
     /// further decode steps.
-    fn install_started(&mut self, page: usize, started: Started) -> bool {
+    fn install_started(&mut self, page: usize, started: Started, transcript: Option<TranscriptDrafter>) -> bool {
         let spec = if !started.finished
             && started.session.is_split()
             && let Some((max_draft, min_match)) = self.runner.speculation
         {
+            let transcript = transcript.filter(|_| max_draft > 0);
             let head_state = if let Some(h) = self.runner.draft_head.as_deref()
                 && started.session.features().is_some()
             {
@@ -345,19 +366,21 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             } else {
                 None
             };
-            let mut fed = Vec::with_capacity(max_draft + 1);
-            let mut fed_rows = Vec::with_capacity(max_draft + 1);
+            let cap = crate::head_screen::MAX_ROWS.max(max_draft + 1);
+            let mut fed = Vec::with_capacity(cap);
+            let mut fed_rows = Vec::with_capacity(cap);
             if head_state.is_some() {
                 fed.push(started.generation.last());
                 fed_rows.push(0);
             }
             Some(RowSpec {
+                transcript,
                 ngram: crate::draft::NgramDrafter::new(min_match),
                 head_state,
                 fed,
                 fed_rows,
                 tree: crate::draft_head::DraftTree::default(),
-                draft_buf: Vec::with_capacity(max_draft),
+                draft_buf: Vec::with_capacity(cap),
             })
         } else {
             None
@@ -391,6 +414,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
         options: &GenerationOptions,
         route: Option<Planned>,
         image_decode_ms: f64,
+        transcript: Option<TranscriptDrafter>,
     ) -> Result<bool> {
         self.team = None;
         let start = Instant::now();
@@ -408,7 +432,7 @@ impl<'r, F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'r, F> {
             .runner
             .pool
             .install(|| self.runner.prefill_row(PreparedPage { input, route }, options))?;
-        Ok(self.install_started(page, started))
+        Ok(self.install_started(page, started, transcript))
     }
 
     /// Turn a finished [`Row`] into its [`OcrResult`], attaching any recorded
@@ -453,7 +477,10 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 // Nothing would share its steps: it runs as a single page
                 // does, drafts included (its tokens are the same either way).
                 Alone::Prepared(prepared) => {
-                    let result = self.runner.run_page(prepared, self.options, &mut NoTrace)?;
+                    let prior = self.take_prior(page);
+                    let result = self
+                        .runner
+                        .run_page_with_prior(prepared, self.options, prior, &mut NoTrace)?;
                     self.alone = Some((page, result));
                     return Ok(false);
                 }
@@ -462,7 +489,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
         } else {
             self.feed.take(page)?
         };
-        Ok(self.install_started(page, started))
+        let prior = self.take_prior(page);
+        Ok(self.install_started(page, started, prior))
     }
 
     fn step(&mut self, pages: &[usize], finished: &mut Vec<usize>) -> Result<()> {
@@ -490,8 +518,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 if route.safety_net.is_none() {
                     route.margin64 = row.generation.mean_margin64();
                     let reason = row.generation.reason;
+                    let unified = self.runner.has_unified_routing();
                     let text = if capped.is_some()
-                        && self.options.route_policy == RoutePolicy::Adaptive
+                        && (self.options.route_policy == RoutePolicy::Adaptive || unified)
                         && reason == FinishReason::Eos
                     {
                         self.runner.tokenizer.decode(&row.generation.tokens)?
@@ -499,13 +528,14 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                         String::new()
                     };
                     if let Some(image) = capped.as_ref()
-                        && super::super::needs_safety_net_rerun(
+                        && super::super::needs_safety_net_rerun_with_unified(
                             route,
                             self.options,
                             row.crop.is_some(),
                             row.budget_clamped,
                             reason,
                             &text,
+                            unified,
                         )
                     {
                         route.safety_net = Some(RoutedAttempt {
@@ -517,7 +547,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                         let keep = route.multicol_tile.then(|| image.clone());
                         let retry = super::super::safety_net_rerun_options(self.options);
                         let plan = Some((route.clone(), keep));
-                        if self.start_retry(page, image, &retry, plan, row.timings.image_decode_ms)? {
+                        let retry_prior = (!self.trace.enabled())
+                            .then(|| {
+                                self.runner
+                                    .build_transcript_drafter(Some(super::super::PriorTranscript {
+                                        token_ids: &row.generation.tokens,
+                                        trim_repetition: reason == FinishReason::Repetition,
+                                    }))
+                            })
+                            .flatten();
+                        if self.start_retry(page, image, &retry, plan, row.timings.image_decode_ms, retry_prior)? {
                             return Ok(FinishOutcome::Rerun);
                         }
                         continue;
@@ -541,7 +580,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Engine for Rows<'_, F> {
                 return Ok(FinishOutcome::Done(result));
             };
             if let Some((tile, options)) = work.1.next_tile() {
-                let decoding = self.start_retry(page, &tile, &options, None, 0.0)?;
+                let decoding = self.start_retry(page, &tile, &options, None, 0.0, None)?;
                 self.rows[page].as_mut().unwrap().gutter = Some(work);
                 if decoding {
                     return Ok(FinishOutcome::Rerun);
@@ -609,16 +648,82 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             .as_ref()
             .filter(|_| can_use_persistent_team && pages.len() < crate::head_screen::MAX_ROWS)
             .map(|_| Instant::now());
+        use super::super::verification::{Source, Timing};
+        let before_draft_feeds = Instant::now();
         // Always consume pending feature rows from the previous forward before
         // any new forward (`decode_batch_trees_next` or `decode_batch_next`)
         // resizes or overwrites `session.features`.
         self.flush_pending_draft_feeds(pages)?;
+        let feed_ms = self
+            .draft_profile
+            .as_ref()
+            .map_or(0., |_| before_draft_feeds.elapsed().as_secs_f64() * 1000.);
 
-        let speculate = runner
-            .speculation
-            .filter(|_| self.team.is_some() && pages.len() < crate::head_screen::MAX_ROWS);
+        let speculate = runner.speculation.filter(|&(max_draft, _)| {
+            max_draft > 0 && self.team.is_some() && pages.len() < crate::head_screen::MAX_ROWS
+        });
+        let mut spec_step_started: Option<Instant> = None;
+        let has_any_transcript = pages.iter().any(|&page| {
+            self.rows[page]
+                .as_ref()
+                .and_then(|r| r.spec.as_ref())
+                .is_some_and(|s| s.transcript.is_some())
+        });
+        let speculate_arm = if let Some((max_draft, min_match)) = speculate {
+            let head = runner.draft_head.as_deref();
+            let drafter = runner.config.drafter;
+            let has_active_head = head.is_some()
+                && drafter != crate::config::Drafter::Ngram
+                && pages.iter().any(|&page| {
+                    self.rows[page]
+                        .as_ref()
+                        .and_then(|r| r.spec.as_ref())
+                        .is_some_and(|s| s.head_state.is_some())
+                });
+            let batch_arm = if has_active_head {
+                let total_input: usize = pages.iter().fold(0_usize, |acc, &page| {
+                    acc.saturating_add(self.rows[page].as_ref().map_or(0, |r| r.input_tokens))
+                });
+                let mean_input = total_input / pages.len().max(1);
+                let key = crate::spec_controller::ProfileKey::new(
+                    mean_input,
+                    pages.len(),
+                    self.feed.has_pending_prefill(),
+                    true,
+                    drafter,
+                );
+                let ctrl = self.spec_controller.get_or_insert_with(|| {
+                    crate::spec_controller::SpecController::batched(
+                        key,
+                        drafter,
+                        runner.config.draft_confidence,
+                        runner.config.auto_draft_confidence,
+                        min_match,
+                        &runner.spec_profiles,
+                    )
+                });
+                ctrl.set_key(key, &runner.spec_profiles);
+                spec_step_started = Some(before_draft_feeds);
+                Some(ctrl.current_arm())
+            } else {
+                None
+            };
+            if batch_arm.is_some_and(|arm| !arm.enabled) && !has_any_transcript {
+                if let (Some(profile), Some(start)) = (&mut self.draft_profile, draft_start) {
+                    profile.drafting += start.elapsed();
+                    profile.steps += 1;
+                    profile.page_steps += pages.len();
+                }
+                None
+            } else {
+                Some((max_draft, batch_arm))
+            }
+        } else {
+            None
+        };
+        let mut transcript_pages = 0_u16;
 
-        if let Some((max_draft, _)) = speculate {
+        if let Some((max_draft, batch_arm)) = speculate_arm {
             let simd = self.sessions[self.indices[0]].simd();
             let head = runner.draft_head.as_deref();
             let drafter = runner.config.drafter;
@@ -632,8 +737,8 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             let mut base_positions = [0_usize; crate::head_screen::MAX_ROWS];
             let mut total_rows = 0_usize;
 
-            // 1. Run n-gram drafts first; collect pages that want the
-            // trained draft head and batch their root + global best-first
+            // 1. Run transcript and n-gram drafts first; collect pages that want
+            // the trained draft head and batch their root + global best-first
             // cross-page tree expansion inside `remaining_extra`.
             let mut root_pages = [0_usize; crate::head_screen::MAX_ROWS];
             let mut root_max_nodes = [0_usize; crate::head_screen::MAX_ROWS];
@@ -654,17 +759,40 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                     let page_cap_depth = rem_budget.min(page_cap_nodes);
                     spec.draft_buf.clear();
                     spec.tree.clear();
-                    if page_cap_depth > 0 {
+                    if page_cap_depth > 0
+                        && let Some(td) = spec.transcript.as_mut()
+                    {
+                        let pages_left = pages.len() - p;
+                        let transcript_cap = remaining_extra.div_ceil(pages_left).min(page_cap_depth);
+                        td.propose(&row.generation.tokens, transcript_cap, &mut spec.draft_buf);
+                        transcript_pages |= u16::from(!spec.draft_buf.is_empty()) << p;
+                    }
+                    let arm_enabled = batch_arm.is_none_or(|arm| arm.enabled);
+                    if page_cap_depth > 0 && (arm_enabled || !spec.draft_buf.is_empty()) {
                         use crate::config::Drafter;
-                        if drafter != Drafter::Head || head.is_none() {
-                            let pages_left = pages.len() - p;
-                            let ngram_cap = remaining_extra.div_ceil(pages_left).min(page_cap_depth);
-                            spec.ngram.propose(
-                                &row.generation.tokens,
-                                ngram_cap,
-                                history.as_deref(),
-                                &mut spec.draft_buf,
-                            );
+                        if spec.draft_buf.is_empty() {
+                            if let Some(arm) = batch_arm {
+                                if let Some(arm_min_match) = arm.ngram_min_match {
+                                    let pages_left = pages.len() - p;
+                                    let ngram_cap = remaining_extra.div_ceil(pages_left).min(page_cap_depth);
+                                    spec.ngram.propose_with_min_match(
+                                        &row.generation.tokens,
+                                        ngram_cap,
+                                        arm_min_match,
+                                        history.as_deref(),
+                                        &mut spec.draft_buf,
+                                    );
+                                }
+                            } else if drafter != Drafter::Head || head.is_none() {
+                                let pages_left = pages.len() - p;
+                                let ngram_cap = remaining_extra.div_ceil(pages_left).min(page_cap_depth);
+                                spec.ngram.propose(
+                                    &row.generation.tokens,
+                                    ngram_cap,
+                                    history.as_deref(),
+                                    &mut spec.draft_buf,
+                                );
+                            }
                         }
                         if !spec.draft_buf.is_empty() {
                             let k = spec.draft_buf.len().min(remaining_extra).min(page_cap_depth);
@@ -686,6 +814,9 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                             && let Some(st) = spec.head_state.as_mut()
                             && st.ready_to_draft()
                         {
+                            if let Some(arm) = batch_arm {
+                                st.options.confidence = arm.confidence;
+                            }
                             root_pages[root_count] = page;
                             root_max_nodes[root_count] = page_cap_nodes;
                             root_max_depth[root_count] = page_cap_depth;
@@ -709,13 +840,16 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 let expand_res = match root_res {
                     Ok(()) => {
                         let model = &*runner.model;
-                        h.draft_trees_global_batch(
+                        h.draft_trees_global_batch_with_extra(
                             &mut taken_states[..root_count],
                             &mut self.draft_batch,
                             &root_max_nodes[..root_count],
                             &root_max_depth[..root_count],
                             crate::head_screen::MAX_ROWS - remaining_extra,
                             remaining_extra,
+                            batch_arm.map_or(crate::draft_head::EXTRA_CHUNK_CONFIDENCE, |arm| {
+                                arm.extra_chunk_confidence
+                            }),
                             model,
                             &mut taken_trees[..root_count],
                             simd,
@@ -800,6 +934,15 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                         select_with_margin(&next, r, runner.model.config.vocab_size, need_margin)?;
                 }
                 let mut row_off = 0_usize;
+                let mut total_committed = 0;
+                let elapsed_ms = before_draft_feeds.elapsed().as_secs_f64() * 1000.;
+                let timing = self.draft_profile.as_ref().map(|_| Timing {
+                    feed: feed_ms,
+                    draft: started.duration_since(before_draft_feeds).as_secs_f64() * 1000. - feed_ms,
+                    target: ms,
+                    workers: crate::team::threads(),
+                    pages: pages.len(),
+                });
                 for (p, &page) in pages.iter().enumerate() {
                     let n = pack_row_counts[p];
                     let row = self.rows[page].as_mut().context("a decoding page has a row")?;
@@ -827,17 +970,30 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                     if let Some(profile) = &mut self.draft_profile {
                         profile.matched += accepted;
                     }
-                    let mut done = false;
-                    for (&tok, &margin) in accepted_tokens[..accepted].iter().zip(&accepted_margins[..accepted]) {
-                        if row.generation.push_with_margin(tok, margin, &self.stops) {
-                            done = true;
-                            break;
-                        }
-                    }
                     let bonus = predicted[row_off + cur];
                     let bonus_margin = predicted_margins[row_off + cur];
-                    if !done && row.generation.push_with_margin(bonus, bonus_margin, &self.stops) {
-                        done = true;
+                    let (committed, done) = row.generation.push_verified(
+                        &accepted_tokens[..accepted],
+                        &accepted_margins[..accepted],
+                        (bonus, bonus_margin),
+                        &self.stops,
+                    );
+                    total_committed += committed;
+                    let from_transcript = transcript_pages & (1 << p) != 0;
+                    if from_transcript && let Some(td) = row.spec.as_mut().and_then(|s| s.transcript.as_mut()) {
+                        td.observe(n - 1, accepted, committed, elapsed_ms / pages.len() as f64);
+                    }
+                    if let (Some(profile), Some(timing)) = (&mut self.draft_profile, timing.as_ref()) {
+                        let source = if n == 1 {
+                            Source::Plain
+                        } else if from_transcript {
+                            Source::Transcript
+                        } else if row.spec.as_ref().is_some_and(|s| !s.draft_buf.is_empty()) {
+                            Source::Ngram
+                        } else {
+                            Source::Head
+                        };
+                        profile.metrics.record(source, n, accepted, committed, timing);
                     }
                     if done {
                         finished.push(page);
@@ -850,6 +1006,15 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                         spec.fed_rows.push(cur);
                     }
                     row_off += n;
+                }
+                if let Some(profile) = &mut self.draft_profile {
+                    profile.committed += total_committed;
+                }
+                if transcript_pages == 0
+                    && let (Some(ctrl), Some(started)) = (self.spec_controller.as_mut(), spec_step_started)
+                {
+                    let step_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    ctrl.observe(total_committed, step_ms, &runner.spec_profiles);
                 }
                 return Ok((total_rows, ms));
             }
@@ -865,7 +1030,11 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
         }
         let probe_slice = if any_probe { self.probe_rows.as_slice() } else { &[] };
 
-        let (next, ms) = if let Some(team) = self.team.as_ref() {
+        let draft_ms = self
+            .draft_profile
+            .as_ref()
+            .map_or(0., |_| before_draft_feeds.elapsed().as_secs_f64() * 1000. - feed_ms);
+        let (next, ms, workers) = if let Some(team) = self.team.as_ref() {
             let started = Instant::now();
             let next = runner.model.decode_batch_next(
                 &self.tokens,
@@ -880,7 +1049,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
             )?;
             let ms = started.elapsed().as_secs_f64() * 1000.0;
             team.record(ms, self.tokens.len());
-            (next, ms)
+            (next, ms, crate::team::threads())
         } else {
             // Not under the allocation gate: see tests/decode_allocations.rs.
             runner.pool.install(|| {
@@ -899,7 +1068,7 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 )?;
                 let ms = started.elapsed().as_secs_f64() * 1000.0;
                 team.record(ms, self.tokens.len());
-                Ok::<_, anyhow::Error>((next, ms))
+                Ok::<_, anyhow::Error>((next, ms, crate::team::threads()))
             })?
         };
         let step_rows = self.tokens.len();
@@ -920,6 +1089,25 @@ impl<F: Feed<Prepared = PreparedPage, Item = Started>> Rows<'_, F> {
                 spec.fed.push(token);
                 spec.fed_rows.push(0);
             }
+        }
+        if let Some(profile) = &mut self.draft_profile
+            && speculate.is_some()
+        {
+            profile.committed += step_rows;
+            let timing = Timing {
+                feed: feed_ms,
+                draft: draft_ms,
+                target: ms,
+                pages: step_rows,
+                workers,
+            };
+            for _ in pages {
+                profile.metrics.record(Source::Plain, 1, 0, 1, &timing);
+            }
+        }
+        if let (Some(ctrl), Some(started)) = (self.spec_controller.as_mut(), spec_step_started) {
+            let step_ms = started.elapsed().as_secs_f64() * 1000.0;
+            ctrl.observe(step_rows, step_ms, &runner.spec_profiles);
         }
         Ok((step_rows, ms))
     }

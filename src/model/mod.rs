@@ -27,6 +27,12 @@ mod packed;
 mod pool_tests;
 mod profile;
 mod rope;
+mod unified;
+
+pub use unified::{
+    DEFAULT_UNIFIED_TAU, UNIFIED_DROP_THRESHOLDS, UNIFIED_PACK_FORMAT, UnifiedDropMode, UnifiedExtras,
+    UnifiedPatchRanker, UnifiedResRouter,
+};
 
 use cache::LayerCache;
 pub(crate) use cache::{BatchWorkspace, Session};
@@ -78,7 +84,7 @@ impl WeightsSource {
 pub(crate) use profile::{report_decode_phases, report_memory};
 pub(crate) use rope::{image_range, positions};
 
-use fused::{fused_prefix_rows, panel_out_ffn, panel_qkv};
+use fused::{fused_prefix_rows, fused_prefix_rows_sealed, panel_out_ffn, panel_qkv};
 use profile::{HeadClock, PhaseClock};
 use rope::{add_residual, rotary_factors, split_norm_rope};
 
@@ -97,7 +103,8 @@ struct Weight {
 enum EmbeddingWeight {
     /// Unquantized row-major `[vocab_size, dim]` weights (`F32` when `!bf16`, `BF16` when `bf16`).
     Dense(Weight),
-    /// Zero-copy symmetric group-64 INT8 embeddings backed directly by [`Model::map`].
+    /// Zero-copy symmetric group-64 INT8 embeddings backed directly by [`Model::map`],
+    /// with optional sorted protected BF16 rows (`tok_embeddings.prot_ids` + `prot_bf16`).
     Int8G64 {
         /// Byte range of `tok_embeddings.qweight` (`I8`, `[vocab_size, dim]`).
         q_range: Range<usize>,
@@ -105,6 +112,8 @@ enum EmbeddingWeight {
         scale_range: Range<usize>,
         /// Whether `tok_embeddings.scales` stores `BF16` (`true`) or `F32` (`false`) scalars.
         scale_bf16: bool,
+        /// Optional `(prot_ids I32 range, prot_bf16 BF16 range)` overriding critical tokens in BF16.
+        prot: Option<(Range<usize>, Range<usize>)>,
     },
 }
 /// Per-layer transformer weights.
@@ -230,6 +239,14 @@ impl Store {
     }
 }
 
+/// Native 11-scan LastKV configuration attached to a unified-pack [`Model`].
+pub(crate) struct LastKvConfig {
+    /// Donor layer index (`21`) whose sealed image-patch records (`[5..5+P)`) are shared.
+    pub(crate) donor: usize,
+    /// Per-layer folded FP32 LastKV map (`[16, 2, 65, 64]` flattened), `Some` on shared reader layers (`1..=9, 15, 19`).
+    pub(crate) maps: Vec<Option<Arc<[f32]>>>,
+}
+
 /// An immutable checkpoint. Keep its backing file unchanged while the model is loaded.
 pub struct Model {
     /// Validated model architecture and tokenizer/image token IDs.
@@ -268,6 +285,8 @@ pub struct Model {
     pub(crate) weights_sha256: String,
     /// Whether pinned checkpoint SHA-256 verification was bypassed (`--allow-unverified-weights`).
     pub(crate) unverified_weights: bool,
+    /// Optional 11-scan LastKV shared-donor map config (`Some` for unified QAT packs).
+    pub(crate) lastkv: Option<LastKvConfig>,
 }
 
 impl Model {
@@ -471,11 +490,23 @@ impl Model {
                 q_range,
                 scale_range,
                 scale_bf16,
+                prot,
             } => {
                 debug_assert!(
                     d.is_multiple_of(64),
                     "INT8 G=64 embedding width must be a multiple of 64"
                 );
+                if let Some((ids_r, bf16_r)) = prot {
+                    let ids: &[i32] = bytemuck::cast_slice(self.map.slice(ids_r.clone()));
+                    if let Ok(slot) = ids.binary_search(&(token as i32)) {
+                        let bf16s: &[u16] = bytemuck::cast_slice(self.map.slice(bf16_r.clone()));
+                        let row = &bf16s[slot * d..(slot + 1) * d];
+                        for (out, &u) in dst.iter_mut().zip(row) {
+                            *out = f32::from_bits((u as u32) << 16);
+                        }
+                        return;
+                    }
+                }
                 let tok = token as usize;
                 let q_row = self.map.slice(q_range.start + tok * d..q_range.start + (tok + 1) * d);
                 let groups = d / 64;
@@ -558,15 +589,25 @@ impl Model {
         let mut image_projection_ms = 0.0;
         if patch_count > 0 {
             let projection_started = Instant::now();
-            kernels::linear_with_simd(
-                patches,
-                patch_count,
-                c.patch_dim(),
-                self.w(&self.projector),
-                c.dim,
-                &mut features,
-                simd,
-            );
+            if let Some(q) = self.projector.quantized.as_deref() {
+                q.linear(
+                    patches,
+                    patch_count,
+                    &mut features,
+                    &mut crate::quant::linear::Scratch::default(),
+                    simd,
+                )?;
+            } else {
+                kernels::linear_with_simd(
+                    patches,
+                    patch_count,
+                    c.patch_dim(),
+                    self.w(&self.projector),
+                    c.dim,
+                    &mut features,
+                    simd,
+                );
+            }
             image_projection_ms = projection_started.elapsed().as_secs_f64() * 1000.0;
         }
         h.resize(tokens.len() * c.dim, 0.);
@@ -616,39 +657,51 @@ impl Model {
             && !trace.enabled()
             && let Some(head) = self.screened.get()
         {
-            let dot = kernels::dot_kernel(simd.resolved());
-            let screened = head.select(
-                norm,
-                self.head_weights(&self.output),
-                simd,
-                dot,
-                &mut work.head,
-                probe_margin,
-            );
-            match screened {
-                Screened::Token {
-                    token,
-                    verified,
-                    margin,
-                } => {
-                    trace.head_screen(verified, false);
+            if self.output.quantized.is_some() {
+                if !probe_margin {
                     if work.selected.is_empty() {
                         work.selected.resize(1, 0);
                     }
-                    work.selected[0] = token;
-                    if probe_margin {
-                        if work.margins.is_empty() {
-                            work.margins.resize(1, f32::NAN);
-                        }
-                        work.margins[0] = margin.unwrap_or(f32::NAN);
-                        return Ok(Next::ProbedTokens {
-                            tokens: &work.selected[..1],
-                            margins: &work.margins[..1],
-                        });
+                    if head.argmax_w8_direct(norm, 1, simd, &mut work.selected[..1]).is_ok() {
+                        trace.head_screen(0, false);
+                        return Ok(Next::Tokens(&work.selected[..1]));
                     }
-                    return Ok(Next::Tokens(&work.selected[..1]));
                 }
-                Screened::Fallback { verified } => trace.head_screen(verified, true),
+            } else {
+                let dot = kernels::dot_kernel(simd.resolved());
+                let screened = head.select(
+                    norm,
+                    self.head_weights(&self.output),
+                    simd,
+                    dot,
+                    &mut work.head,
+                    probe_margin,
+                );
+                match screened {
+                    Screened::Token {
+                        token,
+                        verified,
+                        margin,
+                    } => {
+                        trace.head_screen(verified, false);
+                        if work.selected.is_empty() {
+                            work.selected.resize(1, 0);
+                        }
+                        work.selected[0] = token;
+                        if probe_margin {
+                            if work.margins.is_empty() {
+                                work.margins.resize(1, f32::NAN);
+                            }
+                            work.margins[0] = margin.unwrap_or(f32::NAN);
+                            return Ok(Next::ProbedTokens {
+                                tokens: &work.selected[..1],
+                                margins: &work.margins[..1],
+                            });
+                        }
+                        return Ok(Next::Tokens(&work.selected[..1]));
+                    }
+                    Screened::Fallback { verified } => trace.head_screen(verified, true),
+                }
             }
         }
         self.project_logits(work, 0..1, None, simd)?;
@@ -743,6 +796,19 @@ impl Model {
         if step.capture {
             trace.linear_input(step.index, "w13", rows, &work.normalized);
         }
+        if step.sparse_ffn
+            && rows == 1
+            && !step.capture
+            && step.packed.is_none()
+            && let (Some(w13_q), Some(w2_q)) = (&layer.w13.quantized, &layer.w2.quantized)
+        {
+            w13_q.linear_glu_sparse(&work.normalized, 1, &mut work.gated, &mut work.quant_scratch, step.simd)?;
+            clock.mark(6);
+            w2_q.linear_sparse_w2(&work.gated, 1, &mut work.projected, &mut work.quant_scratch, step.simd)?;
+            add_residual(h, &work.projected, c.dim);
+            clock.mark(7);
+            return Ok(());
+        }
         self.linear_glu(
             &work.normalized,
             rows,
@@ -811,7 +877,6 @@ impl Model {
         );
         let (mut before, mut after, mut seal_ms) = (0, 0, 0.0);
         let work = &mut session.workspace;
-        work.resize(rows, c);
         if let Some(capture) = session.features.as_mut() {
             capture.begin(rows, c.dim, offset == 0 && rows > 1);
         }
@@ -840,7 +905,34 @@ impl Model {
             && !capture
             && !trace.enabled()
             && plan.projection != kernels::PrefillProjection::GemmF32;
+        // Exactly the whole-prefix fused path below. Other layouts need
+        // materialized K/V or unfused projection intermediates.
+        let fused_panel = panel
+            && rows >= PARALLEL_ROWS
+            && session
+                .layers
+                .iter()
+                .all(|layer| layer.compact_prefix_len() == Some(rows));
+        work.resize_for_kernel(rows, c, fused_panel);
         let (bf16_attention, fp32_softmax) = plan.softmaxes(panel);
+        let geometry = kernels::Geometry::new(offset, session.image_start, session.image_end);
+        let prefill_options = kernels::PrefillOptions {
+            exp,
+            profile: tuning.prefill_profile,
+            softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
+            fp32_softmax,
+        };
+        let bf16_only_attention = bf16_attention.is_some()
+            && tree_masks.is_none()
+            && kernels::prefill_bf16_only_available(
+                rows,
+                c.n_heads,
+                c.n_kv_heads,
+                c.head_dim,
+                geometry,
+                prefill_options.softmax,
+            );
+        let fast_exp = cache::layer_fast_exp(self.profile.kv, exp, &tuning);
         let mut stored_bf16;
         for (i, layer) in self.layers.iter().enumerate() {
             let step = LayerStep {
@@ -848,6 +940,7 @@ impl Model {
                 packed: None,
                 simd,
                 capture,
+                sparse_ffn: tuning.sparse_ffn,
             };
             if panel {
                 panel_qkv(c, layer, h, rows, work, plan.projection);
@@ -868,7 +961,50 @@ impl Model {
                 && offset == 0
                 && session.layers[i].compact_prefix_len() == Some(rows)
                 && kernels::prefill_bf16_rows_available();
-            if fused {
+            let patch_range = self
+                .lastkv
+                .as_ref()
+                .and_then(|lkv| lkv.maps.get(i).and_then(|m| m.as_ref()))
+                .map(|_| {
+                    let p_start = if session.image_end >= session.image_start + 5 {
+                        session.image_start + 5
+                    } else {
+                        session.image_start
+                    };
+                    (p_start, session.image_end)
+                });
+            let layer_format = cache::layer_kv_format(i, self.profile.kv, &tuning);
+            // When BF16 attention is guaranteed to handle every tile strictly from
+            // the pre-converted buffers, seal straight into `LayerCache::Split`
+            // from stack-local row scratch and skip FP32 `prefix_k`/`v` entirely.
+            let direct_seal = seal
+                && stored_bf16
+                && bf16_only_attention
+                && self.profile.kv != crate::quant::Kv::Compact
+                && session.layers[i].is_empty_compact_prefix(rows)
+                && crate::quant::kv::can_seal_shape(c, layer_format);
+            if direct_seal {
+                let started = Instant::now();
+                let bytes = fused_prefix_rows_sealed(
+                    c,
+                    rows,
+                    session.capacity,
+                    &work.qkv,
+                    &work.rope,
+                    &mut work.q,
+                    &mut session.layers[i],
+                    Some((&mut work.bf16_keys, &mut work.bf16_values)),
+                    layer_format,
+                    tuning.split_chunks,
+                    fast_exp,
+                    simd,
+                    patch_range,
+                )?;
+                before = before.max(after + bytes.0);
+                after += bytes.1;
+                seal_ms += started.elapsed().as_secs_f64() * 1000.0;
+                clock.mark(9);
+            } else if fused {
                 let bf16 = stored_bf16.then_some((&mut work.bf16_keys, &mut work.bf16_values));
                 fused_prefix_rows(
                     c,
@@ -893,44 +1029,53 @@ impl Model {
             }
             clock.mark(3);
             let cache = &mut session.layers[i];
-            let bf16_kv = if bf16_attention.is_none() {
-                None
-            } else if stored_bf16 {
-                Some(Bf16Kv::Converted(&work.bf16_keys, &work.bf16_values))
-            } else {
-                Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
-            };
-            if let Some(masks) = tree_masks {
+            if direct_seal {
+                kernels::attention_prefill_bf16_converted(
+                    &work.q,
+                    &work.bf16_keys,
+                    &work.bf16_values,
+                    rows,
+                    c.n_heads,
+                    c.n_kv_heads,
+                    c.head_dim,
+                    geometry,
+                    self.w(&layer.sinks),
+                    &mut work.attn,
+                    prefill_options,
+                );
+            } else if let Some(masks) = tree_masks {
                 cache.attention_tree(
                     &work.q,
                     rows,
                     masks,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    geometry,
                     self.w(&layer.sinks),
                     &mut work.attn,
                     simd,
                 );
             } else {
+                let bf16_kv = if bf16_attention.is_none() {
+                    None
+                } else if stored_bf16 {
+                    Some(Bf16Kv::Converted(&work.bf16_keys, &work.bf16_values))
+                } else {
+                    Some(Bf16Kv::Convert(&mut work.bf16_keys, &mut work.bf16_values))
+                };
                 cache.attention(
                     &work.q,
                     rows,
                     offset + rows,
                     c,
-                    kernels::Geometry::new(offset, session.image_start, session.image_end),
+                    geometry,
                     self.w(&layer.sinks),
                     &mut work.attn,
                     simd,
                     bf16_kv,
-                    kernels::PrefillOptions {
-                        exp,
-                        profile: tuning.prefill_profile,
-                        softmax: bf16_attention.unwrap_or(crate::config::PrefillSoftmax::Online),
-                        fp32_softmax,
-                    },
+                    prefill_options,
                 );
             }
             clock.mark(4);
-            if seal {
+            if seal && !direct_seal {
                 let started = Instant::now();
                 let bytes = cache::seal_layer(
                     &mut session.layers,
@@ -942,6 +1087,7 @@ impl Model {
                     exp,
                     &tuning,
                     simd,
+                    patch_range,
                 )?;
                 before = before.max(after + bytes.0);
                 after += bytes.1;
@@ -967,6 +1113,31 @@ impl Model {
             }
         }
         if seal {
+            if let Some(lkv) = &self.lastkv
+                && let Some(LayerCache::Split(donor_cache)) = session.layers.get(lkv.donor)
+            {
+                let donor_arc = donor_cache.records_arc();
+                let donor_plen = donor_cache.prefix_len();
+                let p_start = if session.image_end >= session.image_start + 5 {
+                    session.image_start + 5
+                } else {
+                    session.image_start
+                };
+                let p_end = session.image_end;
+                for (i, map_opt) in lkv.maps.iter().enumerate() {
+                    if let Some(map_arc) = map_opt
+                        && let Some(LayerCache::Split(reader)) = session.layers.get_mut(i)
+                    {
+                        reader.attach_shared_donor(
+                            Arc::clone(&donor_arc),
+                            donor_plen,
+                            p_start,
+                            p_end,
+                            Arc::clone(map_arc),
+                        )?;
+                    }
+                }
+            }
             trace.prefix_sealed(before, after, seal_ms);
         }
         session.len += rows;
@@ -1021,51 +1192,68 @@ impl Model {
         let norm = &mut work.normalized[..rows * c.dim];
         kernels::rms_norm(h, norm, c.dim, c.norm_eps, Some(self.w(&self.norm)));
         if screen && let Some(head) = self.screened.get() {
-            if work.head_rows.len() < crate::head_screen::MAX_ROWS {
-                work.head_rows
-                    .resize_with(crate::head_screen::MAX_ROWS, Default::default);
-            }
-            let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
-            let dot = kernels::dot_kernel(simd.resolved());
-            head.select_rows(
-                norm,
-                rows,
-                probe_mask,
-                self.head_weights(&self.output),
-                simd,
-                dot,
-                &mut work.head_rows,
-                &mut results,
-            );
-            for result in &results[..rows] {
-                match *result {
-                    Screened::Token { verified, .. } => trace.head_screen(verified, false),
-                    Screened::Fallback { verified } => trace.head_screen(verified, true),
+            if self.output.quantized.is_some() {
+                if probe_mask == 0 {
+                    if work.selected.len() < rows {
+                        work.selected.resize(rows, 0);
+                    }
+                    if head
+                        .argmax_w8_direct(norm, rows, simd, &mut work.selected[..rows])
+                        .is_ok()
+                    {
+                        for _ in 0..rows {
+                            trace.head_screen(0, false);
+                        }
+                        return Ok(Next::Tokens(&work.selected[..rows]));
+                    }
                 }
-            }
-            if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
-                if work.selected.len() < rows {
-                    work.selected.resize(rows, 0);
+            } else {
+                if work.head_rows.len() < crate::head_screen::MAX_ROWS {
+                    work.head_rows
+                        .resize_with(crate::head_screen::MAX_ROWS, Default::default);
                 }
-                if probe_mask != 0 && work.margins.len() < rows {
-                    work.margins.resize(rows, f32::NAN);
+                let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
+                let dot = kernels::dot_kernel(simd.resolved());
+                head.select_rows(
+                    norm,
+                    rows,
+                    probe_mask,
+                    self.head_weights(&self.output),
+                    simd,
+                    dot,
+                    &mut work.head_rows,
+                    &mut results,
+                );
+                for result in &results[..rows] {
+                    match *result {
+                        Screened::Token { verified, .. } => trace.head_screen(verified, false),
+                        Screened::Fallback { verified } => trace.head_screen(verified, true),
+                    }
                 }
-                for (r, result) in results[..rows].iter().enumerate() {
-                    if let Screened::Token { token, margin, .. } = result {
-                        work.selected[r] = *token;
-                        if probe_mask != 0 {
-                            work.margins[r] = margin.unwrap_or(f32::NAN);
+                if results[..rows].iter().all(|r| matches!(r, Screened::Token { .. })) {
+                    if work.selected.len() < rows {
+                        work.selected.resize(rows, 0);
+                    }
+                    if probe_mask != 0 && work.margins.len() < rows {
+                        work.margins.resize(rows, f32::NAN);
+                    }
+                    for (r, result) in results[..rows].iter().enumerate() {
+                        if let Screened::Token { token, margin, .. } = result {
+                            work.selected[r] = *token;
+                            if probe_mask != 0 {
+                                work.margins[r] = margin.unwrap_or(f32::NAN);
+                            }
                         }
                     }
+                    return Ok(if probe_mask != 0 {
+                        Next::ProbedTokens {
+                            tokens: &work.selected[..rows],
+                            margins: &work.margins[..rows],
+                        }
+                    } else {
+                        Next::Tokens(&work.selected[..rows])
+                    });
                 }
-                return Ok(if probe_mask != 0 {
-                    Next::ProbedTokens {
-                        tokens: &work.selected[..rows],
-                        margins: &work.margins[..rows],
-                    }
-                } else {
-                    Next::Tokens(&work.selected[..rows])
-                });
             }
         }
         self.project_logits(work, 0..rows, None, simd)?;
@@ -1149,6 +1337,7 @@ impl Model {
                 packed: packed.map(|p| &p.layers[i]),
                 simd,
                 capture: false,
+                sparse_ffn: false,
             };
             self.project_qkv(layer, h, rows, work, &step, trace)?;
             clock.mark(1);
@@ -1250,64 +1439,91 @@ impl Model {
             if work.head_rows.len() < slots {
                 work.head_rows.resize_with(slots, Default::default);
             }
-            let dot = kernels::dot_kernel(simd.resolved());
-            let head_weights = self.head_weights(&self.output);
-            let mut complete = true;
-            let mut offset = 0;
-            while offset < rows {
-                let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
-                let mut chunk_mask = 0_u16;
-                if probing {
-                    for r in 0..chunk {
-                        if probe_rows[offset + r] {
-                            chunk_mask |= 1_u16 << r;
-                        }
+            if self.output.quantized.is_some() && !probing {
+                let mut ok = true;
+                let mut offset = 0;
+                while offset < rows {
+                    let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
+                    if head
+                        .argmax_w8_direct(
+                            &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
+                            chunk,
+                            simd,
+                            &mut work.selected[offset..offset + chunk],
+                        )
+                        .is_err()
+                    {
+                        ok = false;
+                        break;
                     }
+                    offset += chunk;
                 }
-                let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
-                head.select_rows(
-                    &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
-                    chunk,
-                    chunk_mask,
-                    head_weights,
-                    simd,
-                    dot,
-                    &mut work.head_rows,
-                    &mut results,
-                );
-                for (r, &result) in results[..chunk].iter().enumerate() {
-                    match result {
-                        Screened::Token {
-                            token,
-                            verified,
-                            margin,
-                        } => {
-                            trace.head_screen(verified, false);
-                            work.selected[offset + r] = token;
-                            if probing {
-                                work.margins[offset + r] = margin.unwrap_or(f32::NAN);
+                if ok {
+                    for _ in 0..rows {
+                        trace.head_screen(0, false);
+                    }
+                    return Ok(Next::Tokens(&work.selected[..rows]));
+                }
+            } else if self.output.quantized.is_none() {
+                let dot = kernels::dot_kernel(simd.resolved());
+                let head_weights = self.head_weights(&self.output);
+                let mut complete = true;
+                let mut offset = 0;
+                while offset < rows {
+                    let chunk = (rows - offset).min(crate::head_screen::MAX_ROWS);
+                    let mut chunk_mask = 0_u16;
+                    if probing {
+                        for r in 0..chunk {
+                            if probe_rows[offset + r] {
+                                chunk_mask |= 1_u16 << r;
                             }
                         }
-                        Screened::Fallback { verified } => {
-                            trace.head_screen(verified, true);
-                            complete = false;
+                    }
+                    let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
+                    head.select_rows(
+                        &work.normalized[offset * c.dim..(offset + chunk) * c.dim],
+                        chunk,
+                        chunk_mask,
+                        head_weights,
+                        simd,
+                        dot,
+                        &mut work.head_rows,
+                        &mut results,
+                    );
+                    for (r, &result) in results[..chunk].iter().enumerate() {
+                        match result {
+                            Screened::Token {
+                                token,
+                                verified,
+                                margin,
+                            } => {
+                                trace.head_screen(verified, false);
+                                work.selected[offset + r] = token;
+                                if probing {
+                                    work.margins[offset + r] = margin.unwrap_or(f32::NAN);
+                                }
+                            }
+                            Screened::Fallback { verified } => {
+                                trace.head_screen(verified, true);
+                                complete = false;
+                            }
                         }
                     }
-                }
-                if !complete {
-                    break;
-                }
-                offset += chunk;
-            }
-            if complete {
-                return Ok(if probing {
-                    Next::ProbedTokens {
-                        tokens: &work.selected[..rows],
-                        margins: &work.margins[..rows],
+                    if !complete {
+                        break;
                     }
-                } else {
-                    Next::Tokens(&work.selected[..rows])
-                });
+                    offset += chunk;
+                }
+                if complete {
+                    return Ok(if probing {
+                        Next::ProbedTokens {
+                            tokens: &work.selected[..rows],
+                            margins: &work.margins[..rows],
+                        }
+                    } else {
+                        Next::Tokens(&work.selected[..rows])
+                    });
+                }
             }
         }
         self.project_logits(work, 0..rows, packed.and_then(|p| p.output.as_ref()), simd)?;
@@ -1411,6 +1627,7 @@ impl Model {
                 packed: packed.map(|p| &p.layers[i]),
                 simd,
                 capture: false,
+                sparse_ffn: false,
             };
             self.project_qkv(layer, h, total_rows, work, &step, &mut no_trace)?;
             clock.mark(1);
@@ -1469,19 +1686,34 @@ impl Model {
                 work.head_rows
                     .resize_with(crate::head_screen::MAX_ROWS, Default::default);
             }
-            let dot = kernels::dot_kernel(simd.resolved());
-            let head_weights = self.head_weights(&self.output);
+            if self.output.quantized.is_some()
+                && probe_mask == 0
+                && head
+                    .argmax_w8_direct(
+                        &work.normalized[..total_rows * c.dim],
+                        total_rows,
+                        simd,
+                        &mut work.selected[..total_rows],
+                    )
+                    .is_ok()
+            {
+                return Ok(Next::Tokens(&work.selected[..total_rows]));
+            }
             let mut results = [Screened::Fallback { verified: 0 }; crate::head_screen::MAX_ROWS];
-            head.select_rows(
-                &work.normalized[..total_rows * c.dim],
-                total_rows,
-                probe_mask,
-                head_weights,
-                simd,
-                dot,
-                &mut work.head_rows,
-                &mut results,
-            );
+            if self.output.quantized.is_none() {
+                let dot = kernels::dot_kernel(simd.resolved());
+                let head_weights = self.head_weights(&self.output);
+                head.select_rows(
+                    &work.normalized[..total_rows * c.dim],
+                    total_rows,
+                    probe_mask,
+                    head_weights,
+                    simd,
+                    dot,
+                    &mut work.head_rows,
+                    &mut results,
+                );
+            }
             // If only a subset of rows fell back (e.g., 1 ambiguous row out of 12),
             // evaluate full FP32 logits only for those fallback rows instead of
             // discarding the other screened tokens.
@@ -1596,6 +1828,8 @@ struct LayerStep<'a> {
     simd: kernels::Simd,
     /// Record the linear inputs (`Trace::captures_linear_inputs`).
     capture: bool,
+    /// Enable exact `ReLU^2` zero-skipping FFN on single-row decode (`rows == 1`).
+    sparse_ffn: bool,
 }
 
 /// Row count from which per-row elementwise prefill work uses the pool.

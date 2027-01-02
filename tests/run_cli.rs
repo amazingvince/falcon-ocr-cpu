@@ -18,7 +18,7 @@ use cli_run::{cli, failure};
 mod weights;
 
 /// The error of a run that reached the absent model folder.
-const NO_MODEL: &str = "no near-exact model in";
+const NO_MODEL: &str = "no unified model in";
 
 #[test]
 fn falcon_ocr_is_focr_under_its_former_name() {

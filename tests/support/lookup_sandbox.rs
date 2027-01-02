@@ -29,6 +29,16 @@ const FLAGS: &[&str] = if cfg!(windows) {
     &["--no-config"]
 };
 
+/// The published unified files, in the order `focr` names them.
+pub(crate) const UNIFIED: [&str; 3] = [
+    "falcon-ocr-v1.5-unified.safetensors",
+    "tokenizer.json",
+    "tokenizer_config.json",
+];
+
+/// The published sizes of [`UNIFIED`].
+pub(crate) const UNIFIED_SIZES: [u64; 3] = [301_764_616, 5_063_163, 4_352];
+
 /// The published near-exact files, in the order `focr` names them.
 pub(crate) const NEAR_EXACT: [&str; 4] = [
     "falcon-ocr-v1.5-int16-g64.safetensors",
@@ -158,7 +168,7 @@ pub(crate) fn no_head(drafter: &str, missing: &Path) -> String {
          --local-dir {}",
         missing.display(),
         missing.file_name().unwrap().to_str().unwrap(),
-        "8a9f909dd6f7ebe3082183fd46aef147c3853c62",
+        "ac2a99c688596ce9193a8a6bf8eb99789ac37e5e",
         dir.display()
     )
 }

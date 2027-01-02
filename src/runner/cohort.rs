@@ -258,6 +258,17 @@ impl Runner {
         options: &GenerationOptions,
         trace: &mut dyn Trace,
     ) -> Result<OcrResult> {
+        self.run_page_with_prior(page, options, None, trace)
+    }
+
+    /// [`Self::run_page`] seeded with an optional prior-rung transcript drafter.
+    pub(super) fn run_page_with_prior(
+        &self,
+        page: PreparedPage,
+        options: &GenerationOptions,
+        transcript: Option<crate::transcript_draft::TranscriptDrafter>,
+        trace: &mut dyn Trace,
+    ) -> Result<OcrResult> {
         let page_options = page.options(options);
         let early_routed = page.routed_stop(options);
         let BatchInput {
@@ -266,12 +277,13 @@ impl Runner {
             image_decode_ms,
             preprocessing_ms,
         } = page.input;
-        let (mut result, margin64) = self.run_attempt(
+        let (mut result, margin64) = self.run_attempt_with_prior(
             prepared,
             tokens,
             &page_options,
             preprocessing_ms,
             early_routed,
+            transcript,
             trace,
             &[],
         )?;
@@ -300,12 +312,50 @@ impl Runner {
     }
 
     /// A batched page's prepared input at its maximum dimension (routed when
-    /// `options.route`), with the route and the capped page for the safety net.
+    /// `options.route` or `self.unified_routing` is set), with the route and
+    /// the capped page for the safety net.
     pub(super) fn prepare_batch_page(
         &self,
         first_at: &dyn Fn(u32) -> Result<RgbImage>,
         options: &GenerationOptions,
     ) -> Result<(PreparedImage, Option<Planned>)> {
+        if let Some((extras, tau, min_cap)) = &self.unified_routing {
+            let first_1536 = first_at(crate::router::CAP)?;
+            let started = Instant::now();
+            let (prepared, cap, _param) = match rayon::current_thread_index() {
+                Some(_) => extras.prepare_routed_page(&first_1536, *tau, options.crop_margins, *min_cap)?,
+                None => self
+                    .pool
+                    .install(|| extras.prepare_routed_page(&first_1536, *tau, options.crop_margins, *min_cap))?,
+            };
+            let dropped = prepared.pruned_patches.unwrap_or(0);
+            let route = Route {
+                max_dimension: cap,
+                score_768: 0.0,
+                score_1024: 0.0,
+                line_height_px: 0.0,
+                statistics_ms: started.elapsed().as_secs_f64() * 1000.0,
+                prune_patches: (dropped > 0).then_some(crate::preprocess::BlankPatchPrune::Safe),
+                safety_net: None,
+                margin64: None,
+                expected_min_chars: None,
+                multicol_tile: false,
+                gutter_rescued: false,
+            };
+            let fits = crate::preprocess::aligned_dimensions(first_1536.width(), first_1536.height())
+                .ok()
+                .and_then(|(w, h)| {
+                    let patches =
+                        (w as usize / crate::preprocess::PATCH_SIZE) * (h as usize / crate::preprocess::PATCH_SIZE);
+                    self.tokenizer.prompt_len(patches).ok()
+                })
+                .is_some_and(|prompt| options.budget(prompt, self.model.config.max_seq_len).is_ok());
+            let keep_capped = cap < crate::router::CAP || dropped > 0;
+            let page_options = options.at_route(&route);
+            validate_prepared_bounds(&prepared, &page_options)?;
+            let plan: Planned = (route, (fits && keep_capped).then_some(first_1536));
+            return Ok((prepared, Some(plan)));
+        }
         let (first, route, pre_crop) = if options.route {
             let (first, plan, pre_crop) = self.plan_route(first_at, options)?;
             (first, Some(plan), pre_crop)

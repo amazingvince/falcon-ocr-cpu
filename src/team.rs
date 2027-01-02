@@ -36,6 +36,11 @@ struct Job {
     task: *const (dyn Fn(usize) + Sync),
     /// Number of task indices to execute.
     tasks: usize,
+    /// When true, each participant owns a fixed contiguous slice (zero atomic fetch-adds
+    /// and deterministic L3/CCD weight-row affinity).
+    static_split: bool,
+    /// Total participating threads (`1 + active_workers`) for static partitioning.
+    participants: usize,
 }
 
 /// Shared synchronization state between a [`Team`] publisher and its workers.
@@ -175,12 +180,13 @@ impl Team {
 
 impl Shared {
     /// Publish `task(0..tasks)` to the spinning workers, participate on the caller, and join.
-    fn run(&self, size: usize, tasks: usize, task: &(dyn Fn(usize) + Sync)) {
-        let worker_count = size.saturating_sub(1);
+    fn run(&self, size: usize, tasks: usize, static_split: bool, task: &(dyn Fn(usize) + Sync)) {
+        let worker_count = size.saturating_sub(1).min(tasks.saturating_sub(1));
         if worker_count == 0 || tasks <= 1 || self.stop.load(Ordering::Acquire) {
             run_tasks(tasks, task, None);
             return;
         }
+        let participants = worker_count + 1;
         let shared = self;
         // SAFETY: only the lifetime is erased; `run` does not return until
         // every worker has finished with `job` (pending == 0).
@@ -189,6 +195,8 @@ impl Shared {
         let job = Job {
             task: task_static as *const (dyn Fn(usize) + Sync),
             tasks,
+            static_split,
+            participants,
         };
         shared.job.store(&job as *const Job as *mut Job, Ordering::Relaxed);
         shared.next.store(0, Ordering::Relaxed);
@@ -210,6 +218,7 @@ impl Shared {
             fn drop(&mut self) {
                 if !self.completed {
                     // Caller panicked: stop workers from claiming more tasks.
+                    self.shared.panicked.store(true, Ordering::Relaxed);
                     self.shared.next.fetch_max(self.tasks, Ordering::Relaxed);
                 }
                 while self.shared.pending.load(Ordering::Acquire) != 0 {
@@ -241,7 +250,11 @@ impl Shared {
                 }
             }
         }
-        run_tasks(tasks, task, Some(&shared.next));
+        if static_split {
+            run_tasks_static(tasks, participants, 0, task, &shared.panicked);
+        } else {
+            run_tasks(tasks, task, Some(&shared.next));
+        }
         wait.completed = true;
         drop(wait);
         if shared.panicked.swap(false, Ordering::AcqRel)
@@ -289,6 +302,26 @@ fn run_tasks(tasks: usize, task: &(dyn Fn(usize) + Sync), next: Option<&AtomicUs
     }
 }
 
+/// Execute participant `pid`'s deterministic contiguous slice of `0..tasks`
+/// with zero atomic fetch-adds and fixed thread -> L3/CCD affinity.
+fn run_tasks_static(
+    tasks: usize,
+    participants: usize,
+    pid: usize,
+    task: &(dyn Fn(usize) + Sync),
+    panicked: &AtomicBool,
+) {
+    let _reset = ResetInTask(IN_TASK.with(|flag| flag.replace(true)));
+    let start = pid * tasks / participants;
+    let end = (pid + 1) * tasks / participants;
+    for index in start..end {
+        if panicked.load(Ordering::Relaxed) {
+            break;
+        }
+        task(index);
+    }
+}
+
 /// Persistent spin-with-park loop run by each spawned decode worker thread.
 fn worker(shared: &Shared, index: usize) {
     let mut seen = 0_u64;
@@ -325,7 +358,11 @@ fn worker(shared: &Shared, index: usize) {
         // SAFETY: `job.task` points to the caller's live `dyn Fn(usize) + Sync` until `pending == 0`.
         let task = unsafe { &*job.task };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_tasks(job.tasks, task, Some(&shared.next));
+            if job.static_split {
+                run_tasks_static(job.tasks, job.participants, index + 1, task, &shared.panicked);
+            } else {
+                run_tasks(job.tasks, task, Some(&shared.next));
+            }
         }));
         if let Err(payload) = result {
             shared.next.fetch_max(job.tasks, Ordering::Relaxed);
@@ -340,9 +377,20 @@ fn worker(shared: &Shared, index: usize) {
     }
 }
 
-/// Run `task(0..tasks)` in parallel on the entered team, or on Rayon.
+/// Run `task(0..tasks)` in parallel on the entered team (dynamic work stealing), or on Rayon.
 /// Inside a task (nested), runs serially on the current thread.
 pub(crate) fn for_each(tasks: usize, task: impl Fn(usize) + Sync + Send) {
+    run_for_each(tasks, false, task);
+}
+
+/// Run `task(0..tasks)` in parallel on the entered team with deterministic static
+/// contiguous partitioning (zero atomic fetch-adds; preserves per-thread L3/CCD
+/// cache affinity across uniform weight/KV loops). Falls back to Rayon outside a team.
+pub(crate) fn for_each_static(tasks: usize, task: impl Fn(usize) + Sync + Send) {
+    run_for_each(tasks, true, task);
+}
+
+fn run_for_each(tasks: usize, static_split: bool, task: impl Fn(usize) + Sync + Send) {
     if IN_TASK.with(Cell::get) {
         (0..tasks).for_each(task);
         return;
@@ -354,7 +402,7 @@ pub(crate) fn for_each(tasks: usize, task: impl Fn(usize) + Sync + Send) {
     let active = ACTIVE.with(|stack| stack.borrow().last().cloned());
     match active {
         Some(active) if !active.shared.stop.load(Ordering::Acquire) => {
-            active.shared.run(active.size, tasks, &task);
+            active.shared.run(active.size, tasks, static_split, &task);
         }
         _ => (0..tasks).into_par_iter().for_each(task),
     }
@@ -524,5 +572,37 @@ mod tests {
         assert_eq!(hits.load(Ordering::Relaxed), 8);
         ACTIVE.with(|s| s.borrow_mut().clear());
         ACTIVE_SIZE.with(|sz| sz.set(0));
+    }
+
+    #[test]
+    fn for_each_static_runs_every_task_once_and_propagates_panics() {
+        let team = Team::new(6).unwrap();
+        let _entered = team.enter(team.size()).unwrap();
+        for tasks in [0, 1, 2, 5, 6, 7, 13, 64, 500] {
+            let counts: Vec<AtomicU32> = (0..tasks).map(|_| AtomicU32::new(0)).collect();
+            for_each_static(tasks, |i| {
+                counts[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(
+                counts.iter().all(|c| c.load(Ordering::Relaxed) == 1),
+                "static split missed or duplicated a task for tasks={tasks}"
+            );
+        }
+        for target in [0, 3, 19, 31] {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for_each_static(32, |i| {
+                    if i == target {
+                        panic!("static-boom-{target}");
+                    }
+                    std::hint::black_box(i * 7);
+                });
+            }));
+            assert!(res.is_err(), "expected static panic for target {target}");
+        }
+        let hits = AtomicU32::new(0);
+        for_each_static(24, |_| {
+            hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(hits.load(Ordering::Relaxed), 24);
     }
 }

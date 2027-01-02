@@ -552,6 +552,21 @@ pub(crate) struct ModelArgs {
     /// first.
     #[arg(long, global = true, hide_short_help = true)]
     pub(crate) verify_model_file: bool,
+    /// Regret threshold `tau` for unified QAT pack (`falcon-ocr-unified-qat-v1`)
+    /// learned `ResRouterMLP` + `PatchRanker` routing [default: 1.05 when
+    /// `--max-dimension auto` is set; passing `--unified-tau` enables learned
+    /// routing automatically].
+    #[arg(long, value_name = "TAU", value_parser = parse_unified_tau, global = true, hide = true)]
+    pub(crate) unified_tau: Option<f32>,
+}
+
+/// Parse `--unified-tau`: finite non-negative excess-regret threshold in `0..=100`.
+fn parse_unified_tau(s: &str) -> Result<f32, String> {
+    let v: f32 = s.parse().map_err(|_| format!("invalid --unified-tau value '{s}'"))?;
+    if !v.is_finite() || !(0.0..=100.0).contains(&v) {
+        return Err(format!("--unified-tau must be a finite number in 0..=100, got {s}"));
+    }
+    Ok(v)
 }
 
 impl ModelArgs {
@@ -590,18 +605,18 @@ impl ModelArgs {
 #[derive(Args)]
 #[command(next_help_heading = "Mode")]
 pub(crate) struct ProductArgs {
-    /// Use exact, near-exact (default), fast or experimental w4.
+    /// Use unified (default), near-exact, fast, exact or experimental w4.
     ///
-    /// Exact uses FP32. Near-exact uses 16-bit weights and caches.
-    /// Fast uses 8 bits for speed. Prefer near-exact for handwriting
-    /// and degraded scans. The retrained w4 model can produce different
-    /// text and has no held-out quality gate (docs/MODES.md).
+    /// Unified is a self-contained 302 MB QAT model (W8G64 body, Q8 KV cache,
+    /// learned resolution router, Pre-Block-0 patch ranker, and embedded W4G32
+    /// EAGLE-3 draft head). Exact uses FP32. Near-exact uses 16-bit weights and
+    /// caches. Fast uses 8 bits for speed. The retrained w4 model can produce
+    /// different text and has no held-out quality gate (docs/MODES.md).
     ///
     /// Loads the mode's kernel-ready file from the model folder when it is
-    /// there, otherwise the FP32 checkpoint: near-exact and fast quantize it
-    /// at load (fast needs the GPTQ overlay). Experimental `w4` requires the
-    /// packed QAT file (`falcon-ocr-v1.5-int4-qat-g32.safetensors`). `pack`
-    /// writes near-exact by default, and `trace` runs in exact mode.
+    /// there, otherwise the FP32 checkpoint (near-exact and fast quantize it
+    /// at load; unified and w4 require their packed QAT files). `pack` writes
+    /// near-exact by default, and `trace` runs in exact mode.
     #[arg(long, value_enum, global = true, hide_possible_values = true)]
     pub(crate) mode: Option<Mode>,
     /// Let `--mode fast` quantize round-to-nearest at load when no GPTQ

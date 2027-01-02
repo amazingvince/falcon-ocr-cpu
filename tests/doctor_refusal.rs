@@ -71,7 +71,7 @@ fn assert_refused(report: &Value, message: &str, context: &str) {
 fn a_refused_request_has_no_plan_and_no_decode_floor() {
     let sandbox = Sandbox::new();
     let model = model_folder(&sandbox);
-    let base = ["--offline", "--model", model, "--threads", "2"];
+    let base = ["--offline", "--mode", "near-exact", "--model", model, "--threads", "2"];
     let control = record(&sandbox.focr(&[&base[..], &["doctor", "--json", "--probe"]].concat()));
     assert!(control["plan"].is_object(), "{control}");
     assert!(

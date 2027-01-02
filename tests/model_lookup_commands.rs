@@ -56,7 +56,11 @@ fn fill(cache: &Path, files: &[(&str, u64)]) {
 /// (near-exact), or `trace` (exact), which fail at the stand-ins at the
 /// latest.
 fn run(sandbox: &Sandbox, command: &str) -> String {
-    let mut arguments = vec!["--offline", command];
+    let mut arguments = vec!["--offline"];
+    if command == "inspect" {
+        arguments.extend(["--mode", "near-exact"]);
+    }
+    arguments.push(command);
     if command == "trace" {
         arguments.extend(["--fixture", "fixture.json", "--output", "t.safetensors"]);
     }
@@ -76,14 +80,26 @@ fn the_cache_serves_a_command_the_files_it_reads() {
     let near_exact: Vec<(&str, u64)> = NEAR_EXACT.into_iter().zip(NEAR_EXACT_SIZES).collect();
     // The control: with the head and the tokenizer, recognition is served too.
     fill(&cache, &near_exact);
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
+    let stderr = failure(
+        &sandbox.focr(&["--offline", "--mode", "near-exact", "page.png"]),
+        1,
+        None,
+    );
     assert!(!no_model(&stderr), "{stderr}");
     // `inspect`: the weights alone.
     fs::remove_file(cache.join(NEAR_EXACT[1])).unwrap();
-    let stderr = failure(&sandbox.focr(&["--offline", "page.png"]), 1, None);
+    let stderr = failure(
+        &sandbox.focr(&["--offline", "--mode", "near-exact", "page.png"]),
+        1,
+        None,
+    );
     assert!(no_model(&stderr) && stderr.contains(NEAR_EXACT[1]), "{stderr}");
     assert!(!no_model(&run(&sandbox, "inspect")));
-    let named = failure(&sandbox.focr(&["--model", cache.to_str().unwrap(), "inspect"]), 1, None);
+    let named = failure(
+        &sandbox.focr(&["--mode", "near-exact", "--model", cache.to_str().unwrap(), "inspect"]),
+        1,
+        None,
+    );
     assert!(!no_model(&named), "{named}");
     for tokenizer in &NEAR_EXACT[2..] {
         fs::remove_file(cache.join(tokenizer)).unwrap();

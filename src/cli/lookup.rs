@@ -360,10 +360,10 @@ impl Lookup {
         let file_mode = file_plan
             .as_ref()
             .and_then(|plan| plan.as_ref().ok())
-            .and_then(|plan| Mode::of_weights(plan.profile.weights));
+            .and_then(|plan| plan.mode.or_else(|| Mode::of_weights(plan.profile.weights)));
         let mode = file_mode
             .or(Mode::selected(request.mode, request.w4_artifact))
-            .unwrap_or(Mode::NearExact);
+            .unwrap_or(Mode::Unified);
         let reads = if request.model_file.is_some() {
             Reads::ModelFile
         } else if request.w8_artifact.is_some() || request.w4_artifact.is_some() || request.from_checkpoint {
@@ -748,7 +748,7 @@ impl Lookup {
     /// <image>`, or `focr --mode <mode> <image>`.
     fn recognition(&self) -> String {
         match self.mode {
-            Mode::NearExact => "focr <image>".to_owned(),
+            Mode::Unified => "focr <image>".to_owned(),
             mode => format!("focr --mode {mode} <image>"),
         }
     }

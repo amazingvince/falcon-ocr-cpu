@@ -332,7 +332,7 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
     assert_eq!(
         unserved(&lookup),
         format!(
-            "no near-exact model in {} or {}: recognition (focr <image>) downloads 2 files (0 kB) from \
+            "no near-exact model in {} or {}: recognition (focr --mode near-exact <image>) downloads 2 files (0 kB) from \
              https://huggingface.co/BEE-spoke-data/falcon-ocr-v1.5-cpu into {} on first use; or fetch them with: \
              {by_hand}",
             local.display(),
@@ -384,7 +384,7 @@ fn a_missing_model_is_explained_with_the_download_or_the_command() {
     lookup.offline = None;
     assert!(
         unserved(&lookup).ends_with(&format!(
-            ", and inspect does not download (recognition, focr <image>, downloads the model files on first use); \
+            ", and inspect does not download (recognition, focr --mode near-exact <image>, downloads the model files on first use); \
              fetch them with: {by_hand}"
         )),
         "{}",
